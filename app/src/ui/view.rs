@@ -34,6 +34,9 @@ pub fn theme(context: &egui::Context) {
 
 impl KeepApp {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
+        if self.restarting {
+            ui.disable();
+        }
         let margin = egui::Margin::symmetric(16, 12);
         let bar = egui::Frame::new().fill(SURFACE).inner_margin(margin);
 

@@ -1,10 +1,11 @@
-//! Grava ícone, nome, versão e autoria no executável e prepara as licenças embutidas.
+//! Grava ícone, manifesto, versão e autoria no executável e prepara as licenças embutidas.
 
 use std::{env, fs, io::Write, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/keep.ico");
+    println!("cargo:rerun-if-changed=keep.manifest");
     println!("cargo:rerun-if-changed=assets/THIRD-PARTY-LICENSES.txt");
 
     // Comprimidas, as licenças somam poucas dezenas de KB no executável.
@@ -24,6 +25,7 @@ fn main() {
         .set("FileDescription", "Keep")
         .set("OriginalFilename", "keep-portable.exe")
         .set("CompanyName", "lendasumida")
-        .set("LegalCopyright", "Copyright (c) 2026 lendasumida");
+        .set("LegalCopyright", "Copyright (c) 2026 lendasumida")
+        .set_manifest(include_str!("keep.manifest"));
     resource.compile().expect("não foi possível gravar as informações do executável");
 }

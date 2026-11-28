@@ -43,6 +43,7 @@ enum Event {
     Update(Result<Option<Release>>),
     UpdateProgress(u64),
     UpdatePrepared(Result<update::Prepared>),
+    UpdateApplied(Result<()>),
 }
 
 enum Stream {
@@ -66,13 +67,15 @@ impl Mailbox {
         delivered
     }
 
-    fn spawn(&self, name: &str, work: impl FnOnce(Mailbox) + Send + 'static) {
+    /// `false` quando o Windows não conseguiu criar a tarefa.
+    fn spawn(&self, name: &str, work: impl FnOnce(Mailbox) + Send + 'static) -> bool {
         let mailbox = self.clone();
-        if let Err(error) =
-            std::thread::Builder::new().name(name.to_owned()).spawn(move || work(mailbox))
-        {
+        let spawned =
+            std::thread::Builder::new().name(name.to_owned()).spawn(move || work(mailbox));
+        if let Err(error) = &spawned {
             log::error!("não foi possível criar a tarefa {name}: {error}");
         }
+        spawned.is_ok()
     }
 }
 
@@ -102,6 +105,8 @@ pub struct KeepApp {
     update_status: String,
     update_deferred: bool,
     update_ready: Option<update::Prepared>,
+    /// A versão nova está sendo aberta; a janela fica parada até ela confirmar.
+    restarting: bool,
     /// Presente enquanto a transmissão aparece no status do Discord.
     presence: Option<Presence>,
     /// Tamanho da pasta de dados e quando foi medido.
@@ -146,6 +151,7 @@ impl KeepApp {
             update_status: String::new(),
             update_deferred: false,
             update_ready: None,
+            restarting: false,
             presence: None,
             storage: None,
             #[cfg(debug_assertions)]
@@ -154,7 +160,7 @@ impl KeepApp {
         app.refresh_sources();
         app.restore_account();
         app.start_background();
-        update::acknowledge();
+        update::finish_startup();
         #[cfg(debug_assertions)]
         if app.preview.is_some() {
             // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
@@ -417,6 +423,14 @@ impl KeepApp {
                         self.error = Some(format!("{error:#}"));
                     }
                 },
+                Event::UpdateApplied(result) => {
+                    self.restarting = false;
+                    match result {
+                        // A versão nova já abriu.
+                        Ok(()) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(error) => self.update_failed(&error),
+                    }
+                }
             }
         }
         let ended = match &self.stream {
@@ -431,24 +445,34 @@ impl KeepApp {
             self.stop_stream();
         }
         self.sync_presence();
-        if self.update_ready.is_some()
-            && matches!(self.stream, Stream::Idle)
+        if matches!(self.stream, Stream::Idle)
             && self.login.is_none()
+            && let Some(prepared) = self.update_ready.take()
         {
-            // Salvar deve ter sucesso antes de entregar o controle ao atualizador.
-            let result =
-                self.config.save().and_then(|_| self.update_ready.take().unwrap().launch());
-            match result {
-                Ok(()) => context.send_viewport_cmd(egui::ViewportCommand::Close),
-                Err(error) => {
-                    self.update_ready = None;
-                    self.update_busy = false;
-                    self.error = Some(format!("{error:#}"));
-                }
-            }
+            self.restart_into(prepared);
         }
     }
 
+    /// Abre a versão nova. As configurações são salvas antes, porque ela vai lê-las.
+    fn restart_into(&mut self, prepared: update::Prepared) {
+        let started = self.config.save().and_then(|()| {
+            self.update_status = "Reiniciando…".into();
+            let spawned = self.mailbox.spawn("update-apply", move |mailbox| {
+                mailbox.post(Event::UpdateApplied(prepared.apply()));
+            });
+            spawned.then_some(()).ok_or_else(|| anyhow!("o Windows não deixou iniciar a troca"))
+        });
+        match started {
+            Ok(()) => self.restarting = true,
+            Err(error) => self.update_failed(&error),
+        }
+    }
+
+    fn update_failed(&mut self, error: &anyhow::Error) {
+        self.update_busy = false;
+        self.update_status = "Não foi possível atualizar.".into();
+        self.error = Some(capitalize(&format!("{error:#}")));
+    }
     /// O status do Discord existe só com a transmissão no ar e a opção ligada.
     fn sync_presence(&mut self) {
         let activity = match &self.stream {
@@ -507,6 +531,10 @@ impl KeepApp {
 impl eframe::App for KeepApp {
     fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive(context);
+        // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
+        if self.restarting && context.input(|i| i.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         #[cfg(debug_assertions)]
         if let Some(preview) = &mut self.preview {
             preview.step(context);

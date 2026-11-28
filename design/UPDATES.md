@@ -25,21 +25,29 @@ assinar. Pull requests nunca recebem a chave privada.
 
 ## Aplicação e recuperação
 
-- Somente o executável em uso é substituído, mesmo que tenha sido renomeado, com backup
-  em `.keep-update/previous.exe` ao lado dele. `%APPDATA%\Keep` não é alterada.
-- Um auxiliar PowerShell aguarda o processo pai encerrar; a nova interface precisa
-  confirmar a abertura em até 45 segundos. Se isso falhar, o auxiliar tenta restaurar e
-  reabrir a versão anterior.
-- A pasta `.keep-update` é temporária e impede duas tentativas concorrentes. Se uma queda
-  de energia a deixar para trás, feche o Keep e confira `previous.exe` antes de removê-la.
-- São necessários espaço e permissão de escrita na pasta do app. Políticas que
-  bloqueiam PowerShell podem exigir atualização manual.
-- Downloads são limitados a 128 MiB. Falhas na preparação não fecham o app; o erro é
-  apresentado na interface.
+O próprio Keep faz a troca, sem scripts nem processos ocultos:
 
+1. grava o download conferido em `.keep-update/`, ao lado do executável;
+2. renomeia o executável aberto para `.keep-update/previous.exe` (o Windows permite) e
+   põe o novo no lugar, com o mesmo nome que o arquivo tinha;
+3. abre a versão nova com `--keep-update-ack` e espera até 45 segundos pela confirmação;
+4. com a confirmação, o processo antigo fecha e a versão nova apaga a pasta; sem ela,
+   a versão anterior volta ao lugar e continua aberta, mostrando o erro.
+
+- Um arquivo de trava impede que outra janela apague uma atualização em andamento.
+  Sobras de tentativas interrompidas são limpas ao abrir o app.
+- Se uma queda de energia acontecer entre as duas renomeações, abra
+  `.keep-update/previous.exe` e copie-o de volta.
+- São necessários espaço e permissão de escrita na pasta do app. `%APPDATA%\Keep` não é
+  alterada.
+- Downloads são limitados a 128 MiB. Falhas na preparação não fecham o app.
+
+A 0.1.4 ainda usa um script do PowerShell para chegar à versão seguinte; a confirmação
+continua compatível com ele.
 ## Validação antes de publicar
 
-Os testes automáticos exercitam o auxiliar com executáveis mínimos (troca e recuperação).
+Os testes automáticos trocam um executável em uso por programas mínimos (sucesso, versão
+nova que falha ou trava, arquivo inválido e atualização concorrente).
 Em mudanças no atualizador, valide também no Windows: caminho com espaços e acentos,
 pendrive, rede interrompida, assinatura inválida, pasta sem escrita e transmissão ou
 login em andamento.
