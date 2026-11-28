@@ -37,8 +37,9 @@ impl KeepApp {
         let margin = egui::Margin::symmetric(16, 12);
         let bar = egui::Frame::new().fill(SURFACE).inner_margin(margin);
 
-        egui::Panel::top("header").frame(bar).show(ui, |ui| self.header(ui));
+        // Sem login, o logotipo da tela de entrada já identifica o app.
         if self.account.is_some() {
+            egui::Panel::top("header").frame(bar).show(ui, |ui| self.header(ui));
             egui::Panel::bottom("controls").frame(bar).show(ui, |ui| self.controls(ui));
         }
         let body = egui::Frame::new().fill(BACKGROUND).inner_margin(margin);
@@ -59,7 +60,6 @@ impl KeepApp {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let Some(account) = &self.account else {
-                ui.label(RichText::new("Keep").size(22.0).strong());
                 return;
             };
             let size = vec2(40.0, 40.0);
@@ -117,7 +117,11 @@ impl KeepApp {
     fn welcome(&mut self, ui: &mut Ui) {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("Transmita sua tela").size(24.0).strong());
+            let width = ui.available_width().min(300.0);
+            let logo =
+                egui::Image::new(&self.logo).fit_to_exact_size(vec2(width, width * 9.0 / 16.0));
+            ui.add(logo);
+            ui.add_space(12.0);
             ui.label("Escolha o que aparece e o que se ouve.");
             ui.add_space(16.0);
             if self.login.is_some() {
@@ -427,7 +431,12 @@ impl KeepApp {
                     }
                 });
                 let edition = if keep::config::is_portable() { " (portátil)" } else { "" };
-                ui.weak(format!("Versão {}{edition}", env!("CARGO_PKG_VERSION")));
+                ui.horizontal(|ui| {
+                    ui.weak(format!("Versão {}{edition}", env!("CARGO_PKG_VERSION")));
+                    if ui.small_button("Licenças").clicked() {
+                        self.open_licenses();
+                    }
+                });
             });
     }
 }

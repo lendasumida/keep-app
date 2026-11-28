@@ -1,3 +1,5 @@
+<p align="center"><img src="design/keep-logo.svg" width="360" alt="Keep"></p>
+
 # Keep para Windows
 
 Transmite a sua tela para uma sala [Keep](#servidor) escolhendo **quais programas saem no áudio**. Quem assiste usa só o navegador, pelo link; apenas quem transmite instala o app.
@@ -48,7 +50,6 @@ cargo build --release      # target\release\keep.exe
 Instalador, com o [Inno Setup 6](https://jrsoftware.org/isinfo.php), a partir da raiz:
 
 ```powershell
-.\scripts\third-party-licenses.ps1
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.1.0 installer\keep.iss
 ```
 
@@ -94,4 +95,4 @@ Os limites atuais: um único vídeo é codificado para todos, então um espectad
 
 ## Licença
 
-[MIT](LICENSE).
+[MIT](LICENSE). As licenças das bibliotecas usadas ficam embutidas no app (Configurações > Licenças); ao mudar dependências, rode `scripts\third-party-licenses.ps1`. O logotipo e o ícone são desenhados por `design\build.mjs` (Node) e convertidos por `scripts\make-icon.ps1`.

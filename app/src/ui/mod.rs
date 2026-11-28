@@ -80,6 +80,8 @@ pub struct KeepApp {
     server_input: String,
     account: Option<Account>,
     avatar: Option<egui::TextureHandle>,
+    /// Logotipo da tela de entrada.
+    logo: egui::TextureHandle,
     /// Presente enquanto o login está em andamento; ligar cancela.
     login: Option<Arc<AtomicBool>>,
     monitors: Vec<Source>,
@@ -97,6 +99,12 @@ pub struct KeepApp {
 }
 
 impl KeepApp {
+    fn open_licenses(&mut self) {
+        if let Err(error) = show_licenses() {
+            self.error = Some(capitalize(&format!("{error:#}")));
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         view::theme(&cc.egui_ctx);
         let (sender, events) = mpsc::channel();
@@ -111,6 +119,7 @@ impl KeepApp {
             config,
             account: None,
             avatar: None,
+            logo: cc.egui_ctx.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR),
             login: None,
             monitors: Vec::new(),
             windows: Vec::new(),
@@ -129,7 +138,12 @@ impl KeepApp {
         app.start_background();
         #[cfg(debug_assertions)]
         if app.preview.is_some() {
-            app.account = Some(Account::preview());
+            // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
+            let signed_out = std::env::var_os("KEEP_UI_PREVIEW_SIGNED_OUT").is_some();
+            app.account = (!signed_out).then(Account::preview);
+            if signed_out {
+                app.avatar = None;
+            }
         }
         app
     }
@@ -380,6 +394,27 @@ impl eframe::App for KeepApp {
     }
 }
 
+/// Licenças das bibliotecas usadas, comprimidas na compilação.
+const LICENSES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/licenses.txt.gz"));
+
+/// Grava as licenças na pasta de dados e abre no editor de texto.
+fn show_licenses() -> Result<()> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(LICENSES).read_to_end(&mut text)?;
+    let path = keep::config::data_dir()?.join("licencas.txt");
+    std::fs::write(&path, text)?;
+    keep::shell::open_text_file(&path)
+}
+
+fn logo_image() -> egui::ColorImage {
+    let image = image::load_from_memory(include_bytes!("../../assets/logo.png"))
+        .expect("logotipo embutido")
+        .to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, &image)
+}
+
 fn describe(error: &anyhow::Error) -> String {
     format!("{error:#}")
 }
@@ -405,4 +440,17 @@ fn download_avatar(url: &str) -> Result<egui::ColorImage> {
     let image = image::load_from_memory(&bytes)?.thumbnail(128, 128).to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, &image))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    #[test]
+    fn embedded_licenses_unpack() {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(super::LICENSES).read_to_string(&mut text).unwrap();
+        assert!(text.contains("opusic-sys"));
+        assert!(text.contains("Xiph.Org"));
+    }
 }

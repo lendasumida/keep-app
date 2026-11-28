@@ -1,7 +1,6 @@
 ; Instalador do Keep (Inno Setup 6).
-; Compile antes o app e gere as licenças:
+; Compile antes o app:
 ;   cargo build --release            (na pasta app)
-;   scripts\third-party-licenses.ps1
 ;   ISCC.exe /DAppVersion=0.1.0 installer\keep.iss
 
 #ifndef AppVersion
@@ -19,7 +18,7 @@ DefaultDirName={autopf}\Keep
 PrivilegesRequired=lowest
 DisableProgramGroupPage=yes
 DisableDirPage=auto
-LicenseFile=..\LICENSE
+SetupIconFile=..\app\assets\keep.ico
 OutputDir=Output
 OutputBaseFilename=Keep-Setup-{#AppVersion}
 Compression=lzma2/max
@@ -41,8 +40,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "..\app\target\release\keep.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
-Source: "Output\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; Versões anteriores instalavam as licenças em arquivos soltos; agora estão no app.
+Type: files; Name: "{app}\LICENSE.txt"
+Type: files; Name: "{app}\THIRD-PARTY-LICENSES.txt"
 
 [Icons]
 Name: "{autoprograms}\Keep"; Filename: "{app}\keep.exe"

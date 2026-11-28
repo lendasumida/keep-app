@@ -1,6 +1,6 @@
 [package]
 name = "keep"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+flate2 = "1"
 bytes = "1"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -28,6 +29,7 @@ webrtc = "0.17.3"
 windows-core = "0.62"
 
 [build-dependencies]
+flate2 = "1"
 winresource = "0.1"
 
 [dependencies.windows]

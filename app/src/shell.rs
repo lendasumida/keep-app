@@ -1,5 +1,7 @@
 //! Integrações simples com o Windows.
 
+use std::path::Path;
+
 use anyhow::{Result, bail};
 use windows::{
     Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
@@ -15,6 +17,19 @@ pub fn open_url(url: &str) -> Result<()> {
         unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
     if result.0 as usize <= 32 {
         bail!("não foi possível abrir o navegador");
+    }
+    Ok(())
+}
+
+/// Abre um arquivo de texto no programa padrão do Windows.
+pub fn open_text_file(path: &Path) -> Result<()> {
+    if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+        bail!("arquivo não permitido");
+    }
+    let result =
+        unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(path), None, None, SW_SHOWNORMAL) };
+    if result.0 as usize <= 32 {
+        bail!("não foi possível abrir {}", path.display());
     }
     Ok(())
 }

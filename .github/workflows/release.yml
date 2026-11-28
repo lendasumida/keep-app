@@ -46,6 +46,10 @@ jobs:
             app/target
           key: cargo-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
 
+      - name: Licenças
+        shell: pwsh
+        run: ./scripts/third-party-licenses.ps1
+
       - name: Testes
         working-directory: app
         run: cargo test --release --locked
@@ -57,7 +61,6 @@ jobs:
       - name: Instalador
         shell: pwsh
         run: |
-          ./scripts/third-party-licenses.ps1
           choco install innosetup --no-progress --yes
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer/keep.iss
           if ($LASTEXITCODE -ne 0) { throw "O Inno Setup falhou." }
@@ -68,9 +71,7 @@ jobs:
           $folder = "installer/Output/portable"
           New-Item -ItemType Directory -Force $folder | Out-Null
           Copy-Item app/target/release/keep.exe $folder
-          Copy-Item LICENSE "$folder/LICENSE.txt"
-          Copy-Item installer/Output/THIRD-PARTY-LICENSES.txt $folder
-          Set-Content "$folder/portable.txt" "Este arquivo liga o modo portátil: as configurações ficam na pasta data, ao lado do keep.exe. Apague-o para usar a pasta do usuário do Windows."
+          Set-Content "$folder/portable.txt" "Modo portátil: as configurações ficam na pasta data."
           Compress-Archive -Path "$folder/*" -DestinationPath "installer/Output/Keep-${{ steps.version.outputs.version }}-portatil.zip"
 
       - uses: actions/upload-artifact@v4
