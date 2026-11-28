@@ -17,10 +17,14 @@ Transmite a sua tela para uma sala [Keep](#servidor) escolhendo **quais programa
 
 ## Como usar
 
-1. Instale pelo `Keep-Setup-x.y.z.exe` da página de Releases. Enquanto o instalador não for assinado, o Windows mostra um aviso: **Mais informações → Executar assim mesmo**.
+1. Instale pelo `Keep-Setup-x.y.z.exe` da página de Releases, ou use a versão portátil (veja abaixo). Enquanto o instalador não for assinado, o Windows mostra um aviso: **Mais informações → Executar assim mesmo**.
 2. Entre com o Discord.
 3. Entre em um canal de voz e escolha a tela e os programas que serão ouvidos.
 4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal.
+
+### Versão portátil
+
+O `Keep-x.y.z-portatil.zip` não precisa de instalação: extraia a pasta onde quiser (até num pendrive) e abra o `keep.exe`. As configurações ficam na pasta `data`, ao lado dele. Em outro computador é preciso entrar com o Discord de novo, porque a sessão é cifrada pelo Windows e só abre no PC em que foi criada. Para atualizar, substitua o `keep.exe` pelo da versão nova. Sem o `portable.txt`, o programa usa a pasta do usuário do Windows, como a versão instalada.
 
 Se o Windows perguntar sobre o firewall na primeira transmissão, permita: é a conexão direta com quem assiste.
 
@@ -59,7 +63,7 @@ O GitHub Actions testa, compila, gera o instalador e publica a Release. O app av
 
 ## Diagnóstico
 
-O registro da última execução fica em `%APPDATA%\Keep\keep.log`.
+O registro da última execução fica em `%APPDATA%\Keep\keep.log` (na versão portátil, em `data\keep.log`).
 
 ```powershell
 # Lista os programas com áudio, ou grava 5 s do som de um deles

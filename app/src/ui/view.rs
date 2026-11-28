@@ -426,7 +426,8 @@ impl KeepApp {
                         self.config.max_bitrate_kbps = (mbps * 1000.0) as u32;
                     }
                 });
-                ui.weak(format!("Versão {}", env!("CARGO_PKG_VERSION")));
+                let edition = if keep::config::is_portable() { " (portátil)" } else { "" };
+                ui.weak(format!("Versão {}{edition}", env!("CARGO_PKG_VERSION")));
             });
     }
 }

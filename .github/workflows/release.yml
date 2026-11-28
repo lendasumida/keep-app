@@ -1,6 +1,6 @@
 name: build
 
-# Cada push testa e gera o instalador. Uma tag vX.Y.Z também publica a Release.
+# Cada push testa e gera o instalador e a versão portátil. Uma tag vX.Y.Z também publica a Release.
 on:
   push:
     branches: [main]
@@ -62,10 +62,23 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer/keep.iss
           if ($LASTEXITCODE -ne 0) { throw "O Inno Setup falhou." }
 
+      - name: Portátil
+        shell: pwsh
+        run: |
+          $folder = "installer/Output/portable"
+          New-Item -ItemType Directory -Force $folder | Out-Null
+          Copy-Item app/target/release/keep.exe $folder
+          Copy-Item LICENSE "$folder/LICENSE.txt"
+          Copy-Item installer/Output/THIRD-PARTY-LICENSES.txt $folder
+          Set-Content "$folder/portable.txt" "Este arquivo liga o modo portátil: as configurações ficam na pasta data, ao lado do keep.exe. Apague-o para usar a pasta do usuário do Windows."
+          Compress-Archive -Path "$folder/*" -DestinationPath "installer/Output/Keep-${{ steps.version.outputs.version }}-portatil.zip"
+
       - uses: actions/upload-artifact@v4
         with:
           name: keep-installer
-          path: installer/Output/Keep-Setup-*.exe
+          path: |
+            installer/Output/Keep-Setup-*.exe
+            installer/Output/Keep-*-portatil.zip
           if-no-files-found: error
 
   release:
@@ -82,6 +95,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum Keep-Setup-*.exe > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" Keep-Setup-*.exe SHA256SUMS.txt \
+          sha256sum Keep-Setup-*.exe Keep-*-portatil.zip > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" Keep-Setup-*.exe Keep-*-portatil.zip SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --title "Keep $GITHUB_REF_NAME" --generate-notes --verify-tag

@@ -1,6 +1,11 @@
 //! Preferências salvas em `%APPDATA%\Keep\config.toml`.
 
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -138,8 +143,20 @@ impl Config {
     }
 }
 
-/// `%APPDATA%\Keep`, criado se não existir.
+/// Arquivo que, ao lado do executável, liga o modo portátil.
+pub const PORTABLE_MARKER: &str = "portable.txt";
+
+/// Onde ficam configuração, sessão e registro, criado se não existir. No modo portátil é
+/// a pasta `data` ao lado do executável; se ela não aceitar gravação, `%APPDATA%\Keep`.
 pub fn data_dir() -> Result<PathBuf> {
+    static PORTABLE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let portable = PORTABLE.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        portable_dir(exe.parent()?)
+    });
+    if let Some(dir) = portable {
+        return Ok(dir.clone());
+    }
     let base = std::env::var_os("APPDATA").context("variável APPDATA ausente")?;
     let dir = PathBuf::from(base).join("Keep");
     fs::create_dir_all(&dir)
@@ -147,9 +164,47 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn is_portable() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(PORTABLE_MARKER).is_file()))
+        .unwrap_or(false)
+}
+
+/// `data` ao lado do programa, se ele estiver em modo portátil e a pasta aceitar gravação.
+fn portable_dir(program_dir: &Path) -> Option<PathBuf> {
+    if !program_dir.join(PORTABLE_MARKER).is_file() {
+        return None;
+    }
+    let dir = program_dir.join("data");
+    let probe = dir.join(".gravavel");
+    let writable = fs::create_dir_all(&dir).is_ok() && fs::write(&probe, b"").is_ok();
+    let _ = fs::remove_file(&probe);
+    if !writable {
+        log::warn!("{} não aceita gravação; usando %APPDATA%", dir.display());
+    }
+    writable.then_some(dir)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_mode_keeps_data_next_to_the_program() {
+        let root = std::env::temp_dir().join(format!("keep-portable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(portable_dir(&root), None, "sem o marcador, modo normal");
+        fs::write(root.join(PORTABLE_MARKER), "").unwrap();
+        assert_eq!(portable_dir(&root), Some(root.join("data")));
+        assert!(root.join("data").is_dir());
+        assert!(!root.join("data").join(".gravavel").exists());
+        // Sem como criar a pasta, volta ao modo normal.
+        fs::remove_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("data"), "arquivo, não pasta").unwrap();
+        assert_eq!(portable_dir(&root), None);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn round_trips_through_toml() {

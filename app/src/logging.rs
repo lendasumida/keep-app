@@ -1,4 +1,4 @@
-//! Registro em `%APPDATA%\Keep\keep.log`, recomeçado a cada abertura.
+//! Registro em `keep.log`, na pasta de dados, recomeçado a cada abertura.
 
 use std::{
     fs::File,
