@@ -1,0 +1,408 @@
+//! A janela do Keep: estado e tarefas em segundo plano. O desenho fica em `view`.
+
+#[cfg(debug_assertions)]
+mod preview;
+mod view;
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use anyhow::{Result, anyhow};
+use eframe::egui;
+use keep::{
+    account::{self, Account},
+    audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
+    config::{AudioMode, Config},
+    server::{Server, Unauthorized},
+    session::{Options, Phase, Session},
+    update::{self, Release},
+    video::{
+        pipeline::VideoSettings,
+        sources::{self, Source, SourceId},
+    },
+};
+
+const APPS_REFRESH: Duration = Duration::from_secs(2);
+const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
+
+enum Event {
+    PerAppSupport(bool),
+    Apps(Vec<sessions::AudioApp>),
+    Login(Result<Account>),
+    Avatar(egui::ColorImage),
+    Started(Result<Box<Session>>, Box<Account>),
+    Stopped,
+    Update(Release),
+}
+
+enum Stream {
+    Idle,
+    Starting,
+    Live(Box<Session>),
+    Stopping,
+}
+
+/// Envia eventos para a janela e pede que ela se redesenhe.
+#[derive(Clone)]
+struct Mailbox {
+    sender: mpsc::Sender<Event>,
+    context: egui::Context,
+}
+
+impl Mailbox {
+    fn post(&self, event: Event) -> bool {
+        let delivered = self.sender.send(event).is_ok();
+        self.context.request_repaint();
+        delivered
+    }
+
+    fn spawn(&self, name: &str, work: impl FnOnce(Mailbox) + Send + 'static) {
+        let mailbox = self.clone();
+        if let Err(error) =
+            std::thread::Builder::new().name(name.to_owned()).spawn(move || work(mailbox))
+        {
+            log::error!("não foi possível criar a tarefa {name}: {error}");
+        }
+    }
+}
+
+pub struct KeepApp {
+    mailbox: Mailbox,
+    events: mpsc::Receiver<Event>,
+    config: Config,
+    saved: Config,
+    server_input: String,
+    account: Option<Account>,
+    avatar: Option<egui::TextureHandle>,
+    /// Presente enquanto o login está em andamento; ligar cancela.
+    login: Option<Arc<AtomicBool>>,
+    monitors: Vec<Source>,
+    windows: Vec<Source>,
+    source: Option<SourceId>,
+    apps: Vec<sessions::AudioApp>,
+    selection: SharedSelection,
+    per_app: bool,
+    stream: Stream,
+    error: Option<String>,
+    link_copied: bool,
+    release: Option<Release>,
+    #[cfg(debug_assertions)]
+    preview: Option<preview::Preview>,
+}
+
+impl KeepApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        view::theme(&cc.egui_ctx);
+        let (sender, events) = mpsc::channel();
+        let mailbox = Mailbox { sender, context: cc.egui_ctx.clone() };
+        let config = Config::load();
+        let mut app = Self {
+            mailbox,
+            events,
+            saved: config.clone(),
+            server_input: config.server_url.clone(),
+            selection: Arc::new(Mutex::new(config.audio.clone())),
+            config,
+            account: None,
+            avatar: None,
+            login: None,
+            monitors: Vec::new(),
+            windows: Vec::new(),
+            source: None,
+            apps: Vec::new(),
+            per_app: true,
+            stream: Stream::Idle,
+            error: None,
+            link_copied: false,
+            release: None,
+            #[cfg(debug_assertions)]
+            preview: preview::Preview::from_env(),
+        };
+        app.refresh_sources();
+        app.restore_account();
+        app.start_background();
+        #[cfg(debug_assertions)]
+        if app.preview.is_some() {
+            app.account = Some(Account::preview());
+        }
+        app
+    }
+
+    fn start_background(&self) {
+        self.mailbox.spawn("audio-apps", |mailbox| {
+            mailbox.post(Event::PerAppSupport(process_loopback_supported()));
+            loop {
+                match sessions::audio_apps() {
+                    Ok(apps) => {
+                        if !mailbox.post(Event::Apps(apps)) {
+                            break;
+                        }
+                    }
+                    Err(error) => log::warn!("não foi possível listar o áudio: {error:#}"),
+                }
+                std::thread::sleep(APPS_REFRESH);
+            }
+        });
+        self.mailbox.spawn("update-check", |mailbox| {
+            if let Some(release) = update::check() {
+                mailbox.post(Event::Update(release));
+            }
+        });
+    }
+
+    fn server(&self) -> Result<Server> {
+        Server::new(&self.config.server_url)
+    }
+
+    fn restore_account(&mut self) {
+        self.avatar = None;
+        self.account = self.server().ok().and_then(|server| Account::load(&server));
+        self.fetch_avatar();
+    }
+
+    fn fetch_avatar(&self) {
+        let Some(url) = self.account.as_ref().and_then(|a| a.user.avatar_url.clone()) else {
+            return;
+        };
+        self.mailbox.spawn("avatar", move |mailbox| match download_avatar(&url) {
+            Ok(image) => {
+                mailbox.post(Event::Avatar(image));
+            }
+            Err(error) => log::warn!("foto não carregada: {error:#}"),
+        });
+    }
+
+    fn refresh_sources(&mut self) {
+        self.monitors = sources::monitors();
+        self.windows = sources::windows();
+        let known = |id| self.monitors.iter().chain(&self.windows).any(|s| s.id == id);
+        if !self.source.is_some_and(known) {
+            self.source = self.monitors.first().map(|s| s.id);
+        }
+    }
+
+    fn apply_server(&mut self) {
+        match keep::server::normalize_url(&self.server_input) {
+            Ok(url) => {
+                self.server_input.clone_from(&url);
+                self.config.server_url = url;
+                self.error = None;
+                self.restore_account();
+            }
+            Err(error) => self.error = Some(capitalize(&error.to_string())),
+        }
+    }
+
+    fn log_in(&mut self) {
+        let server = match self.server() {
+            Ok(server) => server,
+            Err(error) => {
+                self.error = Some(capitalize(&error.to_string()));
+                return;
+            }
+        };
+        self.error = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.login = Some(cancel.clone());
+        self.mailbox.spawn("login", move |mailbox| {
+            let result = account::login(&server, &cancel);
+            if !cancel.load(Ordering::Acquire) {
+                mailbox.post(Event::Login(result));
+            }
+        });
+    }
+
+    fn cancel_login(&mut self) {
+        if let Some(cancel) = self.login.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn log_out(&mut self) {
+        Account::forget();
+        self.account = None;
+        self.avatar = None;
+    }
+
+    fn start_stream(&mut self) {
+        let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
+            return;
+        };
+        let server = match self.server() {
+            Ok(server) => server,
+            Err(error) => {
+                self.error = Some(capitalize(&error.to_string()));
+                return;
+            }
+        };
+        self.error = None;
+        self.link_copied = false;
+        self.stream = Stream::Starting;
+        let options = Options {
+            server: server.clone(),
+            video: VideoSettings {
+                resolution: self.config.resolution,
+                fps: self.config.fps,
+                force_software: false,
+            },
+            source,
+            max_bitrate_kbps: self.config.max_bitrate_kbps,
+            audio: self.selection.clone(),
+        };
+        self.mailbox.spawn("start", move |mailbox| {
+            // Renova a sessão antes de preparar a captura.
+            let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
+                Session::start(options, || server.create_room(&token)).map(Box::new)
+            });
+            mailbox.post(Event::Started(result, Box::new(account)));
+        });
+    }
+
+    fn stop_stream(&mut self) {
+        if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Stopping) {
+            // Encerrar espera a sala ser avisada; fora da thread da janela.
+            self.mailbox.spawn("stop", move |mailbox| {
+                drop(session);
+                mailbox.post(Event::Stopped);
+            });
+        } else {
+            self.stream = Stream::Idle;
+        }
+    }
+
+    fn receive(&mut self, context: &egui::Context) {
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::PerAppSupport(supported) => {
+                    self.per_app = supported;
+                    let mode = self.config.audio.mode;
+                    if !supported && matches!(mode, AudioMode::Apps | AudioMode::SystemExcept) {
+                        self.config.audio.mode = AudioMode::System;
+                    }
+                }
+                Event::Apps(apps) => self.apps = apps,
+                Event::Login(result) => {
+                    self.login = None;
+                    match result {
+                        Ok(account) => {
+                            self.account = Some(account);
+                            self.fetch_avatar();
+                            context.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
+                        Err(error) => self.error = Some(capitalize(&format!("{error:#}"))),
+                    }
+                }
+                Event::Avatar(image) => {
+                    self.avatar =
+                        Some(context.load_texture("avatar", image, egui::TextureOptions::LINEAR));
+                }
+                Event::Started(result, account) => {
+                    // A sessão pode ter sido renovada mesmo que o resto tenha falhado.
+                    self.account = Some(*account);
+                    match result {
+                        Ok(session) => {
+                            context.copy_text(session.link.clone());
+                            self.link_copied = true;
+                            self.stream = Stream::Live(session);
+                        }
+                        Err(error) => {
+                            log::error!("a transmissão não iniciou: {error:#}");
+                            self.stream = Stream::Idle;
+                            if error.downcast_ref::<Unauthorized>().is_some() {
+                                self.log_out();
+                            }
+                            self.error = Some(capitalize(&describe(&error)));
+                        }
+                    }
+                }
+                Event::Stopped => self.stream = Stream::Idle,
+                Event::Update(release) => self.release = Some(release),
+            }
+        }
+        let ended = match &self.stream {
+            Stream::Live(session) => match session.status().phase {
+                Phase::Ended(reason) => Some(reason),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(reason) = ended {
+            self.error = Some(reason);
+            self.stop_stream();
+        }
+    }
+
+    /// Leva mudanças da tela para o disco e para a transmissão em andamento.
+    fn persist(&mut self) {
+        if self.config.audio != self.saved.audio {
+            *self.selection.lock().unwrap_or_else(|e| e.into_inner()) = self.config.audio.clone();
+        }
+        if self.config != self.saved {
+            #[cfg(debug_assertions)]
+            if self.preview.is_some() {
+                return;
+            }
+            if let Err(error) = self.config.save() {
+                log::warn!("{error:#}");
+            }
+            self.saved = self.config.clone();
+        }
+    }
+}
+
+impl eframe::App for KeepApp {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receive(context);
+        #[cfg(debug_assertions)]
+        if let Some(preview) = &mut self.preview {
+            preview.step(context);
+        }
+        // O medidor de áudio precisa de atualizações frequentes só durante a transmissão.
+        let wait = if matches!(self.stream, Stream::Live(_)) { 100 } else { 1000 };
+        context.request_repaint_after(Duration::from_millis(wait));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+        self.persist();
+    }
+
+    /// Fechar a janela encerra a transmissão e espera a sala ser avisada.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_login();
+        self.stream = Stream::Idle;
+    }
+}
+
+fn describe(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Foto do Discord, reduzida. Só aceita o endereço de imagens do próprio Discord.
+fn download_avatar(url: &str) -> Result<egui::ColorImage> {
+    if !url.starts_with("https://cdn.discordapp.com/") {
+        return Err(anyhow!("endereço de foto inesperado"));
+    }
+    let mut response = keep::server::http_agent().get(url).call()?;
+    if !response.status().is_success() {
+        return Err(anyhow!("o Discord respondeu {}", response.status()));
+    }
+    let bytes = response.body_mut().with_config().limit(AVATAR_LIMIT).read_to_vec()?;
+    let image = image::load_from_memory(&bytes)?.thumbnail(128, 128).to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &image))
+}

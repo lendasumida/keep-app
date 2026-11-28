@@ -1,0 +1,6 @@
+/app/target/
+/installer/Output/
+*.log
+*.wav
+.dev.vars
+.env

@@ -1,0 +1,87 @@
+name: build
+
+# Cada push testa e gera o instalador. Uma tag vX.Y.Z também publica a Release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      # Variável do repositório (Settings > Secrets and variables > Actions > Variables).
+      KEEP_SERVER_URL: ${{ vars.KEEP_SERVER_URL }}
+      KEEP_GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versão
+        id: version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content app/Cargo.toml -Raw
+          $version = [regex]::Match($manifest, '(?m)^version = "([^"]+)"').Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -ne "v$version") {
+              throw "A tag $env:GITHUB_REF_NAME não combina com a versão $version do Cargo.toml."
+            }
+            if (-not $env:KEEP_SERVER_URL) { throw "Defina a variável KEEP_SERVER_URL antes de publicar." }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+
+      - name: Testes
+        working-directory: app
+        run: cargo test --release --locked
+
+      - name: Compilar
+        working-directory: app
+        run: cargo build --release --locked
+
+      - name: Instalador
+        shell: pwsh
+        run: |
+          ./scripts/third-party-licenses.ps1
+          choco install innosetup --no-progress --yes
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer/keep.iss
+          if ($LASTEXITCODE -ne 0) { throw "O Inno Setup falhou." }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keep-installer
+          path: installer/Output/Keep-Setup-*.exe
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: keep-installer
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum Keep-Setup-*.exe > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" Keep-Setup-*.exe SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --title "Keep $GITHUB_REF_NAME" --generate-notes --verify-tag

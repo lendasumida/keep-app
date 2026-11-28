@@ -1,0 +1,96 @@
+# Keep para Windows
+
+Transmite a sua tela para uma sala [Keep](#servidor) escolhendo **quais programas saem no áudio**. Quem assiste usa só o navegador, pelo link; apenas quem transmite instala o app.
+
+- Escolha um monitor ou uma janela, em 720p, 1080p ou original, a 30 ou 60 fps. Dá para trocar durante a transmissão.
+- Áudio por programa: só os marcados, tudo menos um, o sistema inteiro ou nenhum, com microfone opcional e volume da transmissão de 0 a 300%. As mudanças valem na hora, e o seu som continua normal para você.
+- Vídeo codificado pela placa de vídeo (NVIDIA, AMD ou Intel). Sem encoder na placa, usa o processador em até 720p30.
+- Com a imagem parada, o app praticamente para de codificar (um quadro por segundo), poupando processador, placa e internet. Com pouca banda, passa de 60 para 30 fps sozinho para manter a nitidez.
+- Ao começar, o bot publica o aviso no chat do canal de voz em que você está.
+- O login do Discord serve apenas para ler seu nome e foto.
+
+## Requisitos para quem transmite
+
+- Windows 10 1903 ou mais novo, 64 bits. A separação do som por programa precisa do Windows 10 2004 ou do Windows 11; em versões sem esse recurso o app oferece o som do sistema inteiro.
+- Boa velocidade de envio. O vídeo vai direto para cada espectador: o app usa até 8 Mbps por pessoa e divide no máximo 32 Mbps entre todos. A sala aceita 10 espectadores.
+- Edições "N" do Windows precisam do Media Feature Pack.
+
+## Como usar
+
+1. Instale pelo `Keep-Setup-x.y.z.exe` da página de Releases. Enquanto o instalador não for assinado, o Windows mostra um aviso: **Mais informações → Executar assim mesmo**.
+2. Entre com o Discord.
+3. Entre em um canal de voz e escolha a tela e os programas que serão ouvidos.
+4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal.
+
+Se o Windows perguntar sobre o firewall na primeira transmissão, permita: é a conexão direta com quem assiste.
+
+## Servidor
+
+O app depende do Worker do Keep (projeto separado), que precisa das rotas `/api/app/oauth` e `/api/app/rooms`, do redirect `http://127.0.0.1:53682/callback` no portal do Discord e das variáveis `DISCORD_APPLICATION_ID` e `DISCORD_CLIENT_SECRET`. No Discord, o comando `/app` entrega o link para baixar o instalador. Nenhum segredo fica no app nem neste repositório.
+
+O endereço do servidor é fixado na compilação pela variável `KEEP_SERVER_URL` e pode ser trocado em **Configurações**.
+
+## Compilar
+
+Precisa do [Rust](https://rustup.rs) e das Ferramentas de Build do Visual Studio 2022 (carga "Desenvolvimento para desktop com C++", que inclui o CMake). O CMake precisa estar no `PATH` (o "Developer PowerShell" já resolve).
+
+```powershell
+cd app
+$env:KEEP_SERVER_URL = "https://seu-keep.workers.dev"
+cargo test
+cargo build --release      # target\release\keep.exe
+```
+
+Instalador, com o [Inno Setup 6](https://jrsoftware.org/isinfo.php), a partir da raiz:
+
+```powershell
+.\scripts\third-party-licenses.ps1
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.1.0 installer\keep.iss
+```
+
+## Publicar uma versão
+
+1. No GitHub, em **Settings → Secrets and variables → Actions → Variables**, crie `KEEP_SERVER_URL`.
+2. Atualize `version` em `app/Cargo.toml`, rode `cargo build` e faça o commit (incluindo o `Cargo.lock`).
+3. Crie e envie a tag: `git tag v0.1.0` e `git push origin v0.1.0`.
+
+O GitHub Actions testa, compila, gera o instalador e publica a Release. O app avisa quando existe uma versão mais nova.
+
+### Assinatura
+
+O GitHub não assina o programa. A opção gratuita para projetos abertos é a [SignPath Foundation](https://signpath.org): com o repositório público e a primeira Release publicada, faça o pedido no site deles. Depois da aprovação, acrescente ao workflow o passo da ação `signpath/github-action-submit-signing-request` entre o upload do instalador e a Release, e publique aqui a política de assinatura que eles pedem.
+
+## Diagnóstico
+
+O registro da última execução fica em `%APPDATA%\Keep\keep.log`.
+
+```powershell
+# Lista os programas com áudio, ou grava 5 s do som de um deles
+cargo run --example audio_probe
+cargo run --example audio_probe -- chrome.exe 5 teste.wav
+
+# Transmite um padrão de teste para um Worker local, sem Discord
+cargo run --release --example host_test -- http://localhost:5173 test 60
+
+# Mede o custo do vídeo com uma janela de teste parada ou animada
+cargo run --release --example video_bench -- still --audio --threads
+cargo run --release --example video_bench -- moving
+```
+
+## Como funciona
+
+| Parte | Implementação |
+|---|---|
+| Tela | Windows.Graphics.Capture, com redimensionamento na GPU |
+| Vídeo | H.264 pelo Media Foundation |
+| Áudio | WASAPI *process loopback*, mixer próprio, Opus |
+| Transporte | WebRTC (`webrtc-rs`), o mesmo protocolo de salas do navegador |
+| Interface | `egui` |
+
+A pasta `app/vendor` guarda uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
+
+Os limites atuais: um único vídeo é codificado para todos, então um espectador com conexão ruim reduz a qualidade geral (até o piso de 1,2 Mbps); relay TURN do lado de quem transmite funciona apenas por UDP.
+
+## Licença
+
+[MIT](LICENSE).
