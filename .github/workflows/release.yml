@@ -18,6 +18,7 @@ jobs:
       # Variável do repositório (Settings > Secrets and variables > Actions > Variables).
       KEEP_SERVER_URL: ${{ vars.KEEP_SERVER_URL }}
       KEEP_GITHUB_REPOSITORY: ${{ github.repository }}
+      KEEP_UPDATE_PUBLIC_KEY: ${{ vars.KEEP_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -32,6 +33,7 @@ jobs:
               throw "A tag $env:GITHUB_REF_NAME não combina com a versão $version do Cargo.toml."
             }
             if (-not $env:KEEP_SERVER_URL) { throw "Defina a variável KEEP_SERVER_URL antes de publicar." }
+            if (-not $env:KEEP_UPDATE_PUBLIC_KEY) { throw "Defina KEEP_UPDATE_PUBLIC_KEY antes de publicar." }
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
@@ -65,6 +67,34 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.version.outputs.version }}" installer/keep.iss
           if ($LASTEXITCODE -ne 0) { throw "O Inno Setup falhou." }
 
+      - name: Verificar atualização do instalador
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          KEEP_TEST_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $version = $env:KEEP_TEST_VERSION
+          $dir = Join-Path $env:RUNNER_TEMP "Keep teste $version"
+          $previous = Join-Path $env:RUNNER_TEMP 'Keep-Setup-0.1.2.exe'
+          $current = Resolve-Path "installer/Output/Keep-Setup-$version.exe"
+          Invoke-WebRequest https://github.com/lendasumida/keep-app/releases/download/v0.1.2/Keep-Setup-0.1.2.exe -OutFile $previous
+          if ((Get-FileHash $previous).Hash -ine 'f37601643a66401b106939cd8b1fe736d8ac9d43d2b7906722ad311b62468a37') {
+            throw "Hash do instalador anterior não confere."
+          }
+          $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
+            '/NORESTARTAPPLICATIONS', "/DIR=`"$dir`"")
+          $install = Start-Process $previous -ArgumentList $options -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Instalação anterior falhou: $($install.ExitCode)" }
+          $upgrade = Start-Process $current -ArgumentList ($options + '/KEEPUPDATE=1') -PassThru -Wait
+          if ($upgrade.ExitCode -ne 0) { throw "Atualização falhou: $($upgrade.ExitCode)" }
+          $exe = Get-Item (Join-Path $dir 'keep.exe')
+          if ($exe.VersionInfo.FileVersion.Trim() -ne $version) { throw "Versão instalada não confere." }
+          if (-not (Test-Path (Join-Path $dir 'unins000.exe'))) { throw "Desinstalador ausente." }
+          if ($env:KEEP_UPDATE_PUBLIC_KEY) {
+            $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe.FullName))
+            if (-not $binary.Contains($env:KEEP_UPDATE_PUBLIC_KEY)) { throw "Chave pública ausente do executável." }
+          }
+
       - name: Portátil
         shell: pwsh
         run: |
@@ -74,12 +104,21 @@ jobs:
           Set-Content "$folder/portable.txt" "Modo portátil: as configurações ficam na pasta data."
           Compress-Archive -Path "$folder/*" -DestinationPath "installer/Output/Keep-${{ steps.version.outputs.version }}-portatil.zip"
 
+      - name: Assinar manifesto de atualização
+        if: github.ref_type == 'tag'
+        working-directory: app
+        env:
+          KEEP_UPDATE_SIGNING_KEY: ${{ secrets.KEEP_UPDATE_SIGNING_KEY }}
+        run: cargo run --release --locked --example sign_update -- ../installer/Output
+
       - uses: actions/upload-artifact@v4
         with:
           name: keep-installer
           path: |
             installer/Output/Keep-Setup-*.exe
             installer/Output/Keep-*-portatil.zip
+            installer/Output/update.json
+            installer/Output/update.sig
           if-no-files-found: error
 
   release:
@@ -97,5 +136,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum Keep-Setup-*.exe Keep-*-portatil.zip > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" Keep-Setup-*.exe Keep-*-portatil.zip SHA256SUMS.txt \
+          gh release create "$GITHUB_REF_NAME" Keep-Setup-*.exe Keep-*-portatil.zip SHA256SUMS.txt update.json update.sig \
             --repo "$GITHUB_REPOSITORY" --title "Keep $GITHUB_REF_NAME" --generate-notes --verify-tag

@@ -38,7 +38,9 @@ enum Event {
     Avatar(egui::ColorImage),
     Started(Result<Box<Session>>, Box<Account>),
     Stopped,
-    Update(Release),
+    Update(Result<Option<Release>>),
+    UpdateProgress(u64),
+    UpdatePrepared(Result<update::Prepared>),
 }
 
 enum Stream {
@@ -94,6 +96,10 @@ pub struct KeepApp {
     error: Option<String>,
     link_copied: bool,
     release: Option<Release>,
+    update_busy: bool,
+    update_status: String,
+    update_deferred: bool,
+    update_ready: Option<update::Prepared>,
     #[cfg(debug_assertions)]
     preview: Option<preview::Preview>,
 }
@@ -130,12 +136,17 @@ impl KeepApp {
             error: None,
             link_copied: false,
             release: None,
+            update_busy: true,
+            update_status: String::new(),
+            update_deferred: false,
+            update_ready: None,
             #[cfg(debug_assertions)]
             preview: preview::Preview::from_env(),
         };
         app.refresh_sources();
         app.restore_account();
         app.start_background();
+        update::acknowledge();
         #[cfg(debug_assertions)]
         if app.preview.is_some() {
             // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
@@ -164,9 +175,40 @@ impl KeepApp {
             }
         });
         self.mailbox.spawn("update-check", |mailbox| {
-            if let Some(release) = update::check() {
-                mailbox.post(Event::Update(release));
-            }
+            mailbox.post(Event::Update(update::check()));
+        });
+    }
+
+    fn check_update(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = "Consultando atualizações…".into();
+        self.update_deferred = false;
+        self.mailbox.spawn("update-check", |mailbox| {
+            mailbox.post(Event::Update(update::check()));
+        });
+    }
+
+    fn download_update(&mut self) {
+        if self.update_busy || !matches!(self.stream, Stream::Idle) || self.login.is_some() {
+            return;
+        }
+        let Some(release) = self.release.clone() else {
+            return;
+        };
+        self.update_busy = true;
+        self.update_status = "Preparando atualização…".into();
+        self.mailbox.spawn("update-download", move |mailbox| {
+            let mut last = 0;
+            let result = update::prepare(&release, |bytes| {
+                if bytes - last >= 256 * 1024 {
+                    last = bytes;
+                    mailbox.post(Event::UpdateProgress(bytes));
+                }
+            });
+            mailbox.post(Event::UpdatePrepared(result));
         });
     }
 
@@ -336,7 +378,37 @@ impl KeepApp {
                     }
                 }
                 Event::Stopped => self.stream = Stream::Idle,
-                Event::Update(release) => self.release = Some(release),
+                Event::Update(result) => {
+                    self.update_busy = false;
+                    match result {
+                        Ok(release) => {
+                            self.update_status = if release.is_some() {
+                                "Nova versão disponível.".into()
+                            } else {
+                                "Você está na versão mais recente.".into()
+                            };
+                            self.release = release;
+                        }
+                        Err(error) => {
+                            log::warn!("consulta de atualização: {error:#}");
+                            self.update_status = "Não foi possível consultar atualizações.".into();
+                        }
+                    }
+                }
+                Event::UpdateProgress(bytes) => {
+                    self.update_status = format!("Baixando: {:.1} MB…", bytes as f64 / 1048576.0);
+                }
+                Event::UpdatePrepared(result) => match result {
+                    Ok(prepared) => {
+                        self.update_status = "Download verificado. Pronto para reiniciar.".into();
+                        self.update_ready = Some(prepared);
+                    }
+                    Err(error) => {
+                        self.update_busy = false;
+                        self.update_status = "Não foi possível preparar a atualização.".into();
+                        self.error = Some(format!("{error:#}"));
+                    }
+                },
             }
         }
         let ended = match &self.stream {
@@ -349,6 +421,22 @@ impl KeepApp {
         if let Some(reason) = ended {
             self.error = Some(reason);
             self.stop_stream();
+        }
+        if self.update_ready.is_some()
+            && matches!(self.stream, Stream::Idle)
+            && self.login.is_none()
+        {
+            // Salvar deve ter sucesso antes de entregar o controle ao instalador.
+            let result =
+                self.config.save().and_then(|_| self.update_ready.take().unwrap().launch());
+            match result {
+                Ok(()) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(error) => {
+                    self.update_ready = None;
+                    self.update_busy = false;
+                    self.error = Some(format!("{error:#}"));
+                }
+            }
         }
     }
 
@@ -391,6 +479,8 @@ impl eframe::App for KeepApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_login();
         self.stream = Stream::Idle;
+        // Fechar antes de reiniciar descarta o download, sem deixar a pasta reservada.
+        self.update_ready = None;
     }
 }
 

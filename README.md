@@ -61,6 +61,11 @@ Instalador, com o [Inno Setup 6](https://jrsoftware.org/isinfo.php), a partir da
 
 O GitHub Actions testa, compila, gera o instalador e publica a Release. O app avisa quando existe uma versão mais nova.
 
+A partir da 0.1.3, **Atualizar e reiniciar** baixa e verifica a atualização no próprio
+app, tanto instalado quanto portátil. Antes da primeira publicação, configure as
+chaves conforme [Atualizações](design/UPDATES.md). Essa assinatura dos pacotes não
+é a assinatura digital do Windows.
+
 
 ## Diagnóstico
 

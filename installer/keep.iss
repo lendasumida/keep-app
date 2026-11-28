@@ -51,4 +51,10 @@ Name: "{autoprograms}\Keep"; Filename: "{app}\keep.exe"
 Name: "{autodesktop}\Keep"; Filename: "{app}\keep.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\keep.exe"; Description: "{cm:LaunchProgram,Keep}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\keep.exe"; Description: "{cm:LaunchProgram,Keep}"; Flags: nowait postinstall skipifsilent; Check: not IsUpdater
+
+[Code]
+function IsUpdater: Boolean;
+begin
+  Result := ExpandConstant('{param:KEEPUPDATE|0}') <> '0';
+end;

@@ -28,6 +28,9 @@ foreach ($package in $libraries | Sort-Object name, version) {
 }
 
 $text = New-Object System.Text.StringBuilder
+[void]$text.AppendLine("Keep")
+[void]$text.AppendLine([IO.File]::ReadAllText("$PSScriptRoot\..\LICENSE"))
+[void]$text.AppendLine()
 [void]$text.AppendLine("Keep usa as bibliotecas abaixo. Cada texto de licença vale para os pacotes listados acima dele.")
 foreach ($entry in $groups.GetEnumerator()) {
     [void]$text.AppendLine()

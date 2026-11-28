@@ -7,7 +7,6 @@ use keep::{
     audio::sessions::AudioApp,
     config::{AudioMode, MAX_VOLUME, Resolution},
     session::{Phase, Status},
-    shell,
 };
 
 use super::{KeepApp, Stream};
@@ -83,16 +82,31 @@ impl KeepApp {
     }
 
     fn messages(&mut self, ui: &mut Ui) {
-        if let Some(release) = self.release.clone() {
+        if let Some(release) = self.release.clone().filter(|_| !self.update_deferred) {
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("Versão {} disponível.", release.version));
-                    if ui.link("Baixar").clicked()
-                        && let Err(error) = shell::open_url(&release.url)
+                    let idle = matches!(self.stream, Stream::Idle) && self.login.is_none();
+                    if ui
+                        .add_enabled(
+                            !self.update_busy && idle,
+                            Button::new("Atualizar e reiniciar"),
+                        )
+                        .clicked()
                     {
-                        self.error = Some(error.to_string());
+                        self.download_update();
+                    }
+                    if !self.update_busy && ui.button("Depois").clicked() {
+                        self.update_deferred = true;
+                    }
+                    if !idle {
+                        ui.weak("Encerre a transmissão ou o login antes de atualizar.");
                     }
                 });
+                if self.update_busy {
+                    ui.spinner();
+                    ui.label(&self.update_status);
+                }
             });
         }
         if let Some(error) = self.error.clone() {
@@ -406,6 +420,16 @@ impl KeepApp {
         egui::CollapsingHeader::new("Configurações")
             .default_open(self.config.server_url.is_empty())
             .show(ui, |ui| {
+                ui.label(format!("Keep {}", env!("CARGO_PKG_VERSION")));
+                if ui
+                    .add_enabled(!self.update_busy, Button::new("Verificar atualizações"))
+                    .clicked()
+                {
+                    self.check_update();
+                }
+                if !self.update_status.is_empty() {
+                    ui.weak(&self.update_status);
+                }
                 ui.add_enabled_ui(idle, |ui| {
                     ui.label("Servidor Keep");
                     ui.horizontal(|ui| {

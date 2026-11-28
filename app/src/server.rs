@@ -13,6 +13,11 @@ use ureq::{
 pub const USER_AGENT: &str = concat!("keep-app/", env!("CARGO_PKG_VERSION"));
 
 pub fn http_agent() -> Agent {
+    http_agent_with_timeout(Duration::from_secs(15))
+}
+
+/// Downloads de atualização podem levar mais tempo que as chamadas normais da API.
+pub fn http_agent_with_timeout(timeout: Duration) -> Agent {
     Agent::config_builder()
         .tls_config(
             TlsConfig::builder()
@@ -21,7 +26,8 @@ pub fn http_agent() -> Agent {
                 .build(),
         )
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(15)))
         .user_agent(USER_AGENT)
         .build()
         .into()
