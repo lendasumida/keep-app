@@ -64,6 +64,8 @@ pub struct Session {
     pub room: Room,
     /// Link para compartilhar, com a marca desta transmissão.
     pub link: String,
+    /// Início, em segundos desde 1970.
+    pub started: u64,
     video: Arc<VideoControl>,
     status: Arc<Mutex<Status>>,
     stop: watch::Sender<bool>,
@@ -100,8 +102,8 @@ impl Session {
             })?;
 
         let room = open_room()?;
-        let session = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let session = base36(session);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let session = base36(now.as_millis());
         let link = format!("{}?v={session}", room.room_url);
 
         let status = Arc::new(Mutex::new(Status::default()));
@@ -129,6 +131,7 @@ impl Session {
         Ok(Self {
             room,
             link,
+            started: now.as_secs(),
             video: control,
             status,
             stop,

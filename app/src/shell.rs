@@ -21,6 +21,20 @@ pub fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Abre uma pasta no Explorador de Arquivos.
+pub fn open_folder(path: &Path) -> Result<()> {
+    if !path.is_dir() {
+        bail!("a pasta não existe");
+    }
+    let result = unsafe {
+        ShellExecuteW(None, w!("explore"), &HSTRING::from(path), None, None, SW_SHOWNORMAL)
+    };
+    if result.0 as usize <= 32 {
+        bail!("não foi possível abrir {}", path.display());
+    }
+    Ok(())
+}
+
 /// Abre um arquivo de texto no programa padrão do Windows.
 pub fn open_text_file(path: &Path) -> Result<()> {
     if path.extension().and_then(|e| e.to_str()) != Some("txt") {

@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow};
@@ -19,6 +19,7 @@ use keep::{
     account::{self, Account},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
     config::{AudioMode, Config},
+    presence::{Activity, Presence},
     server::{Server, Unauthorized},
     session::{Options, Phase, Session},
     update::{self, Release},
@@ -29,6 +30,7 @@ use keep::{
 };
 
 const APPS_REFRESH: Duration = Duration::from_secs(2);
+const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
 
 enum Event {
@@ -100,6 +102,10 @@ pub struct KeepApp {
     update_status: String,
     update_deferred: bool,
     update_ready: Option<update::Prepared>,
+    /// Presente enquanto a transmissão aparece no status do Discord.
+    presence: Option<Presence>,
+    /// Tamanho da pasta de dados e quando foi medido.
+    storage: Option<(Instant, u64)>,
     #[cfg(debug_assertions)]
     preview: Option<preview::Preview>,
 }
@@ -140,6 +146,8 @@ impl KeepApp {
             update_status: String::new(),
             update_deferred: false,
             update_ready: None,
+            presence: None,
+            storage: None,
             #[cfg(debug_assertions)]
             preview: preview::Preview::from_env(),
         };
@@ -422,11 +430,12 @@ impl KeepApp {
             self.error = Some(reason);
             self.stop_stream();
         }
+        self.sync_presence();
         if self.update_ready.is_some()
             && matches!(self.stream, Stream::Idle)
             && self.login.is_none()
         {
-            // Salvar deve ter sucesso antes de entregar o controle ao instalador.
+            // Salvar deve ter sucesso antes de entregar o controle ao atualizador.
             let result =
                 self.config.save().and_then(|_| self.update_ready.take().unwrap().launch());
             match result {
@@ -436,6 +445,43 @@ impl KeepApp {
                     self.update_busy = false;
                     self.error = Some(format!("{error:#}"));
                 }
+            }
+        }
+    }
+
+    /// O status do Discord existe só com a transmissão no ar e a opção ligada.
+    fn sync_presence(&mut self) {
+        let activity = match &self.stream {
+            Stream::Live(session) if self.config.discord_status => {
+                let status = session.status();
+                matches!(status.phase, Phase::Live | Phase::Reconnecting).then(|| Activity {
+                    viewers: status.viewers.len(),
+                    started: session.started,
+                    link: self.config.discord_watch_button.then(|| session.link.clone()),
+                })
+            }
+            _ => None,
+        };
+        let Some(activity) = activity else {
+            self.presence = None;
+            return;
+        };
+        if self.presence.is_none() {
+            self.presence = self.server().ok().map(Presence::start);
+        }
+        if let Some(presence) = &mut self.presence {
+            presence.update(activity);
+        }
+    }
+
+    /// Tamanho da pasta de dados, medido de novo a cada poucos segundos.
+    fn storage_size(&mut self, dir: &std::path::Path) -> u64 {
+        match self.storage {
+            Some((measured, size)) if measured.elapsed() < STORAGE_REFRESH => size,
+            _ => {
+                let size = keep::config::dir_size(dir);
+                self.storage = Some((Instant::now(), size));
+                size
             }
         }
     }
@@ -478,6 +524,7 @@ impl eframe::App for KeepApp {
     /// Fechar a janela encerra a transmissão e espera a sala ser avisada.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_login();
+        self.presence = None;
         self.stream = Stream::Idle;
         // Fechar antes de reiniciar descarta o download, sem deixar a pasta reservada.
         self.update_ready = None;

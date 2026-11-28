@@ -19,20 +19,24 @@ Transmite a sua tela para uma sala [Keep](#servidor) escolhendo **quais programa
 
 ## Como usar
 
-1. Instale pelo `Keep-Setup-x.y.z.exe` da página de Releases, ou use a versão portátil (veja abaixo). Enquanto o instalador não for assinado, o Windows mostra um aviso: **Mais informações → Executar assim mesmo**.
+1. Baixe o `keep-portable.exe` da [última versão](https://github.com/lendasumida/keep-app/releases/latest) e abra-o. Não há instalação. Enquanto o arquivo não for assinado, o Windows mostra um aviso: **Mais informações → Executar assim mesmo**.
 2. Entre com o Discord.
 3. Entre em um canal de voz e escolha a tela e os programas que serão ouvidos.
 4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal.
 
-### Versão portátil
+### Status no Discord
 
-O `Keep-x.y.z-portatil.zip` não precisa de instalação: extraia a pasta onde quiser (até num pendrive) e abra o `keep.exe`. As configurações ficam na pasta `data`, ao lado dele. Em outro computador é preciso entrar com o Discord de novo, porque a sessão é cifrada pelo Windows e só abre no PC em que foi criada. Para atualizar, substitua o `keep.exe` pelo da versão nova. Sem o `portable.txt`, o programa usa a pasta do usuário do Windows, como a versão instalada.
+Durante a transmissão, o Discord para desktop aberto no mesmo computador mostra no seu perfil que você está transmitindo, há quanto tempo e quantas pessoas assistem. Desligue em **Configurações → Mostrar no status do Discord**. O botão **Assistir** é opcional e vem desligado: com ele, quem abrir o seu perfil consegue entrar na sala. O Discord não mostra a você os botões do seu próprio status.
+
+### Arquivos e remoção
+
+Configurações, sessão do Discord (cifrada pelo Windows) e registro ficam em `%APPDATA%\Keep`. As Configurações mostram a pasta e o espaço ocupado. O Keep não grava as transmissões. Para removê-lo, apague o `keep-portable.exe` e essa pasta.
 
 Se o Windows perguntar sobre o firewall na primeira transmissão, permita: é a conexão direta com quem assiste.
 
 ## Servidor
 
-O app depende do Worker do Keep (projeto separado), que precisa das rotas `/api/app/oauth` e `/api/app/rooms`, do redirect `http://127.0.0.1:53682/callback` no portal do Discord e das variáveis `DISCORD_APPLICATION_ID` e `DISCORD_CLIENT_SECRET`. No Discord, o comando `/app` entrega o link para baixar o instalador. Nenhum segredo fica no app nem neste repositório.
+O app depende do Worker do Keep (projeto separado), que precisa das rotas `/api/app/oauth` e `/api/app/rooms`, do redirect `http://127.0.0.1:53682/callback` no portal do Discord e das variáveis `DISCORD_APPLICATION_ID` e `DISCORD_CLIENT_SECRET`. No Discord, o comando `/app` entrega o link para baixar o app. Nenhum segredo fica no app nem neste repositório.
 
 O endereço do servidor é fixado na compilação pela variável `KEEP_SERVER_URL` e pode ser trocado em **Configurações**.
 
@@ -47,29 +51,17 @@ cargo test
 cargo build --release      # target\release\keep.exe
 ```
 
-Instalador, com o [Inno Setup 6](https://jrsoftware.org/isinfo.php), a partir da raiz:
-
-```powershell
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.1.0 installer\keep.iss
-```
-
 ## Publicar uma versão
 
 1. No GitHub, em **Settings → Secrets and variables → Actions → Variables**, crie `KEEP_SERVER_URL`.
 2. Atualize `version` em `app/Cargo.toml`, rode `cargo build` e faça o commit (incluindo o `Cargo.lock`).
 3. Crie e envie a tag: `git tag v0.1.0` e `git push origin v0.1.0`.
 
-O GitHub Actions testa, compila, gera o instalador e publica a Release. O app avisa quando existe uma versão mais nova.
-
-A partir da 0.1.3, **Atualizar e reiniciar** baixa e verifica a atualização no próprio
-app, tanto instalado quanto portátil. Antes da primeira publicação, configure as
-chaves conforme [Atualizações](design/UPDATES.md). Essa assinatura dos pacotes não
-é a assinatura digital do Windows.
-
+O GitHub Actions testa, compila e publica o `keep-portable.exe`, com o manifesto assinado usado pelo botão **Atualizar e reiniciar**. Antes da primeira publicação, configure as chaves conforme [Atualizações](design/UPDATES.md). Essa assinatura dos pacotes não é a assinatura digital do Windows.
 
 ## Diagnóstico
 
-O registro da última execução fica em `%APPDATA%\Keep\keep.log` (na versão portátil, em `data\keep.log`).
+O registro da última execução fica em `%APPDATA%\Keep\keep.log`.
 
 ```powershell
 # Lista os programas com áudio, ou grava 5 s do som de um deles

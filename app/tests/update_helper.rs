@@ -30,7 +30,7 @@ fn run_helper(fail: bool) {
     .unwrap();
     let payload = stage.join("payload.exe");
     assert!(Command::new("rustc").arg(&source).arg("-o").arg(&payload).status().unwrap().success());
-    let target = root.join("keep.exe");
+    let target = root.join("keep-portable.exe");
     fs::copy(&payload, &target).unwrap();
     let old = fs::read(&target).unwrap();
     if fail {
@@ -39,15 +39,13 @@ fn run_helper(fail: bool) {
             Command::new("rustc").arg(&source).arg("-o").arg(&payload).status().unwrap().success()
         );
     }
-    let data = root.join("data");
-    fs::create_dir(&data).unwrap();
-    fs::write(data.join("config.toml"), "preserve-me").unwrap();
-    fs::write(root.join("portable.txt"), "portable").unwrap();
+    // Nada ao lado do programa pode ser tocado.
+    fs::write(root.join("vizinho.txt"), "preserve-me").unwrap();
     let hash = format!("{:x}", Sha256::digest(fs::read(&payload).unwrap()));
     fs::write(
         stage.join("job.json"),
         serde_json::to_vec(&serde_json::json!({
-            "pid": 0, "target": target, "payload": payload, "portable": true, "hash": hash
+            "pid": 0, "target": target, "payload": payload, "hash": hash
         }))
         .unwrap(),
     )
@@ -81,8 +79,7 @@ fn run_helper(fail: bool) {
     } else {
         assert_eq!(format!("{:x}", Sha256::digest(fs::read(&target).unwrap())), hash);
     }
-    assert_eq!(fs::read_to_string(data.join("config.toml")).unwrap(), "preserve-me");
-    assert_eq!(fs::read_to_string(root.join("portable.txt")).unwrap(), "portable");
+    assert_eq!(fs::read_to_string(root.join("vizinho.txt")).unwrap(), "preserve-me");
     // No rollback, a reabertura do fixture anterior pode ainda estar encerrando.
     for _ in 0..50 {
         if fs::remove_dir_all(&root).is_ok() {

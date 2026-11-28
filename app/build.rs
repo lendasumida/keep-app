@@ -22,6 +22,7 @@ fn main() {
         .set_icon("assets/keep.ico")
         .set("ProductName", "Keep")
         .set("FileDescription", "Keep")
+        .set("OriginalFilename", "keep-portable.exe")
         .set("CompanyName", "lendasumida")
         .set("LegalCopyright", "Copyright (c) 2026 lendasumida");
     resource.compile().expect("não foi possível gravar as informações do executável");

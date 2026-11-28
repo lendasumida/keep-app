@@ -7,6 +7,7 @@ use keep::{
     audio::sessions::AudioApp,
     config::{AudioMode, MAX_VOLUME, Resolution},
     session::{Phase, Status},
+    shell,
 };
 
 use super::{KeepApp, Stream};
@@ -420,7 +421,6 @@ impl KeepApp {
         egui::CollapsingHeader::new("Configurações")
             .default_open(self.config.server_url.is_empty())
             .show(ui, |ui| {
-                ui.label(format!("Keep {}", env!("CARGO_PKG_VERSION")));
                 if ui
                     .add_enabled(!self.update_busy, Button::new("Verificar atualizações"))
                     .clicked()
@@ -454,15 +454,65 @@ impl KeepApp {
                         self.config.max_bitrate_kbps = (mbps * 1000.0) as u32;
                     }
                 });
-                let edition = if keep::config::is_portable() { " (portátil)" } else { "" };
+                ui.separator();
+                ui.checkbox(&mut self.config.discord_status, "Mostrar no status do Discord");
+                ui.add_enabled(
+                    self.config.discord_status,
+                    egui::Checkbox::new(
+                        &mut self.config.discord_watch_button,
+                        "Botão \"Assistir\" no status",
+                    ),
+                );
+                if self.config.discord_status && self.config.discord_watch_button {
+                    ui.weak("Quem abrir o seu perfil consegue entrar na sala.");
+                }
+                ui.separator();
+                self.storage_settings(ui);
+                ui.separator();
                 ui.horizontal(|ui| {
-                    ui.weak(format!("Versão {}{edition}", env!("CARGO_PKG_VERSION")));
+                    ui.weak(format!("Versão {}", env!("CARGO_PKG_VERSION")));
                     if ui.small_button("Licenças").clicked() {
                         self.open_licenses();
                     }
                 });
             });
     }
+
+    /// Onde o Keep grava os arquivos dele e quanto eles ocupam.
+    fn storage_settings(&mut self, ui: &mut Ui) {
+        ui.label("Arquivos salvos pelo Keep");
+        let dir = match keep::config::data_dir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                ui.colored_label(YELLOW, error.to_string());
+                return;
+            }
+        };
+        ui.add(egui::Label::new(RichText::new(dir.display().to_string()).small()).wrap());
+        let size = self.storage_size(&dir);
+        ui.horizontal(|ui| {
+            ui.weak(format!("Ocupando {}", readable_size(size)));
+            if ui.small_button("Abrir pasta").clicked()
+                && let Err(error) = shell::open_folder(&dir)
+            {
+                self.error = Some(error.to_string());
+            }
+        });
+    }
+}
+
+fn readable_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit]).replace('.', ",")
 }
 
 fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {

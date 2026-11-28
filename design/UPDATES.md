@@ -1,6 +1,6 @@
 # Atualizações do Keep
 
-A partir da 0.1.3, o Keep consulta a Release estável ao abrir ou ao clicar em
+A partir da 0.1.4, o Keep é um único `keep-portable.exe`. Ele consulta a Release estável ao abrir ou ao clicar em
 **Verificar atualizações**. A instalação requer um clique em **Atualizar e reiniciar**.
 Transmissões e login nunca são encerrados automaticamente para atualizar.
 
@@ -25,32 +25,24 @@ assinar. Pull requests nunca recebem a chave privada.
 
 ## Aplicação e recuperação
 
-- Instalado: o Inno Setup atualiza a mesma pasta; o auxiliar reabre o app.
-- Portátil: somente `keep.exe` é substituído, com backup em `.keep-update/previous.exe`.
-  `data/` e `portable.txt` não são alterados.
+- Somente o executável em uso é substituído, mesmo que tenha sido renomeado, com backup
+  em `.keep-update/previous.exe` ao lado dele. `%APPDATA%\Keep` não é alterada.
 - Um auxiliar PowerShell aguarda o processo pai encerrar; a nova interface precisa
-  confirmar a abertura em até 45 segundos. No portátil, se isso falhar, o auxiliar
-  tenta restaurar e reabrir a versão anterior.
-- O instalador não oferece rollback transacional: se falhar, mostra o erro e tenta
-  reabrir o executável existente.
-- A pasta `.keep-update` impede duas tentativas concorrentes. Se uma queda de energia
-  deixar essa pasta para trás, feche o Keep e confira `previous.exe` antes de removê-la.
+  confirmar a abertura em até 45 segundos. Se isso falhar, o auxiliar tenta restaurar e
+  reabrir a versão anterior.
+- A pasta `.keep-update` é temporária e impede duas tentativas concorrentes. Se uma queda
+  de energia a deixar para trás, feche o Keep e confira `previous.exe` antes de removê-la.
 - São necessários espaço e permissão de escrita na pasta do app. Políticas que
   bloqueiam PowerShell podem exigir atualização manual.
-- Downloads são limitados a 128 MiB. Espaço insuficiente aborta a preparação antes
-  de fechar o app; o erro é apresentado na interface.
+- Downloads são limitados a 128 MiB. Falhas na preparação não fecham o app; o erro é
+  apresentado na interface.
 
-## Matriz de validação antes de publicar
+## Validação antes de publicar
 
-Em VM Windows, preparar duas versões com a mesma chave e executar:
+Os testes automáticos exercitam o auxiliar com executáveis mínimos (troca e recuperação).
+Em mudanças no atualizador, valide também no Windows: caminho com espaços e acentos,
+pendrive, rede interrompida, assinatura inválida, pasta sem escrita e transmissão ou
+login em andamento.
 
-- instalação normal → atualizar → conferir versão, atalhos e desinstalador;
-- portátil em disco e pendrive → atualizar → conferir `data/`, sessão e marcador;
-- caminho com espaços, apóstrofos e acentos;
-- interromper rede; pacote/hash/assinatura inválidos; disco cheio; pasta sem escrita;
-- transmissão em andamento; login em andamento; dois processos atualizando;
-- nova versão que encerra antes da confirmação → rollback do portátil;
-- cancelamento/falha do instalador e recuperação após queda de energia.
-
-Os testes unitários não substituem essa validação real. A 0.1.2 exige uma última
-atualização manual para adquirir o novo atualizador.
+Versões anteriores à 0.1.4 procuram o instalador ou o ZIP e não conseguem se atualizar
+para este formato: baixe o `keep-portable.exe` manualmente uma vez.

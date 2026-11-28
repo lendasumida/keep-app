@@ -1,5 +1,5 @@
 ﻿# Converte os desenhos de design/ nos arquivos usados pelo app:
-#   app/assets/keep.ico   ícone do executável e do instalador (16 a 256 px)
+#   app/assets/keep.ico   ícone do executável (16 a 256 px)
 #   app/assets/keep.png   ícone da janela
 #   app/assets/logo.png   logotipo da tela de entrada
 # Rode de novo só se mudar o desenho. Usa o Microsoft Edge para desenhar os SVG.

@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
+use keep::update::PACKAGE;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
 
@@ -23,11 +24,8 @@ fn main() -> Result<()> {
     );
     let dir = PathBuf::from(std::env::args().nth(1).context("informe a pasta dos pacotes")?);
     let version = env!("CARGO_PKG_VERSION");
-    let mut files = Vec::new();
-    for name in [format!("Keep-Setup-{version}.exe"), format!("Keep-{version}-portatil.zip")] {
-        let hash = format!("{:x}", Sha256::digest(fs::read(dir.join(&name))?));
-        files.push(serde_json::json!({"name": name, "sha256": hash}));
-    }
+    let hash = format!("{:x}", Sha256::digest(fs::read(dir.join(PACKAGE))?));
+    let files = serde_json::json!([{"name": PACKAGE, "sha256": hash}]);
     let bytes = serde_json::to_vec(&serde_json::json!({"version": version, "files": files}))?;
     fs::write(dir.join("update.sig"), key.sign(&bytes).to_bytes())?;
     fs::write(dir.join("update.json"), bytes)?;

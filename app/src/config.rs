@@ -4,7 +4,6 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 use anyhow::{Context, Result};
@@ -93,6 +92,10 @@ pub struct Config {
     /// Teto do vídeo por espectador.
     pub max_bitrate_kbps: u32,
     pub audio: AudioSelection,
+    /// Mostra a transmissão no perfil do Discord aberto neste computador.
+    pub discord_status: bool,
+    /// Põe no status um botão com o link da sala, visível a quem abrir o perfil.
+    pub discord_watch_button: bool,
 }
 
 impl Default for Config {
@@ -103,6 +106,8 @@ impl Default for Config {
             fps: 60,
             max_bitrate_kbps: 8_000,
             audio: AudioSelection::default(),
+            discord_status: true,
+            discord_watch_button: false,
         }
     }
 }
@@ -143,20 +148,8 @@ impl Config {
     }
 }
 
-/// Arquivo que, ao lado do executável, liga o modo portátil.
-pub const PORTABLE_MARKER: &str = "portable.txt";
-
-/// Onde ficam configuração, sessão e registro, criado se não existir. No modo portátil é
-/// a pasta `data` ao lado do executável; se ela não aceitar gravação, `%APPDATA%\Keep`.
+/// Onde ficam configuração, sessão e registro (`%APPDATA%\Keep`), criada se não existir.
 pub fn data_dir() -> Result<PathBuf> {
-    static PORTABLE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let portable = PORTABLE.get_or_init(|| {
-        let exe = std::env::current_exe().ok()?;
-        portable_dir(exe.parent()?)
-    });
-    if let Some(dir) = portable {
-        return Ok(dir.clone());
-    }
     let base = std::env::var_os("APPDATA").context("variável APPDATA ausente")?;
     let dir = PathBuf::from(base).join("Keep");
     fs::create_dir_all(&dir)
@@ -164,45 +157,37 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn is_portable() -> bool {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(PORTABLE_MARKER).is_file()))
-        .unwrap_or(false)
+/// Bytes ocupados pelos arquivos de uma pasta e das subpastas. Atalhos não são seguidos.
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            // Consultar o arquivo dá o tamanho atual mesmo com ele aberto, como o registro.
+            match fs::symlink_metadata(entry.path()) {
+                Ok(data) if data.is_dir() => dir_size(&entry.path()),
+                Ok(data) if data.is_file() => data.len(),
+                _ => 0,
+            }
+        })
+        .sum()
 }
 
-/// `data` ao lado do programa, se ele estiver em modo portátil e a pasta aceitar gravação.
-fn portable_dir(program_dir: &Path) -> Option<PathBuf> {
-    if !program_dir.join(PORTABLE_MARKER).is_file() {
-        return None;
-    }
-    let dir = program_dir.join("data");
-    let probe = dir.join(".gravavel");
-    let writable = fs::create_dir_all(&dir).is_ok() && fs::write(&probe, b"").is_ok();
-    let _ = fs::remove_file(&probe);
-    if !writable {
-        log::warn!("{} não aceita gravação; usando %APPDATA%", dir.display());
-    }
-    writable.then_some(dir)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn portable_mode_keeps_data_next_to_the_program() {
-        let root = std::env::temp_dir().join(format!("keep-portable-{}", std::process::id()));
+    fn folder_size_includes_subfolders() {
+        let root = std::env::temp_dir().join(format!("keep-size-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        assert_eq!(portable_dir(&root), None, "sem o marcador, modo normal");
-        fs::write(root.join(PORTABLE_MARKER), "").unwrap();
-        assert_eq!(portable_dir(&root), Some(root.join("data")));
-        assert!(root.join("data").is_dir());
-        assert!(!root.join("data").join(".gravavel").exists());
-        // Sem como criar a pasta, volta ao modo normal.
-        fs::remove_dir_all(root.join("data")).unwrap();
-        fs::write(root.join("data"), "arquivo, não pasta").unwrap();
-        assert_eq!(portable_dir(&root), None);
+        assert_eq!(dir_size(&root), 0, "pasta ausente");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("a"), [0; 10]).unwrap();
+        fs::write(root.join("sub").join("b"), [0; 5]).unwrap();
+        assert_eq!(dir_size(&root), 15);
         let _ = fs::remove_dir_all(&root);
     }
 

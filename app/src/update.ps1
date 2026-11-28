@@ -11,28 +11,19 @@ try {
     if ((Get-FileHash -LiteralPath $job.payload -Algorithm SHA256).Hash.ToLowerInvariant() -ne $job.hash) {
         throw 'O pacote foi alterado após o download.'
     }
-    if ($job.portable) {
-        # Mesma unidade: File.Replace troca o executável e cria a cópia de recuperação.
-        try {
-            [IO.File]::Replace($job.payload, $job.target, $backup)
-        } catch {
-            # Alguns pendrives não suportam ReplaceFile. Não sobrescreva o original.
-            if (Test-Path -LiteralPath $backup) { throw }
-            [IO.File]::Move($job.target, $backup)
-            try { [IO.File]::Move($job.payload, $job.target) } catch {
-                [IO.File]::Move($backup, $job.target)
-                throw
-            }
+    # Mesma unidade: File.Replace troca o executável e cria a cópia de recuperação.
+    try {
+        [IO.File]::Replace($job.payload, $job.target, $backup)
+    } catch {
+        # Alguns pendrives não suportam ReplaceFile. Não sobrescreva o original.
+        if (Test-Path -LiteralPath $backup) { throw }
+        [IO.File]::Move($job.target, $backup)
+        try { [IO.File]::Move($job.payload, $job.target) } catch {
+            [IO.File]::Move($backup, $job.target)
+            throw
         }
-        $swapped = $true
-    } else {
-        $dir = Split-Path -Parent $job.target
-        $setup = Start-Process -FilePath $job.payload -ArgumentList @(
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
-            '/NORESTARTAPPLICATIONS', '/KEEPUPDATE=1', "/DIR=`"$dir`""
-        ) -PassThru -Wait
-        if ($setup.ExitCode -ne 0) { throw "O instalador retornou o código $($setup.ExitCode)." }
     }
+    $swapped = $true
     $app = Start-Process -FilePath $job.target -WorkingDirectory (Split-Path -Parent $job.target) `
         -ArgumentList @('--keep-update-ack', "`"$ready`"") -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
@@ -57,5 +48,5 @@ try {
     [System.Windows.Forms.MessageBox]::Show("A atualização não foi concluída: $message", 'Keep')
     Start-Process -FilePath $job.target -WorkingDirectory (Split-Path -Parent $job.target)
 }
-# Só apaga a pasta reservada desta atualização; nunca a pasta data.
+# Só apaga a pasta reservada desta atualização.
 Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue

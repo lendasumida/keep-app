@@ -1,5 +1,5 @@
 /app/target/
-/installer/Output/
+/dist/
 *.log
 *.wav
 .dev.vars

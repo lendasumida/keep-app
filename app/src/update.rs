@@ -1,6 +1,6 @@
 //! Atualizações oficiais: manifesto assinado, download limitado e aplicação fora do processo.
 
-use crate::{config, server::http_agent};
+use crate::server::http_agent;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -16,6 +16,8 @@ use std::{
 const REPOSITORY: Option<&str> = option_env!("KEEP_GITHUB_REPOSITORY");
 const PUBLIC_KEY: Option<&str> = option_env!("KEEP_UPDATE_PUBLIC_KEY");
 const LIMIT: u64 = 128 * 1024 * 1024;
+/// Nome do executável publicado nas Releases.
+pub const PACKAGE: &str = "keep-portable.exe";
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Asset {
@@ -131,7 +133,6 @@ struct Job {
     pid: u32,
     target: PathBuf,
     payload: PathBuf,
-    portable: bool,
     hash: String,
 }
 
@@ -143,36 +144,22 @@ pub fn prepare(release: &Release, progress: impl FnMut(u64)) -> Result<Prepared>
     let manifest = verify_manifest(&bytes, &signature, key)?;
     let version = release.version.trim_start_matches('v');
     ensure!(manifest.version == version, "versão do manifesto incorreta");
-    let portable = config::is_portable();
-    let name = if portable {
-        format!("Keep-{version}-portatil.zip")
-    } else {
-        format!("Keep-Setup-{version}.exe")
-    };
     let entry =
-        manifest.files.iter().find(|f| f.name == name).context("pacote ausente no manifesto")?;
+        manifest.files.iter().find(|f| f.name == PACKAGE).context("pacote ausente no manifesto")?;
+    // O próprio arquivo em execução é substituído, mesmo que tenha sido renomeado.
     let target = std::env::current_exe()?;
     let stage = target.parent().context("pasta do app ausente")?.join(".keep-update");
     fs::create_dir(&stage).context("não é possível preparar a atualização nesta pasta; confira as permissões ou uma atualização já pendente")?;
     let prepared = Prepared { stage: stage.clone(), launched: false };
-    let package = download(asset(release, &name)?, LIMIT, progress)?;
-    ensure!(format!("{:x}", Sha256::digest(&package)) == entry.sha256, "o pacote está corrompido");
+    let package = download(asset(release, PACKAGE)?, LIMIT, progress)?;
+    let hash = format!("{:x}", Sha256::digest(&package));
+    ensure!(hash == entry.sha256, "o pacote está corrompido");
     let payload = stage.join("payload.exe");
-    if portable {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(package))?;
-        let exe = archive.by_name("keep.exe")?;
-        ensure!(exe.size() <= LIMIT, "executável grande demais");
-        let mut out = fs::File::create(&payload)?;
-        let copied = std::io::copy(&mut exe.take(LIMIT + 1), &mut out)?;
-        ensure!(copied <= LIMIT, "executável grande demais");
-        out.sync_all()?;
-    } else {
-        let mut out = fs::File::create(&payload)?;
-        out.write_all(&package)?;
-        out.sync_all()?;
-    }
-    let hash = format!("{:x}", Sha256::digest(fs::read(&payload)?));
-    let job = Job { pid: std::process::id(), target, payload, portable, hash };
+    let mut out = fs::File::create(&payload)?;
+    out.write_all(&package)?;
+    out.sync_all()?;
+    drop(out);
+    let job = Job { pid: std::process::id(), target, payload, hash };
     fs::write(stage.join("job.json"), serde_json::to_vec(&job)?)?;
     // Windows PowerShell 5 usa a página de código local quando não há BOM.
     fs::write(stage.join("apply.ps1"), format!("\u{feff}{}", include_str!("update.ps1")))?;
