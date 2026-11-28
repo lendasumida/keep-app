@@ -56,9 +56,6 @@ Instalador, com o [Inno Setup 6](https://jrsoftware.org/isinfo.php), a partir da
 
 O GitHub Actions testa, compila, gera o instalador e publica a Release. O app avisa quando existe uma versão mais nova.
 
-### Assinatura
-
-O GitHub não assina o programa. A opção gratuita para projetos abertos é a [SignPath Foundation](https://signpath.org): com o repositório público e a primeira Release publicada, faça o pedido no site deles. Depois da aprovação, acrescente ao workflow o passo da ação `signpath/github-action-submit-signing-request` entre o upload do instalador e a Release, e publique aqui a política de assinatura que eles pedem.
 
 ## Diagnóstico
 
