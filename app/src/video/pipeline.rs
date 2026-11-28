@@ -11,14 +11,17 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::{
+    Graphics::Direct3D11::ID3D11Texture2D,
+    System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL},
+};
 
 use super::{
     capture::Grabber,
     convert::Converter,
     encoder::{self, Encoder, Format, Packet},
     gpu::Gpu,
-    layout::output_size,
+    layout::video_size,
     sources::SourceId,
 };
 use crate::{com::ComGuard, config::Resolution};
@@ -33,11 +36,15 @@ const SOFTWARE_FPS: u32 = 30;
 const SETTLE: Duration = Duration::from_millis(250);
 /// Com a imagem parada, um quadro de tempos em tempos.
 const KEEPALIVE: Duration = Duration::from_secs(1);
+/// Tempo sem mudar para um tamanho novo da fonte valer.
+const RESIZE_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoSettings {
     pub resolution: Resolution,
     pub fps: u32,
+    /// Estica imagens mais estreitas que 16:9 até preencher a tela.
+    pub stretch: bool,
     /// Ignora o encoder da placa (diagnóstico).
     pub force_software: bool,
 }
@@ -69,6 +76,7 @@ pub struct VideoControl {
     /// Teto temporário de quadros por segundo; 0 usa o configurado.
     pub fps_limit: AtomicU32,
     pub keyframe_wanted: Arc<AtomicBool>,
+    stretch: AtomicBool,
     source: Mutex<SourceId>,
     status: Mutex<VideoStatus>,
 }
@@ -76,6 +84,10 @@ pub struct VideoControl {
 impl VideoControl {
     pub fn set_source(&self, source: SourceId) {
         *lock(&self.source) = source;
+    }
+
+    pub fn set_stretch(&self, stretch: bool) {
+        self.stretch.store(stretch, Ordering::Relaxed);
     }
 
     pub fn status(&self) -> VideoStatus {
@@ -106,6 +118,7 @@ impl VideoPipeline {
             bitrate_kbps: AtomicU32::new(bitrate_kbps),
             fps_limit: AtomicU32::new(0),
             keyframe_wanted: Arc::default(),
+            stretch: AtomicBool::new(settings.stretch),
             source: Mutex::new(source),
             status: Mutex::default(),
         });
@@ -144,6 +157,9 @@ struct Stage {
     converter: Converter,
     encoder: Encoder,
     fps: u32,
+    /// Tamanho do vídeo e o limite usado para chegar a ele.
+    size: (u32, u32),
+    bounds: (u32, u32),
     /// Última imagem convertida, para repetir quando preciso.
     latest: Option<ID3D11Texture2D>,
     cadence: Cadence,
@@ -168,6 +184,24 @@ impl Cadence {
             self.encoded = Some(now);
         }
         due
+    }
+}
+
+/// Avisa uma vez quando o tamanho da fonte para de mudar, para não refazer o vídeo
+/// enquanto uma janela é arrastada ou o monitor troca de modo.
+#[derive(Default)]
+struct Settled {
+    size: (u32, u32),
+    since: Option<Instant>,
+}
+
+impl Settled {
+    fn check(&mut self, now: Instant, size: (u32, u32)) -> bool {
+        if size != self.size {
+            self.size = size;
+            self.since = Some(now);
+        }
+        self.since.take_if(|since| now.duration_since(*since) >= RESIZE_SETTLE).is_some()
     }
 }
 
@@ -197,28 +231,30 @@ impl Stage {
     ) -> Result<Self> {
         let grabber = Grabber::open(gpu, source)?;
         let format = |bounds: (u32, u32), fps| {
-            let (width, height) = output_size(grabber.size(), bounds);
+            let (width, height) = video_size(grabber.size(), bounds, settings.stretch);
             Format { width, height, fps, bitrate_kbps }
         };
         let hardware = (!software && !settings.force_software)
             .then(|| {
                 let format = format(settings.resolution.bounds(), settings.fps);
-                Encoder::hardware(gpu, format).map(|encoder| (encoder, format))
+                Encoder::hardware(gpu, format)
+                    .map(|encoder| (encoder, format, settings.resolution.bounds()))
             })
             .and_then(|result| {
                 result.inspect_err(|error| log::warn!("sem encoder na placa: {error:#}")).ok()
             });
-        let (encoder, format) = match hardware {
+        let (encoder, format, bounds) = match hardware {
             Some(ready) => ready,
             None => {
                 // No processador, limita o custo.
                 let bounds = settings.resolution.bounds();
                 let bounds = (bounds.0.min(SOFTWARE_BOUNDS.0), bounds.1.min(SOFTWARE_BOUNDS.1));
                 let format = format(bounds, settings.fps.min(SOFTWARE_FPS));
-                (Encoder::software(gpu, format)?, format)
+                (Encoder::software(gpu, format)?, format, bounds)
             }
         };
-        let converter = Converter::new(gpu, format.width, format.height)?;
+        let converter = Converter::new(gpu, format.width, format.height, settings.stretch)?;
+        grabber.limit_rate(format.fps);
         {
             let mut status = lock(&control.status);
             status.encoder = encoder.name.clone();
@@ -234,9 +270,18 @@ impl Stage {
             converter,
             encoder,
             fps: format.fps,
+            size: (format.width, format.height),
+            bounds,
             latest: None,
             cadence: Cadence::default(),
         })
+    }
+
+    /// A fonte cresceu (como ao sair de um jogo em 4:3) e o vídeo esticado, que
+    /// preenche o quadro de qualquer jeito, pode ganhar nitidez. Nunca encolhe.
+    fn can_grow(&self) -> bool {
+        let (width, height) = video_size(self.grabber.size(), self.bounds, true);
+        width * height > self.size.0 * self.size.1
     }
 
     /// O encoder reparte o bitrate pelos quadros por segundo com que foi aberto. Com menos
@@ -276,8 +321,17 @@ impl Stage {
     }
 }
 
+/// Com o processador ocupado, a thread do vídeo espera a vez do jogo. O áudio e a rede
+/// ficam na prioridade normal, para não picotar.
+fn yield_processor_to_games() {
+    let lowered = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    if let Err(error) = lowered {
+        log::warn!("prioridade da thread de vídeo não ajustada: {error}");
+    }
+}
+
 fn run(
-    settings: VideoSettings,
+    mut settings: VideoSettings,
     control: &VideoControl,
     stop: &AtomicBool,
     mut sink: impl FnMut(VideoFrame) -> bool,
@@ -286,6 +340,8 @@ fn run(
     let _com = ComGuard::new()?;
     encoder::startup()?;
     let gpu = Gpu::new()?;
+    gpu.yield_to_games();
+    yield_processor_to_games();
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
     let mut source = *lock(&control.source);
     let mut software = false;
@@ -297,6 +353,7 @@ fn run(
     let mut keyframes = KeyframeGate::default();
     let mut checked = started;
     let mut failures = 0;
+    let mut resized = Settled::default();
 
     while !stop.load(Ordering::Acquire) {
         let limit = control.fps_limit.load(Ordering::Relaxed);
@@ -311,15 +368,25 @@ fn run(
         }
 
         let wanted = *lock(&control.source);
-        if wanted != source {
+        let stretch = control.stretch.load(Ordering::Relaxed);
+        if wanted != source || stretch != settings.stretch {
             source = wanted;
+            settings.stretch = stretch;
             match Stage::new(&gpu, source, settings, software, bitrate, control) {
                 Ok(new) => stage = new,
                 Err(error) => {
-                    log::warn!("troca de fonte falhou: {error:#}");
+                    log::warn!("troca de fonte ou formato falhou: {error:#}");
                     lock(&control.status).problem =
-                        Some("Não foi possível trocar a fonte. A anterior continua.".to_owned());
+                        Some("Não foi possível mudar a imagem. A anterior continua.".to_owned());
                 }
+            }
+        } else if settings.stretch
+            && resized.check(Instant::now(), stage.grabber.size())
+            && stage.can_grow()
+        {
+            match Stage::new(&gpu, stage.source, settings, software, bitrate, control) {
+                Ok(new) => stage = new,
+                Err(error) => log::warn!("o vídeo continua no tamanho anterior: {error:#}"),
             }
         }
         if checked.elapsed() > Duration::from_secs(1) {
@@ -388,6 +455,18 @@ mod tests {
         assert!(cadence.due(at(1300), false, true), "espectador novo");
         assert!(cadence.due(at(1400), true, false), "a tela mudou");
         assert!(cadence.due(at(1600), false, false));
+    }
+
+    #[test]
+    fn a_new_size_counts_only_after_it_stays() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut settled = Settled::default();
+        assert!(!settled.check(at(0), (1280, 960)));
+        assert!(!settled.check(at(500), (1920, 1080)), "mudou antes de assentar");
+        assert!(!settled.check(at(1400), (1920, 1080)));
+        assert!(settled.check(at(1500), (1920, 1080)));
+        assert!(!settled.check(at(9000), (1920, 1080)), "avisa uma vez só");
     }
 
     #[test]

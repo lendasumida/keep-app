@@ -144,6 +144,11 @@ impl Session {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Liga ou desliga a imagem esticada sem derrubar ninguém.
+    pub fn set_stretch(&self, stretch: bool) {
+        self.video.set_stretch(stretch);
+    }
+
     /// Troca a tela ou janela sem derrubar ninguém.
     pub fn set_source(&self, source: SourceId) {
         self.video.set_source(source);

@@ -14,7 +14,7 @@ use windows::{
     core::Interface,
 };
 
-use super::{capture::Picture, gpu::Gpu, layout::letterbox};
+use super::{capture::Picture, gpu::Gpu, layout::placement};
 
 /// Quantos quadros o encoder pode segurar antes de uma textura ser reutilizada.
 const OUTPUTS: usize = 8;
@@ -73,11 +73,12 @@ pub struct Converter {
     processor: Option<Processor>,
     width: u32,
     height: u32,
+    stretch: bool,
     next: usize,
 }
 
 impl Converter {
-    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+    pub fn new(gpu: &Gpu, width: u32, height: u32, stretch: bool) -> Result<Self> {
         let textures = (0..OUTPUTS)
             .map(|_| {
                 gpu.texture(
@@ -98,6 +99,7 @@ impl Converter {
             processor: None,
             width,
             height,
+            stretch,
             next: 0,
         })
     }
@@ -135,7 +137,8 @@ impl Converter {
                 right: picture.width as i32,
                 bottom: picture.height as i32,
             };
-            let target = letterbox((picture.width, picture.height), (self.width, self.height));
+            let target =
+                placement((picture.width, picture.height), (self.width, self.height), self.stretch);
             let whole =
                 RECT { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 };
             self.context.VideoProcessorSetStreamSourceRect(

@@ -91,6 +91,7 @@ fn main() -> Result<()> {
     let settings = VideoSettings {
         resolution: Resolution::P1080,
         fps,
+        stretch: args.iter().any(|a| a == "--stretch"),
         force_software: args.iter().any(|a| a == "--software"),
     };
     let bitrate: u32 = option("--bitrate=").map_or(Ok(8_000), str::parse)?;

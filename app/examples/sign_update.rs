@@ -2,9 +2,11 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
-use keep::update::PACKAGE;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf};
+
+/// Igual a `keep::update::PACKAGE`. Sem depender do app, a ferramenta compila rápido.
+const PACKAGE: &str = "keep-portable.exe";
 
 fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("keygen") {

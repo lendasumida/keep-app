@@ -4,10 +4,12 @@
 
 Transmite a sua tela para uma sala [Keep](#servidor) escolhendo **quais programas saem no áudio**. Quem assiste usa só o navegador, pelo link; apenas quem transmite instala o app.
 
-- Escolha um monitor ou uma janela, em 720p, 1080p ou original, a 30 ou 60 fps. Dá para trocar durante a transmissão.
+- Escolha um monitor ou uma janela, em 720p, 1080p ou original, a 30 ou 60 fps. A tela ou janela pode ser trocada durante a transmissão.
+- **Imagem esticada (16:9)** para jogos em 4:3 ou 5:4: quem assiste vê a tela cheia, como quem joga, com a mesma quantidade de pixels. Liga e desliga durante a transmissão.
 - Áudio por programa: só os marcados, tudo menos um, o sistema inteiro ou nenhum, com microfone opcional e volume da transmissão de 0 a 300%. As mudanças valem na hora, e o seu som continua normal para você.
 - Vídeo codificado pela placa de vídeo (NVIDIA, AMD ou Intel). Sem encoder na placa, usa o processador em até 720p30.
 - Com a imagem parada, o app praticamente para de codificar (um quadro por segundo), poupando processador, placa e internet. Com pouca banda, passa de 60 para 30 fps sozinho para manter a nitidez.
+- O jogo tem prioridade: quando a placa de vídeo ou o processador estão no limite, o Keep espera a vez. No Windows 11 24H2 ou mais novo, ele também copia menos imagens da tela.
 - Ao começar, o bot publica o aviso no chat do canal de voz em que você está.
 - O login do Discord serve apenas para ler seu nome e foto.
 

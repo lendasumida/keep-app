@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use windows::{
+    Foundation::TimeSpan,
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -67,6 +68,14 @@ impl Grabber {
         }
     }
 
+    /// Pede ao Windows menos imagens do que a tela mostra: cada uma custa uma cópia na
+    /// placa de vídeo. Só o Windows 11 24H2 ou mais novo atende; nos outros, nada muda.
+    pub fn limit_rate(&self, fps: u32) {
+        if let Self::Screen(screen) = self {
+            let _ = screen.session.SetMinUpdateInterval(update_interval(fps));
+        }
+    }
+
     /// `None` enquanto a imagem não muda.
     pub fn picture(&mut self) -> Result<Option<Picture>> {
         match self {
@@ -74,6 +83,13 @@ impl Grabber {
             Self::Test(test) => Ok(Some(test.next())),
         }
     }
+}
+
+/// Um pouco menos que meio quadro do vídeo: há sempre uma imagem recente para cada
+/// quadro, mesmo sem a tela e o vídeo andarem no mesmo compasso.
+fn update_interval(fps: u32) -> TimeSpan {
+    // Em unidades de 100 ns.
+    TimeSpan { Duration: 4_500_000 / i64::from(fps.max(1)) }
 }
 
 pub struct ScreenCapture {
@@ -214,6 +230,19 @@ impl TestPattern {
             width: Self::WIDTH,
             height: Self::HEIGHT,
             _frame: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asks_for_at_least_two_pictures_per_video_frame() {
+        for (fps, frame) in [(30, 333_333), (60, 166_666)] {
+            let interval = update_interval(fps).Duration;
+            assert!(interval * 2 < frame && interval * 3 > frame, "{fps} fps: {interval}");
         }
     }
 }

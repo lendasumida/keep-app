@@ -1,6 +1,8 @@
 name: build
 
-# Cada push testa e gera o executável portátil. Uma tag vX.Y.Z também publica a Release.
+# Cada push testa e gera o executável portátil, em tarefas paralelas. Uma tag vX.Y.Z
+# também publica a Release, só se as duas passarem. Os caches são gravados pela `main`,
+# a única de onde as tags conseguem lê-los.
 on:
   push:
     branches: [main]
@@ -11,14 +13,51 @@ on:
 permissions:
   contents: read
 
+env:
+  # Variáveis do repositório (Settings > Secrets and variables > Actions > Variables).
+  KEEP_SERVER_URL: ${{ vars.KEEP_SERVER_URL }}
+  KEEP_GITHUB_REPOSITORY: ${{ github.repository }}
+  KEEP_UPDATE_PUBLIC_KEY: ${{ vars.KEEP_UPDATE_PUBLIC_KEY }}
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  build:
+  test:
     runs-on: windows-latest
     env:
-      # Variável do repositório (Settings > Secrets and variables > Actions > Variables).
-      KEEP_SERVER_URL: ${{ vars.KEEP_SERVER_URL }}
-      KEEP_GITHUB_REPOSITORY: ${{ github.repository }}
-      KEEP_UPDATE_PUBLIC_KEY: ${{ vars.KEEP_UPDATE_PUBLIC_KEY }}
+      # Sem informações de depuração: compila mais rápido e o cache fica menor.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: cargo-test-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          # Sem cache idêntico, parte do mais recente e recompila só o que mudou.
+          restore-keys: cargo-test-${{ runner.os }}-
+
+      - name: Testes
+        working-directory: app
+        run: cargo test --locked
+
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  build:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -40,21 +79,19 @@ jobs:
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             app/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
 
       - name: Licenças
         shell: pwsh
         run: ./scripts/third-party-licenses.ps1
-
-      - name: Testes
-        working-directory: app
-        run: cargo test --release --locked
 
       - name: Compilar
         working-directory: app
@@ -81,6 +118,15 @@ jobs:
           KEEP_UPDATE_SIGNING_KEY: ${{ secrets.KEEP_UPDATE_SIGNING_KEY }}
         run: cargo run --release --locked --example sign_update -- ../dist
 
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
       - uses: actions/upload-artifact@v4
         with:
           name: keep-portable
@@ -92,7 +138,7 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write

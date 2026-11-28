@@ -228,6 +228,18 @@ impl KeepApp {
                     ui.selectable_value(&mut self.config.fps, 60, "60 fps");
                 });
             });
+            // Fora do bloqueio acima: dá para trocar com a transmissão no ar.
+            ui.horizontal(|ui| {
+                ui.label("Imagem");
+                ui.selectable_value(&mut self.config.stretch, false, "Original");
+                ui.selectable_value(&mut self.config.stretch, true, "Esticada (16:9)");
+            });
+            if self.config.stretch {
+                ui.weak("Jogos em 4:3 ou 5:4 preenchem a tela de quem assiste.");
+            }
+            if let Stream::Live(session) = &self.stream {
+                session.set_stretch(self.config.stretch);
+            }
         });
     }
 

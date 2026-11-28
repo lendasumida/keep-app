@@ -92,6 +92,8 @@ pub struct Config {
     /// Teto do vídeo por espectador.
     pub max_bitrate_kbps: u32,
     pub audio: AudioSelection,
+    /// Estica imagens mais estreitas que 16:9 até preencher a tela.
+    pub stretch: bool,
     /// Mostra a transmissão no perfil do Discord aberto neste computador.
     pub discord_status: bool,
     /// Põe no status um botão com o link da sala, visível a quem abrir o perfil.
@@ -106,6 +108,7 @@ impl Default for Config {
             fps: 60,
             max_bitrate_kbps: 8_000,
             audio: AudioSelection::default(),
+            stretch: false,
             discord_status: true,
             discord_watch_button: false,
         }

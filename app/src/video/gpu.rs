@@ -13,6 +13,9 @@ use windows::{
     core::Interface,
 };
 
+/// De -7 a 7; zero é o normal, o mesmo dos jogos.
+const GPU_PRIORITY: i32 = -2;
+
 #[derive(Clone)]
 pub struct Gpu {
     pub device: ID3D11Device,
@@ -53,6 +56,17 @@ impl Gpu {
         }
         Err(last.map_or_else(|| anyhow::anyhow!("sem dispositivo"), Into::into))
             .context("não foi possível iniciar o Direct3D 11")
+    }
+
+    /// Quando a placa estiver no limite, o jogo é atendido antes do Keep.
+    pub fn yield_to_games(&self) {
+        let lowered = self
+            .device
+            .cast::<IDXGIDevice>()
+            .and_then(|device| unsafe { device.SetGPUThreadPriority(GPU_PRIORITY) });
+        if let Err(error) = lowered {
+            log::warn!("prioridade na placa de vídeo não ajustada: {error}");
+        }
     }
 
     pub fn adapter_luid(&self) -> Result<LUID> {

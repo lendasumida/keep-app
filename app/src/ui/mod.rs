@@ -30,6 +30,11 @@ use keep::{
 };
 
 const APPS_REFRESH: Duration = Duration::from_secs(2);
+/// Intervalos entre redesenhos durante a transmissão: com a janela em uso, atrás de
+/// outra (como um jogo) e minimizada.
+const LIVE_FOCUSED: Duration = Duration::from_millis(100);
+const LIVE_BACKGROUND: Duration = Duration::from_millis(500);
+const IDLE: Duration = Duration::from_secs(1);
 const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
 
@@ -97,6 +102,8 @@ pub struct KeepApp {
     apps: Vec<sessions::AudioApp>,
     selection: SharedSelection,
     per_app: bool,
+    /// Janela minimizada: a lista de programas não precisa ser atualizada.
+    minimized: Arc<AtomicBool>,
     stream: Stream,
     error: Option<String>,
     link_copied: bool,
@@ -143,6 +150,7 @@ impl KeepApp {
             source: None,
             apps: Vec::new(),
             per_app: true,
+            minimized: Arc::default(),
             stream: Stream::Idle,
             error: None,
             link_copied: false,
@@ -174,9 +182,14 @@ impl KeepApp {
     }
 
     fn start_background(&self) {
-        self.mailbox.spawn("audio-apps", |mailbox| {
+        let minimized = self.minimized.clone();
+        self.mailbox.spawn("audio-apps", move |mailbox| {
             mailbox.post(Event::PerAppSupport(process_loopback_supported()));
             loop {
+                if minimized.load(Ordering::Relaxed) {
+                    std::thread::sleep(APPS_REFRESH);
+                    continue;
+                }
                 match sessions::audio_apps() {
                     Ok(apps) => {
                         if !mailbox.post(Event::Apps(apps)) {
@@ -319,6 +332,7 @@ impl KeepApp {
             video: VideoSettings {
                 resolution: self.config.resolution,
                 fps: self.config.fps,
+                stretch: self.config.stretch,
                 force_software: false,
             },
             source,
@@ -539,9 +553,20 @@ impl eframe::App for KeepApp {
         if let Some(preview) = &mut self.preview {
             preview.step(context);
         }
-        // O medidor de áudio precisa de atualizações frequentes só durante a transmissão.
-        let wait = if matches!(self.stream, Stream::Live(_)) { 100 } else { 1000 };
-        context.request_repaint_after(Duration::from_millis(wait));
+        // O medidor de áudio precisa de atualizações frequentes só durante a transmissão,
+        // e redesenhar disputa a placa de vídeo com o jogo.
+        let (minimized, focused) = context.input(|i| {
+            let viewport = i.viewport();
+            (viewport.minimized == Some(true), viewport.focused != Some(false))
+        });
+        self.minimized.store(minimized, Ordering::Relaxed);
+        let wait = match self.stream {
+            Stream::Live(_) if minimized => IDLE,
+            Stream::Live(_) if focused => LIVE_FOCUSED,
+            Stream::Live(_) => LIVE_BACKGROUND,
+            _ => IDLE,
+        };
+        context.request_repaint_after(wait);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
