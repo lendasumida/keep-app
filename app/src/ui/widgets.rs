@@ -1,7 +1,8 @@
 //! Cores, tema e as peças que as telas têm em comum.
 
 use eframe::egui::{
-    self, Button, Color32, CornerRadius, Pos2, RichText, Sense, Shape, Stroke, Ui, Vec2, vec2,
+    self, Button, Color32, CornerRadius, Popup, Pos2, RichText, Sense, Shape, Stroke, Ui, Vec2,
+    vec2,
 };
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(30, 31, 34);
@@ -60,21 +61,27 @@ pub fn primary(text: &str, color: Color32) -> Button<'_> {
         .corner_radius(8)
 }
 
-/// Um "?" que explica a opção ao lado quando o mouse passa por cima.
+/// Um "?" que abre a explicação da opção ao lado, com um clique.
+/// A explicação aparece na hora e fecha com outro clique no "?", um clique fora ou Esc.
 pub fn help(ui: &mut Ui, text: &str) {
-    let (area, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-    let visuals = ui.visuals();
-    let color =
-        if response.hovered() { visuals.strong_text_color() } else { visuals.weak_text_color() };
-    ui.painter().circle_stroke(area.center(), 7.0, Stroke::new(1.0, color));
+    let (area, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
+    let color = if open || response.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    ui.painter().circle_stroke(area.center(), 8.0, Stroke::new(1.2, color));
     ui.painter().text(
         area.center(),
         egui::Align2::CENTER_CENTER,
         "?",
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.0),
         color,
     );
-    response.on_hover_text(text);
+    Popup::from_toggle_button_response(&response).width(260.0).show(|ui| {
+        ui.add(egui::Label::new(text).wrap());
+    });
 }
 
 /// Ícones desenhados pelo app, para não depender dos caracteres da fonte.

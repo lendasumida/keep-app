@@ -41,7 +41,7 @@ impl KeepApp {
                 }
                 // Uma consulta em andamento pode renovar a sessão; sair espera por ela.
                 let idle = matches!(self.stream, Stream::Idle) && !self.usage_busy;
-                if ui.add_enabled(idle, Button::new("Sair")).clicked() {
+                if ui.add_enabled(idle, Button::new("Sair da conta")).clicked() {
                     self.log_out();
                     return;
                 }
@@ -311,18 +311,20 @@ impl KeepApp {
                 AudioMode::Off => {}
             }
             ui.separator();
-            ui.checkbox(&mut audio.microphone, "Incluir meu microfone");
+            // Vale para tudo o que sai na transmissão, programas e microfone juntos.
             ui.horizontal(|ui| {
-                ui.label("Volume");
+                ui.label("Volume da transmissão");
                 let slider =
                     egui::Slider::new(&mut audio.volume, 0..=MAX_VOLUME).step_by(5.0).suffix("%");
                 ui.add(slider);
                 help(
                     ui,
-                    "Volume do que é transmitido. Aumente se quem assiste ouve baixo; o som \
-                     no seu computador não muda.",
+                    "Ajusta tudo o que quem assiste ouve, inclusive o microfone se ele estiver \
+                     ligado. O som no seu computador não muda.",
                 );
             });
+            ui.separator();
+            ui.checkbox(&mut audio.microphone, "Incluir meu microfone");
         });
     }
 
