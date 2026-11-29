@@ -9,6 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::hotkey::Hotkey;
+
 /// Endereço do Worker, fixado na hora do build (`KEEP_SERVER_URL`).
 pub const BUILD_SERVER_URL: Option<&str> = option_env!("KEEP_SERVER_URL");
 
@@ -111,6 +113,8 @@ pub struct Config {
     pub discord_watch_button: bool,
     /// Atalho global que inicia e para a transmissão.
     pub hotkey: bool,
+    /// As teclas desse atalho.
+    pub hotkey_keys: Hotkey,
     /// Minimizar tira a janela da barra de tarefas; o ícone da bandeja continua.
     pub minimize_to_tray: bool,
     /// Mostra a transmissão na lista de lives de quem está no mesmo servidor do Discord.
@@ -132,6 +136,7 @@ impl Default for Config {
             discord_status: true,
             discord_watch_button: false,
             hotkey: true,
+            hotkey_keys: Hotkey::default(),
             minimize_to_tray: false,
             list_me: true,
             source: None,
@@ -233,6 +238,14 @@ mod tests {
             let text = toml::to_string_pretty(&config).unwrap();
             assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
         }
+    }
+
+    #[test]
+    fn an_invalid_shortcut_keeps_the_other_settings() {
+        let saved: Config = toml::from_str("hotkey_keys = \"Ctrl+Alt+F8\"\nfps = 30").unwrap();
+        assert_eq!(saved.hotkey_keys.to_string(), "Ctrl+Alt+F8");
+        let broken: Config = toml::from_str("hotkey_keys = \"K\"\nfps = 30").unwrap();
+        assert_eq!((broken.hotkey_keys, broken.fps), (Hotkey::default(), 30));
     }
 
     #[test]

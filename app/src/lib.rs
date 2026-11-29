@@ -6,6 +6,7 @@ pub mod bitrate;
 pub mod com;
 pub mod config;
 pub mod dpapi;
+pub mod hotkey;
 pub mod lives;
 pub mod presence;
 pub mod rtc;

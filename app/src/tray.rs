@@ -7,6 +7,7 @@ use std::{
     thread::JoinHandle,
 };
 
+use crate::hotkey::Hotkey;
 use anyhow::{Context, Result, anyhow};
 use windows::{
     Win32::{
@@ -14,7 +15,8 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
-                MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_F9,
+                HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+                UnregisterHotKey,
             },
             Shell::{
                 NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -26,8 +28,6 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-/// Texto do atalho que inicia e para a transmissão.
-pub const HOTKEY_NAME: &str = "Ctrl+Shift+F9";
 const HOTKEY_ID: i32 = 1;
 const ICON_ID: u32 = 1;
 
@@ -106,16 +106,12 @@ impl Tray {
         self.post(SET_STATE, state.code());
     }
 
-    /// Liga ou desliga o atalho global. `false` quando outro programa já o usa.
-    pub fn set_hotkey(&self, enabled: bool) -> bool {
-        let result = unsafe {
-            SendMessageW(
-                self.window(),
-                SET_HOTKEY,
-                Some(WPARAM(usize::from(enabled))),
-                Some(LPARAM(0)),
-            )
-        };
+    /// Troca o atalho global, ou o desliga com `None`. `false` quando outro programa já
+    /// usa a combinação.
+    pub fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
+        let keys = hotkey.map_or(0, pack);
+        let result =
+            unsafe { SendMessageW(self.window(), SET_HOTKEY, Some(WPARAM(keys)), Some(LPARAM(0))) };
         result.0 != 0
     }
 
@@ -241,14 +237,11 @@ impl Inner {
             SET_HOTKEY => {
                 let ok = unsafe {
                     let _ = UnregisterHotKey(Some(window), HOTKEY_ID);
-                    wparam.0 == 0
-                        || RegisterHotKey(
-                            Some(window),
-                            HOTKEY_ID,
-                            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                            u32::from(VK_F9.0),
-                        )
-                        .is_ok()
+                    wparam.0 == 0 || {
+                        let (modifiers, key) = unpack(wparam.0);
+                        RegisterHotKey(Some(window), HOTKEY_ID, modifiers | MOD_NOREPEAT, key)
+                            .is_ok()
+                    }
                 };
                 return Some(isize::from(ok));
             }
@@ -272,6 +265,24 @@ impl Inner {
         }
         Some(0)
     }
+}
+
+/// A combinação num só número, para atravessar a mensagem entre as threads. Nunca é
+/// zero, porque toda tecla tem código.
+fn pack(hotkey: Hotkey) -> usize {
+    let mut modifiers = HOT_KEY_MODIFIERS(0);
+    for (held, flag) in
+        [(hotkey.ctrl, MOD_CONTROL), (hotkey.alt, MOD_ALT), (hotkey.shift, MOD_SHIFT)]
+    {
+        if held {
+            modifiers |= flag;
+        }
+    }
+    (modifiers.0 as usize) << 16 | usize::from(hotkey.code())
+}
+
+fn unpack(keys: usize) -> (HOT_KEY_MODIFIERS, u32) {
+    (HOT_KEY_MODIFIERS((keys >> 16) as u32), (keys & 0xFFFF) as u32)
 }
 
 /// Copia um texto para um campo de tamanho fixo, cortando o que não couber.
@@ -389,6 +400,14 @@ mod tests {
         assert_eq!(field[4], 0);
         copy_text(&mut field, "abc😀");
         assert_eq!(field[..4], [97, 98, 99, 0]);
+    }
+
+    #[test]
+    fn shortcuts_survive_the_trip_between_threads() {
+        let (modifiers, key) = unpack(pack(Hotkey::default()));
+        assert_eq!((modifiers, key), (MOD_CONTROL | MOD_SHIFT, 0x78));
+        let alt = Hotkey::new(false, true, false, "Home").unwrap();
+        assert_eq!(unpack(pack(alt)), (MOD_ALT, 0x24));
     }
 
     #[test]

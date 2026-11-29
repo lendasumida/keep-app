@@ -9,7 +9,10 @@ use keep::{
     shell,
 };
 
-use super::{Event, KeepApp, view};
+use super::{
+    Event, KeepApp,
+    widgets::{ACCENT, GREEN, RED, SIDEBAR, watching},
+};
 
 const WIDTH: f32 = 60.0;
 const PHOTO: f32 = 40.0;
@@ -100,7 +103,7 @@ impl KeepApp {
         }
         let side = ((WIDTH - PHOTO - 2.0 * RING) / 2.0) as i8;
         let margin = egui::Margin::symmetric(side, 8);
-        let frame = egui::Frame::new().fill(view::SIDEBAR).inner_margin(margin);
+        let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(margin);
         egui::Panel::left("lives")
             .frame(frame)
             .resizable(false)
@@ -111,9 +114,12 @@ impl KeepApp {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        for live in self.live_list.lives.clone() {
-                            self.live_button(ui, &live);
+                        // Emprestada por um instante, para não copiar a lista a cada desenho.
+                        let lives = std::mem::take(&mut self.live_list.lives);
+                        for live in &lives {
+                            self.live_button(ui, live);
                         }
+                        self.live_list.lives = lives;
                     });
             });
     }
@@ -132,7 +138,7 @@ impl KeepApp {
                 egui::Image::new(texture).corner_radius(corner).paint_at(ui, area);
             }
             _ => {
-                ui.painter().rect_filled(area, corner, view::ACCENT);
+                ui.painter().rect_filled(area, corner, ACCENT);
                 ui.painter().text(
                     area.center(),
                     egui::Align2::CENTER_CENTER,
@@ -142,7 +148,7 @@ impl KeepApp {
                 );
             }
         }
-        let ring = if mine { view::GREEN } else { view::RED };
+        let ring = if mine { GREEN } else { RED };
         ui.painter().rect_stroke(area, corner, Stroke::new(RING, ring), StrokeKind::Outside);
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -161,10 +167,6 @@ fn initial(name: &str) -> String {
 
 fn describe(live: &Live, mine: bool) -> String {
     let who = if mine { format!("{} (você)", live.name) } else { live.name.clone() };
-    let watching = match live.viewers {
-        0 => "ninguém assistindo".to_owned(),
-        1 => "1 pessoa assistindo".to_owned(),
-        n => format!("{n} pessoas assistindo"),
-    };
-    format!("{who}\n{watching}\nClique para assistir")
+    let people = watching(live.viewers as usize);
+    format!("{who}\n{people}\nClique para assistir")
 }

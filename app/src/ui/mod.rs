@@ -1,9 +1,13 @@
-//! A janela do Keep: estado e tarefas em segundo plano. O desenho fica em `view`.
+//! A janela do Keep: estado e tarefas em segundo plano. O desenho fica em `view` (a
+//! estrutura), `stream` e `settings` (as telas), `sidebar` e `widgets`.
 
 #[cfg(debug_assertions)]
 mod preview;
+mod settings;
 mod sidebar;
+mod stream;
 mod view;
+mod widgets;
 
 use std::{
     collections::HashMap,
@@ -21,6 +25,7 @@ use keep::{
     account::{self, Account},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
     config::{AudioMode, Config, SavedSource},
+    hotkey::Hotkey,
     lives,
     presence::{Activity, Presence},
     server::{RelayUsage, Server, Unauthorized},
@@ -34,6 +39,10 @@ use keep::{
 };
 
 const APPS_REFRESH: Duration = Duration::from_secs(2);
+/// De quanto em quanto tempo a lista de programas confere se está sendo vista.
+const APPS_WATCH: Duration = Duration::from_millis(250);
+/// A consulta de atualização espera o app terminar de abrir.
+const UPDATE_DELAY: Duration = Duration::from_secs(10);
 /// Intervalos entre redesenhos durante a transmissão: com a janela em uso, atrás de
 /// outra (como um jogo) e minimizada.
 const LIVE_FOCUSED: Duration = Duration::from_millis(100);
@@ -54,6 +63,8 @@ enum Event {
     Update(Result<Option<Release>>),
     UpdateProgress(u64),
     UpdatePrepared(Result<update::Prepared>),
+    /// Hora da consulta feita sozinha depois de abrir.
+    AutoCheck,
     UpdateApplied(Result<()>),
     Tray(tray::Command),
     Usage(Result<RelayUsage>, Box<Account>),
@@ -62,6 +73,12 @@ enum Event {
     Renewed(Box<Account>),
     /// Foto de alguém da lista; `None` se não carregou.
     Photo(String, Option<egui::ColorImage>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Screen {
+    Stream,
+    Settings,
 }
 
 enum Stream {
@@ -100,6 +117,7 @@ impl Mailbox {
 pub struct KeepApp {
     mailbox: Mailbox,
     events: mpsc::Receiver<Event>,
+    screen: Screen,
     config: Config,
     saved: Config,
     server_input: String,
@@ -115,8 +133,10 @@ pub struct KeepApp {
     apps: Vec<sessions::AudioApp>,
     selection: SharedSelection,
     per_app: bool,
-    /// Janela minimizada: a lista de programas não precisa ser atualizada.
-    minimized: Arc<AtomicBool>,
+    /// A seção de áudio está à vista: só então os programas com som são listados.
+    apps_wanted: Arc<AtomicBool>,
+    /// Janela minimizada ou só na bandeja.
+    away: bool,
     stream: Stream,
     error: Option<String>,
     link_copied: bool,
@@ -134,8 +154,11 @@ pub struct KeepApp {
     /// Ausente se o Windows não criou o ícone.
     tray: Option<Tray>,
     tray_state: tray::State,
-    /// Escolha do atalho já aplicada e se o Windows a aceitou.
-    hotkey: Option<(bool, bool)>,
+    /// Atalho já pedido ao Windows (`None` desligado) e se ele foi aceito.
+    hotkey: Option<(Option<Hotkey>, bool)>,
+    /// Esperando a pessoa apertar a nova combinação.
+    capturing: bool,
+    capture_problem: Option<&'static str>,
     /// Janela fora da barra de tarefas, só com o ícone na bandeja.
     hidden: bool,
     was_minimized: bool,
@@ -161,13 +184,14 @@ impl KeepApp {
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        view::theme(&cc.egui_ctx);
+        widgets::theme(&cc.egui_ctx);
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone() };
         let config = Config::load();
         let mut app = Self {
             mailbox,
             events,
+            screen: Screen::Stream,
             saved: config.clone(),
             server_input: config.server_url.clone(),
             selection: Arc::new(Mutex::new(config.audio.clone())),
@@ -181,12 +205,13 @@ impl KeepApp {
             source: None,
             apps: Vec::new(),
             per_app: true,
-            minimized: Arc::default(),
+            apps_wanted: Arc::default(),
+            away: false,
             stream: Stream::Idle,
             error: None,
             link_copied: false,
             release: None,
-            update_busy: true,
+            update_busy: false,
             update_status: String::new(),
             update_deferred: false,
             update_ready: None,
@@ -196,6 +221,8 @@ impl KeepApp {
             tray: None,
             tray_state: tray::State::default(),
             hotkey: None,
+            capturing: false,
+            capture_problem: None,
             hidden: false,
             was_minimized: false,
             attentive: true,
@@ -207,7 +234,6 @@ impl KeepApp {
             #[cfg(debug_assertions)]
             preview: preview::Preview::from_env(),
         };
-        app.refresh_sources();
         app.restore_account();
         app.start_background();
         app.start_tray();
@@ -217,22 +243,39 @@ impl KeepApp {
             // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
             let signed_out = std::env::var_os("KEEP_UI_PREVIEW_SIGNED_OUT").is_some();
             app.account = (!signed_out).then(Account::preview);
+            app.refresh_sources();
             if signed_out {
                 app.avatar = None;
+            }
+            // `KEEP_UI_PREVIEW_SETTINGS` abre direto nas Configurações.
+            if std::env::var_os("KEEP_UI_PREVIEW_SETTINGS").is_some() {
+                app.screen = Screen::Settings;
             }
         }
         app
     }
 
     fn start_background(&self) {
-        let minimized = self.minimized.clone();
+        let wanted = self.apps_wanted.clone();
         self.mailbox.spawn("audio-apps", move |mailbox| {
-            mailbox.post(Event::PerAppSupport(process_loopback_supported()));
+            let mut supported = None;
+            let mut next = Instant::now();
             loop {
-                if minimized.load(Ordering::Relaxed) {
-                    std::thread::sleep(APPS_REFRESH);
+                std::thread::sleep(APPS_WATCH);
+                if !wanted.load(Ordering::Relaxed) {
+                    // Ao voltar à vista, a lista é atualizada na hora.
+                    next = Instant::now();
                     continue;
                 }
+                if supported.is_none() {
+                    let found = process_loopback_supported();
+                    supported = Some(found);
+                    mailbox.post(Event::PerAppSupport(found));
+                }
+                if Instant::now() < next {
+                    continue;
+                }
+                next = Instant::now() + APPS_REFRESH;
                 match sessions::audio_apps() {
                     Ok(apps) => {
                         if !mailbox.post(Event::Apps(apps)) {
@@ -241,14 +284,13 @@ impl KeepApp {
                     }
                     Err(error) => log::warn!("não foi possível listar o áudio: {error:#}"),
                 }
-                std::thread::sleep(APPS_REFRESH);
             }
         });
-        self.mailbox.spawn("update-check", |mailbox| {
-            mailbox.post(Event::Update(update::check()));
+        self.mailbox.spawn("update-delay", |mailbox| {
+            std::thread::sleep(UPDATE_DELAY);
+            mailbox.post(Event::AutoCheck);
         });
     }
-
     fn check_update(&mut self) {
         if self.update_busy {
             return;
@@ -370,7 +412,7 @@ impl KeepApp {
 
     /// Pedido da bandeja ou do atalho para iniciar ou parar.
     fn toggle_stream(&mut self) {
-        if self.restarting || self.login.is_some() {
+        if self.restarting || self.capturing || self.login.is_some() {
             return;
         }
         match self.stream {
@@ -438,7 +480,10 @@ impl KeepApp {
             tray.set_state(state);
             self.tray_state = state;
         }
-        let wanted = self.config.hotkey;
+        // Só depois do login; e solto enquanto a pessoa escolhe outra combinação, para
+        // que apertá-la não inicie uma transmissão.
+        let wanted = (self.config.hotkey && self.account.is_some() && !self.capturing)
+            .then_some(self.config.hotkey_keys);
         if self.hotkey.is_none_or(|(applied, _)| applied != wanted) {
             self.hotkey = Some((wanted, tray.set_hotkey(wanted)));
         }
@@ -453,6 +498,10 @@ impl KeepApp {
         self.usage = None;
         self.account = self.server().ok().and_then(|server| Account::load(&server));
         self.fetch_avatar();
+        // Listar as janelas só faz sentido para quem já pode transmitir.
+        if self.account.is_some() {
+            self.refresh_sources();
+        }
     }
 
     fn fetch_avatar(&self) {
@@ -542,6 +591,7 @@ impl KeepApp {
         self.usage = None;
         self.account = None;
         self.avatar = None;
+        self.screen = Screen::Stream;
     }
 
     fn start_stream(&mut self) {
@@ -639,6 +689,7 @@ impl KeepApp {
                         Ok(account) => {
                             self.account = Some(account);
                             self.fetch_avatar();
+                            self.refresh_sources();
                             context.send_viewport_cmd(egui::ViewportCommand::Focus);
                         }
                         Err(error) => self.error = Some(capitalize(&format!("{error:#}"))),
@@ -675,6 +726,7 @@ impl KeepApp {
                         self.notify("Transmissão encerrada.");
                     }
                 }
+                Event::AutoCheck => self.check_update(),
                 Event::Update(result) => {
                     self.update_busy = false;
                     match result {
@@ -729,8 +781,7 @@ impl KeepApp {
         }
         self.sync_presence();
         self.sync_tray();
-        let hidden = self.minimized.load(Ordering::Relaxed);
-        self.sync_lives(hidden);
+        self.sync_lives(self.away);
         if matches!(self.stream, Stream::Idle)
             && self.login.is_none()
             && let Some(prepared) = self.update_ready.take()
@@ -798,6 +849,9 @@ impl KeepApp {
 
     /// Leva mudanças da tela para o disco e para a transmissão em andamento.
     fn persist(&mut self) {
+        if let Stream::Live(session) = &self.stream {
+            session.set_stretch(self.config.stretch);
+        }
         if self.config.audio != self.saved.audio {
             *self.selection.lock().unwrap_or_else(|e| e.into_inner()) = self.config.audio.clone();
         }
@@ -832,7 +886,13 @@ impl eframe::App for KeepApp {
         self.was_minimized = minimized;
         let away = minimized || self.hidden;
         self.attentive = focused && !away;
-        self.minimized.store(away, Ordering::Relaxed);
+        self.away = away;
+        // Quem saiu da janela desistiu de escolher o atalho.
+        self.capturing &= focused && !away;
+        self.apps_wanted.store(
+            !away && self.account.is_some() && self.screen == Screen::Stream,
+            Ordering::Relaxed,
+        );
         self.receive(context);
         // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
         if self.restarting && context.input(|i| i.viewport().close_requested()) {
