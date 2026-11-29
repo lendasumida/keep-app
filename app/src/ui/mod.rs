@@ -18,10 +18,11 @@ use eframe::egui;
 use keep::{
     account::{self, Account},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
-    config::{AudioMode, Config},
+    config::{AudioMode, Config, SavedSource},
     presence::{Activity, Presence},
-    server::{Server, Unauthorized},
+    server::{RelayUsage, Server, Unauthorized},
     session::{Options, Phase, Session},
+    tray::{self, Tray},
     update::{self, Release},
     video::{
         pipeline::VideoSettings,
@@ -36,6 +37,8 @@ const LIVE_FOCUSED: Duration = Duration::from_millis(100);
 const LIVE_BACKGROUND: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(1);
 const STORAGE_REFRESH: Duration = Duration::from_secs(2);
+/// O servidor também guarda a consulta por um minuto.
+const USAGE_REFRESH: Duration = Duration::from_secs(60);
 const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
 
 enum Event {
@@ -49,6 +52,8 @@ enum Event {
     UpdateProgress(u64),
     UpdatePrepared(Result<update::Prepared>),
     UpdateApplied(Result<()>),
+    Tray(tray::Command),
+    Usage(Result<RelayUsage>, Box<Account>),
 }
 
 enum Stream {
@@ -118,6 +123,21 @@ pub struct KeepApp {
     presence: Option<Presence>,
     /// Tamanho da pasta de dados e quando foi medido.
     storage: Option<(Instant, u64)>,
+    /// Ausente se o Windows não criou o ícone.
+    tray: Option<Tray>,
+    tray_state: tray::State,
+    /// Escolha do atalho já aplicada e se o Windows a aceitou.
+    hotkey: Option<(bool, bool)>,
+    /// Janela fora da barra de tarefas, só com o ícone na bandeja.
+    hidden: bool,
+    was_minimized: bool,
+    /// A pessoa está olhando para o Keep: dispensa os avisos do Windows.
+    attentive: bool,
+    /// Último aviso sobre a imagem já mostrado.
+    notice: Option<&'static str>,
+    /// Uso da Cloudflare e quando foi consultado.
+    usage: Option<(Instant, Result<RelayUsage, String>)>,
+    usage_busy: bool,
     #[cfg(debug_assertions)]
     preview: Option<preview::Preview>,
 }
@@ -162,12 +182,22 @@ impl KeepApp {
             restarting: false,
             presence: None,
             storage: None,
+            tray: None,
+            tray_state: tray::State::default(),
+            hotkey: None,
+            hidden: false,
+            was_minimized: false,
+            attentive: true,
+            notice: None,
+            usage: None,
+            usage_busy: false,
             #[cfg(debug_assertions)]
             preview: preview::Preview::from_env(),
         };
         app.refresh_sources();
         app.restore_account();
         app.start_background();
+        app.start_tray();
         update::finish_startup();
         #[cfg(debug_assertions)]
         if app.preview.is_some() {
@@ -239,12 +269,175 @@ impl KeepApp {
         });
     }
 
+    fn start_tray(&mut self) {
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
+        let mailbox = self.mailbox.clone();
+        match Tray::start(move |command| {
+            mailbox.post(Event::Tray(command));
+        }) {
+            Ok(tray) => self.tray = Some(tray),
+            Err(error) => log::warn!("sem ícone na bandeja: {error:#}"),
+        }
+    }
+
+    /// A tela selecionada é a que a pessoa escolheu (ou ela nunca escolheu).
+    fn source_matches_choice(&self) -> bool {
+        let Some(saved) = &self.config.source else {
+            return true;
+        };
+        self.source.is_some_and(|id| {
+            sources::describe(id, &self.monitors, &self.windows).as_ref() == Some(saved)
+        })
+    }
+
+    /// Nome da escolha que não está disponível agora.
+    fn missing_source(&self) -> Option<String> {
+        let saved = self.config.source.as_ref()?;
+        if sources::find(saved, &self.monitors, &self.windows).is_some() {
+            return None;
+        }
+        Some(match saved {
+            SavedSource::Monitor { index } => format!("Monitor {}", index + 1),
+            SavedSource::Window { title, .. } => title.clone(),
+        })
+    }
+
+    /// Guarda uma escolha feita na lista.
+    fn remember_source(&mut self) {
+        if let Some(id) = self.source {
+            self.config.source = sources::describe(id, &self.monitors, &self.windows);
+        }
+    }
+
+    /// Consulta o uso da Cloudflare, se estiver desatualizado ou se a pessoa pedir.
+    fn refresh_usage(&mut self, force: bool) {
+        let fresh = self.usage.as_ref().is_some_and(|(at, _)| at.elapsed() < USAGE_REFRESH);
+        if self.usage_busy || (fresh && !force) || self.login.is_some() {
+            return;
+        }
+        let (Some(mut account), Ok(server)) = (self.account.clone(), self.server()) else {
+            return;
+        };
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
+        self.usage_busy = self.mailbox.spawn("usage", move |mailbox| {
+            let result = account
+                .access_token(&server)
+                .map(str::to_owned)
+                .and_then(|token| server.relay_usage(&token));
+            mailbox.post(Event::Usage(result, Box::new(account)));
+        });
+    }
+
+    fn show_window(&mut self, context: &egui::Context) {
+        self.hidden = false;
+        context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Aviso do Windows, só quando a pessoa não está olhando para o Keep.
+    fn notify(&self, text: &str) {
+        if !self.attentive
+            && let Some(tray) = &self.tray
+        {
+            tray.notify(text);
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        self.notify(&message);
+        self.error = Some(message);
+    }
+
+    /// Pedido da bandeja ou do atalho para iniciar ou parar.
+    fn toggle_stream(&mut self) {
+        if self.restarting || self.login.is_some() {
+            return;
+        }
+        match self.stream {
+            Stream::Live(_) => self.stop_stream(),
+            Stream::Idle => {
+                if self.account.is_none() {
+                    self.fail("Abra o Keep e entre com o Discord primeiro.".into());
+                    return;
+                }
+                self.refresh_sources();
+                // Quem não está olhando a janela não pode transmitir outra coisa sem saber.
+                if let Some(name) = self.missing_source() {
+                    self.fail(format!(
+                        "“{name}” não está disponível. Abra-a ou escolha outra no Keep."
+                    ));
+                    return;
+                }
+                self.start_stream();
+            }
+            Stream::Starting | Stream::Stopping => {}
+        }
+    }
+
+    fn run_command(&mut self, command: tray::Command, context: &egui::Context) {
+        match command {
+            tray::Command::Toggle => self.toggle_stream(),
+            tray::Command::Show => self.show_window(context),
+            tray::Command::CopyLink => {
+                if let Stream::Live(session) = &self.stream {
+                    context.copy_text(session.link.clone());
+                    self.link_copied = true;
+                    self.notify("Link copiado.");
+                }
+            }
+            tray::Command::Quit => {
+                if !self.restarting {
+                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    /// Mantém o menu, o atalho e os avisos de acordo com a situação.
+    fn sync_tray(&mut self) {
+        let notice = match &self.stream {
+            Stream::Live(session) => session.status().video.notice,
+            _ => None,
+        };
+        if notice != self.notice {
+            self.notice = notice;
+            if let Some(notice) = notice {
+                self.notify(notice);
+            }
+        }
+        let state = match &self.stream {
+            Stream::Live(_) => tray::State::Live,
+            Stream::Idle if self.account.is_none() => tray::State::SignedOut,
+            Stream::Idle if self.login.is_none() && !self.restarting => tray::State::Idle,
+            _ => tray::State::Busy,
+        };
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        if state != self.tray_state {
+            tray.set_state(state);
+            self.tray_state = state;
+        }
+        let wanted = self.config.hotkey;
+        if self.hotkey.is_none_or(|(applied, _)| applied != wanted) {
+            self.hotkey = Some((wanted, tray.set_hotkey(wanted)));
+        }
+    }
+
     fn server(&self) -> Result<Server> {
         Server::new(&self.config.server_url)
     }
 
     fn restore_account(&mut self) {
         self.avatar = None;
+        self.usage = None;
         self.account = self.server().ok().and_then(|server| Account::load(&server));
         self.fetch_avatar();
     }
@@ -264,6 +457,14 @@ impl KeepApp {
     fn refresh_sources(&mut self) {
         self.monitors = sources::monitors();
         self.windows = sources::windows();
+        // Fora da transmissão, a escolha lembrada volta assim que aparecer.
+        if matches!(self.stream, Stream::Idle)
+            && !self.source_matches_choice()
+            && let Some(saved) = &self.config.source
+            && let Some(found) = sources::find(saved, &self.monitors, &self.windows)
+        {
+            self.source = Some(found);
+        }
         let known = |id| self.monitors.iter().chain(&self.windows).any(|s| s.id == id);
         if !self.source.is_some_and(known) {
             self.source = self.monitors.first().map(|s| s.id);
@@ -309,6 +510,7 @@ impl KeepApp {
 
     fn log_out(&mut self) {
         Account::forget();
+        self.usage = None;
         self.account = None;
         self.avatar = None;
     }
@@ -370,7 +572,25 @@ impl KeepApp {
                         self.config.audio.mode = AudioMode::System;
                     }
                 }
-                Event::Apps(apps) => self.apps = apps,
+                Event::Apps(apps) => {
+                    self.apps = apps;
+                    // A janela lembrada (como a de um jogo) pode ter acabado de abrir.
+                    if matches!(self.stream, Stream::Idle)
+                        && matches!(self.config.source, Some(SavedSource::Window { .. }))
+                        && !self.source_matches_choice()
+                    {
+                        self.refresh_sources();
+                    }
+                }
+                Event::Tray(command) => self.run_command(command, context),
+                Event::Usage(result, account) => {
+                    self.usage_busy = false;
+                    if let Some(current) = &mut self.account {
+                        current.adopt(*account);
+                        let result = result.map_err(|error| capitalize(&format!("{error:#}")));
+                        self.usage = Some((Instant::now(), result));
+                    }
+                }
                 Event::Login(result) => {
                     self.login = None;
                     match result {
@@ -394,6 +614,7 @@ impl KeepApp {
                             context.copy_text(session.link.clone());
                             self.link_copied = true;
                             self.stream = Stream::Live(session);
+                            self.notify("Transmissão iniciada. O link foi copiado.");
                         }
                         Err(error) => {
                             log::error!("a transmissão não iniciou: {error:#}");
@@ -401,11 +622,17 @@ impl KeepApp {
                             if error.downcast_ref::<Unauthorized>().is_some() {
                                 self.log_out();
                             }
-                            self.error = Some(capitalize(&describe(&error)));
+                            self.fail(capitalize(&describe(&error)));
                         }
                     }
                 }
-                Event::Stopped => self.stream = Stream::Idle,
+                Event::Stopped => {
+                    self.stream = Stream::Idle;
+                    // Se parou sozinha, o motivo já foi avisado.
+                    if self.error.is_none() {
+                        self.notify("Transmissão encerrada.");
+                    }
+                }
                 Event::Update(result) => {
                     self.update_busy = false;
                     match result {
@@ -455,10 +682,11 @@ impl KeepApp {
             _ => None,
         };
         if let Some(reason) = ended {
-            self.error = Some(reason);
+            self.fail(reason);
             self.stop_stream();
         }
         self.sync_presence();
+        self.sync_tray();
         if matches!(self.stream, Stream::Idle)
             && self.login.is_none()
             && let Some(prepared) = self.update_ready.take()
@@ -544,6 +772,23 @@ impl KeepApp {
 
 impl eframe::App for KeepApp {
     fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        let (minimized, focused) = context.input(|i| {
+            let viewport = i.viewport();
+            (viewport.minimized == Some(true), viewport.focused != Some(false))
+        });
+        if minimized
+            && !self.was_minimized
+            && self.config.minimize_to_tray
+            && self.tray.is_some()
+            && !self.restarting
+        {
+            self.hidden = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        self.was_minimized = minimized;
+        let away = minimized || self.hidden;
+        self.attentive = focused && !away;
+        self.minimized.store(away, Ordering::Relaxed);
         self.receive(context);
         // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
         if self.restarting && context.input(|i| i.viewport().close_requested()) {
@@ -555,13 +800,8 @@ impl eframe::App for KeepApp {
         }
         // O medidor de áudio precisa de atualizações frequentes só durante a transmissão,
         // e redesenhar disputa a placa de vídeo com o jogo.
-        let (minimized, focused) = context.input(|i| {
-            let viewport = i.viewport();
-            (viewport.minimized == Some(true), viewport.focused != Some(false))
-        });
-        self.minimized.store(minimized, Ordering::Relaxed);
         let wait = match self.stream {
-            Stream::Live(_) if minimized => IDLE,
+            Stream::Live(_) if away => IDLE,
             Stream::Live(_) if focused => LIVE_FOCUSED,
             Stream::Live(_) => LIVE_BACKGROUND,
             _ => IDLE,
@@ -578,6 +818,7 @@ impl eframe::App for KeepApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_login();
         self.presence = None;
+        self.tray = None;
         self.stream = Stream::Idle;
         // Fechar antes de reiniciar descarta o download, sem deixar a pasta reservada.
         self.update_ready = None;

@@ -6,8 +6,9 @@ use eframe::egui::{
 use keep::{
     audio::sessions::AudioApp,
     config::{AudioMode, MAX_VOLUME, Resolution},
+    server::{RelayState, RelayUsage},
     session::{Phase, Status},
-    shell,
+    shell, tray,
 };
 
 use super::{KeepApp, Stream};
@@ -77,7 +78,8 @@ impl KeepApp {
             }
             ui.label(RichText::new(&account.user.name).size(18.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let idle = matches!(self.stream, Stream::Idle);
+                // Uma consulta em andamento pode renovar a sessão; sair espera por ela.
+                let idle = matches!(self.stream, Stream::Idle) && !self.usage_busy;
                 if ui.add_enabled(idle, Button::new("Sair")).clicked() {
                     self.log_out();
                 }
@@ -201,8 +203,17 @@ impl KeepApp {
                 // Atualiza a lista ao abrir, para incluir janelas novas.
                 refresh = combo.response.clicked() || ui.button("Atualizar").clicked();
             });
+            if self.source != previous {
+                self.remember_source();
+            }
             if refresh {
                 self.refresh_sources();
+            }
+            if matches!(self.stream, Stream::Idle)
+                && let Some(name) = self.missing_source()
+            {
+                let name = shorten(&name, 40);
+                ui.weak(format!("Aguardando “{name}”. Enquanto isso, vale a tela acima."));
             }
             if self.source != previous
                 && let (Stream::Live(session), Some(source)) = (&self.stream, self.source)
@@ -414,6 +425,9 @@ impl KeepApp {
             .small()
             .weak(),
         );
+        if let Some(notice) = video.notice {
+            ui.colored_label(YELLOW, notice);
+        }
         if !video.hardware && video.width > 0 {
             ui.colored_label(YELLOW, "Sem encoder na placa de vídeo: usando o processador.");
         }
@@ -482,6 +496,12 @@ impl KeepApp {
                     ui.weak("Quem abrir o seu perfil consegue entrar na sala.");
                 }
                 ui.separator();
+                self.shortcut_settings(ui);
+                if self.account.is_some() {
+                    ui.separator();
+                    self.usage_settings(ui);
+                }
+                ui.separator();
                 self.storage_settings(ui);
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -491,6 +511,37 @@ impl KeepApp {
                     }
                 });
             });
+    }
+
+    fn shortcut_settings(&mut self, ui: &mut Ui) {
+        ui.add_enabled_ui(self.tray.is_some(), |ui| {
+            let label = format!("{} inicia e para a transmissão", tray::HOTKEY_NAME);
+            ui.checkbox(&mut self.config.hotkey, label);
+            if self.hotkey == Some((true, false)) {
+                ui.colored_label(YELLOW, "Outro programa já usa esse atalho.");
+            }
+            ui.checkbox(&mut self.config.minimize_to_tray, "Minimizar para a bandeja");
+        });
+    }
+
+    /// Quanto da franquia da Cloudflare já foi usado.
+    fn usage_settings(&mut self, ui: &mut Ui) {
+        self.refresh_usage(false);
+        ui.horizontal(|ui| {
+            ui.label("Cloudflare (retransmissão)");
+            if ui.add_enabled(!self.usage_busy, Button::new("Atualizar").small()).clicked() {
+                self.refresh_usage(true);
+            }
+        });
+        match &self.usage {
+            None => {
+                ui.weak("Consultando…");
+            }
+            Some((_, Err(error))) => {
+                ui.colored_label(YELLOW, error);
+            }
+            Some((_, Ok(usage))) => relay_usage(ui, usage),
+        }
     }
 
     /// Onde o Keep grava os arquivos dele e quanto eles ocupam.
@@ -514,6 +565,55 @@ impl KeepApp {
             }
         });
     }
+}
+
+fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
+    match (usage.state, usage.used_bytes) {
+        (RelayState::Off, _) => {
+            ui.weak("Este servidor não usa a retransmissão da Cloudflare.");
+            return;
+        }
+        (RelayState::Unknown, _) | (_, None) => {
+            ui.colored_label(
+                YELLOW,
+                "O uso não pôde ser conferido. Por segurança, a retransmissão fica desligada até lá.",
+            );
+            return;
+        }
+        (state, Some(used)) => {
+            let left = usage.limit_bytes.saturating_sub(used);
+            ui.label(RichText::new(format!("{} disponíveis", gigabytes(left))).strong());
+            let share = used as f64 / usage.limit_bytes.max(1) as f64;
+            let color = if share < 0.8 { ACCENT } else { RED };
+            ui.add(egui::ProgressBar::new(share.min(1.0) as f32).fill(color).desired_height(8.0));
+            ui.weak(format!(
+                "{} usados de {} nos últimos {} dias",
+                gigabytes(used),
+                gigabytes(usage.limit_bytes),
+                usage.window_days
+            ));
+            if state == RelayState::Blocked {
+                ui.colored_label(
+                    YELLOW,
+                    "Limite atingido: quem estiver em rede fechada pode não conseguir assistir.",
+                );
+            }
+        }
+    }
+    ui.weak("Só é usada quando a conexão direta com quem assiste não é possível.");
+}
+
+/// Em gigabytes de um bilhão de bytes, como a Cloudflare conta.
+fn gigabytes(bytes: u64) -> String {
+    let value = bytes as f64 / 1e9;
+    let places = if value == 0.0 || value >= 100.0 {
+        0
+    } else if value >= 1.0 {
+        1
+    } else {
+        2
+    };
+    format!("{value:.places$} GB").replace('.', ",")
 }
 
 fn readable_size(bytes: u64) -> String {

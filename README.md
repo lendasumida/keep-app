@@ -26,6 +26,14 @@ Transmite a sua tela para uma sala [Keep](#servidor) escolhendo **quais programa
 3. Entre em um canal de voz e escolha a tela e os programas que serão ouvidos.
 4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal.
 
+### Atalho, bandeja e avisos
+
+- **Ctrl+Shift+F9** inicia e para a transmissão sem sair do jogo; o link é copiado. Só começa se a tela ou janela escolhida estiver disponível. Dá para desligar nas Configurações.
+- O ícone na bandeja inicia, para, copia o link e fecha o app. **Minimizar para a bandeja** é opcional.
+- A última tela ou janela escolhida é lembrada e volta a ser selecionada quando aparece.
+- O app avisa quando a imagem transmitida está preta ou a janela está minimizada.
+- Em **Configurações**, aparece quanto resta da retransmissão da Cloudflare usada pelo servidor.
+
 ### Status no Discord
 
 Durante a transmissão, o Discord para desktop aberto no mesmo computador mostra no seu perfil que você está transmitindo, há quanto tempo e quantas pessoas assistem. Desligue em **Configurações → Mostrar no status do Discord**. O botão **Assistir** é opcional e vem desligado: com ele, quem abrir o seu perfil consegue entrar na sala. O Discord não mostra a você os botões do seu próprio status.

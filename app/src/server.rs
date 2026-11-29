@@ -92,6 +92,29 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<
     })
 }
 
+/// Uso do TURN da Cloudflare, que retransmite o vídeo quando a conexão direta não dá.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayUsage {
+    pub state: RelayState,
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    pub limit_bytes: u64,
+    pub window_days: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayState {
+    Ok,
+    /// O limite foi atingido e o TURN está desligado.
+    Blocked,
+    /// O servidor não conseguiu conferir o uso; por segurança, o TURN fica desligado.
+    Unknown,
+    /// Este servidor não usa o TURN da Cloudflare.
+    Off,
+}
+
 /// A sessão do Discord expirou ou foi revogada.
 #[derive(Debug)]
 pub struct Unauthorized;
@@ -151,6 +174,15 @@ impl Server {
         )
     }
 
+    pub fn relay_usage(&self, access_token: &str) -> Result<RelayUsage> {
+        read(
+            self.agent
+                .get(format!("{}/api/app/usage", self.base))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .call(),
+        )
+    }
+
     pub fn ice_servers(&self, room_id: &str) -> Result<Vec<IceServer>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -182,14 +214,24 @@ fn read<T: DeserializeOwned>(result: Result<Response<Body>, ureq::Error>) -> Res
     }
 }
 
+/// As mensagens do servidor vêm em inglês.
 fn translate(status: u16, message: &str) -> String {
-    match status {
-        403 => "Sua conta não está em um servidor autorizado.".into(),
-        409 => "Entre em um canal de voz do Discord e tente de novo.".into(),
-        404 => "Este servidor Keep ainda não tem suporte ao app. Publique a versão nova do Worker."
-            .into(),
-        _ => format!("Servidor Keep ({status}): {message}"),
-    }
+    let known = match status {
+        403 => "Sua conta não está em um servidor autorizado.",
+        404 => "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.",
+        409 => "Entre em um canal de voz do Discord e tente de novo.",
+        502 if message.starts_with("The bot could not post") => {
+            "O bot não conseguiu publicar no canal de voz. Confira as permissões Ver canal, Enviar mensagens e Inserir links."
+        }
+        502 => "Não foi possível falar com o Discord. Tente de novo.",
+        503 => "O servidor Keep não está configurado para o app.",
+        500 => "O servidor Keep não conseguiu concluir o pedido. Tente de novo.",
+        _ => {
+            log::warn!("servidor Keep respondeu {status}: {message}");
+            return format!("O servidor Keep recusou o pedido (código {status}).");
+        }
+    };
+    known.to_owned()
 }
 
 /// Aceita `https`, ou `http` só para o próprio computador (desenvolvimento).
@@ -230,6 +272,29 @@ mod tests {
         assert!(normalize_url("http://localhost.evil.example").is_err());
         assert!(normalize_url("ftp://keep.example").is_err());
         assert!(normalize_url("").is_err());
+    }
+
+    #[test]
+    fn server_messages_are_shown_in_portuguese() {
+        for status in [400, 403, 404, 409, 413, 500, 502, 503] {
+            let shown = translate(status, "Something in English.");
+            assert!(!shown.contains("English"), "{status}: {shown}");
+        }
+        assert!(translate(502, "The bot could not post in your voice channel.").contains("bot"));
+    }
+
+    #[test]
+    fn reads_the_relay_usage() {
+        let usage: RelayUsage = serde_json::from_str(
+            r#"{"state":"ok","usedBytes":1200,"limitBytes":750000000000,"windowDays":31}"#,
+        )
+        .unwrap();
+        assert_eq!((usage.state, usage.used_bytes), (RelayState::Ok, Some(1200)));
+        let unknown: RelayUsage = serde_json::from_str(
+            r#"{"state":"unknown","usedBytes":null,"limitBytes":1,"windowDays":31}"#,
+        )
+        .unwrap();
+        assert_eq!(unknown.used_bytes, None);
     }
 
     #[test]

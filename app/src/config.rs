@@ -83,6 +83,17 @@ impl Default for AudioSelection {
     }
 }
 
+/// A tela ou janela escolhida, descrita de um jeito que vale depois de reabrir: os
+/// identificadores do Windows mudam a cada vez.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SavedSource {
+    /// Posição na lista, com o principal primeiro.
+    Monitor { index: usize },
+    /// Programa (nome do executável) e título da janela.
+    Window { app: String, title: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -98,6 +109,13 @@ pub struct Config {
     pub discord_status: bool,
     /// Põe no status um botão com o link da sala, visível a quem abrir o perfil.
     pub discord_watch_button: bool,
+    /// Atalho global que inicia e para a transmissão.
+    pub hotkey: bool,
+    /// Minimizar tira a janela da barra de tarefas; o ícone da bandeja continua.
+    pub minimize_to_tray: bool,
+    /// Última tela ou janela escolhida.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SavedSource>,
 }
 
 impl Default for Config {
@@ -111,6 +129,9 @@ impl Default for Config {
             stretch: false,
             discord_status: true,
             discord_watch_button: false,
+            hotkey: true,
+            minimize_to_tray: false,
+            source: None,
         }
     }
 }
@@ -200,8 +221,15 @@ mod tests {
         config.audio.apps.insert("chrome.exe".into());
         config.audio.mode = AudioMode::SystemExcept;
         config.audio.except = Some("discord.exe".into());
-        let text = toml::to_string_pretty(&config).unwrap();
-        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+        for source in [
+            None,
+            Some(SavedSource::Monitor { index: 1 }),
+            Some(SavedSource::Window { app: "cs2.exe".into(), title: "Counter-Strike 2".into() }),
+        ] {
+            config.source = source;
+            let text = toml::to_string_pretty(&config).unwrap();
+            assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+        }
     }
 
     #[test]

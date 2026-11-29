@@ -5,7 +5,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +27,7 @@ use crate::{
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
+static REFRESH: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -79,13 +83,32 @@ impl Account {
 
     /// Token válido, renovando se estiver perto de vencer.
     pub fn access_token(&mut self, server: &Server) -> Result<&str> {
-        if self.expires_at <= now() + REFRESH_MARGIN {
-            let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
-            let tokens = server.refresh(&refresh)?;
-            *self = Self::from_tokens(server, tokens, Some(refresh));
-            self.save()?;
+        if self.expiring() {
+            // O Discord invalida o token de renovação depois de usado: uma tarefa por
+            // vez, aproveitando o que outra acabou de renovar.
+            let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(saved) = Self::load(server) {
+                self.adopt(saved);
+            }
+            if self.expiring() {
+                let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
+                let tokens = server.refresh(&refresh)?;
+                *self = Self::from_tokens(server, tokens, Some(refresh));
+                self.save()?;
+            }
         }
         Ok(&self.access_token)
+    }
+
+    fn expiring(&self) -> bool {
+        self.expires_at <= now() + REFRESH_MARGIN
+    }
+
+    /// Adota uma sessão renovada em outra tarefa, se for da mesma pessoa e mais nova.
+    pub fn adopt(&mut self, other: Self) {
+        if other.user.id == self.user.id && other.expires_at > self.expires_at {
+            *self = other;
+        }
     }
 }
 

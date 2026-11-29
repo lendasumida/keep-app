@@ -12,5 +12,6 @@ pub mod server;
 pub mod session;
 pub mod shell;
 pub mod signal;
+pub mod tray;
 pub mod update;
 pub mod video;

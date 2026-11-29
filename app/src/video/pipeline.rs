@@ -17,6 +17,7 @@ use windows::Win32::{
 };
 
 use super::{
+    black::BlackWatch,
     capture::Grabber,
     convert::Converter,
     encoder::{self, Encoder, Format, Packet},
@@ -38,6 +39,9 @@ const SETTLE: Duration = Duration::from_millis(250);
 const KEEPALIVE: Duration = Duration::from_secs(1);
 /// Tempo sem mudar para um tamanho novo da fonte valer.
 const RESIZE_SETTLE: Duration = Duration::from_secs(1);
+const MINIMIZED: &str = "A janela transmitida está minimizada: quem assiste vê a última imagem.";
+const BLACK: &str =
+    "A imagem transmitida está preta. Em jogos, use tela cheia em janela (sem bordas).";
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoSettings {
@@ -69,6 +73,8 @@ pub struct VideoStatus {
     pub problem: Option<String>,
     /// O vídeo parou de vez.
     pub failure: Option<String>,
+    /// Situação passageira que faz quem assiste ver uma imagem parada ou preta.
+    pub notice: Option<&'static str>,
 }
 
 pub struct VideoControl {
@@ -163,6 +169,7 @@ struct Stage {
     /// Última imagem convertida, para repetir quando preciso.
     latest: Option<ID3D11Texture2D>,
     cadence: Cadence,
+    black: Option<BlackWatch>,
 }
 
 /// Decide quando vale a pena codificar.
@@ -274,7 +281,18 @@ impl Stage {
             bounds,
             latest: None,
             cadence: Cadence::default(),
+            black: BlackWatch::new(gpu)
+                .inspect_err(|error| log::warn!("sem aviso de tela preta: {error:#}"))
+                .ok(),
         })
+    }
+
+    fn notice(&mut self, now: Instant) -> Option<&'static str> {
+        if self.source.is_minimized() {
+            return Some(MINIMIZED);
+        }
+        let image = self.latest.as_ref()?;
+        self.black.as_mut()?.check(now, image, self.size).then_some(BLACK)
     }
 
     /// A fonte cresceu (como ao sair de um jogo em 4:3) e o vídeo esticado, que
@@ -395,6 +413,8 @@ fn run(
                 lock(&control.status).problem =
                     Some("A tela ou janela compartilhada foi fechada. Escolha outra.".to_owned());
             }
+            let notice = stage.notice(checked);
+            lock(&control.status).notice = notice;
         }
 
         bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
