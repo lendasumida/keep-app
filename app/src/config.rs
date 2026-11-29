@@ -119,6 +119,8 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// Mostra a transmissão na lista de lives de quem está no mesmo servidor do Discord.
     pub list_me: bool,
+    /// O bot avisa no canal do Discord quando a transmissão começa.
+    pub announce: bool,
     /// Última tela ou janela escolhida.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SavedSource>,
@@ -139,6 +141,7 @@ impl Default for Config {
             hotkey_keys: Hotkey::default(),
             minimize_to_tray: false,
             list_me: true,
+            announce: true,
             source: None,
         }
     }
@@ -256,6 +259,8 @@ mod tests {
         assert_eq!(config.max_bitrate_kbps, 1_500);
         assert_eq!(config.resolution, Resolution::P1080);
         assert_eq!(config.audio.volume, 100);
+        // Quem atualiza continua com o aviso ligado.
+        assert!(config.announce);
         let mut loud: Config = toml::from_str("[audio]\nvolume = 999").unwrap();
         loud.sanitize();
         assert_eq!(loud.audio.volume, MAX_VOLUME);

@@ -47,10 +47,12 @@ impl KeepApp {
             .account
             .as_ref()
             .filter(|_| !away && self.login.is_none())
-            .map(|account| (self.config.server_url.clone(), account.user.id.clone()));
-        if self.live_list.watcher.as_ref().map(|(key, _)| key) == wanted.as_ref() {
+            .map(|account| (self.config.server_url.as_str(), account.user.id.as_str()));
+        let watched = self.live_list.watcher.as_ref();
+        if watched.map(|((server, user), _)| (server.as_str(), user.as_str())) == wanted {
             return;
         }
+        let wanted = wanted.map(|(server, user)| (server.to_owned(), user.to_owned()));
         self.live_list.watcher = None;
         self.live_list.lives.clear();
         self.live_list.problem = None;

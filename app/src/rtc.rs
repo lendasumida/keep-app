@@ -1,7 +1,8 @@
 //! Uma conexão WebRTC por espectador, todas alimentadas pelas mesmas duas trilhas.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,7 +20,10 @@ use webrtc::{
         interceptor_registry::{configure_nack, configure_rtcp_reports},
         media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine},
     },
-    ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
+    ice_transport::{
+        ice_candidate::RTCIceCandidateInit, ice_candidate_pair::RTCIceCandidatePair,
+        ice_candidate_type::RTCIceCandidateType, ice_server::RTCIceServer,
+    },
     interceptor::registry::Registry,
     media::Sample,
     peer_connection::{
@@ -53,6 +57,8 @@ use crate::{
 };
 
 const ICE_REUSE: Duration = Duration::from_secs(30 * 60);
+/// Um navegador anuncia poucos relays; o limite só evita acumular sem fim.
+const MAX_RELAYS: usize = 32;
 /// Relatórios mais antigos que isso não contam.
 const FEEDBACK_TTL: Duration = Duration::from_secs(5);
 const OPUS_FMTP: &str =
@@ -91,6 +97,53 @@ struct Peer {
     pending: Vec<RTCIceCandidateInit>,
     answered: bool,
     reports: Arc<Mutex<Reports>>,
+    /// Relays que este espectador anunciou nesta tentativa.
+    relays: HashSet<SocketAddr>,
+}
+
+impl Peer {
+    /// Guarda o endereço de um candidato, se for de relay.
+    fn note_candidate(&mut self, line: &str) {
+        if self.relays.len() < MAX_RELAYS
+            && let Some(address) = relay_address(line)
+        {
+            self.relays.insert(address);
+        }
+    }
+}
+
+/// O endereço de um candidato "relay", na linha enviada pela sala ou na do SDP.
+fn relay_address(line: &str) -> Option<SocketAddr> {
+    // candidate:<base> <componente> <protocolo> <prioridade> <endereço> <porta> typ <tipo>
+    let fields: Vec<&str> = line.trim_start_matches("a=").split_ascii_whitespace().collect();
+    if fields.get(6..8) != Some(&["typ", "relay"][..]) || !fields[0].starts_with("candidate:") {
+        return None;
+    }
+    Some(SocketAddr::new(fields[4].parse().ok()?, fields[5].parse().ok()?))
+}
+
+/// Se o par ICE em uso passa por um relay TURN, de um lado ou do outro. Vale o par
+/// escolhido: relays apenas oferecidos não contam.
+fn through_relay(pair: &RTCIceCandidatePair, announced: &HashSet<SocketAddr>) -> bool {
+    let relay = RTCIceCandidateType::Relay;
+    if pair.local.typ == relay || pair.remote.typ == relay {
+        return true;
+    }
+    // O pacote de um relay pode chegar antes do candidato dele. O par fica então com um
+    // endereço "peer reflexive", igual ao anunciado depois.
+    pair.remote.typ == RTCIceCandidateType::Prflx
+        && pair
+            .remote
+            .address
+            .parse()
+            .is_ok_and(|ip| announced.contains(&SocketAddr::new(ip, pair.remote.port)))
+}
+
+/// Se alguma das rotas em uso passa por um relay.
+fn any_through_relay<'a>(
+    routes: impl IntoIterator<Item = &'a (RTCIceCandidatePair, HashSet<SocketAddr>)>,
+) -> bool {
+    routes.into_iter().any(|(pair, announced)| through_relay(pair, announced))
 }
 
 pub struct Host {
@@ -99,6 +152,7 @@ pub struct Host {
     audio: Arc<TrackLocalStaticSample>,
     server: Server,
     room_id: String,
+    room_token: String,
     outgoing: mpsc::UnboundedSender<Value>,
     peers: Mutex<HashMap<String, Peer>>,
     generations: AtomicU64,
@@ -113,6 +167,7 @@ impl Host {
     pub fn new(
         server: Server,
         room_id: String,
+        room_token: String,
         outgoing: mpsc::UnboundedSender<Value>,
         keyframe_wanted: Arc<AtomicBool>,
     ) -> Result<Arc<Self>> {
@@ -154,6 +209,7 @@ impl Host {
             audio: track(opus_capability(), "audio"),
             server,
             room_id,
+            room_token,
             outgoing,
             peers: Mutex::default(),
             generations: AtomicU64::new(0),
@@ -195,6 +251,7 @@ impl Host {
                 pending: Vec::new(),
                 answered: false,
                 reports: Arc::default(),
+                relays: HashSet::new(),
             },
         );
         close_later(previous.and_then(|p| p.pc));
@@ -302,7 +359,12 @@ impl Host {
                 log::warn!("resposta SDP inválida");
                 return;
             };
-            let Some(pc) = self.lock().get(viewer).and_then(|p| p.pc.clone()) else {
+            let pc = self.lock().get_mut(viewer).and_then(|peer| {
+                // Sem trickle, os candidatos vêm na própria resposta.
+                answer.sdp.lines().for_each(|line| peer.note_candidate(line));
+                peer.pc.clone()
+            });
+            let Some(pc) = pc else {
                 return;
             };
             if let Err(error) = pc.set_remote_description(answer).await {
@@ -329,16 +391,16 @@ impl Host {
             if !is_udp(&candidate.candidate) {
                 return;
             }
-            let ready = match self.lock().get_mut(viewer) {
-                Some(peer) if peer.answered => peer.pc.clone().map(|pc| (pc, candidate)),
-                Some(peer) => {
-                    if peer.pending.len() < 100 {
-                        peer.pending.push(candidate);
-                    }
-                    None
+            let ready = self.lock().get_mut(viewer).and_then(|peer| {
+                peer.note_candidate(&candidate.candidate);
+                if peer.answered {
+                    return peer.pc.clone().map(|pc| (pc, candidate));
                 }
-                None => None,
-            };
+                if peer.pending.len() < 100 {
+                    peer.pending.push(candidate);
+                }
+                None
+            });
             if let Some((pc, candidate)) = ready {
                 add_candidate(&pc, candidate).await;
             }
@@ -373,6 +435,30 @@ impl Host {
                     .is_some_and(|pc| pc.connection_state() == RTCPeerConnectionState::Connected)
             })
             .count() as u32
+    }
+
+    /// Se algum espectador conectado recebe o vídeo por um relay TURN. As rotas são lidas
+    /// de novo a cada chamada, para acompanhar mudanças, reconexões e saídas.
+    pub async fn relayed(&self) -> bool {
+        let connected: Vec<(Arc<RTCPeerConnection>, HashSet<SocketAddr>)> = self
+            .lock()
+            .values()
+            .filter_map(|peer| {
+                let pc = peer
+                    .pc
+                    .as_ref()
+                    .filter(|pc| pc.connection_state() == RTCPeerConnectionState::Connected)?;
+                Some((pc.clone(), peer.relays.clone()))
+            })
+            .collect();
+        let mut routes = Vec::with_capacity(connected.len());
+        for (pc, announced) in connected {
+            let transport = pc.dtls_transport();
+            if let Some(pair) = transport.ice_transport().get_selected_candidate_pair().await {
+                routes.push((pair, announced));
+            }
+        }
+        any_through_relay(&routes)
     }
 
     /// Resumo dos relatórios de todos os espectadores. Consome os avisos de congestionamento.
@@ -413,7 +499,8 @@ impl Host {
             return servers.clone();
         }
         let (server, room) = (self.server.clone(), self.room_id.clone());
-        let fetched = tokio::task::spawn_blocking(move || server.ice_servers(&room)).await;
+        let token = self.room_token.clone();
+        let fetched = tokio::task::spawn_blocking(move || server.ice_servers(&room, &token)).await;
         match fetched {
             Ok(Ok(list)) => {
                 let servers = usable_ice_servers(list);
@@ -557,13 +644,16 @@ fn h264_capability() -> RTCRtpCodecCapability {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+
+    type Route = (RTCIceCandidatePair, HashSet<SocketAddr>);
 
     #[tokio::test]
     async fn offers_h264_and_stereo_opus_with_bandwidth_feedback() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         // Porta fechada: a busca de ICE falha rápido e cai no STUN padrão.
         let server = Server::new("http://127.0.0.1:9").unwrap();
-        let host = Host::new(server, "room01".into(), tx, Arc::default()).unwrap();
+        let host = Host::new(server, "room01".into(), String::new(), tx, Arc::default()).unwrap();
         host.offer_to("viewer".into());
         let sdp = loop {
             let message = tokio::time::timeout(Duration::from_secs(15), rx.recv())
@@ -586,6 +676,77 @@ mod tests {
         assert_eq!(sdp.matches("a=msid:keep ").count(), 2);
         host.close().await;
         assert_eq!(host.connected(), 0);
+    }
+
+    /// Um par em uso, com o tipo de cada lado; o remoto fica em 203.0.113.9:5000.
+    fn route(local: RTCIceCandidateType, remote: RTCIceCandidateType) -> Route {
+        let local = RTCIceCandidate { typ: local, ..Default::default() };
+        let remote = RTCIceCandidate {
+            typ: remote,
+            address: "203.0.113.9".to_owned(),
+            port: 5000,
+            ..Default::default()
+        };
+        (RTCIceCandidatePair::new(local, remote), HashSet::new())
+    }
+
+    const HOST: RTCIceCandidateType = RTCIceCandidateType::Host;
+    const SRFLX: RTCIceCandidateType = RTCIceCandidateType::Srflx;
+    const PRFLX: RTCIceCandidateType = RTCIceCandidateType::Prflx;
+    const RELAY: RTCIceCandidateType = RTCIceCandidateType::Relay;
+
+    #[test]
+    fn direct_routes_are_not_relayed() {
+        assert!(!any_through_relay(&[]));
+        for (local, remote) in [(HOST, HOST), (HOST, SRFLX), (SRFLX, PRFLX), (HOST, PRFLX)] {
+            assert!(!any_through_relay(&[route(local, remote)]), "{local} {remote}");
+        }
+    }
+
+    #[test]
+    fn a_relay_on_either_side_counts() {
+        assert!(any_through_relay(&[route(RELAY, SRFLX)]), "relay local");
+        assert!(any_through_relay(&[route(HOST, RELAY)]), "relay remoto");
+        assert!(any_through_relay(&[route(RELAY, RELAY)]));
+    }
+
+    #[test]
+    fn an_offered_relay_counts_only_when_it_is_the_one_in_use() {
+        let (pair, mut announced) = route(HOST, PRFLX);
+        announced.insert("203.0.113.9:6000".parse().unwrap());
+        assert!(!through_relay(&pair, &announced), "relay anunciado, mas não usado");
+        announced.insert("203.0.113.9:5000".parse().unwrap());
+        assert!(through_relay(&pair, &announced), "o pacote chegou antes do candidato");
+        // Um par direto no mesmo endereço não vira relay.
+        let (direct, _) = route(HOST, SRFLX);
+        assert!(!through_relay(&direct, &announced));
+    }
+
+    #[test]
+    fn one_relayed_viewer_among_many_counts_until_it_leaves_or_changes_route() {
+        let mut routes = vec![route(HOST, SRFLX), route(HOST, RELAY), route(HOST, HOST)];
+        assert!(any_through_relay(&routes), "espectadores mistos");
+        let relayed = routes.remove(1);
+        assert!(!any_through_relay(&routes), "o último pelo relay saiu");
+        routes.push(relayed);
+        assert!(any_through_relay(&routes), "voltou");
+        routes[2] = route(HOST, SRFLX);
+        assert!(!any_through_relay(&routes), "mudou para a rota direta");
+        routes[0] = route(RELAY, HOST);
+        assert!(any_through_relay(&routes), "mudou para o relay");
+    }
+
+    #[test]
+    fn reads_relay_addresses_from_candidate_lines() {
+        let line = "candidate:3 1 udp 41885439 104.30.1.9 50000 typ relay raddr 0.0.0.0 rport 0";
+        let expected = Some("104.30.1.9:50000".parse().unwrap());
+        assert_eq!(relay_address(line), expected);
+        assert_eq!(relay_address(&format!("a={line}")), expected);
+        assert_eq!(relay_address(&line.replace("relay", "srflx")), None);
+        assert_eq!(relay_address(&line.replace("104.30.1.9", "abc.local")), None);
+        for other in ["", "a=ice-ufrag:abc", "a=x 1 udp 1 1.2.3.4 5 typ relay"] {
+            assert_eq!(relay_address(other), None, "{other}");
+        }
     }
 
     #[test]

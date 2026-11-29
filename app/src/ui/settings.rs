@@ -3,13 +3,13 @@
 use eframe::egui::{self, Button, RichText, Ui};
 use keep::{
     hotkey::Hotkey,
-    server::{RelayState, RelayUsage},
+    server::{RelayReport, RelayState, RelayUsage},
     shell,
 };
 
 use super::{
     KeepApp, Screen, Stream,
-    widgets::{ACCENT, Icon, RED, YELLOW, card, heading, help, icon_button, section},
+    widgets::{ACCENT, Icon, RED, YELLOW, card, heading, help, icon_button, section, shorten},
 };
 
 impl KeepApp {
@@ -28,6 +28,7 @@ impl KeepApp {
         self.window_settings(ui);
         if self.account.is_some() {
             self.usage_settings(ui);
+            self.report_settings(ui);
         }
         self.about_settings(ui);
         self.advanced_settings(ui);
@@ -185,7 +186,50 @@ impl KeepApp {
                 }
                 Some((_, Ok(usage))) => relay_usage(ui, usage),
             }
+            ui.weak("O consumo de cada live fica ligado a quem transmitiu por até 32 dias.");
+            if ui.link("Aviso de privacidade").clicked() {
+                self.open_privacy();
+            }
         });
+    }
+
+    /// Consumo por live e por quem transmitiu. Só aparece para o dono do bot.
+    fn report_settings(&mut self, ui: &mut Ui) {
+        if !matches!(&self.usage, Some((_, Ok(usage))) if usage.owner) {
+            return;
+        }
+        let mut changed = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(heading("Consumo por live"));
+                help(
+                    ui,
+                    "Retransmissão da Cloudflare, em valores aproximados, que levam alguns \
+                     minutos para aparecer. Parte do consumo depende das conexões de quem assiste, \
+                     e não só de quem transmite. Só a sua conta vê.",
+                );
+            });
+            ui.add_enabled_ui(!self.usage_busy, |ui| {
+                ui.horizontal(|ui| {
+                    for (days, label) in [(1, "24 horas"), (7, "7 dias"), (31, "31 dias")] {
+                        changed |=
+                            ui.selectable_value(&mut self.report_days, days, label).changed();
+                    }
+                });
+            });
+            match &self.report {
+                Some(Err(error)) => {
+                    ui.colored_label(YELLOW, error);
+                }
+                Some(Ok(report)) if report.days == self.report_days => relay_report(ui, report),
+                _ => {
+                    ui.weak("Consultando…");
+                }
+            }
+        });
+        if changed {
+            self.refresh_usage(true);
+        }
     }
 
     /// Versão, atualização e os arquivos que o Keep grava.
@@ -336,6 +380,69 @@ fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
     }
 }
 
+fn relay_report(ui: &mut Ui, report: &RelayReport) {
+    match report.state {
+        RelayState::Off => {
+            ui.weak("Este servidor não usa a retransmissão da Cloudflare.");
+            return;
+        }
+        RelayState::Unknown => {
+            ui.colored_label(YELLOW, "A Cloudflare não informou o consumo. Tente de novo.");
+            return;
+        }
+        _ => {}
+    }
+    ui.label(RichText::new(format!("Total: {}", traffic(report.total_bytes))).strong());
+    if report.hosts.is_empty() {
+        ui.weak("Nenhuma live registrada neste período.");
+    }
+    for (index, host) in report.hosts.iter().enumerate() {
+        let title = format!("{} · {}", shorten(&host.name, 22), traffic(host.bytes));
+        egui::CollapsingHeader::new(title).id_salt(("host-usage", index)).show(ui, |ui| {
+            ui.label(format!("Conexão de quem transmite: {}", traffic(host.host_bytes)));
+            ui.label(format!("Conexões de quem assiste: {}", traffic(host.viewer_bytes)));
+            for live in &host.lives {
+                ui.separator();
+                let total = live.host_bytes + live.viewer_bytes;
+                let when = shell::local_time(live.started_at).unwrap_or_else(|| "?".to_owned());
+                let length = live_length(live.started_at, live.ended_at);
+                ui.label(format!("{when} · {length} · {}", traffic(total)));
+                if total > 0 {
+                    ui.weak(format!(
+                        "transmite {} · assiste {}",
+                        traffic(live.host_bytes),
+                        traffic(live.viewer_bytes)
+                    ));
+                }
+            }
+        });
+    }
+    if report.unattributed_bytes > 0 {
+        ui.weak(format!("Sem live identificada: {}", traffic(report.unattributed_bytes)));
+    }
+}
+
+/// Como [`gigabytes`], sem mostrar como zero um consumo pequeno.
+fn traffic(bytes: u64) -> String {
+    match bytes {
+        0 => "0 GB".to_owned(),
+        1..10_000_000 => "< 0,01 GB".to_owned(),
+        _ => gigabytes(bytes),
+    }
+}
+
+fn live_length(started_at: u64, ended_at: Option<u64>) -> String {
+    let Some(ended_at) = ended_at else {
+        return "no ar".to_owned();
+    };
+    let minutes = ended_at.saturating_sub(started_at) / 60_000;
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else {
+        format!("{} h {:02} min", minutes / 60, minutes % 60)
+    }
+}
+
 /// Em gigabytes de um bilhão de bytes, como a Cloudflare conta.
 fn gigabytes(bytes: u64) -> String {
     let value = bytes as f64 / 1e9;
@@ -413,5 +520,11 @@ mod tests {
         assert_eq!(gigabytes(626_600_000_000), "627 GB");
         assert_eq!(gigabytes(12_340_000_000), "12,3 GB");
         assert_eq!(gigabytes(0), "0 GB");
+        assert_eq!(traffic(0), "0 GB");
+        assert_eq!(traffic(2_500_000), "< 0,01 GB");
+        assert_eq!(traffic(2_490_000_000), "2,5 GB");
+        assert_eq!(live_length(0, None), "no ar");
+        assert_eq!(live_length(0, Some(59 * 60_000)), "59 min");
+        assert_eq!(live_length(1_000, Some(1_000 + 62 * 60_000)), "1 h 02 min");
     }
 }

@@ -17,7 +17,7 @@ use crate::{
         engine::{AudioEngine, SharedSelection},
         opus::OpusEncoder,
     },
-    bitrate::{Controller, FrameRate},
+    bitrate::{Controller, Feedback, FrameRate, RELAY_CEILING_KBPS},
     rtc::Host,
     server::{Room, Server},
     signal::{self, Event, Frame, Hello},
@@ -61,7 +61,6 @@ pub struct Status {
 }
 
 pub struct Session {
-    pub room: Room,
     /// Link para compartilhar, com a marca desta transmissão.
     pub link: String,
     /// Início, em segundos desde 1970.
@@ -113,6 +112,7 @@ impl Session {
         let host = Host::new(
             options.server.clone(),
             room.room_id.clone(),
+            room.token.clone(),
             signal_tx,
             control.keyframe_wanted.clone(),
         )?;
@@ -123,13 +123,13 @@ impl Session {
             status: status.clone(),
             controller: Controller::new(options.max_bitrate_kbps),
             frame_rate: FrameRate::default(),
+            relayed: false,
         };
         let url = options.server.host_socket_url(&room.room_id);
         let hello = Hello { token: room.token.clone(), name: room.host_name.clone(), session };
         let task = runtime.spawn(driver.run(url, hello, signal_rx, video_rx, audio_rx, stopping));
 
         Ok(Self {
-            room,
             link,
             started: now.as_secs(),
             video: control,
@@ -142,6 +142,16 @@ impl Session {
 
     pub fn status(&self) -> Status {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Só a fase, sem copiar o resto do estado.
+    pub fn phase(&self) -> Phase {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).phase.clone()
+    }
+
+    /// Só o aviso sobre a imagem, sem copiar o resto do estado.
+    pub fn video_notice(&self) -> Option<&'static str> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).video.notice
     }
 
     /// Liga ou desliga a imagem esticada sem derrubar ninguém.
@@ -174,6 +184,8 @@ struct Driver {
     status: Arc<Mutex<Status>>,
     controller: Controller,
     frame_rate: FrameRate,
+    /// Na última leitura, alguém recebia por um relay.
+    relayed: bool,
 }
 
 impl Driver {
@@ -230,13 +242,21 @@ impl Driver {
                     None => break Some("A conexão com a sala foi encerrada.".to_owned()),
                 },
                 _ = second.tick() => {
-                    let feedback = self.host.feedback();
+                    let relayed = self.host.relayed().await;
+                    if relayed != self.relayed {
+                        self.relayed = relayed;
+                        if relayed {
+                            log::info!("alguém assiste pela retransmissão: vídeo com teto de {RELAY_CEILING_KBPS} kbps");
+                        } else {
+                            log::info!("ninguém mais usa a retransmissão: vale o limite escolhido");
+                        }
+                    }
+                    let feedback = Feedback { relayed, ..self.host.feedback() };
                     let target = self.controller.update(feedback);
                     log::debug!("rede: {feedback:?} -> {target} kbps");
                     let current = self.video.control.bitrate_kbps.load(std::sync::atomic::Ordering::Relaxed);
-                    // Pequenas oscilações não valem um ajuste no encoder.
-                    if target.abs_diff(current) * 20 > current {
-                        self.video.control.bitrate_kbps.store(target, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(kbps) = self.controller.adjustment(current) {
+                        self.video.control.bitrate_kbps.store(kbps, std::sync::atomic::Ordering::Relaxed);
                     }
                     let limit = self.frame_rate.update(target);
                     self.video.control.fps_limit.store(limit, std::sync::atomic::Ordering::Relaxed);
@@ -296,6 +316,11 @@ impl Driver {
             Frame::Error { code, message } => match code.as_str() {
                 "replaced" => return Some("A transmissão foi assumida em outro lugar.".to_owned()),
                 "taken" => return Some("Esta sala pertence a outra pessoa.".to_owned()),
+                "not-issued" => {
+                    return Some(
+                        "Esta sala não vale mais. Inicie a transmissão de novo.".to_owned(),
+                    );
+                }
                 _ => log::warn!("a sala respondeu com erro {code}: {message}"),
             },
             Frame::Unknown => {}

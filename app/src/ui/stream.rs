@@ -83,6 +83,9 @@ impl KeepApp {
                     self.log_in();
                 }
                 ui.weak("O Keep só lê o seu nome e a sua foto.");
+                if ready && ui.link("Aviso de privacidade").clicked() {
+                    self.open_privacy();
+                }
                 if !ready {
                     ui.colored_label(
                         YELLOW,
@@ -240,7 +243,8 @@ impl KeepApp {
                 help(
                     ui,
                     "O máximo de envio do vídeo para cada pessoa. Diminua se o ping do jogo \
-                     subir durante a transmissão.",
+                     subir durante a transmissão. Com alguém assistindo pela retransmissão da \
+                     Cloudflare, o vídeo fica em no máximo 8 Mbps para todos.",
                 );
             });
             ui.end_row();
@@ -312,17 +316,16 @@ impl KeepApp {
             }
             ui.separator();
             // Vale para tudo o que sai na transmissão, programas e microfone juntos.
+            // Em duas linhas: numa só, não cabe na menor janela.
             ui.horizontal(|ui| {
                 ui.label("Volume da transmissão");
-                let slider =
-                    egui::Slider::new(&mut audio.volume, 0..=MAX_VOLUME).step_by(5.0).suffix("%");
-                ui.add(slider);
                 help(
                     ui,
                     "Ajusta tudo o que quem assiste ouve, inclusive o microfone se ele estiver \
                      ligado. O som no seu computador não muda.",
                 );
             });
+            ui.add(egui::Slider::new(&mut audio.volume, 0..=MAX_VOLUME).step_by(5.0).suffix("%"));
             ui.separator();
             ui.checkbox(&mut audio.microphone, "Incluir meu microfone");
         });
@@ -354,13 +357,16 @@ impl KeepApp {
             }
             _ => {
                 let ready = self.source.is_some();
+                ui.vertical_centered(|ui| {
+                    ui.checkbox(&mut self.config.announce, "Avisar no chat do Discord");
+                });
                 ui.add_enabled_ui(ready, |ui| {
                     if ui.add_sized(wide, primary("Iniciar transmissão", ACCENT)).clicked() {
                         self.start_stream();
                     }
                 });
                 ui.vertical_centered(|ui| {
-                    ui.weak("Entre em um canal de voz: o bot avisa no chat dele.");
+                    ui.weak("É preciso estar em um canal de voz.");
                     if let Some((Some(keys), true)) = self.hotkey {
                         ui.weak(format!("Atalho: {keys}"));
                     }

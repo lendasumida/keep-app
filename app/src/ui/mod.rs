@@ -28,7 +28,7 @@ use keep::{
     hotkey::Hotkey,
     lives,
     presence::{Activity, Presence},
-    server::{RelayUsage, Server, Unauthorized},
+    server::{RelayReport, RelayUsage, Server, Unauthorized},
     session::{Options, Phase, Session},
     tray::{self, Tray},
     update::{self, Release},
@@ -67,7 +67,8 @@ enum Event {
     AutoCheck,
     UpdateApplied(Result<()>),
     Tray(tray::Command),
-    Usage(Result<RelayUsage>, Box<Account>),
+    /// O uso e, para o dono do bot, o consumo por live.
+    Usage(Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
     /// Novidade da lista de lives, com o servidor e a conta da conexão.
     Lives((String, String), lives::Update),
     Renewed(Box<Account>),
@@ -169,6 +170,9 @@ pub struct KeepApp {
     /// Uso da Cloudflare e quando foi consultado.
     usage: Option<(Instant, Result<RelayUsage, String>)>,
     usage_busy: bool,
+    /// Só para o dono: o consumo por live no período escolhido, em dias.
+    report: Option<Result<RelayReport, String>>,
+    report_days: u32,
     live_list: sidebar::LiveList,
     /// Fotos da lista, por endereço; `None` enquanto carrega ou se falhou.
     photos: HashMap<String, Option<egui::TextureHandle>>,
@@ -177,6 +181,16 @@ pub struct KeepApp {
 }
 
 impl KeepApp {
+    /// O aviso fica no site do servidor configurado.
+    fn open_privacy(&mut self) {
+        let opened = self
+            .server()
+            .and_then(|server| keep::shell::open_url(&format!("{}/privacidade", server.url())));
+        if let Err(error) = opened {
+            self.error = Some(capitalize(&format!("{error:#}")));
+        }
+    }
+
     fn open_licenses(&mut self) {
         if let Err(error) = show_licenses() {
             self.error = Some(capitalize(&format!("{error:#}")));
@@ -229,6 +243,8 @@ impl KeepApp {
             notice: None,
             usage: None,
             usage_busy: false,
+            report: None,
+            report_days: 31,
             live_list: sidebar::LiveList::default(),
             photos: HashMap::new(),
             #[cfg(debug_assertions)]
@@ -380,11 +396,14 @@ impl KeepApp {
         if self.preview.is_some() {
             return;
         }
+        let days = self.report_days;
         self.usage_busy = self.mailbox.spawn("usage", move |mailbox| {
-            let result = account
-                .access_token(&server)
-                .map(str::to_owned)
-                .and_then(|token| server.relay_usage(&token));
+            let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
+                let usage = server.relay_usage(&token)?;
+                // Na mesma tarefa, para a sessão não ser renovada por duas ao mesmo tempo.
+                let report = usage.owner.then(|| server.relay_report(&token, days));
+                Ok((usage, report))
+            });
             mailbox.post(Event::Usage(result, Box::new(account)));
         });
     }
@@ -458,7 +477,7 @@ impl KeepApp {
     /// Mantém o menu, o atalho e os avisos de acordo com a situação.
     fn sync_tray(&mut self) {
         let notice = match &self.stream {
-            Stream::Live(session) => session.status().video.notice,
+            Stream::Live(session) => session.video_notice(),
             _ => None,
         };
         if notice != self.notice {
@@ -589,6 +608,7 @@ impl KeepApp {
         self.live_list = sidebar::LiveList::default();
         Account::forget();
         self.usage = None;
+        self.report = None;
         self.account = None;
         self.avatar = None;
         self.screen = Screen::Stream;
@@ -608,7 +628,7 @@ impl KeepApp {
         self.error = None;
         self.link_copied = false;
         self.stream = Stream::Starting;
-        let listed = self.config.list_me;
+        let (listed, announce) = (self.config.list_me, self.config.announce);
         let options = Options {
             server: server.clone(),
             video: VideoSettings {
@@ -624,7 +644,8 @@ impl KeepApp {
         self.mailbox.spawn("start", move |mailbox| {
             // Renova a sessão antes de preparar a captura.
             let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
-                Session::start(options, || server.create_room(&token, listed)).map(Box::new)
+                Session::start(options, || server.create_room(&token, listed, announce))
+                    .map(Box::new)
             });
             mailbox.post(Event::Started(result, Box::new(account)));
         });
@@ -679,8 +700,12 @@ impl KeepApp {
                     self.usage_busy = false;
                     if let Some(current) = &mut self.account {
                         current.adopt(*account);
-                        let result = result.map_err(|error| capitalize(&format!("{error:#}")));
-                        self.usage = Some((Instant::now(), result));
+                        let describe = |error: anyhow::Error| capitalize(&format!("{error:#}"));
+                        let result = result.map(|(usage, report)| {
+                            self.report = report.map(|report| report.map_err(describe));
+                            usage
+                        });
+                        self.usage = Some((Instant::now(), result.map_err(describe)));
                     }
                 }
                 Event::Login(result) => {
@@ -769,7 +794,7 @@ impl KeepApp {
             }
         }
         let ended = match &self.stream {
-            Stream::Live(session) => match session.status().phase {
+            Stream::Live(session) => match session.phase() {
                 Phase::Ended(reason) => Some(reason),
                 _ => None,
             },

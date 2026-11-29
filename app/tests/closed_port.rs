@@ -41,7 +41,7 @@ async fn connects_even_when_the_viewer_advertises_a_closed_port() {
     let (to_room, mut from_host) = mpsc::unbounded_channel::<Value>();
     // Porta 9 fechada: sem servidor, a busca de ICE falha e usa o STUN padrão.
     let server = Server::new("http://127.0.0.1:9").unwrap();
-    let host = Host::new(server, "room01".into(), to_room, Arc::default()).unwrap();
+    let host = Host::new(server, "room01".into(), String::new(), to_room, Arc::default()).unwrap();
     let (candidate_tx, mut candidate_rx) = mpsc::unbounded_channel();
     let pc = viewer(candidate_tx).await;
     host.offer_to("viewer".into());

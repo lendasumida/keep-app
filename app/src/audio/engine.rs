@@ -160,9 +160,14 @@ fn manage(
     let mut applied = None;
     let mut scanned = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        let current = selection.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        volume.store(current.volume, Ordering::Relaxed);
-        if applied.as_ref() != Some(&current) || scanned.elapsed() >= RESCAN {
+        // A escolha só é copiada quando há o que refazer; a trava é solta antes disso.
+        let changed = {
+            let current = selection.lock().unwrap_or_else(|e| e.into_inner());
+            volume.store(current.volume, Ordering::Relaxed);
+            (applied.as_ref() != Some(&*current) || scanned.elapsed() >= RESCAN)
+                .then(|| current.clone())
+        };
+        if let Some(current) = changed {
             let processes = if needs_processes(&current) {
                 sessions::processes().unwrap_or_else(|error| {
                     log::warn!("não foi possível listar processos: {error:#}");

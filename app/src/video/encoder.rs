@@ -93,6 +93,8 @@ pub struct Encoder {
     sequence_header: Vec<u8>,
     /// Instante do último quadro entregue ao encoder.
     submitted: Duration,
+    /// Amostra de saída criada e não usada, no encoder que não traz as próprias.
+    spare: Option<IMFSample>,
     pub name: String,
 }
 
@@ -234,6 +236,7 @@ impl Encoder {
                 format,
                 sequence_header: Vec::new(),
                 submitted: Duration::ZERO,
+                spare: None,
                 name,
             };
             encoder.read_sequence_header();
@@ -341,10 +344,15 @@ impl Encoder {
             let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
             let ours = if info.dwFlags & provides == 0 {
-                let sample = MFCreateSample()?;
-                let size = info.cbSize.max(self.format.width * self.format.height * 2);
-                sample.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
-                Some(sample)
+                match self.spare.take() {
+                    Some(sample) => Some(sample),
+                    None => {
+                        let sample = MFCreateSample()?;
+                        let size = info.cbSize.max(self.format.width * self.format.height * 2);
+                        sample.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
+                        Some(sample)
+                    }
+                }
             } else {
                 None
             };
@@ -360,8 +368,16 @@ impl Encoder {
             drop(ManuallyDrop::take(&mut buffers[0].pEvents));
             match result {
                 Ok(()) => {}
-                Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(false),
+                Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    // A amostra nossa não foi usada: serve para a próxima chamada.
+                    if info.dwFlags & provides == 0 {
+                        self.spare = sample;
+                    }
+                    return Ok(false);
+                }
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // O tamanho pedido pode ter mudado.
+                    self.spare = None;
                     let output = self.transform.GetOutputAvailableType(self.output_id, 0)?;
                     self.transform.SetOutputType(self.output_id, &output, 0)?;
                     self.read_sequence_header();

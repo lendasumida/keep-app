@@ -101,6 +101,44 @@ pub struct RelayUsage {
     pub used_bytes: Option<u64>,
     pub limit_bytes: u64,
     pub window_days: u32,
+    /// A conta é a dona do bot e pode ver o consumo por live.
+    #[serde(default)]
+    pub owner: bool,
+}
+
+/// Retransmissão consumida por live e por quem transmitiu, num período. Só o dono recebe.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayReport {
+    pub state: RelayState,
+    pub days: u32,
+    pub total_bytes: u64,
+    /// Consumo que não corresponde a nenhuma live registrada.
+    pub unattributed_bytes: u64,
+    pub hosts: Vec<HostUsage>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUsage {
+    pub name: String,
+    pub bytes: u64,
+    /// Pela conexão de quem transmitiu.
+    pub host_bytes: u64,
+    /// Somado pelas conexões de quem assistiu.
+    pub viewer_bytes: u64,
+    pub lives: Vec<LiveUsage>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveUsage {
+    /// Em milissegundos desde 1970.
+    pub started_at: u64,
+    /// Ausente enquanto a live está no ar.
+    pub ended_at: Option<u64>,
+    pub host_bytes: u64,
+    pub viewer_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -169,14 +207,14 @@ impl Server {
         read(self.agent.post(format!("{}/api/app/oauth", self.base)).send_json(body))
     }
 
-    /// Cria a sala; o bot publica o aviso no canal. `listed` controla se ela aparece
-    /// na lista de lives.
-    pub fn create_room(&self, access_token: &str, listed: bool) -> Result<Room> {
+    /// Cria a sala. `listed` controla se ela aparece na lista de lives; `announce`, se o
+    /// bot publica o aviso no canal do Discord.
+    pub fn create_room(&self, access_token: &str, listed: bool, announce: bool) -> Result<Room> {
         read(
             self.agent
                 .post(format!("{}/api/app/rooms", self.base))
                 .header("Authorization", format!("Bearer {access_token}"))
-                .send_json(serde_json::json!({ "listed": listed })),
+                .send_json(serde_json::json!({ "listed": listed, "announce": announce })),
         )
     }
 
@@ -189,14 +227,29 @@ impl Server {
         )
     }
 
-    pub fn ice_servers(&self, room_id: &str) -> Result<Vec<IceServer>> {
+    pub fn relay_report(&self, access_token: &str, days: u32) -> Result<RelayReport> {
+        read(
+            self.agent
+                .get(format!("{}/api/app/report?days={days}", self.base))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .call(),
+        )
+    }
+
+    /// `room_token` identifica quem transmite, para o consumo dessa conexão ser contado
+    /// à parte.
+    pub fn ice_servers(&self, room_id: &str, room_token: &str) -> Result<Vec<IceServer>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Ice {
             ice_servers: Vec<IceServer>,
         }
-        let ice: Ice =
-            read(self.agent.get(format!("{}/api/ice?room={room_id}", self.base)).call())?;
+        let ice: Ice = read(
+            self.agent
+                .get(format!("{}/api/ice?room={room_id}", self.base))
+                .header("x-peek-token", room_token)
+                .call(),
+        )?;
         Ok(ice.ice_servers)
     }
 }
@@ -227,7 +280,7 @@ fn translate(status: u16, message: &str) -> String {
         404 => "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.",
         409 => "Entre em um canal de voz do Discord e tente de novo.",
         502 if message.starts_with("The bot could not post") => {
-            "O bot não conseguiu publicar no canal de voz. Confira as permissões Ver canal, Enviar mensagens e Inserir links."
+            "O bot não conseguiu publicar o aviso no Discord. Desmarque o aviso para transmitir assim mesmo, ou confira as permissões do bot no canal."
         }
         502 => "Não foi possível falar com o Discord. Tente de novo.",
         503 => "O servidor Keep não está configurado para o app.",
@@ -286,7 +339,9 @@ mod tests {
             let shown = translate(status, "Something in English.");
             assert!(!shown.contains("English"), "{status}: {shown}");
         }
-        assert!(translate(502, "The bot could not post in your voice channel.").contains("bot"));
+        assert!(
+            translate(502, "The bot could not post in the announcement channel.").contains("bot")
+        );
     }
 
     #[test]
@@ -301,6 +356,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unknown.used_bytes, None);
+        // Um servidor anterior ao relatório não diz quem é o dono.
+        assert!(!unknown.owner);
+    }
+
+    #[test]
+    fn reads_the_report_by_live() {
+        let report: RelayReport = serde_json::from_str(
+            r#"{"state":"ok","days":7,"totalBytes":30,"unattributedBytes":5,"hosts":[
+                {"name":"Ana","bytes":25,"hostBytes":5,"viewerBytes":20,"lives":[
+                    {"startedAt":1000,"endedAt":null,"hostBytes":5,"viewerBytes":20}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!((report.state, report.days, report.total_bytes), (RelayState::Ok, 7, 30));
+        let live = &report.hosts[0].lives[0];
+        assert_eq!((live.started_at, live.ended_at, live.viewer_bytes), (1000, None, 20));
     }
 
     #[test]

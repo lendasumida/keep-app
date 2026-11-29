@@ -14,7 +14,7 @@
 1. Abra o `keep-portable.exe`. Não há instalação.
 2. Clique em **Entrar com Discord**. O Keep lê apenas o seu nome e a sua foto.
 3. Entre em um canal de voz e escolha a **Tela** e o **Áudio**.
-4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal.
+4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal de texto do servidor. Para não avisar, desmarque **Avisar no chat do Discord**.
 
 Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (**Mais informações → Executar assim mesmo**) e o antivírus pode marcá-lo por engano. Baixe somente desta página.
 
@@ -36,6 +36,8 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 - Aviso quando a imagem está preta ou a janela está minimizada.
 
 **Discord**
+- Aviso da transmissão em um canal fixo do servidor, que pode ser desligado antes de iniciar.
+- Consumo da retransmissão por live e por quem transmitiu, em Configurações, visível só para o dono do bot.
 - Barra lateral com quem está ao vivo nos seus servidores. O nome aparece ao passar o mouse; o clique abre a transmissão.
 - Status no seu perfil enquanto transmite, com botão **Assistir** opcional.
 - Você pode ficar fora da lista e desligar o status.
@@ -49,7 +51,7 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 |---|---|
 | Sistema | Windows 10 1903 ou mais novo, 64 bits |
 | Som por programa | Windows 10 2004 ou Windows 11; antes disso, só o som do computador inteiro |
-| Internet | Até 8 Mbps de envio por pessoa (ajustável de 1,5 a 20), no máximo 32 Mbps no total |
+| Internet | Até 8 Mbps de envio por pessoa (ajustável de 1,5 a 20), no máximo 32 Mbps no total. Com alguém assistindo pela retransmissão, o vídeo fica em até 8 Mbps |
 | Espectadores | Até 10 por sala |
 | Edições "N" do Windows | Precisam do Media Feature Pack |
 
@@ -59,6 +61,7 @@ Se o Windows perguntar sobre o firewall na primeira transmissão, permita: é a 
 
 - O vídeo e o som vão direto para quem assiste. Quando a conexão direta não é possível, passam pela retransmissão da Cloudflare; o quanto resta dela aparece nas Configurações.
 - O servidor recebe o necessário para o login, a sala e a lista de quem está ao vivo.
+- O consumo de retransmissão de cada live fica ligado a quem transmitiu por até 32 dias; quem assiste não é identificado. O aviso completo está em `/privacidade`, no servidor.
 - O Keep **não grava** as transmissões.
 - Configurações, sessão (cifrada pelo Windows) e registro ficam em `%APPDATA%\Keep`.
 - **Para remover:** apague o `keep-portable.exe` e essa pasta.
@@ -90,7 +93,7 @@ O GitHub Actions testa, compila e publica o `keep-portable.exe`.
 
 O app depende do Worker do Keep (projeto separado):
 
-- rotas `/api/app/oauth`, `/rooms`, `/usage` e `/lives`;
+- rotas `/api/app/oauth`, `/rooms`, `/usage`, `/report` e `/lives`;
 - redirect `http://127.0.0.1:53682/callback` no portal do Discord;
 - variáveis `DISCORD_APPLICATION_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN` e `DISCORD_GUILD_IDS`.
 
@@ -106,7 +109,7 @@ Nenhum segredo fica no app nem neste repositório.
 | Transporte | WebRTC (`webrtc-rs`) |
 | Interface | `egui` |
 
-Um único vídeo é codificado para todos: um espectador com conexão ruim reduz a qualidade geral, até o piso de 1,2 Mbps. O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
+Um único vídeo é codificado para todos: um espectador com conexão ruim reduz a qualidade geral, até o piso de 1,2 Mbps. Do mesmo modo, enquanto o par ICE em uso de qualquer espectador conectado passar por um relay TURN, o vídeo de todos tem teto de 8.000 kbps (só o vídeo; áudio, protocolos e reenvios vão além); sem relay, volta a subir aos poucos até o limite escolhido. O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
 
 ### Diagnóstico
 
