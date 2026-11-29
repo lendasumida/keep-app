@@ -27,9 +27,9 @@ use super::{
 };
 use crate::{com::ComGuard, config::Resolution};
 
-/// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
 /// Quanto a captura e o encoder podem levar para ficar prontos.
 const START_LIMIT: Duration = Duration::from_secs(20);
+/// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(500);
 /// Falhas seguidas antes de desistir do encoder da placa.
 const FAILURE_LIMIT: u32 = 3;
