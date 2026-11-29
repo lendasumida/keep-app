@@ -148,6 +148,11 @@ impl Server {
         format!("{socket_base}/ws?room={room_id}&role=host")
     }
 
+    /// Endereço do WebSocket com a lista de quem está ao vivo.
+    pub fn lives_socket_url(&self) -> String {
+        format!("{}/api/app/lives", self.base.replacen("http", "ws", 1))
+    }
+
     pub fn oauth_settings(&self) -> Result<OAuthSettings> {
         read(self.agent.get(format!("{}/api/app/oauth", self.base)).call())
     }
@@ -164,13 +169,14 @@ impl Server {
         read(self.agent.post(format!("{}/api/app/oauth", self.base)).send_json(body))
     }
 
-    /// Cria a sala; o bot publica o aviso no canal.
-    pub fn create_room(&self, access_token: &str) -> Result<Room> {
+    /// Cria a sala; o bot publica o aviso no canal. `listed` controla se ela aparece
+    /// na lista de lives.
+    pub fn create_room(&self, access_token: &str, listed: bool) -> Result<Room> {
         read(
             self.agent
                 .post(format!("{}/api/app/rooms", self.base))
                 .header("Authorization", format!("Bearer {access_token}"))
-                .send_empty(),
+                .send_json(serde_json::json!({ "listed": listed })),
         )
     }
 
@@ -301,6 +307,7 @@ mod tests {
     fn builds_the_socket_url() {
         let server = Server::new("https://keep.example").unwrap();
         assert_eq!(server.host_socket_url("abc123"), "wss://keep.example/ws?room=abc123&role=host");
+        assert_eq!(server.lives_socket_url(), "wss://keep.example/api/app/lives");
     }
 
     #[test]

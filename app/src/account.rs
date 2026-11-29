@@ -28,6 +28,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
 static REFRESH: Mutex<()> = Mutex::new(());
+/// Quantas vezes a sessão foi apagada; protege o arquivo durante uma renovação.
+static FORGOTTEN: Mutex<u64> = Mutex::new(0);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -61,6 +63,23 @@ impl Account {
         }
     }
 
+    /// Sessão válida por um dia, sem passar pelo disco.
+    #[cfg(test)]
+    pub(crate) fn signed_in_for_test(server: &Server, token: &str) -> Self {
+        Self {
+            server: server.url().to_owned(),
+            access_token: token.to_owned(),
+            refresh_token: None,
+            expires_at: now() + 24 * 60 * 60,
+            user: User { id: "42".into(), name: "Ana".into(), avatar_url: None },
+        }
+    }
+
+    /// Quando o token atual vence; muda quando a sessão é renovada.
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
     /// Sessão salva para este servidor, se houver.
     pub fn load(server: &Server) -> Option<Self> {
         let sealed = fs::read(path().ok()?).ok()?;
@@ -76,6 +95,8 @@ impl Account {
     }
 
     pub fn forget() {
+        let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+        *forgotten += 1;
         if let Ok(path) = path() {
             let _ = fs::remove_file(path);
         }
@@ -91,9 +112,15 @@ impl Account {
                 self.adopt(saved);
             }
             if self.expiring() {
+                let before = *FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
                 let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
                 let tokens = server.refresh(&refresh)?;
                 *self = Self::from_tokens(server, tokens, Some(refresh));
+                // Se a pessoa saiu enquanto isso, a sessão não pode voltar ao disco.
+                let forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+                if *forgotten != before {
+                    return Err(Unauthorized.into());
+                }
                 self.save()?;
             }
         }

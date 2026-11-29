@@ -26,6 +26,10 @@ Transmite a sua tela para uma sala [Keep](#servidor) escolhendo **quais programa
 3. Entre em um canal de voz e escolha a tela e os programas que serão ouvidos.
 4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal.
 
+### Quem está ao vivo
+
+Uma barra à esquerda mostra a foto de quem está transmitindo pelo Keep nos seus servidores do Discord; o nome aparece ao passar o mouse e o clique abre a transmissão. Ela só aparece quando há alguém ao vivo. Em **Configurações**, dá para ficar fora da lista.
+
 ### Atalho, bandeja e avisos
 
 - **Ctrl+Shift+F9** inicia e para a transmissão sem sair do jogo; o link é copiado. Só começa se a tela ou janela escolhida estiver disponível. Dá para desligar nas Configurações.

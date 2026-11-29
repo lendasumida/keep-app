@@ -2,9 +2,11 @@
 
 #[cfg(debug_assertions)]
 mod preview;
+mod sidebar;
 mod view;
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -19,6 +21,7 @@ use keep::{
     account::{self, Account},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
     config::{AudioMode, Config, SavedSource},
+    lives,
     presence::{Activity, Presence},
     server::{RelayUsage, Server, Unauthorized},
     session::{Options, Phase, Session},
@@ -54,6 +57,11 @@ enum Event {
     UpdateApplied(Result<()>),
     Tray(tray::Command),
     Usage(Result<RelayUsage>, Box<Account>),
+    /// Novidade da lista de lives, com o servidor e a conta da conexão.
+    Lives((String, String), lives::Update),
+    Renewed(Box<Account>),
+    /// Foto de alguém da lista; `None` se não carregou.
+    Photo(String, Option<egui::ColorImage>),
 }
 
 enum Stream {
@@ -138,6 +146,9 @@ pub struct KeepApp {
     /// Uso da Cloudflare e quando foi consultado.
     usage: Option<(Instant, Result<RelayUsage, String>)>,
     usage_busy: bool,
+    live_list: sidebar::LiveList,
+    /// Fotos da lista, por endereço; `None` enquanto carrega ou se falhou.
+    photos: HashMap<String, Option<egui::TextureHandle>>,
     #[cfg(debug_assertions)]
     preview: Option<preview::Preview>,
 }
@@ -191,6 +202,8 @@ impl KeepApp {
             notice: None,
             usage: None,
             usage_busy: false,
+            live_list: sidebar::LiveList::default(),
+            photos: HashMap::new(),
             #[cfg(debug_assertions)]
             preview: preview::Preview::from_env(),
         };
@@ -454,6 +467,20 @@ impl KeepApp {
         });
     }
 
+    /// Baixa uma foto da lista uma única vez.
+    fn fetch_photo(&mut self, url: String) {
+        if self.photos.contains_key(&url) {
+            return;
+        }
+        self.photos.insert(url.clone(), None);
+        self.mailbox.spawn("photo", move |mailbox| {
+            let image = download_avatar(&url)
+                .inspect_err(|error| log::warn!("foto não carregada: {error:#}"))
+                .ok();
+            mailbox.post(Event::Photo(url, image));
+        });
+    }
+
     fn refresh_sources(&mut self) {
         self.monitors = sources::monitors();
         self.windows = sources::windows();
@@ -509,6 +536,8 @@ impl KeepApp {
     }
 
     fn log_out(&mut self) {
+        // Fecha a conexão da lista antes de apagar a sessão.
+        self.live_list = sidebar::LiveList::default();
         Account::forget();
         self.usage = None;
         self.account = None;
@@ -529,6 +558,7 @@ impl KeepApp {
         self.error = None;
         self.link_copied = false;
         self.stream = Stream::Starting;
+        let listed = self.config.list_me;
         let options = Options {
             server: server.clone(),
             video: VideoSettings {
@@ -544,7 +574,7 @@ impl KeepApp {
         self.mailbox.spawn("start", move |mailbox| {
             // Renova a sessão antes de preparar a captura.
             let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
-                Session::start(options, || server.create_room(&token)).map(Box::new)
+                Session::start(options, || server.create_room(&token, listed)).map(Box::new)
             });
             mailbox.post(Event::Started(result, Box::new(account)));
         });
@@ -583,6 +613,18 @@ impl KeepApp {
                     }
                 }
                 Event::Tray(command) => self.run_command(command, context),
+                Event::Lives(owner, update) => self.receive_lives(owner, update),
+                Event::Renewed(account) => {
+                    if let Some(current) = &mut self.account {
+                        current.adopt(*account);
+                    }
+                }
+                Event::Photo(url, image) => {
+                    let texture = image.map(|image| {
+                        context.load_texture(&url, image, egui::TextureOptions::LINEAR)
+                    });
+                    self.photos.insert(url, texture);
+                }
                 Event::Usage(result, account) => {
                     self.usage_busy = false;
                     if let Some(current) = &mut self.account {
@@ -687,6 +729,8 @@ impl KeepApp {
         }
         self.sync_presence();
         self.sync_tray();
+        let hidden = self.minimized.load(Ordering::Relaxed);
+        self.sync_lives(hidden);
         if matches!(self.stream, Stream::Idle)
             && self.login.is_none()
             && let Some(prepared) = self.update_ready.take()
@@ -818,6 +862,7 @@ impl eframe::App for KeepApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_login();
         self.presence = None;
+        self.live_list = sidebar::LiveList::default();
         self.tray = None;
         self.stream = Stream::Idle;
         // Fechar antes de reiniciar descarta o download, sem deixar a pasta reservada.

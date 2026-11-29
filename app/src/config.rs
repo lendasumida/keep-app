@@ -113,6 +113,8 @@ pub struct Config {
     pub hotkey: bool,
     /// Minimizar tira a janela da barra de tarefas; o ícone da bandeja continua.
     pub minimize_to_tray: bool,
+    /// Mostra a transmissão na lista de lives de quem está no mesmo servidor do Discord.
+    pub list_me: bool,
     /// Última tela ou janela escolhida.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SavedSource>,
@@ -131,6 +133,7 @@ impl Default for Config {
             discord_watch_button: false,
             hotkey: true,
             minimize_to_tray: false,
+            list_me: true,
             source: None,
         }
     }

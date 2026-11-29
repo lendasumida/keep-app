@@ -14,10 +14,12 @@ use keep::{
 use super::{KeepApp, Stream};
 
 const BACKGROUND: Color32 = Color32::from_rgb(30, 31, 34);
+/// Mais escura que o fundo, como a barra de servidores do Discord.
+pub(super) const SIDEBAR: Color32 = Color32::from_rgb(22, 23, 25);
 const SURFACE: Color32 = Color32::from_rgb(43, 45, 49);
-const ACCENT: Color32 = Color32::from_rgb(88, 101, 242);
-const RED: Color32 = Color32::from_rgb(218, 55, 60);
-const GREEN: Color32 = Color32::from_rgb(35, 165, 89);
+pub(super) const ACCENT: Color32 = Color32::from_rgb(88, 101, 242);
+pub(super) const RED: Color32 = Color32::from_rgb(218, 55, 60);
+pub(super) const GREEN: Color32 = Color32::from_rgb(35, 165, 89);
 const YELLOW: Color32 = Color32::from_rgb(240, 178, 50);
 
 pub fn theme(context: &egui::Context) {
@@ -41,6 +43,8 @@ impl KeepApp {
         let margin = egui::Margin::symmetric(16, 12);
         let bar = egui::Frame::new().fill(SURFACE).inner_margin(margin);
 
+        // Antes das outras áreas, para ocupar a altura toda.
+        self.sidebar(ui);
         // Sem login, o logotipo da tela de entrada já identifica o app.
         if self.account.is_some() {
             egui::Panel::top("header").frame(bar).show(ui, |ui| self.header(ui));
@@ -494,6 +498,14 @@ impl KeepApp {
                 );
                 if self.config.discord_status && self.config.discord_watch_button {
                     ui.weak("Quem abrir o seu perfil consegue entrar na sala.");
+                }
+                ui.add_enabled(
+                    idle,
+                    egui::Checkbox::new(&mut self.config.list_me, "Aparecer na lista de lives"),
+                );
+                ui.weak("Visível a quem usa o Keep no mesmo servidor do Discord.");
+                if let Some(problem) = &self.live_list.problem {
+                    ui.colored_label(YELLOW, format!("Lista de lives: {problem}"));
                 }
                 ui.separator();
                 self.shortcut_settings(ui);
