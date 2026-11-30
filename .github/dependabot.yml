@@ -1,0 +1,19 @@
+# Propostas semanais de atualização, como Pull Requests. Nada é juntado sozinho. Os alertas
+# de segurança são uma opção do repositório (Settings > Advanced Security).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /app
+    schedule:
+      interval: weekly
+    groups:
+      pequenas:
+        update-types: [minor, patch]
+  # Mantém em dia o código exato em que as ações estão fixadas e o comentário da versão.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      acoes:
+        patterns: ["*"]
