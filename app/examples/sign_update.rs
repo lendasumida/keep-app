@@ -26,7 +26,8 @@ fn main() -> Result<()> {
     );
     let dir = PathBuf::from(std::env::args().nth(1).context("informe a pasta dos pacotes")?);
     let version = env!("CARGO_PKG_VERSION");
-    let hash = format!("{:x}", Sha256::digest(fs::read(dir.join(PACKAGE))?));
+    let digest = Sha256::digest(fs::read(dir.join(PACKAGE))?);
+    let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     let files = serde_json::json!([{"name": PACKAGE, "sha256": hash}]);
     let bytes = serde_json::to_vec(&serde_json::json!({"version": version, "files": files}))?;
     fs::write(dir.join("update.sig"), key.sign(&bytes).to_bytes())?;

@@ -111,6 +111,10 @@ fn download(asset: &Asset, limit: u64, mut progress: impl FnMut(u64)) -> Result<
     Ok(result)
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn verify_manifest(bytes: &[u8], signature: &[u8], key: &str) -> Result<Manifest> {
     let key: [u8; 32] = STANDARD
         .decode(key.trim())?
@@ -200,7 +204,7 @@ impl Prepared {
         let mut out = File::create(self.stage.join("payload.exe"))?;
         out.write_all(package)?;
         out.sync_all()?;
-        self.hash = format!("{:x}", Sha256::digest(package));
+        self.hash = sha256_hex(package);
         Ok(())
     }
 
@@ -214,7 +218,7 @@ impl Prepared {
     fn apply_within(&mut self, timeout: Duration) -> Result<()> {
         let payload = self.stage.join("payload.exe");
         ensure!(
-            format!("{:x}", Sha256::digest(fs::read(&payload)?)) == self.hash,
+            sha256_hex(&fs::read(&payload)?) == self.hash,
             "o pacote foi alterado após o download"
         );
         // O Windows deixa renomear um executável aberto.
