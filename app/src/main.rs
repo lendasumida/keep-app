@@ -5,8 +5,29 @@ mod logging;
 mod ui;
 
 use eframe::egui;
+use keep::{
+    instance::{self, Launch},
+    update,
+};
 
 fn main() -> eframe::Result {
+    // A prévia da interface, só em desenvolvimento, convive com o Keep em uso.
+    let preview = cfg!(debug_assertions) && std::env::var_os("KEEP_UI_PREVIEW").is_some();
+    // Antes do registro: uma segunda abertura não pode trocar o arquivo da primeira.
+    let instance = if preview {
+        None
+    } else {
+        let version = env!("CARGO_PKG_VERSION");
+        let replacing = update::started_by_updater();
+        match instance::launch(instance::NAME, version, replacing, instance::ANSWER_LIMIT) {
+            Launch::Proceed(instance) => instance,
+            Launch::Shown => return Ok(()),
+            Launch::Blocked(text) => {
+                instance::show_message(text);
+                return Ok(());
+            }
+        }
+    };
     logging::init();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -16,7 +37,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([420.0, 520.0]),
         ..Default::default()
     };
-    eframe::run_native("Keep", options, Box::new(|cc| Ok(Box::new(ui::KeepApp::new(cc)))))
+    eframe::run_native(
+        "Keep",
+        options,
+        Box::new(move |cc| Ok(Box::new(ui::KeepApp::new(cc, instance)))),
+    )
 }
 
 fn window_icon() -> egui::IconData {

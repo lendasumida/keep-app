@@ -26,6 +26,7 @@ use keep::{
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
     config::{Config, SavedSource},
     hotkey::Hotkey,
+    instance::Instance,
     lives,
     presence::{Activity, Presence},
     server::{RelayReport, RelayUsage, Server, Unauthorized},
@@ -77,6 +78,8 @@ enum Event {
     AutoCheck,
     UpdateApplied(Result<()>),
     Tray(tray::Command),
+    /// Alguém abriu o Keep de novo.
+    Show,
     /// O uso e, para o dono do bot, o consumo por live.
     Usage(Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
     /// Novidade da lista de lives, com o servidor e a conta da conexão.
@@ -180,6 +183,8 @@ pub struct KeepApp {
     presence: Option<Presence>,
     /// Tamanho da pasta de dados e quando foi medido.
     storage: Option<(Instant, u64)>,
+    /// O lugar deste Keep como o único aberto.
+    instance: Option<Instance>,
     /// Ausente se o Windows não criou o ícone.
     tray: Option<Tray>,
     tray_state: tray::State,
@@ -227,7 +232,19 @@ impl KeepApp {
         }
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// Passa a atender quem abrir o Keep de novo.
+    fn attach(&mut self, mut instance: Instance) {
+        let mailbox = self.mailbox.clone();
+        let listening = instance.listen(move || {
+            mailbox.post(Event::Show);
+        });
+        if let Err(error) = listening {
+            log::warn!("abrir o Keep de novo não vai mostrar a janela: {error:#}");
+        }
+        self.instance = Some(instance);
+    }
+
+    pub fn new(cc: &eframe::CreationContext<'_>, instance: Option<Instance>) -> Self {
         widgets::theme(&cc.egui_ctx);
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
@@ -240,6 +257,9 @@ impl KeepApp {
         app.restore_account();
         app.start_background();
         app.start_tray();
+        if let Some(instance) = instance {
+            app.attach(instance);
+        }
         update::finish_startup();
         #[cfg(debug_assertions)]
         if app.preview.is_some() {
@@ -300,6 +320,7 @@ impl KeepApp {
             restarting: false,
             presence: None,
             storage: None,
+            instance: None,
             tray: None,
             tray_state: tray::State::default(),
             hotkey: None,
@@ -777,6 +798,12 @@ impl KeepApp {
                     }
                 }
                 Event::Tray(command) => self.run_command(command, context),
+                Event::Show => {
+                    self.show_window(context);
+                    if let Some(instance) = &self.instance {
+                        instance.answer();
+                    }
+                }
                 Event::Lives(owner, update) => self.receive_lives(owner, update),
                 Event::Renewed(account) => {
                     if let Some(current) = &mut self.account {
@@ -1093,6 +1120,8 @@ impl eframe::App for KeepApp {
         self.sync_choice();
         self.save_failed = None;
         self.persist();
+        // Antes de encerrar a transmissão, que demora: quem reabrir logo não é barrado.
+        self.instance = None;
         self.cancel_login();
         self.presence = None;
         self.live_list = sidebar::LiveList::default();
@@ -1375,6 +1404,7 @@ mod tests {
     use keep::{
         account::Account,
         config::{Config, SavedSource},
+        instance::{self, Launch},
         update::Release,
         video::sources::{Source, SourceId},
     };
@@ -1394,6 +1424,42 @@ mod tests {
         let config = Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() };
         let mailbox = Mailbox { sender, context, start: refuse };
         KeepApp::blank(mailbox, events, config, logo)
+    }
+
+    /// Um app de teste no lugar do Keep aberto, com um nome só deste teste.
+    fn app_as_only_instance(label: &str) -> (KeepApp, String) {
+        let name = format!(r"Local\keep-teste-ui-{label}-{}", std::process::id());
+        let limit = Duration::from_millis(200);
+        let Launch::Proceed(Some(instance)) = instance::launch(&name, "1.0.0", false, limit) else {
+            panic!("era o primeiro");
+        };
+        let mut app = app_without_tasks();
+        app.attach(instance);
+        (app, name)
+    }
+
+    #[test]
+    fn a_second_opening_is_answered_by_the_window() {
+        let (mut app, name) = app_as_only_instance("abrir");
+        let limit = Duration::from_secs(5);
+        let second = std::thread::spawn(move || instance::launch(&name, "1.0.0", false, limit));
+        let context = egui::Context::default();
+        // Sem a janela atender, a segunda abertura desiste e avisa.
+        while !second.is_finished() {
+            app.receive(&context);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(second.join().unwrap(), Launch::Shown));
+    }
+
+    #[test]
+    fn closing_lets_another_one_open() {
+        let (mut app, name) = app_as_only_instance("sair");
+        // `on_exit` grava as configurações; sem mudança, nada vai ao disco.
+        app.saved = app.config.clone();
+        eframe::App::on_exit(&mut app, None);
+        let again = instance::launch(&name, "1.0.0", false, Duration::from_millis(200));
+        assert!(matches!(again, Launch::Proceed(Some(_))));
     }
 
     #[test]

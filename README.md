@@ -34,6 +34,7 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 - Ícone na bandeja, com opção de minimizar para ela.
 - O jogo tem prioridade quando o computador está no limite.
 - Aviso quando a imagem está preta ou a janela está minimizada.
+- Um Keep por vez: abrir de novo mostra a janela já aberta.
 
 **Discord**
 - Aviso da transmissão em um canal fixo do servidor, que pode ser desligado antes de iniciar.
