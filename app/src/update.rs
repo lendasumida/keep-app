@@ -348,6 +348,37 @@ mod tests {
         assert!(verify_manifest(bytes, &signature[..63], &public).is_err());
     }
 
+    /// Os valores vêm do OpenSSL, para a chave de teste de 32 bytes 7. Quem já instalou o
+    /// Keep confere a próxima versão com o código antigo: a chave pública e a assinatura
+    /// não podem mudar quando as bibliotecas forem atualizadas.
+    #[test]
+    fn signs_and_verifies_exactly_like_the_standard() {
+        use ed25519_dalek::{Signer, SigningKey};
+        const PUBLIC: &str = "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
+        const SIGNATURE: &str = "WnKr96V25bG5Zcwfc8SB5SXCgp/lrpLE0wY5M9FCdWOwpz8DEgeFV8VsgGIb6H+ivSrEsH0QiEDfN9O57ye+CQ==";
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let bytes = br#"{"version":"0.1.4","files":[]}"#;
+        assert_eq!(STANDARD.encode(key.verifying_key().to_bytes()), PUBLIC);
+        assert_eq!(STANDARD.encode(key.sign(bytes).to_bytes()), SIGNATURE);
+        let signature = STANDARD.decode(SIGNATURE).unwrap();
+        assert_eq!(verify_manifest(bytes, &signature, PUBLIC).unwrap().version, "0.1.4");
+    }
+
+    /// O manifesto publicado traz o SHA-256 em 64 letras minúsculas, com os zeros.
+    #[test]
+    fn hashes_the_package_as_lowercase_hex() {
+        let root = std::env::temp_dir().join(format!("keep hash {}", rand::random::<u32>()));
+        fs::create_dir_all(&root).unwrap();
+        let mut prepared = Prepared::reserve(root.join("keep.exe")).unwrap();
+        prepared.store(b"abc").unwrap();
+        assert_eq!(
+            prepared.hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        drop(prepared);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Compila um programa mínimo que faz o papel de uma versão do app.
     fn program(dir: &Path, name: &str, body: &str) -> PathBuf {
         let source = dir.join(format!("{name}.rs"));
