@@ -84,11 +84,13 @@ cargo build --release      # target\release\keep.exe
 
 ### Publicar uma versão
 
-1. Uma única vez: crie no GitHub a variável `KEEP_SERVER_URL` e as chaves de [atualização](design/UPDATES.md).
+1. Uma única vez: crie no GitHub a variável `KEEP_SERVER_URL` e configure as chaves de [atualização](design/UPDATES.md)
+   e o ambiente protegido `publicacao`.
 2. Mude a versão em `app/Cargo.toml`, rode `cargo build` e faça o commit, incluindo o `Cargo.lock`.
 3. Envie a tag: `git tag v1.2.3` e `git push origin v1.2.3`.
 
-O GitHub Actions testa, compila e publica o `keep-portable.exe`.
+O GitHub Actions testa e compila, **espera a aprovação** do dono em **Actions → Review deployments** e só então assina
+e publica o `keep-portable.exe`.
 
 ### Servidor
 

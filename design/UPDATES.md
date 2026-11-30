@@ -11,17 +11,54 @@ Essa assinatura protege o atualizador; não é Authenticode e não remove o Smar
 ## Configuração única, antes da primeira publicação
 
 1. Em um terminal privado, na pasta `app`, execute
-   `cargo run --example sign_update -- keygen`.
-2. Guarde a chave privada num backup seguro. Não coloque a saída em issue, commit
-   nem conversa pública.
-3. No GitHub, **Settings → Secrets and variables → Actions**, cadastre:
-   - Secret `KEEP_UPDATE_SIGNING_KEY`: valor privado gerado.
-   - Variable `KEEP_UPDATE_PUBLIC_KEY`: valor público gerado.
-4. Mantenha essa chave entre versões. Trocá-la sem uma versão de transição impede
+   `cargo run --example sign_update -- keygen`. Não coloque a saída em issue, commit
+   nem conversa.
+2. Guarde a chave privada como descrito em **Guarda da chave**.
+3. No GitHub, em **Settings → Secrets and variables → Actions → Variables**, cadastre
+   `KEEP_UPDATE_PUBLIC_KEY` com o valor público.
+4. Crie o ambiente `publicacao` como descrito abaixo e cadastre nele a chave privada.
+5. Mantenha essa chave entre versões. Trocá-la sem uma versão de transição impede
    os clientes existentes de verificar os novos pacotes.
 
-O workflow recusa publicar tags sem a chave pública e exige a chave privada para
-assinar. Pull requests nunca recebem a chave privada.
+## Ambiente `publicacao`
+
+Em **Settings → Environments → publicacao**:
+
+- **Required reviewers:** o dono do repositório. Sem isso a publicação não espera
+  ninguém.
+- **Allow administrators to bypass configured protection rules:** desmarcado.
+- **Deployment branches and tags:** só tags `v*`.
+- **Environment secrets:** `KEEP_UPDATE_SIGNING_KEY` com a chave privada. Não deixe um
+  segredo de repositório com o mesmo nome: qualquer workflow poderia lê-lo.
+
+Configure o ambiente **antes** de enviar um workflow que o cite: um ambiente
+inexistente é criado sozinho, sem proteção.
+
+## Publicar
+
+Ao enviar uma tag `vX.Y.Z`, o GitHub testa, compila e **para esperando aprovação**.
+Abra a execução em **Actions**, confira a versão e o commit e use **Review deployments
+→ publicacao → Approve**. Só então a chave é liberada, a atualização é assinada e a
+Release é criada. A ferramenta de assinatura é compilada antes, num passo sem a chave.
+
+A aprovação evita publicações por engano. Ela não protege contra quem tiver acesso à
+conta do GitHub, que pode aprovar ou mudar o ambiente.
+
+## Guarda da chave
+
+Sem a chave privada, quem já usa o Keep deixa de receber atualizações. Com ela e acesso
+às Releases, outra pessoa conseguiria enviar um programa a essas pessoas.
+
+- Guarde em dois lugares: um gerenciador de senhas e uma cópia fora do computador (por
+  exemplo, um pendrive guardado).
+- Não deixe o arquivo na pasta de trabalho, em pasta sincronizada, em conversa, e-mail
+  ou repositório. Ferramentas e assistentes que trabalham na pasta podem lê-lo.
+- Antes de apagar o arquivo, abra as duas cópias e confira que estão completas.
+- O GitHub não mostra de volta um segredo cadastrado: ele não serve de cópia.
+
+O workflow recusa publicar tags sem a chave pública, e a ferramenta de assinatura
+recusa uma chave privada que não corresponda a ela. Pull requests nunca recebem a chave
+privada.
 
 ## Aplicação e recuperação
 
