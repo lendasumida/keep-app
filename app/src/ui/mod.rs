@@ -152,6 +152,9 @@ pub struct KeepApp {
     monitors: Vec<Source>,
     windows: Vec<Source>,
     source: Option<SourceId>,
+    /// A última fonte que a pessoa escolheu na lista ou que apareceu com o título
+    /// lembrado.
+    pinned: Option<SourceId>,
     /// O formato esticado já enviado à transmissão em andamento.
     live_stretch: bool,
     /// Quantas trocas que falharam a tela já acompanhou.
@@ -279,6 +282,7 @@ impl KeepApp {
             monitors: Vec::new(),
             windows: Vec::new(),
             source: None,
+            pinned: None,
             live_stretch: false,
             rejected_seen: 0,
             apps: Vec::new(),
@@ -433,6 +437,7 @@ impl KeepApp {
     fn remember_source(&mut self) {
         if let Some(id) = self.source {
             self.config.source = sources::describe(id, &self.monitors, &self.windows);
+            self.pinned = Some(id);
         }
     }
 
@@ -614,11 +619,21 @@ impl KeepApp {
         self.windows = merge_windows(sources::windows(), &self.windows, |id| {
             selected == Some(id) && !id.is_gone()
         });
+        self.select_source();
+    }
+
+    /// Ajusta a seleção às listas atuais.
+    fn select_source(&mut self) {
         // Durante a transmissão a escolha não muda sozinha: a tela passaria a mostrar
         // algo que não está no ar.
         if matches!(self.stream, Stream::Idle) {
             let saved = self.config.source.as_ref();
-            self.source = idle_source(saved, self.source, &self.monitors, &self.windows);
+            let (monitors, windows) = (&self.monitors, &self.windows);
+            self.source = idle_source(saved, self.source, self.pinned, monitors, windows);
+            // Uma que só entrou no lugar dela, com outro título, não é fixada.
+            if self.source_matches_choice() {
+                self.pinned = self.source;
+            }
         }
     }
 
@@ -931,6 +946,7 @@ impl KeepApp {
                 self.source.and_then(|id| sources::describe(id, &self.monitors, &self.windows))
         {
             self.config.source = Some(saved);
+            self.pinned = self.source;
         }
         self.notify(SWITCH_FAILED);
     }
@@ -1158,18 +1174,23 @@ fn merge_windows(
 fn idle_source(
     saved: Option<&SavedSource>,
     selected: Option<SourceId>,
+    pinned: Option<SourceId>,
     monitors: &[Source],
     windows: &[Source],
 ) -> Option<SourceId> {
-    let known = selected.filter(|&id| monitors.iter().chain(windows).any(|s| s.id == id));
     let Some(saved) = saved else {
+        let known = selected.filter(|&id| monitors.iter().chain(windows).any(|s| s.id == id));
         return known.or_else(|| monitors.first().map(|s| s.id));
     };
-    if known.and_then(|id| sources::describe(id, monitors, windows)).as_ref() == Some(saved) {
-        return known;
-    }
-    // A selecionada que só mudou de título continua sendo a escolhida.
-    sources::find(saved, monitors, windows).or(known)
+    // A janela escolhida continua escolhida enquanto existir, mesmo que mude de título ou
+    // que outra passe a ter o título lembrado. Monitores são lembrados pela posição.
+    let kept = match saved {
+        SavedSource::Window { app, .. } => {
+            pinned.filter(|&id| windows.iter().any(|w| w.id == id && &w.app == app))
+        }
+        SavedSource::Monitor { .. } => None,
+    };
+    kept.or_else(|| sources::find(saved, monitors, windows))
 }
 
 /// O que dizer quando a escolha lembrada não está disponível.
@@ -1392,23 +1413,70 @@ mod tests {
         let gone = Some(SourceId::Window(9));
 
         // Quem nunca escolheu começa no primeiro monitor.
-        assert_eq!(idle_source(None, None, &monitors, &[]), first);
-        assert_eq!(idle_source(Some(&game), None, &monitors, &[]), None);
-        assert_eq!(idle_source(Some(&game), gone, &monitors, &[]), None);
+        assert_eq!(idle_source(None, None, None, &monitors, &[]), first);
+        assert_eq!(idle_source(Some(&game), None, None, &monitors, &[]), None);
+        assert_eq!(idle_source(Some(&game), gone, gone, &monitors, &[]), None);
         let second_monitor = SavedSource::Monitor { index: 1 };
-        assert_eq!(idle_source(Some(&second_monitor), None, &monitors, &[]), None);
+        assert_eq!(idle_source(Some(&second_monitor), None, None, &monitors, &[]), None);
 
         let open = [window(2, "Jogo")];
-        let back = idle_source(Some(&game), first, &monitors, &open);
+        let back = idle_source(Some(&game), first, None, &monitors, &open);
         assert_eq!(back, Some(SourceId::Window(2)));
         // Entre duas de mesmo título, fica a que a pessoa escolheu.
         let twins = [window(2, "Jogo"), window(3, "Jogo")];
         let second = Some(SourceId::Window(3));
-        assert_eq!(idle_source(Some(&game), second, &monitors, &twins), second);
+        assert_eq!(idle_source(Some(&game), second, second, &monitors, &twins), second);
         // A escolhida mudou de título: continua sendo a mesma janela.
         let renamed = [window(2, "Jogo - fase 2"), window(3, "Editor")];
         let chosen = Some(SourceId::Window(2));
-        assert_eq!(idle_source(Some(&game), chosen, &monitors, &renamed), chosen);
+        assert_eq!(idle_source(Some(&game), chosen, chosen, &monitors, &renamed), chosen);
+        // Uma janela que só estava no lugar dela cede quando o título lembrado aparece.
+        let late = [window(2, "Iniciador"), window(3, "Jogo")];
+        let game_window = idle_source(Some(&game), chosen, None, &monitors, &late);
+        assert_eq!(game_window, Some(SourceId::Window(3)));
+    }
+
+    #[test]
+    fn nothing_unrelated_inherits_the_selection() {
+        let source = |id, app: &str| Source { id, title: "Outra".to_owned(), app: app.to_owned() };
+        let monitors = [source(SourceId::Monitor(1), "")];
+        // O monitor que sobrou não vale pelo segundo, que sumiu.
+        let second = SavedSource::Monitor { index: 1 };
+        let left = Some(SourceId::Monitor(1));
+        assert_eq!(idle_source(Some(&second), left, left, &monitors, &[]), None);
+        // O Windows reaproveitou o número da janela para outro programa.
+        let game = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
+        let reused = Some(SourceId::Window(2));
+        let windows = [source(SourceId::Window(2), "banco.exe")];
+        assert_eq!(idle_source(Some(&game), reused, reused, &monitors, &windows), None);
+    }
+
+    #[test]
+    fn the_chosen_window_stays_when_another_takes_its_title() {
+        let window = |id, title: &str| Source {
+            id: SourceId::Window(id),
+            title: title.to_owned(),
+            app: "navegador.exe".to_owned(),
+        };
+        let mut app = app_without_tasks();
+        app.config.source = Some(SavedSource::Window {
+            app: "navegador.exe".to_owned(),
+            title: "Vídeo".to_owned(),
+        });
+        // Encontrada pelo título, como ao reabrir o Keep.
+        app.windows = vec![window(2, "Vídeo"), window(3, "Banco")];
+        app.select_source();
+        assert_eq!(app.source, Some(SourceId::Window(2)));
+        app.windows = vec![window(2, "Outro vídeo"), window(3, "Vídeo")];
+        app.select_source();
+        assert_eq!(app.source, Some(SourceId::Window(2)));
+
+        // Escolhida na lista, vale a mesma regra.
+        app.source = Some(SourceId::Window(3));
+        app.remember_source();
+        app.windows = vec![window(2, "Vídeo"), window(3, "Extrato")];
+        app.select_source();
+        assert_eq!(app.source, Some(SourceId::Window(3)));
     }
 
     #[test]
