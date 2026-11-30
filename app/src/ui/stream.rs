@@ -22,6 +22,7 @@ use super::{
 
 /// Altura da lista de programas antes de ganhar rolagem própria.
 const APPS_HEIGHT: f32 = 168.0;
+const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
 
 impl KeepApp {
     pub(super) fn header(&mut self, ui: &mut Ui) {
@@ -395,7 +396,7 @@ impl KeepApp {
             let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, color);
             ui.label(RichText::new(text).color(color).strong());
-            let people = ui.label(watching(status.viewers.len()));
+            let people = ui.label(audience(status.viewers.len(), status.connected));
             if !status.viewers.is_empty() {
                 people.on_hover_text(status.viewers.join("\n"));
             }
@@ -409,24 +410,24 @@ impl KeepApp {
         filled.set_width(area.width() * level);
         ui.painter().rect_filled(filled, CornerRadius::same(3), GREEN);
 
-        let video = &status.video;
-        let sent = format!("{:.1}", status.bitrate_kbps as f32 / 1000.0).replace('.', ",");
-        let details = format!(
-            "{}×{} · {} fps · {sent} Mbps · {}",
-            video.width, video.height, video.fps, video.encoder,
-        );
-        ui.label(RichText::new(details).small().weak());
-        if let Some(notice) = video.notice {
-            ui.colored_label(YELLOW, notice);
+        let details = ui.label(RichText::new(quality_line(status)).small().weak());
+        if !status.video.encoder.is_empty() {
+            details.on_hover_text(&status.video.encoder);
         }
-        if !video.hardware && video.width > 0 {
-            ui.colored_label(YELLOW, "Sem encoder na placa de vídeo: usando o processador.");
-        }
-        for problem in [video.switch_problem, video.rate_problem].into_iter().flatten() {
-            ui.colored_label(YELLOW, problem);
-        }
-        for problem in [&video.problem, &status.audio_problem].into_iter().flatten() {
-            ui.colored_label(YELLOW, problem);
+        let warnings = live_warnings(status);
+        if let Some((worst, others)) = warnings.split_first() {
+            ui.colored_label(YELLOW, *worst);
+            if let Some(title) = more_warnings(others.len()) {
+                // O número no título muda; o que a pessoa abriu continua aberto.
+                egui::CollapsingHeader::new(title).id_salt("live-warnings").show(ui, |ui| {
+                    // Numa janela baixa, os avisos rolam para o botão de parar não sair.
+                    ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        for warning in others {
+                            ui.colored_label(YELLOW, *warning);
+                        }
+                    });
+                });
+            }
         }
         ui.horizontal(|ui| {
             if ui.button("Copiar link").clicked() {
@@ -494,6 +495,49 @@ fn mode_help(mode: AudioMode) -> &'static str {
     }
 }
 
+/// Quantos assistem e, se alguém ainda não recebe o vídeo, quantos.
+fn audience(viewers: usize, connected: u32) -> String {
+    // Cada aba é uma conexão, então a diferença nunca passa de quem está sem vídeo.
+    match viewers.saturating_sub(connected as usize) {
+        0 => watching(viewers),
+        waiting => format!("{viewers} na sala · {waiting} ainda sem vídeo"),
+    }
+}
+
+/// Os avisos da transmissão, do mais importante ao menos.
+fn live_warnings(status: &Status) -> Vec<&str> {
+    let video = &status.video;
+    let software = (!video.hardware && video.width > 0).then_some(SOFTWARE_ENCODER);
+    [
+        // Primeiro o que muda o que quem assiste vê.
+        video.problem.as_deref(),
+        video.switch_problem,
+        video.notice,
+        status.audio_problem.as_deref(),
+        video.rate_problem,
+        software,
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// O título do que abre os demais avisos, se houver.
+fn more_warnings(extra: usize) -> Option<String> {
+    match extra {
+        0 => None,
+        1 => Some("Mais 1 aviso".to_owned()),
+        n => Some(format!("Mais {n} avisos")),
+    }
+}
+
+/// Tamanho, fluidez e limite do vídeo.
+fn quality_line(status: &Status) -> String {
+    let video = &status.video;
+    let sent = format!("{:.1}", status.bitrate_kbps as f32 / 1000.0).replace('.', ",");
+    format!("{}×{} · {} fps · {sent} Mbps", video.width, video.height, video.fps)
+}
+
 /// "7,5 Mbps", sem casas quando o valor é inteiro.
 fn megabits(value: f32) -> String {
     format!("{value} Mbps").replace('.', ",")
@@ -529,6 +573,55 @@ mod tests {
         }
         assert_eq!(parse_megabits("muito"), None);
         assert_eq!(parse_megabits(""), None);
+    }
+
+    #[test]
+    fn says_who_is_still_without_video() {
+        assert_eq!(audience(0, 0), "ninguém assistindo");
+        assert_eq!(audience(2, 2), "2 pessoas assistindo");
+        assert_eq!(audience(2, 1), "2 na sala · 1 ainda sem vídeo");
+        assert_eq!(audience(3, 0), "3 na sala · 3 ainda sem vídeo");
+        // Duas abas da mesma pessoa são duas conexões.
+        assert_eq!(audience(1, 2), "1 pessoa assistindo");
+    }
+
+    #[test]
+    fn puts_the_worst_warning_first() {
+        let mut status = Status::default();
+        assert!(live_warnings(&status).is_empty());
+        // Antes do primeiro quadro não se sabe qual codificador será usado.
+        status.video.hardware = false;
+        assert!(live_warnings(&status).is_empty());
+
+        status.video.width = 1280;
+        status.video.problem = Some("fechada".to_owned());
+        status.video.switch_problem = Some("troca");
+        status.video.notice = Some("minimizada");
+        status.video.rate_problem = Some("limite");
+        status.audio_problem = Some("som".to_owned());
+        assert_eq!(
+            live_warnings(&status),
+            ["fechada", "troca", "minimizada", "som", "limite", SOFTWARE_ENCODER]
+        );
+        status.video.hardware = true;
+        assert_eq!(live_warnings(&status).last(), Some(&"limite"));
+    }
+
+    #[test]
+    fn counts_the_hidden_warnings() {
+        assert_eq!(more_warnings(0), None);
+        assert_eq!(more_warnings(1).as_deref(), Some("Mais 1 aviso"));
+        assert_eq!(more_warnings(3).as_deref(), Some("Mais 3 avisos"));
+    }
+
+    #[test]
+    fn leaves_the_encoder_name_out() {
+        let mut status = Status { bitrate_kbps: 7_900, ..Status::default() };
+        status.video.width = 1920;
+        status.video.height = 1080;
+        status.video.fps = 60;
+        status.video.encoder = "NVIDIA H.264 Encoder MFT".to_owned();
+        assert_eq!(quality_line(&status), "1920×1080 · 60 fps · 7,9 Mbps");
     }
 
     #[test]
