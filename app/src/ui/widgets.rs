@@ -1,7 +1,10 @@
 //! Cores, tema e as peças que as telas têm em comum.
 
+use std::{path::Path, sync::OnceLock};
+
 use eframe::egui::{
     self, Button, Color32, CornerRadius, Popup, Pos2, RichText, Sense, Shape, Stroke, Ui, Vec2,
+    epaint::text::{FallbackRequest, FontInsert, FontPriority, InsertFontFamily},
     vec2,
 };
 
@@ -18,6 +21,7 @@ const ICON_BUTTON: f32 = 28.0;
 
 pub fn theme(context: &egui::Context) {
     context.set_theme(egui::Theme::Dark);
+    context.add_font_provider(std::sync::Arc::new(symbol_font));
     context.all_styles_mut(|style| {
         style.spacing.item_spacing = vec2(8.0, 8.0);
         style.spacing.button_padding = vec2(10.0, 5.0);
@@ -27,6 +31,25 @@ pub fn theme(context: &egui::Context) {
         style.visuals.selection.stroke.color = Color32::WHITE;
         style.visuals.hyperlink_color = Color32::from_rgb(0, 168, 252);
     });
+}
+
+/// Símbolos comuns em títulos, como “➤”, que a busca do sistema não encontra. A fonte é
+/// lida uma vez, no primeiro símbolo que nenhuma outra tem.
+fn symbol_font(request: &FallbackRequest<'_>) -> Option<FontInsert> {
+    static FONT: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    if request.cluster.chars().next()?.is_alphabetic() {
+        return None;
+    }
+    let data = (*FONT.get_or_init(|| {
+        let windows = std::env::var_os("SystemRoot")?;
+        let path = Path::new(&windows).join("Fonts").join("seguisym.ttf");
+        std::fs::read(path).ok().map(|bytes| &*bytes.leak())
+    }))?;
+    Some(FontInsert::new(
+        "Segoe UI Symbol",
+        egui::FontData::from_static(data),
+        vec![InsertFontFamily { family: request.family.clone(), priority: FontPriority::Lowest }],
+    ))
 }
 
 /// Bloco de fundo claro que ocupa a largura toda.
@@ -161,6 +184,25 @@ mod tests {
         assert_eq!(shorten("curto", 10), "curto");
         assert_eq!(shorten("ação demais", 5), "ação…");
         assert_eq!(shorten("ação", 4), "ação");
+    }
+
+    #[test]
+    fn symbols_in_titles_come_from_a_windows_font() {
+        let context = egui::Context::default();
+        let font = egui::FontId::proportional(14.0);
+        let has = |context: &egui::Context, c: char| {
+            let mut found = false;
+            let mut output = context.run_ui(Default::default(), |ui| {
+                found = ui.fonts_mut(|fonts| fonts.has_glyph(&font, c));
+            });
+            output.textures_delta.clear();
+            found
+        };
+        assert!(!has(&context, '➤'), "a fonte do app já tem o símbolo");
+        context.add_font_provider(std::sync::Arc::new(symbol_font));
+        assert!(has(&context, '➤'));
+        // Pedir outro símbolo da mesma fonte continua funcionando.
+        assert!(has(&context, '❖'));
     }
 
     #[test]

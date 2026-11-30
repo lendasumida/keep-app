@@ -1795,6 +1795,16 @@ mod tests {
     }
 
     #[test]
+    fn the_interface_library_reads_system_fonts_and_screen_readers() {
+        // Sem eles, títulos em japonês viram quadrados e o leitor de tela não vê o Keep.
+        let manifest = include_str!("../../Cargo.toml");
+        let eframe = manifest.lines().find(|line| line.starts_with("eframe =")).unwrap();
+        for feature in ["\"accesskit\"", "\"system_fonts\""] {
+            assert!(eframe.contains(feature), "{eframe}");
+        }
+    }
+
+    #[test]
     fn a_failed_support_check_is_tried_again() {
         let mut probe = SupportProbe::default();
         assert_eq!(probe.check(|| false), Some(false));
