@@ -251,6 +251,20 @@ impl TestPattern {
 mod tests {
     use super::*;
 
+    /// A linha que o GitHub mostra em amarelo na página da execução.
+    fn skip_warning(test: &str, reason: &str) -> String {
+        let reason = reason.replace(['\r', '\n'], " ");
+        format!("::warning title=Teste pulado::{test}: {reason}")
+    }
+
+    /// Um teste que desiste ainda conta como aprovado, então avisa. `print!` não serve: o
+    /// `cargo test` esconde a saída de testes aprovados, mas não a escrita direta.
+    fn skipped(test: &str, reason: impl std::fmt::Display) {
+        use std::io::Write;
+        // A quebra antes garante que o aviso comece uma linha.
+        let _ = writeln!(std::io::stderr(), "\n{}", skip_warning(test, &reason.to_string()));
+    }
+
     #[test]
     fn the_picture_shown_while_waiting_is_black() {
         use crate::video::convert::Converter;
@@ -266,14 +280,18 @@ mod tests {
         const HEIGHT: u32 = 360;
         // Alguns servidores sem placa não oferecem dispositivo ou processamento de vídeo:
         // lá não há o que conferir.
-        let Ok(gpu) = Gpu::new() else {
-            return;
+        const NAME: &str = "the_picture_shown_while_waiting_is_black";
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) => return skipped(NAME, format!("sem dispositivo de vídeo: {error:#}")),
         };
-        let Ok(mut converter) = Converter::new(&gpu, WIDTH, HEIGHT, false) else {
-            return;
+        let mut converter = match Converter::new(&gpu, WIDTH, HEIGHT, false) {
+            Ok(converter) => converter,
+            Err(error) => return skipped(NAME, format!("sem conversor de vídeo: {error:#}")),
         };
-        let Ok(image) = converter.convert(&Picture::black(&gpu).unwrap()) else {
-            return;
+        let image = match converter.convert(&Picture::black(&gpu).unwrap()) {
+            Ok(image) => image,
+            Err(error) => return skipped(NAME, format!("a conversão falhou: {error:#}")),
         };
         let staging = gpu
             .texture(
@@ -306,6 +324,14 @@ mod tests {
         // Na faixa de TV, preto é 16, sem cor (128).
         assert!(brightest <= 20, "brilho {brightest}");
         assert!(tint <= 3, "cor {tint}");
+    }
+
+    #[test]
+    fn a_skipped_test_warning_fits_in_one_line() {
+        assert_eq!(
+            skip_warning("tela_preta", "sem placa\r\nde vídeo"),
+            "::warning title=Teste pulado::tela_preta: sem placa  de vídeo"
+        );
     }
 
     #[test]
