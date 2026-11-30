@@ -1,0 +1,75 @@
+//! Confere o workflow de publicação: ferramentas fixadas numa versão exata e a chave de
+//! assinatura só no trabalho protegido, depois de a ferramenta estar pronta.
+
+const WORKFLOW: &str = include_str!("../../.github/workflows/release.yml");
+const KEY: &str = "KEEP_UPDATE_SIGNING_KEY";
+
+/// Cada trabalho do workflow: o nome e o texto dele.
+fn jobs() -> Vec<(String, String)> {
+    let mut jobs: Vec<(String, String)> = Vec::new();
+    for line in WORKFLOW.lines().skip_while(|line| *line != "jobs:").skip(1) {
+        match line.strip_prefix("  ").and_then(|rest| rest.strip_suffix(':')) {
+            Some(name) if !name.starts_with([' ', '#']) => {
+                jobs.push((name.to_owned(), String::new()));
+            }
+            _ => {
+                if let Some((_, body)) = jobs.last_mut() {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+        }
+    }
+    jobs
+}
+
+fn job(name: &str) -> String {
+    jobs().into_iter().find(|(found, _)| found == name).expect(name).1
+}
+
+#[test]
+fn every_action_is_pinned() {
+    let actions: Vec<&str> = WORKFLOW
+        .lines()
+        .filter_map(|line| line.trim_start().trim_start_matches("- ").strip_prefix("uses: "))
+        .collect();
+    assert!(!actions.is_empty());
+    for action in actions {
+        let version = action.split_once('@').expect(action).1;
+        let commit = version.split_whitespace().next().expect(action);
+        assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "{action}");
+    }
+}
+
+#[test]
+fn only_the_protected_job_sees_the_key() {
+    assert_eq!(WORKFLOW.matches(&format!("secrets.{KEY}")).count(), 1);
+    for (name, body) in jobs() {
+        assert!(name == "sign" || !body.contains(KEY), "{name}");
+    }
+    let sign = job("sign");
+    assert!(sign.contains("    environment: publicacao\n"));
+    assert!(sign.contains("    if: github.ref_type == 'tag'\n"));
+    assert!(sign.contains("    needs: [test, build]\n"));
+
+    let steps: Vec<&str> = sign.split("\n      - ").collect();
+    let with_key: Vec<usize> = (0..steps.len()).filter(|&i| steps[i].contains(KEY)).collect();
+    assert_eq!(with_key.len(), 1);
+    // Compilar roda código de dependências: só o programa pronto recebe a chave.
+    assert!(!steps[with_key[0]].contains("cargo"));
+    let compiled = steps
+        .iter()
+        .position(|step| step.contains("cargo build --release --locked --example sign_update"))
+        .expect("a ferramenta é preparada antes");
+    assert!(compiled < with_key[0]);
+}
+
+#[test]
+fn release_waits_for_the_signature() {
+    let release = job("release");
+    assert!(release.contains("    needs: [sign]\n"));
+    assert!(release.contains("    if: github.ref_type == 'tag'\n"));
+    assert!(release.contains("name: keep-signed"));
+    assert!(job("sign").contains("name: keep-signed"));
+    assert!(!job("build").contains("update.sig"));
+}

@@ -1,8 +1,9 @@
 name: build
 
 # Cada push testa e gera o executável portátil, em tarefas paralelas. Uma tag vX.Y.Z
-# também publica a Release, só se as duas passarem. Os caches são gravados pela `main`,
-# a única de onde as tags conseguem lê-los.
+# também assina e publica a Release, só se as duas passarem e o dono aprovar. Os caches são
+# gravados pela `main`, a única de onde as tags conseguem lê-los.
+# As ferramentas são fixadas pelo código exato; a versão fica no comentário.
 on:
   push:
     branches: [main]
@@ -27,12 +28,12 @@ jobs:
       # Sem informações de depuração: compila mais rápido e o cache fica menor.
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy && rustup default stable
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: cache
         with:
           path: |
@@ -55,7 +56,7 @@ jobs:
         working-directory: app
         run: cargo test --locked
 
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
@@ -67,7 +68,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Versão
         id: version
@@ -87,7 +88,7 @@ jobs:
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: cache
         with:
           path: |
@@ -119,14 +120,8 @@ jobs:
             if (-not $binary.Contains($env:KEEP_UPDATE_PUBLIC_KEY)) { throw "Chave pública ausente do executável." }
           }
 
-      - name: Assinar manifesto de atualização
-        if: github.ref_type == 'tag'
-        working-directory: app
-        env:
-          KEEP_UPDATE_SIGNING_KEY: ${{ secrets.KEEP_UPDATE_SIGNING_KEY }}
-        run: cargo run --release --locked --example sign_update -- ../dist
 
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
@@ -135,9 +130,52 @@ jobs:
             app/target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: keep-portable
+          path: dist/keep-portable.exe
+          if-no-files-found: error
+
+  # Só nas tags, e só depois da aprovação do dono: o ambiente guarda a chave de assinatura.
+  sign:
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: windows-latest
+    environment: publicacao
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/target
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          restore-keys: cargo-release-${{ runner.os }}-
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: keep-portable
+          path: dist
+
+      # Compilar executa código de dependências, por isso este passo não recebe a chave.
+      - name: Preparar a ferramenta de assinatura
+        working-directory: app
+        run: cargo build --release --locked --example sign_update
+
+      - name: Assinar manifesto de atualização
+        working-directory: app
+        env:
+          KEEP_UPDATE_SIGNING_KEY: ${{ secrets.KEEP_UPDATE_SIGNING_KEY }}
+        run: ./target/release/examples/sign_update.exe ../dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: keep-signed
           path: |
             dist/keep-portable.exe
             dist/update.json
@@ -146,14 +184,14 @@ jobs:
 
   release:
     if: github.ref_type == 'tag'
-    needs: [test, build]
+    needs: [sign]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: keep-portable
+          name: keep-signed
       - name: Publicar
         env:
           GH_TOKEN: ${{ github.token }}
