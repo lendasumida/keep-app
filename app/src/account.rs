@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -90,15 +90,19 @@ impl Account {
 
     /// Grava cifrado: só este usuário do Windows consegue ler.
     pub fn save(&self) -> Result<()> {
+        self.save_to(&path()?)
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
         let sealed = dpapi::protect(&serde_json::to_vec(self)?)?;
-        fs::write(path()?, sealed).context("não foi possível salvar a sessão")
+        config::replace_file(path, &sealed).context("não foi possível salvar a sessão")
     }
 
     pub fn forget() {
         let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
         *forgotten += 1;
         if let Ok(path) = path() {
-            let _ = fs::remove_file(path);
+            remove_session(&path);
         }
     }
 
@@ -141,6 +145,25 @@ impl Account {
 
 fn path() -> Result<PathBuf> {
     Ok(config::data_dir()?.join("session.bin"))
+}
+
+/// Apaga a sessão e o que uma gravação interrompida tenha deixado ao lado dela.
+fn remove_session(path: &Path) {
+    let _ = fs::remove_file(path);
+    let Some(entries) = path.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // Os temporários de `config::replace_file`: `session.<processo>.tmp`.
+        let leftover = entry.file_name().to_str().is_some_and(|name| {
+            name.strip_prefix("session.")
+                .and_then(|rest| rest.strip_suffix(".tmp"))
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if leftover {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn now() -> u64 {
@@ -294,6 +317,50 @@ mod tests {
     fn only_loopback_redirects() {
         assert_eq!(loopback_port("http://127.0.0.1:53682/callback").unwrap(), 53682);
         assert!(loopback_port("https://evil.example/callback").is_err());
+    }
+
+    /// Pasta própria do teste: a sessão de verdade nunca é tocada.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("keep-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_session_is_replaced_whole() {
+        let dir = test_dir("session-replace");
+        let (path, old) = (dir.join("session.bin"), dir.join("antigo"));
+        let server = Server::new("https://keep.invalid").unwrap();
+        let token = |file: &Path| {
+            let plain = dpapi::unprotect(&fs::read(file).unwrap()).unwrap();
+            serde_json::from_slice::<Account>(&plain).unwrap().access_token
+        };
+        Account::signed_in_for_test(&server, "primeiro").save_to(&path).unwrap();
+        // Um segundo nome para o mesmo conteúdo: gravar por cima mudaria os dois, e uma
+        // interrupção no meio deixaria a sessão pela metade.
+        fs::hard_link(&path, &old).unwrap();
+        Account::signed_in_for_test(&server, "segundo").save_to(&path).unwrap();
+        assert_eq!(token(&old), "primeiro");
+        assert_eq!(token(&path), "segundo");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "sobrou arquivo temporário");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn signing_out_removes_leftovers() {
+        let dir = test_dir("session-remove");
+        for name in ["session.bin", "session.123.tmp", "session.abc.tmp", "config.123.tmp"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        remove_session(&dir.join("session.bin"));
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["config.123.tmp", "session.abc.tmp"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

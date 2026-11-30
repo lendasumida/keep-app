@@ -186,7 +186,7 @@ impl Config {
 
 /// Troca o conteúdo de um arquivo de uma vez: grava ao lado e renomeia por cima. Uma
 /// interrupção no meio deixa o conteúdo antigo inteiro.
-fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // O número do processo evita que duas cópias abertas usem o mesmo arquivo.
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = fs::File::create(&temp)
