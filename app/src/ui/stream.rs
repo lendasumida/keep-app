@@ -12,10 +12,10 @@ use keep::{
 };
 
 use super::{
-    KeepApp, Screen, StartWarning, Stream,
+    KeepApp, Screen, StartWarning, Stream, missing_text,
     widgets::{
         ACCENT, BACKGROUND, GREEN, Icon, RED, YELLOW, card, heading, help, icon_button, primary,
-        section, shorten, watching,
+        section, watching,
     },
     window_label,
 };
@@ -152,11 +152,13 @@ impl KeepApp {
             if refresh {
                 self.refresh_sources();
             }
+            // Com algo selecionado não há o que avisar: é a janela escolhida, mesmo que
+            // o título tenha mudado.
             if matches!(self.stream, Stream::Idle)
-                && let Some(name) = self.missing_source()
+                && self.source.is_none()
+                && let Some(saved) = self.missing_source()
             {
-                let name = shorten(&name, 40);
-                ui.weak(format!("Aguardando “{name}”. Enquanto isso, vale a tela acima."));
+                ui.colored_label(YELLOW, missing_text(saved));
             }
         });
     }

@@ -384,16 +384,10 @@ impl KeepApp {
         })
     }
 
-    /// Nome da escolha lembrada, se ela não está disponível agora.
-    fn missing_source(&self) -> Option<String> {
+    /// A escolha lembrada, se ela não está disponível agora.
+    fn missing_source(&self) -> Option<&SavedSource> {
         let saved = self.config.source.as_ref()?;
-        if sources::find(saved, &self.monitors, &self.windows).is_some() {
-            return None;
-        }
-        Some(match saved {
-            SavedSource::Monitor { index } => format!("Monitor {}", index + 1),
-            SavedSource::Window { title, .. } => title.clone(),
-        })
+        sources::find(saved, &self.monitors, &self.windows).is_none().then_some(saved)
     }
 
     /// O aviso sobre a janela selecionada, se ela não estiver à vista.
@@ -469,10 +463,8 @@ impl KeepApp {
                 }
                 self.refresh_sources();
                 // Quem não está olhando a janela não pode transmitir outra coisa sem saber.
-                if let Some(name) = self.missing_source() {
-                    self.fail(format!(
-                        "“{name}” não está disponível. Abra-a ou escolha outra no Keep."
-                    ));
+                if let Some(text) = self.missing_source().map(missing_text) {
+                    self.fail(text);
                     return;
                 }
                 // Minimizada pode iniciar; o aviso da imagem aparece com a transmissão.
@@ -589,19 +581,11 @@ impl KeepApp {
         self.windows = merge_windows(sources::windows(), &self.windows, |id| {
             selected == Some(id) && !id.is_gone()
         });
-        // Fora da transmissão, a escolha lembrada volta assim que aparecer.
-        if matches!(self.stream, Stream::Idle)
-            && !self.source_matches_choice()
-            && let Some(saved) = &self.config.source
-            && let Some(found) = sources::find(saved, &self.monitors, &self.windows)
-        {
-            self.source = Some(found);
-        }
-        let known = |id| self.monitors.iter().chain(&self.windows).any(|s| s.id == id);
         // Durante a transmissão a escolha não muda sozinha: a tela passaria a mostrar
         // algo que não está no ar.
-        if matches!(self.stream, Stream::Idle) && !self.source.is_some_and(known) {
-            self.source = self.monitors.first().map(|s| s.id);
+        if matches!(self.stream, Stream::Idle) {
+            let saved = self.config.source.as_ref();
+            self.source = idle_source(saved, self.source, &self.monitors, &self.windows);
         }
     }
 
@@ -708,11 +692,9 @@ impl KeepApp {
                 Event::PerAppSupport(supported) => self.per_app = supported,
                 Event::Apps(apps) => {
                     self.apps = apps;
-                    // A janela lembrada (como a de um jogo) pode ter acabado de abrir.
-                    if matches!(self.stream, Stream::Idle)
-                        && matches!(self.config.source, Some(SavedSource::Window { .. }))
-                        && !self.source_matches_choice()
-                    {
+                    // A escolha lembrada (como a janela de um jogo ou um monitor) pode
+                    // ter acabado de aparecer.
+                    if matches!(self.stream, Stream::Idle) && !self.source_matches_choice() {
                         self.refresh_sources();
                     }
                 }
@@ -1122,6 +1104,35 @@ fn merge_windows(
     found
 }
 
+/// A fonte selecionada fora da transmissão, depois de atualizar as listas. A escolha
+/// lembrada volta assim que aparecer; enquanto isso nada entra no lugar dela, para o
+/// botão não transmitir o que a pessoa não escolheu.
+fn idle_source(
+    saved: Option<&SavedSource>,
+    selected: Option<SourceId>,
+    monitors: &[Source],
+    windows: &[Source],
+) -> Option<SourceId> {
+    let known = selected.filter(|&id| monitors.iter().chain(windows).any(|s| s.id == id));
+    let Some(saved) = saved else {
+        return known.or_else(|| monitors.first().map(|s| s.id));
+    };
+    if known.and_then(|id| sources::describe(id, monitors, windows)).as_ref() == Some(saved) {
+        return known;
+    }
+    // A selecionada que só mudou de título continua sendo a escolhida.
+    sources::find(saved, monitors, windows).or(known)
+}
+
+/// O que dizer quando a escolha lembrada não está disponível.
+fn missing_text(saved: &SavedSource) -> String {
+    let (name, action) = match saved {
+        SavedSource::Monitor { index } => (format!("Monitor {}", index + 1), "Conecte-o"),
+        SavedSource::Window { title, .. } => (widgets::shorten(title, 40), "Abra a janela"),
+    };
+    format!("“{name}” não está disponível. {action} ou escolha outra tela.")
+}
+
 /// O que a tela mostra como escolhido enquanto a transmissão está no ar.
 struct Choice<'a> {
     source: &'a mut Option<SourceId>,
@@ -1249,16 +1260,54 @@ mod tests {
 
     use super::{
         Choice, SAVE_RETRY, StartWarning, SupportProbe, finish_login, follow_rejected_switch,
-        merge_windows, newly_shown, save_changes, start_warning, window_label,
+        idle_source, merge_windows, missing_text, newly_shown, save_changes, start_warning,
+        window_label,
     };
     use keep::{
-        config::Config,
+        config::{Config, SavedSource},
         video::sources::{Source, SourceId},
     };
     use std::{
         sync::{Arc, atomic::AtomicBool},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn an_unavailable_choice_never_falls_back_to_a_monitor() {
+        let source = |id, title: &str, app: &str| Source {
+            id,
+            title: title.to_owned(),
+            app: app.to_owned(),
+        };
+        let monitors = [source(SourceId::Monitor(1), "Monitor 1", "")];
+        let first = Some(SourceId::Monitor(1));
+        let window = |id, title: &str| source(SourceId::Window(id), title, "jogo.exe");
+        let saved = |title: &str| SavedSource::Window {
+            app: "jogo.exe".to_owned(),
+            title: title.to_owned(),
+        };
+        let game = saved("Jogo");
+        let gone = Some(SourceId::Window(9));
+
+        // Quem nunca escolheu começa no primeiro monitor.
+        assert_eq!(idle_source(None, None, &monitors, &[]), first);
+        assert_eq!(idle_source(Some(&game), None, &monitors, &[]), None);
+        assert_eq!(idle_source(Some(&game), gone, &monitors, &[]), None);
+        let second_monitor = SavedSource::Monitor { index: 1 };
+        assert_eq!(idle_source(Some(&second_monitor), None, &monitors, &[]), None);
+
+        let open = [window(2, "Jogo")];
+        let back = idle_source(Some(&game), first, &monitors, &open);
+        assert_eq!(back, Some(SourceId::Window(2)));
+        // Entre duas de mesmo título, fica a que a pessoa escolheu.
+        let twins = [window(2, "Jogo"), window(3, "Jogo")];
+        let second = Some(SourceId::Window(3));
+        assert_eq!(idle_source(Some(&game), second, &monitors, &twins), second);
+        // A escolhida mudou de título: continua sendo a mesma janela.
+        let renamed = [window(2, "Jogo - fase 2"), window(3, "Editor")];
+        let chosen = Some(SourceId::Window(2));
+        assert_eq!(idle_source(Some(&game), chosen, &monitors, &renamed), chosen);
+    }
 
     #[test]
     fn only_a_hidden_window_keeps_a_stream_from_starting() {
@@ -1284,6 +1333,24 @@ mod tests {
             panic!("esperava o bloqueio");
         };
         assert!(long.chars().count() < 200, "{long}");
+    }
+
+    #[test]
+    fn says_how_to_get_the_choice_back() {
+        let window = |title: &str| SavedSource::Window {
+            app: "jogo.exe".to_owned(),
+            title: title.to_owned(),
+        };
+        assert_eq!(
+            missing_text(&window("Jogo")),
+            "“Jogo” não está disponível. Abra a janela ou escolha outra tela."
+        );
+        assert_eq!(
+            missing_text(&SavedSource::Monitor { index: 1 }),
+            "“Monitor 2” não está disponível. Conecte-o ou escolha outra tela."
+        );
+        // Títulos longos são cortados, para o aviso do Windows caber.
+        assert!(missing_text(&window(&"a".repeat(300))).chars().count() < 140);
     }
 
     #[test]
