@@ -1,8 +1,9 @@
-//! Registro em `keep.log`, na pasta de dados, recomeçado a cada abertura.
+//! Registro em `keep.log`, na pasta de dados, preservando a abertura anterior.
 
 use std::{
-    fs::File,
-    io::Write,
+    fs::{self, File},
+    io::{self, Write},
+    path::Path,
     sync::Mutex,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -56,8 +57,7 @@ impl Log for FileLog {
 
 /// Sem acesso ao disco, o app segue sem registro.
 pub fn init() {
-    let Ok(file) = config::data_dir().and_then(|dir| Ok(File::create(dir.join("keep.log"))?))
-    else {
+    let Ok(file) = config::data_dir().and_then(|dir| Ok(open_log(&dir)?)) else {
         return;
     };
     let logger = FileLog { file: Mutex::new((file, 0)), started: Instant::now() };
@@ -70,5 +70,69 @@ pub fn init() {
             log::error!("falha interna: {info}");
             default(info);
         }));
+    }
+}
+
+fn open_log(dir: &Path) -> io::Result<File> {
+    let current = dir.join("keep.log");
+    // Substitui o anterior sem apagá-lo antes: se falhar, preserva os dois.
+    match fs::rename(&current, dir.join("keep.previous.log")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    File::create(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+    fn test_dir() -> std::path::PathBuf {
+        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("keep-log-{}-{id}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reopening_keeps_only_the_previous_log() {
+        let dir = test_dir();
+        let current = dir.join("keep.log");
+        let previous = dir.join("keep.previous.log");
+        open_log(&dir).unwrap().write_all(b"primeira abertura").unwrap();
+        assert!(!previous.exists());
+
+        let mut file = open_log(&dir).unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"primeira abertura");
+        assert!(fs::read(&current).unwrap().is_empty());
+        file.write_all(b"segunda abertura").unwrap();
+        drop(file);
+
+        drop(open_log(&dir).unwrap());
+        assert_eq!(fs::read(&previous).unwrap(), b"segunda abertura");
+        assert!(fs::read(&current).unwrap().is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        // Uma abertura anterior interrompida pode ter deixado só o registro antigo.
+        fs::remove_file(&current).unwrap();
+        drop(open_log(&dir).unwrap());
+        assert_eq!(fs::read(&previous).unwrap(), b"segunda abertura");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_rotation_does_not_erase_either_log() {
+        let dir = test_dir();
+        let current = dir.join("keep.log");
+        let previous = dir.join("keep.previous.log");
+        fs::write(&current, b"atual").unwrap();
+        fs::write(&previous, b"anterior").unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(&previous).unwrap();
+        assert!(open_log(&dir).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&current).unwrap(), b"atual");
+        assert_eq!(fs::read(&previous).unwrap(), b"anterior");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
