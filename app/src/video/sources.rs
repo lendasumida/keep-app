@@ -70,31 +70,15 @@ pub fn describe(id: SourceId, monitors: &[Source], windows: &[Source]) -> Option
     Some(SavedSource::Window { app: window.app.clone(), title: window.title.clone() })
 }
 
-/// A tela ou janela lembrada, se estiver disponível. Uma janela com outro título só vale
-/// quando é a única do programa à vista, para não escolher a janela errada.
+/// A tela ou janela lembrada, se estiver disponível. Uma janela só é reencontrada pelo
+/// título lembrado: outra do mesmo programa pode ser algo que a pessoa não quer mostrar.
 pub fn find(saved: &SavedSource, monitors: &[Source], windows: &[Source]) -> Option<SourceId> {
-    find_with(saved, monitors, windows, SourceId::is_minimized)
-}
-
-fn find_with(
-    saved: &SavedSource,
-    monitors: &[Source],
-    windows: &[Source],
-    minimized: impl Fn(SourceId) -> bool,
-) -> Option<SourceId> {
     match saved {
         SavedSource::Monitor { index } => monitors.get(*index).map(|monitor| monitor.id),
-        SavedSource::Window { app, title } => {
-            let same_app = windows.iter().filter(|w| !app.is_empty() && &w.app == app);
-            if let Some(exact) = same_app.clone().find(|w| &w.title == title) {
-                return Some(exact.id);
-            }
-            // Sem o título, só vale uma janela à vista: uma minimizada seria um palpite
-            // que só apareceria na transmissão depois de restaurada.
-            let mut visible = same_app.filter(|w| !minimized(w.id));
-            let only = visible.next()?;
-            visible.next().is_none().then_some(only.id)
-        }
+        SavedSource::Window { app, title } => windows
+            .iter()
+            .find(|w| !app.is_empty() && &w.app == app && &w.title == title)
+            .map(|window| window.id),
     }
 }
 
@@ -217,7 +201,7 @@ mod tests {
             window(2, "firefox.exe", "Video"),
             window(3, "cs2.exe", "Counter-Strike 2 - outro titulo"),
         ];
-        assert_eq!(find(&saved, &[], &windows), Some(SourceId::Window(3)), "única do jogo");
+        assert_eq!(find(&saved, &[], &windows), None, "outro título, mesmo sendo a única");
         assert_eq!(find(&browser, &[], &windows), Some(SourceId::Window(2)));
         let changed = [window(1, "firefox.exe", "Banco"), window(4, "firefox.exe", "Email")];
         assert_eq!(find(&browser, &[], &changed), None);
@@ -326,25 +310,6 @@ mod tests {
         unsafe { DestroyWindow(window) }.unwrap();
         assert!(minimized, "um jogo minimizado precisa poder ser escolhido");
         assert!(!hidden);
-    }
-
-    #[test]
-    fn a_minimized_window_is_chosen_only_by_its_exact_title() {
-        let saved = SavedSource::Window { app: "firefox.exe".into(), title: "Video".into() };
-        let pick = |windows: &[Source], minimized: &[isize]| {
-            let is_minimized = |id| minimized.iter().any(|&handle| id == SourceId::Window(handle));
-            find_with(&saved, &[], windows, is_minimized)
-        };
-        let other = [window(1, "firefox.exe", "Banco")];
-        // Sobrou só outra janela do programa, minimizada: não é a que a pessoa escolheu.
-        assert_eq!(pick(&other, &[1]), None);
-        assert_eq!(pick(&other, &[]), Some(SourceId::Window(1)));
-        // Uma minimizada não torna a visível ambígua.
-        let two = [window(1, "firefox.exe", "Banco"), window(2, "firefox.exe", "Email")];
-        assert_eq!(pick(&two, &[1]), Some(SourceId::Window(2)));
-        // Com o título exato, minimizada vale.
-        let exact = [window(3, "firefox.exe", "Video"), window(2, "firefox.exe", "Email")];
-        assert_eq!(pick(&exact, &[3]), Some(SourceId::Window(3)));
     }
 
     #[test]

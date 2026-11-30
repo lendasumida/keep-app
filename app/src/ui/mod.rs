@@ -421,10 +421,17 @@ impl KeepApp {
         })
     }
 
+    /// As listas precisam ser relidas: a escolha lembrada não é a selecionada, ou a
+    /// selecionada foi fechada.
+    fn needs_refresh(&self) -> bool {
+        !self.source_matches_choice() || self.source.is_some_and(SourceId::is_gone)
+    }
+
     /// A escolha lembrada, se ela não está disponível agora.
     fn missing_source(&self) -> Option<&SavedSource> {
         let saved = self.config.source.as_ref()?;
-        sources::find(saved, &self.monitors, &self.windows).is_none().then_some(saved)
+        let found = chosen_source(saved, self.pinned, &self.monitors, &self.windows);
+        found.is_none().then_some(saved)
     }
 
     /// O aviso sobre a janela selecionada, se ela não estiver à vista.
@@ -765,7 +772,7 @@ impl KeepApp {
                     self.apps = apps;
                     // A escolha lembrada (como a janela de um jogo ou um monitor) pode
                     // ter acabado de aparecer.
-                    if matches!(self.stream, Stream::Idle) && !self.source_matches_choice() {
+                    if matches!(self.stream, Stream::Idle) && self.needs_refresh() {
                         self.refresh_sources();
                     }
                 }
@@ -1169,8 +1176,8 @@ fn merge_windows(
 }
 
 /// A fonte selecionada fora da transmissão, depois de atualizar as listas. A escolha
-/// lembrada volta assim que aparecer; enquanto isso nada entra no lugar dela, para o
-/// botão não transmitir o que a pessoa não escolheu.
+/// lembrada volta assim que aparecer. Enquanto uma janela não volta, o primeiro monitor
+/// fica no lugar dela, nunca outra janela; um monitor que sumiu não é substituído.
 fn idle_source(
     saved: Option<&SavedSource>,
     selected: Option<SourceId>,
@@ -1182,8 +1189,21 @@ fn idle_source(
         let known = selected.filter(|&id| monitors.iter().chain(windows).any(|s| s.id == id));
         return known.or_else(|| monitors.first().map(|s| s.id));
     };
-    // A janela escolhida continua escolhida enquanto existir, mesmo que mude de título ou
-    // que outra passe a ter o título lembrado. Monitores são lembrados pela posição.
+    chosen_source(saved, pinned, monitors, windows).or_else(|| {
+        let window = matches!(saved, SavedSource::Window { .. });
+        monitors.first().filter(|_| window).map(|monitor| monitor.id)
+    })
+}
+
+/// A escolha lembrada, se ela está disponível. A janela escolhida continua valendo
+/// enquanto existir, mesmo que mude de título ou que outra passe a ter o título lembrado.
+/// Monitores são lembrados pela posição.
+fn chosen_source(
+    saved: &SavedSource,
+    pinned: Option<SourceId>,
+    monitors: &[Source],
+    windows: &[Source],
+) -> Option<SourceId> {
     let kept = match saved {
         SavedSource::Window { app, .. } => {
             pinned.filter(|&id| windows.iter().any(|w| w.id == id && &w.app == app))
@@ -1193,13 +1213,32 @@ fn idle_source(
     kept.or_else(|| sources::find(saved, monitors, windows))
 }
 
-/// O que dizer quando a escolha lembrada não está disponível.
+/// O aviso na tela enquanto a escolha lembrada não está disponível.
+fn screen_notice(saved: &SavedSource, selected: Option<SourceId>) -> String {
+    match (saved, selected) {
+        (SavedSource::Window { .. }, Some(_)) => format!(
+            "“{}” não está disponível: o Monitor 1 inteiro está selecionado.",
+            saved_name(saved)
+        ),
+        _ => missing_text(saved),
+    }
+}
+
+/// O nome da escolha lembrada, curto o bastante para o aviso do Windows.
+fn saved_name(saved: &SavedSource) -> String {
+    match saved {
+        SavedSource::Monitor { index } => format!("Monitor {}", index + 1),
+        SavedSource::Window { title, .. } => widgets::shorten(title, 40),
+    }
+}
+
+/// O que dizer quando a escolha lembrada não está disponível e o atalho não pode valer.
 fn missing_text(saved: &SavedSource) -> String {
-    let (name, action) = match saved {
-        SavedSource::Monitor { index } => (format!("Monitor {}", index + 1), "Conecte-o"),
-        SavedSource::Window { title, .. } => (widgets::shorten(title, 40), "Abra a janela"),
+    let action = match saved {
+        SavedSource::Monitor { .. } => "Conecte-o ou escolha outra tela",
+        SavedSource::Window { .. } => "Abra a janela ou inicie a transmissão pelo Keep",
     };
-    format!("“{name}” não está disponível. {action} ou escolha outra tela.")
+    format!("“{}” não está disponível. {action}.", saved_name(saved))
 }
 
 /// O que a tela mostra como escolhido enquanto a transmissão está no ar.
@@ -1330,7 +1369,7 @@ mod tests {
     use super::{
         Choice, KeepApp, Mailbox, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
         Task, finish_login, follow_rejected_switch, idle_source, logo_image, merge_windows,
-        missing_text, newly_shown, save_changes, start_warning, window_label,
+        missing_text, newly_shown, save_changes, screen_notice, start_warning, window_label,
     };
     use eframe::egui;
     use keep::{
@@ -1396,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_choice_never_falls_back_to_a_monitor() {
+    fn a_closed_window_gives_way_to_the_whole_first_monitor() {
         let source = |id, title: &str, app: &str| Source {
             id,
             title: title.to_owned(),
@@ -1414,8 +1453,12 @@ mod tests {
 
         // Quem nunca escolheu começa no primeiro monitor.
         assert_eq!(idle_source(None, None, None, &monitors, &[]), first);
-        assert_eq!(idle_source(Some(&game), None, None, &monitors, &[]), None);
-        assert_eq!(idle_source(Some(&game), gone, gone, &monitors, &[]), None);
+        assert_eq!(idle_source(Some(&game), None, None, &monitors, &[]), first);
+        assert_eq!(idle_source(Some(&game), gone, gone, &monitors, &[]), first);
+        // Outra janela do mesmo programa não entra no lugar da fechada.
+        let other = [window(2, "Outra página")];
+        assert_eq!(idle_source(Some(&game), gone, gone, &monitors, &other), first);
+        // Um monitor lembrado que sumiu não é trocado por outro.
         let second_monitor = SavedSource::Monitor { index: 1 };
         assert_eq!(idle_source(Some(&second_monitor), None, None, &monitors, &[]), None);
 
@@ -1430,10 +1473,6 @@ mod tests {
         let renamed = [window(2, "Jogo - fase 2"), window(3, "Editor")];
         let chosen = Some(SourceId::Window(2));
         assert_eq!(idle_source(Some(&game), chosen, chosen, &monitors, &renamed), chosen);
-        // Uma janela que só estava no lugar dela cede quando o título lembrado aparece.
-        let late = [window(2, "Iniciador"), window(3, "Jogo")];
-        let game_window = idle_source(Some(&game), chosen, None, &monitors, &late);
-        assert_eq!(game_window, Some(SourceId::Window(3)));
     }
 
     #[test]
@@ -1448,7 +1487,52 @@ mod tests {
         let game = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
         let reused = Some(SourceId::Window(2));
         let windows = [source(SourceId::Window(2), "banco.exe")];
-        assert_eq!(idle_source(Some(&game), reused, reused, &monitors, &windows), None);
+        let replaced = idle_source(Some(&game), reused, reused, &monitors, &windows);
+        assert_eq!(replaced, Some(SourceId::Monitor(1)));
+    }
+
+    #[test]
+    fn the_shortcut_knows_when_the_monitor_is_only_standing_in() {
+        let source = |id, title: &str, app: &str| Source {
+            id,
+            title: title.to_owned(),
+            app: app.to_owned(),
+        };
+        let mut app = app_without_tasks();
+        let saved = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
+        app.config.source = Some(saved.clone());
+        app.monitors = vec![source(SourceId::Monitor(1), "Monitor 1", "")];
+        app.windows = vec![source(SourceId::Window(2), "Jogo", "jogo.exe")];
+        app.select_source();
+        // A janela escolhida muda de título: continua sendo ela, e o atalho vale.
+        app.windows = vec![source(SourceId::Window(2), "Jogo - fase 2", "jogo.exe")];
+        app.select_source();
+        assert_eq!(app.source, Some(SourceId::Window(2)));
+        assert_eq!(app.missing_source(), None);
+        // Fechada: o monitor entra no lugar, mas a escolha continua lembrada.
+        app.windows = Vec::new();
+        app.select_source();
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert_eq!(app.missing_source(), Some(&saved));
+        assert_eq!(app.config.source, Some(saved));
+    }
+
+    #[test]
+    fn a_selected_window_that_closed_is_noticed() {
+        let mut app = app_without_tasks();
+        app.config.source =
+            Some(SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() });
+        // Um número que não é de nenhuma janela aberta, mas ainda está na lista antiga.
+        app.windows = vec![Source {
+            id: SourceId::Window(2),
+            title: "Jogo".to_owned(),
+            app: "jogo.exe".to_owned(),
+        }];
+        app.source = Some(SourceId::Window(2));
+        assert!(app.needs_refresh());
+        app.config.source = None;
+        app.source = Some(SourceId::TestPattern);
+        assert!(!app.needs_refresh());
     }
 
     #[test]
@@ -1513,8 +1597,14 @@ mod tests {
         };
         assert_eq!(
             missing_text(&window("Jogo")),
-            "“Jogo” não está disponível. Abra a janela ou escolha outra tela."
+            "“Jogo” não está disponível. Abra a janela ou inicie a transmissão pelo Keep."
         );
+        let first = Some(SourceId::Monitor(1));
+        assert_eq!(
+            screen_notice(&window("Jogo"), first),
+            "“Jogo” não está disponível: o Monitor 1 inteiro está selecionado."
+        );
+        assert_eq!(screen_notice(&window("Jogo"), None), missing_text(&window("Jogo")));
         assert_eq!(
             missing_text(&SavedSource::Monitor { index: 1 }),
             "“Monitor 2” não está disponível. Conecte-o ou escolha outra tela."
