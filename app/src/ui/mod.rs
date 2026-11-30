@@ -1414,7 +1414,7 @@ mod tests {
     };
 
     /// Um app sem disco, rede nem bandeja, em que nenhuma tarefa consegue ser criada.
-    fn app_without_tasks() -> KeepApp {
+    pub(super) fn app_without_tasks() -> KeepApp {
         fn refuse(_: &str, _: Task) -> std::io::Result<()> {
             Err(std::io::Error::other("sem recursos"))
         }

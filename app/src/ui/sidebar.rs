@@ -11,7 +11,7 @@ use keep::{
 
 use super::{
     Event, KeepApp,
-    widgets::{ACCENT, GREEN, RED, SIDEBAR, SURFACE, YELLOW, watching},
+    widgets::{ACCENT, GREEN, RED, SIDEBAR, SURFACE, YELLOW, focus_ring, watching},
 };
 
 const WIDTH: f32 = 60.0;
@@ -201,6 +201,15 @@ impl KeepApp {
         }
         let ring = if mine { GREEN } else { RED };
         ui.painter().rect_stroke(area, corner, Stroke::new(RING, ring), StrokeKind::Outside);
+        response.widget_info(|| {
+            let name = format!("{}, {}", live_name(live, mine), watching(live.viewers as usize));
+            egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+        });
+        focus_ring(ui, &response, area, corner);
+        // Quem anda pela lista com o Tab não pode ficar com a foto fora da vista.
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(describe(live, mine));
@@ -259,15 +268,40 @@ fn initial(name: &str) -> String {
     name.chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
 }
 
+fn live_name(live: &Live, mine: bool) -> String {
+    if mine { format!("{} (você)", live.name) } else { live.name.clone() }
+}
+
 fn describe(live: &Live, mine: bool) -> String {
-    let who = if mine { format!("{} (você)", live.name) } else { live.name.clone() };
     let people = watching(live.viewers as usize);
-    format!("{who}\n{people}\nClique para assistir")
+    format!("{}\n{people}\nClique para assistir", live_name(live, mine))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_photo_can_be_found_with_the_keyboard() {
+        use crate::ui::widgets::tests::{frame, has_ring, labels};
+
+        let mut app = crate::ui::tests::app_without_tasks();
+        let live = Live {
+            room_id: "sala".into(),
+            host_id: "1".into(),
+            name: "Ana".into(),
+            avatar_url: None,
+            url: "https://keep.example/s/sala".into(),
+            viewers: 2,
+        };
+        let context = egui::Context::default();
+        frame(&context, &[], |ui| app.live_button(ui, &live));
+        frame(&context, &[egui::Key::Tab], |ui| app.live_button(ui, &live));
+        let focused = frame(&context, &[], |ui| app.live_button(ui, &live));
+        assert!(has_ring(&focused));
+        let names = labels(&focused);
+        assert!(names.contains(&"Ana, 2 pessoas assistindo".to_owned()), "{names:?}");
+    }
 
     #[test]
     fn the_bar_says_nobody_is_live_only_once_a_list_arrived() {

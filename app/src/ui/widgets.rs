@@ -3,7 +3,8 @@
 use std::{path::Path, sync::OnceLock};
 
 use eframe::egui::{
-    self, Button, Color32, CornerRadius, Popup, Pos2, RichText, Sense, Shape, Stroke, Ui, Vec2,
+    self, Button, Color32, CornerRadius, Popup, Pos2, RichText, Sense, Shape, Stroke, StrokeKind,
+    Ui, Vec2,
     epaint::text::{FallbackRequest, FontInsert, FontPriority, InsertFontFamily},
     vec2,
 };
@@ -18,6 +19,16 @@ pub const GREEN: Color32 = Color32::from_rgb(35, 165, 89);
 pub const YELLOW: Color32 = Color32::from_rgb(240, 178, 50);
 
 const ICON_BUTTON: f32 = 28.0;
+/// Contorno de quem está selecionado pelo teclado, nos controles desenhados pelo app.
+pub const FOCUS: Color32 = Color32::from_rgb(0, 168, 252);
+
+/// O contorno em volta de `rect`, enquanto o controle está selecionado.
+pub fn focus_ring(ui: &Ui, response: &egui::Response, rect: egui::Rect, corner: CornerRadius) {
+    if response.has_focus() {
+        // Por dentro, para a borda de uma área com rolagem não o cortar.
+        ui.painter().rect_stroke(rect, corner, Stroke::new(2.0, FOCUS), StrokeKind::Inside);
+    }
+}
 
 pub fn theme(context: &egui::Context) {
     context.set_theme(egui::Theme::Dark);
@@ -88,6 +99,11 @@ pub fn primary(text: &str, color: Color32) -> Button<'_> {
 /// A explicação aparece na hora e fecha com outro clique no "?", um clique fora ou Esc.
 pub fn help(ui: &mut Ui, text: &str) {
     let (area, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+    response.widget_info(|| {
+        let name = format!("Ajuda: {text}");
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+    });
+    focus_ring(ui, &response, area, CornerRadius::same(9));
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
     let color = if open || response.hovered() {
         ui.visuals().strong_text_color()
@@ -176,8 +192,67 @@ pub fn watching(count: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use super::*;
+
+    /// Um quadro sem janela, com os nomes para leitores de tela, apertando `keys`.
+    pub(in crate::ui) fn frame(
+        context: &egui::Context,
+        keys: &[egui::Key],
+        draw: impl FnMut(&mut Ui),
+    ) -> egui::FullOutput {
+        context.enable_accesskit();
+        let events = keys
+            .iter()
+            .map(|&key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            })
+            .collect();
+        let input = egui::RawInput { events, ..Default::default() };
+        let mut output = context.run_ui(input, draw);
+        output.textures_delta.clear();
+        output
+    }
+
+    pub(in crate::ui) fn has_ring(output: &egui::FullOutput) -> bool {
+        fn ring(shape: &Shape) -> bool {
+            match shape {
+                Shape::Rect(rect) => rect.stroke.color == FOCUS,
+                Shape::Circle(circle) => circle.stroke.color == FOCUS,
+                Shape::Vec(shapes) => shapes.iter().any(ring),
+                _ => false,
+            }
+        }
+        output.shapes.iter().any(|clipped| ring(&clipped.shape))
+    }
+
+    pub(in crate::ui) fn labels(output: &egui::FullOutput) -> Vec<String> {
+        let update = output.platform_output.accesskit_update.as_ref();
+        update.map_or_else(Vec::new, |update| {
+            update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn the_help_mark_can_be_found_with_the_keyboard() {
+        let context = egui::Context::default();
+        let draw = |ui: &mut Ui| help(ui, "Explica.");
+        assert!(!has_ring(&frame(&context, &[], draw)));
+        frame(&context, &[egui::Key::Tab], draw);
+        let focused = frame(&context, &[], draw);
+        assert!(has_ring(&focused));
+        let names = labels(&focused);
+        assert!(names.contains(&"Ajuda: Explica.".to_owned()), "{names:?}");
+    }
 
     #[test]
     fn long_titles_are_cut_with_an_ellipsis() {

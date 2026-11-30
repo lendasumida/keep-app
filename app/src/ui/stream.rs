@@ -14,8 +14,8 @@ use keep::{
 use super::{
     KeepApp, Screen, StartWarning, Stream, screen_notice,
     widgets::{
-        ACCENT, BACKGROUND, GREEN, Icon, RED, YELLOW, card, heading, help, icon_button, primary,
-        section, watching,
+        ACCENT, BACKGROUND, GREEN, Icon, RED, YELLOW, card, focus_ring, heading, help, icon_button,
+        primary, section, watching,
     },
     window_label,
 };
@@ -183,6 +183,11 @@ impl KeepApp {
                 })
                 .response
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
+            row.widget_info(|| {
+                let name = format!("Qualidade: {}", summary(&self.config));
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+            });
+            focus_ring(ui, &row, row.rect, CornerRadius::same(4));
             if row.clicked() {
                 state.toggle(ui);
             }
@@ -574,6 +579,30 @@ mod tests {
         }
         assert_eq!(parse_megabits("muito"), None);
         assert_eq!(parse_megabits(""), None);
+    }
+
+    #[test]
+    fn the_quality_row_opens_with_the_keyboard() {
+        use crate::ui::widgets::tests::{frame, has_ring, labels};
+
+        let mut app = crate::ui::tests::app_without_tasks();
+        let context = egui::Context::default();
+        frame(&context, &[], |ui| app.quality_section(ui));
+        frame(&context, &[egui::Key::Tab], |ui| app.quality_section(ui));
+        let focused = frame(&context, &[], |ui| app.quality_section(ui));
+        assert!(has_ring(&focused));
+        let names = labels(&focused);
+        let name = "Qualidade: 1080p · 60 fps · 8 Mbps".to_owned();
+        assert!(names.contains(&name), "{names:?}");
+        assert!(!names.contains(&"Resolução".to_owned()), "já estava aberta");
+
+        frame(&context, &[egui::Key::Enter], |ui| app.quality_section(ui));
+        // A abertura é animada: alguns quadros até o conteúdo aparecer.
+        let mut opened = Vec::new();
+        for _ in 0..10 {
+            opened = labels(&frame(&context, &[], |ui| app.quality_section(ui)));
+        }
+        assert!(opened.contains(&"Resolução".to_owned()), "{opened:?}");
     }
 
     #[test]
