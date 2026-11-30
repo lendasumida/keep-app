@@ -248,13 +248,12 @@ impl Encoder {
         self.format.bitrate_kbps
     }
 
-    pub fn set_bitrate(&mut self, kbps: u32) {
-        self.format.bitrate_kbps = kbps;
+    /// Se o codificador recusar, `bitrate_kbps` continua com o valor anterior.
+    pub fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
         let value = VARIANT::from(kbps.saturating_mul(1000));
-        if let Err(error) = unsafe { self.codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) }
-        {
-            log::debug!("bitrate não alterado: {error}");
-        }
+        unsafe { self.codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) }?;
+        self.format.bitrate_kbps = kbps;
+        Ok(())
     }
 
     pub fn force_keyframe(&self) {

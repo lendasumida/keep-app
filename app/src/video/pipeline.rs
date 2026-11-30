@@ -52,6 +52,10 @@ const WAITING: &str =
 const WAITING_BOUNDS: (u32, u32) = (1920, 1080);
 const BLACK: &str =
     "A imagem transmitida está preta. Em jogos, use tela cheia em janela (sem bordas).";
+/// Espera antes de pedir de novo um limite que o codificador recusou.
+const RATE_RETRY: Duration = Duration::from_secs(5);
+const RATE_REFUSED: &str =
+    "O codificador não aceitou o novo limite de vídeo. O Keep vai tentar de novo.";
 
 #[derive(Clone, Copy, Debug)]
 pub struct VideoSettings {
@@ -88,6 +92,10 @@ pub struct VideoStatus {
     /// A última troca pedida falhou: a imagem anterior continua no ar. Só outra troca
     /// apaga este aviso.
     pub switch_problem: Option<&'static str>,
+    /// O último limite de vídeo que o codificador aceitou.
+    pub bitrate_kbps: u32,
+    /// O codificador recusou o limite pedido.
+    pub rate_problem: Option<&'static str>,
 }
 
 pub struct VideoControl {
@@ -228,6 +236,7 @@ struct Stage {
     grabber: Grabber,
     converter: Converter,
     encoder: Encoder,
+    rate: RateLimit,
     fps: u32,
     /// Tamanho do vídeo e o limite usado para chegar a ele.
     size: (u32, u32),
@@ -308,6 +317,51 @@ impl KeyframeGate {
     }
 }
 
+/// O limite de vídeo que o codificador está usando, que pode não ser o pedido.
+struct RateLimit {
+    accepted_kbps: u32,
+    /// Quando o codificador recusou pela última vez, se ainda não aceitou.
+    refused_at: Option<Instant>,
+}
+
+impl RateLimit {
+    /// `kbps`: o limite com que o codificador foi aberto.
+    fn new(kbps: u32) -> Self {
+        Self { accepted_kbps: kbps, refused_at: None }
+    }
+
+    fn problem(&self) -> Option<&'static str> {
+        self.refused_at.map(|_| RATE_REFUSED)
+    }
+
+    /// `target` é o limite pedido; `wanted`, o valor ajustado pelos quadros por segundo;
+    /// `current`, o que o codificador tem.
+    fn apply(
+        &mut self,
+        target: u32,
+        wanted: u32,
+        current: u32,
+        now: Instant,
+        set: impl FnOnce(u32) -> Result<()>,
+    ) {
+        if wanted != current {
+            if self.refused_at.is_some_and(|at| now.duration_since(at) < RATE_RETRY) {
+                return;
+            }
+            if let Err(error) = set(wanted) {
+                // Uma vez por sequência de recusas, para não encher o registro.
+                if self.refused_at.is_none() {
+                    log::warn!("o codificador recusou o limite de {wanted} kbps: {error:#}");
+                }
+                self.refused_at = Some(now);
+                return;
+            }
+        }
+        self.accepted_kbps = target;
+        self.refused_at = None;
+    }
+}
+
 impl Stage {
     fn new(
         gpu: &Gpu,
@@ -359,12 +413,15 @@ impl Stage {
             status.height = format.height;
             status.fps = format.fps;
             status.problem = None;
+            status.bitrate_kbps = bitrate_kbps;
+            status.rate_problem = None;
         }
         Ok(Self {
             source,
             grabber,
             converter,
             encoder,
+            rate: RateLimit::new(bitrate_kbps),
             fps: format.fps,
             size: (format.width, format.height),
             bounds,
@@ -397,9 +454,10 @@ impl Stage {
     /// quadros que isso, cada um recebe proporcionalmente mais.
     fn set_rate(&mut self, bitrate_kbps: u32, fps: u32) {
         let wanted = bitrate_kbps.saturating_mul(self.fps) / fps.max(1);
-        if wanted != self.encoder.bitrate_kbps() {
-            self.encoder.set_bitrate(wanted);
-        }
+        let current = self.encoder.bitrate_kbps();
+        let encoder = &mut self.encoder;
+        self.rate
+            .apply(bitrate_kbps, wanted, current, Instant::now(), |kbps| encoder.set_bitrate(kbps));
     }
 
     /// Um passo do vídeo. Não devolve nada se não houver o que enviar.
@@ -528,7 +586,12 @@ fn run(
 
         bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
         stage.set_rate(bitrate, fps);
-        lock(&control.status).fps = fps;
+        {
+            let mut status = lock(&control.status);
+            status.fps = fps;
+            status.bitrate_kbps = stage.rate.accepted_kbps;
+            status.rate_problem = stage.rate.problem();
+        }
 
         match stage.step(started.elapsed(), &mut keyframes, &control.keyframe_wanted) {
             Ok(packets) => {
@@ -627,6 +690,34 @@ mod tests {
     const OLD: SourceId = SourceId::Monitor(1);
     const NEW: SourceId = SourceId::Window(2);
     const OTHER: SourceId = SourceId::Window(3);
+
+    #[test]
+    fn a_refused_limit_is_not_taken_as_applied() {
+        let refuse = |_| -> Result<()> { Err(anyhow!("recusado")) };
+        let too_soon = |_| -> Result<()> { panic!("pediu cedo demais") };
+        let start = Instant::now();
+        let mut rate = RateLimit::new(8_000);
+
+        rate.apply(5_000, 5_000, 8_000, start, refuse);
+        assert_eq!((rate.accepted_kbps, rate.problem()), (8_000, Some(RATE_REFUSED)));
+        // O vídeo passa por aqui a cada quadro, e o limite pedido continua mudando.
+        let soon = start + RATE_RETRY - Duration::from_millis(1);
+        rate.apply(4_000, 4_000, 8_000, soon, too_soon);
+        assert_eq!((rate.accepted_kbps, rate.problem()), (8_000, Some(RATE_REFUSED)));
+
+        let later = start + RATE_RETRY;
+        let mut asked = None;
+        rate.apply(5_000, 10_000, 8_000, later, |kbps| {
+            asked = Some(kbps);
+            Ok(())
+        });
+        assert_eq!((asked, rate.accepted_kbps, rate.problem()), (Some(10_000), 5_000, None));
+
+        // O pedido voltar ao que o codificador já tem encerra a recusa, sem chamá-lo.
+        rate.apply(3_000, 3_000, 10_000, later, refuse);
+        rate.apply(10_000, 10_000, 10_000, later, too_soon);
+        assert_eq!((rate.accepted_kbps, rate.problem()), (10_000, None));
+    }
 
     #[test]
     fn a_switch_that_fails_puts_the_request_back_to_what_is_on_air() {

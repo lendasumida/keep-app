@@ -286,12 +286,12 @@ impl Driver {
                 _ = meter.tick() => {
                     let connected = self.host.connected();
                     let video = self.video.control.status();
-                    let bitrate = self.video.control.bitrate_kbps.load(std::sync::atomic::Ordering::Relaxed);
                     let (level, problem) = (self.audio.level(), self.audio.problem());
                     self.update(|s| {
                         s.connected = connected;
+                        // O aceito pelo codificador, que pode não ser o pedido.
+                        s.bitrate_kbps = video.bitrate_kbps;
                         s.video = video;
-                        s.bitrate_kbps = bitrate;
                         s.audio_level = level;
                         s.audio_problem = problem;
                     });
