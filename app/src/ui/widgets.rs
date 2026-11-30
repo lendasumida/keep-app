@@ -54,7 +54,8 @@ fn fallback_font(request: &FallbackRequest<'_>) -> Option<FontInsert> {
     let (name, cache, files): (_, _, &[&str]) = match first {
         // Inclui a barra de som longo “ー” e as formas de largura inteira.
         '\u{3000}'..='\u{303F}' | '\u{30FB}'..='\u{30FC}' | '\u{FF00}'..='\u{FFEF}' => {
-            ("Keep CJK", &CJK, &["msgothic.ttc", "msyh.ttc"])
+            // Sem a MS Gothic: os desenhos prontos dela ignoram a cor do texto.
+            ("Keep CJK", &CJK, &["YuGothM.ttc", "msyh.ttc"])
         }
         _ if first.is_alphabetic() => return None,
         _ => ("Segoe UI Symbol", &SYMBOLS, &["seguisym.ttf"]),
@@ -294,13 +295,20 @@ pub(in crate::ui) mod tests {
         for first in ['【', '「', '。', '《', 'ー', '！'] {
             let context = egui::Context::default();
             context.add_font_provider(std::sync::Arc::new(fallback_font));
-            let mut found = false;
+            let (mut found, mut painted) = (false, Vec::new());
             let mut output = context.run_ui(Default::default(), |ui| {
                 let font = egui::FontId::proportional(14.0);
                 found = ui.fonts_mut(|fonts| fonts.has_glyph(&font, first));
+                // O texto japonês que vem depois sai da mesma fonte.
+                let text = format!("{first}配信ゲーム");
+                let galley =
+                    ui.fonts_mut(|fonts| fonts.layout_no_wrap(text, font, Color32::YELLOW));
+                painted = galley.rows[0].row.glyphs.iter().map(|glyph| glyph.is_color).collect();
             });
             output.textures_delta.clear();
             assert!(found, "{first}");
+            // Um desenho pronto da fonte ignora a cor do texto (avisos ficariam brancos).
+            assert!(painted.iter().all(|&own_color| !own_color), "{first}: {painted:?}");
         }
     }
 
