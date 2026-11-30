@@ -54,6 +54,8 @@ const LIVE_BACKGROUND: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(1);
 /// Espera entre tentativas de gravar as configurações depois de uma falha.
 const SAVE_RETRY: Duration = Duration::from_secs(5);
+/// Espera entre pedidos do atalho recusado, que outro programa pode soltar logo depois.
+const HOTKEY_RETRY: Duration = Duration::from_secs(5);
 const SAVE_FAILED: &str = "Não foi possível salvar as configurações. O Keep vai tentar de novo.";
 const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 /// O servidor também guarda a consulta por um minuto.
@@ -190,6 +192,8 @@ pub struct KeepApp {
     tray_state: tray::State,
     /// Atalho já pedido ao Windows (`None` desligado) e se ele foi aceito.
     hotkey: Option<(Option<Hotkey>, bool)>,
+    /// Quando o atalho foi pedido pela última vez.
+    hotkey_tried: Option<Instant>,
     /// Esperando a pessoa apertar a nova combinação.
     capturing: bool,
     capture_problem: Option<&'static str>,
@@ -324,6 +328,7 @@ impl KeepApp {
             tray: None,
             tray_state: tray::State::default(),
             hotkey: None,
+            hotkey_tried: None,
             capturing: false,
             capture_problem: None,
             hidden: false,
@@ -593,8 +598,10 @@ impl KeepApp {
         // que apertá-la não inicie uma transmissão.
         let wanted = (self.config.hotkey && self.account.is_some() && !self.capturing)
             .then_some(self.config.hotkey_keys);
-        if self.hotkey.is_none_or(|(applied, _)| applied != wanted) {
+        let now = Instant::now();
+        if hotkey_needs_request(self.hotkey, wanted, self.hotkey_tried, now) {
             self.hotkey = Some((wanted, tray.set_hotkey(wanted)));
+            self.hotkey_tried = Some(now);
         }
     }
 
@@ -1334,6 +1341,22 @@ fn save_changes(
     Some(result)
 }
 
+/// Se o atalho deve ser pedido ao Windows agora: quando mudou, ou quando foi recusado e
+/// a última tentativa já tem `HOTKEY_RETRY`. Isto roda a cada redesenho.
+fn hotkey_needs_request(
+    applied: Option<(Option<Hotkey>, bool)>,
+    wanted: Option<Hotkey>,
+    tried: Option<Instant>,
+    now: Instant,
+) -> bool {
+    match applied {
+        None => true,
+        Some((current, _)) if current != wanted => true,
+        Some((Some(_), false)) => tried.is_none_or(|at| now.duration_since(at) >= HOTKEY_RETRY),
+        Some(_) => false,
+    }
+}
+
 /// O aviso, só na vez em que ele aparece ou muda.
 fn newly_shown<T: Clone + PartialEq>(shown: &mut Option<T>, now: Option<T>) -> Option<T> {
     if *shown == now {
@@ -1396,14 +1419,16 @@ mod tests {
     use std::io::Read;
 
     use super::{
-        Choice, KeepApp, Mailbox, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
-        Task, finish_login, follow_rejected_switch, idle_source, logo_image, merge_windows,
-        missing_text, newly_shown, save_changes, screen_notice, start_warning, window_label,
+        Choice, HOTKEY_RETRY, KeepApp, Mailbox, SAVE_RETRY, StartWarning, Stream, SupportProbe,
+        TASK_FAILED, Task, finish_login, follow_rejected_switch, hotkey_needs_request, idle_source,
+        logo_image, merge_windows, missing_text, newly_shown, save_changes, screen_notice,
+        start_warning, window_label,
     };
     use eframe::egui;
     use keep::{
         account::Account,
         config::{Config, SavedSource},
+        hotkey::Hotkey,
         instance::{self, Launch},
         update::Release,
         video::sources::{Source, SourceId},
@@ -1727,6 +1752,34 @@ mod tests {
         assert!(again.unwrap().is_ok());
         assert_eq!((&saved, failed_at), (&config, None));
         assert!(save_changes(&config, &mut saved, &mut failed_at, later, too_soon).is_none());
+    }
+
+    #[test]
+    fn a_hotkey_that_was_refused_is_requested_again_after_a_while() {
+        let start = Instant::now();
+        let keys = Hotkey::default();
+        let other = Hotkey::new(true, false, false, "F8").unwrap();
+        let refused = Some((Some(keys), false));
+        let accepted = Some((Some(keys), true));
+
+        assert!(hotkey_needs_request(None, Some(keys), None, start), "primeira vez");
+        let soon = start + HOTKEY_RETRY - Duration::from_millis(1);
+        assert!(!hotkey_needs_request(refused, Some(keys), Some(start), soon));
+        assert!(hotkey_needs_request(refused, Some(keys), Some(start), start + HOTKEY_RETRY));
+        assert!(!hotkey_needs_request(
+            accepted,
+            Some(keys),
+            Some(start),
+            start + HOTKEY_RETRY * 10
+        ));
+        assert!(hotkey_needs_request(refused, Some(other), Some(start), start), "outra tecla");
+        assert!(!hotkey_needs_request(Some((None, true)), None, None, start), "desligado");
+        assert!(hotkey_needs_request(refused, None, Some(start), start), "desligado agora");
+        assert!(hotkey_needs_request(refused, None, Some(start), start), "logout agora");
+        assert!(
+            hotkey_needs_request(Some((None, true)), Some(keys), None, start),
+            "ligado de novo"
+        );
     }
 
     #[test]
