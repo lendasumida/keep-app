@@ -65,6 +65,12 @@ fn only_the_protected_job_sees_the_key() {
 }
 
 #[test]
+fn the_key_job_compiles_from_nothing() {
+    // Um cache traz arquivos compilados em execuções anteriores, com código de terceiros.
+    assert!(!job("sign").contains("actions/cache"));
+}
+
+#[test]
 fn release_waits_for_the_signature() {
     let release = job("release");
     assert!(release.contains("    needs: [sign]\n"));

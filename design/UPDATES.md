@@ -8,7 +8,24 @@ O pacote só é aplicado após validar `update.json` com `update.sig` (Ed25519) 
 o SHA-256 do pacote. A chave pública é fixada no build, não baixada do servidor.
 Essa assinatura protege o atualizador; não é Authenticode e não remove o SmartScreen.
 
+## Quem já publica o Keep: mudar a chave de lugar
+
+A chave continua **a mesma**. **Não** execute `keygen` nem mude
+`KEEP_UPDATE_PUBLIC_KEY`: com um par novo a publicação funciona normalmente, mas quem já
+usa o Keep recusa essa atualização e as seguintes.
+
+1. Guarde a chave atual em dois lugares, como descrito em **Guarda da chave**.
+2. Crie o ambiente `publicacao`, como descrito abaixo.
+3. Cadastre nele a mesma chave privada.
+4. Confira que `KEEP_UPDATE_SIGNING_KEY` aparece em **Environment secrets**.
+5. Só então apague o segredo de mesmo nome em **Settings → Secrets and variables →
+   Actions → Repository secrets**. Enquanto o antigo existir, ele substitui um do
+   ambiente que falte, e tudo parece funcionar.
+6. Mantenha as duas cópias: o GitHub não serve para recuperar a chave.
+
 ## Configuração única, antes da primeira publicação
+
+Somente para quem **nunca publicou** o Keep.
 
 1. Em um terminal privado, na pasta `app`, execute
    `cargo run --example sign_update -- keygen`. Não coloque a saída em issue, commit
@@ -26,8 +43,12 @@ Em **Settings → Environments → publicacao**:
 
 - **Required reviewers:** o dono do repositório. Sem isso a publicação não espera
   ninguém.
+- **Prevent self-review:** desmarcado. Com um único dono, marcado ninguém consegue
+  aprovar.
 - **Allow administrators to bypass configured protection rules:** desmarcado.
-- **Deployment branches and tags:** só tags `v*`.
+- Clique em **Save protection rules**; sem isso as regras podem não ficar salvas.
+- **Deployment branches and tags:** *Selected branches and tags*, com uma regra `v*` do
+  tipo **Tag**.
 - **Environment secrets:** `KEEP_UPDATE_SIGNING_KEY` com a chave privada. Não deixe um
   segredo de repositório com o mesmo nome: qualquer workflow poderia lê-lo.
 
