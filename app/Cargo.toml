@@ -28,7 +28,7 @@ tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 toml = "1"
 ureq = { version = "3", default-features = false, features = ["json", "native-tls"] }
 webrtc = "0.17.3"
-windows-core = "0.62"
+windows-core = "0.100"
 
 [build-dependencies]
 flate2 = "1"
