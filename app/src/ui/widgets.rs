@@ -32,7 +32,7 @@ pub fn focus_ring(ui: &Ui, response: &egui::Response, rect: egui::Rect, corner: 
 
 pub fn theme(context: &egui::Context) {
     context.set_theme(egui::Theme::Dark);
-    context.add_font_provider(std::sync::Arc::new(symbol_font));
+    context.add_font_provider(std::sync::Arc::new(fallback_font));
     context.all_styles_mut(|style| {
         style.spacing.item_spacing = vec2(8.0, 8.0);
         style.spacing.button_padding = vec2(10.0, 5.0);
@@ -44,25 +44,32 @@ pub fn theme(context: &egui::Context) {
     });
 }
 
-/// Símbolos comuns em títulos, como “➤”, que a busca do sistema não encontra. A fonte é
-/// lida uma vez, no primeiro símbolo que nenhuma outra tem.
-fn symbol_font(request: &FallbackRequest<'_>) -> Option<FontInsert> {
-    static FONT: OnceLock<Option<&'static [u8]>> = OnceLock::new();
-    if request.cluster.chars().next()?.is_alphabetic() {
-        return None;
-    }
-    let data = (*FONT.get_or_init(|| {
-        let windows = std::env::var_os("SystemRoot")?;
-        let path = Path::new(&windows).join("Fonts").join("seguisym.ttf");
-        std::fs::read(path).ok().map(|bytes| &*bytes.leak())
+/// O que a busca de fontes do sistema não encontra, por não pertencer a uma escrita:
+/// símbolos comuns em títulos, como “➤”, e a pontuação japonesa e chinesa, como “【”. Cada
+/// fonte é lida uma vez, no primeiro caractere que precisa dela.
+fn fallback_font(request: &FallbackRequest<'_>) -> Option<FontInsert> {
+    static SYMBOLS: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    static CJK: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    let first = request.cluster.chars().next()?;
+    let (name, cache, files): (_, _, &[&str]) = match first {
+        // Inclui a barra de som longo “ー” e as formas de largura inteira.
+        '\u{3000}'..='\u{303F}' | '\u{30FB}'..='\u{30FC}' | '\u{FF00}'..='\u{FFEF}' => {
+            ("Keep CJK", &CJK, &["msgothic.ttc", "msyh.ttc"])
+        }
+        _ if first.is_alphabetic() => return None,
+        _ => ("Segoe UI Symbol", &SYMBOLS, &["seguisym.ttf"]),
+    };
+    let data = (*cache.get_or_init(|| {
+        let fonts = Path::new(&std::env::var_os("SystemRoot")?).join("Fonts");
+        let bytes = files.iter().find_map(|file| std::fs::read(fonts.join(file)).ok())?;
+        Some(bytes.leak())
     }))?;
     Some(FontInsert::new(
-        "Segoe UI Symbol",
+        name,
         egui::FontData::from_static(data),
         vec![InsertFontFamily { family: request.family.clone(), priority: FontPriority::Lowest }],
     ))
 }
-
 /// Bloco de fundo claro que ocupa a largura toda.
 pub fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
@@ -274,10 +281,27 @@ pub(in crate::ui) mod tests {
             found
         };
         assert!(!has(&context, '➤'), "a fonte do app já tem o símbolo");
-        context.add_font_provider(std::sync::Arc::new(symbol_font));
+        context.add_font_provider(std::sync::Arc::new(fallback_font));
         assert!(has(&context, '➤'));
         // Pedir outro símbolo da mesma fonte continua funcionando.
         assert!(has(&context, '❖'));
+    }
+
+    #[test]
+    fn japanese_punctuation_shows_even_when_it_comes_first() {
+        // Um título que começa por “【” pede a fonte antes de qualquer letra japonesa, e a
+        // resposta vale até o Keep fechar.
+        for first in ['【', '「', '。', '《', 'ー', '！'] {
+            let context = egui::Context::default();
+            context.add_font_provider(std::sync::Arc::new(fallback_font));
+            let mut found = false;
+            let mut output = context.run_ui(Default::default(), |ui| {
+                let font = egui::FontId::proportional(14.0);
+                found = ui.fonts_mut(|fonts| fonts.has_glyph(&font, first));
+            });
+            output.textures_delta.clear();
+            assert!(found, "{first}");
+        }
     }
 
     #[test]
