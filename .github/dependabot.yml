@@ -6,14 +6,22 @@ updates:
     directory: /app
     schedule:
       interval: weekly
+    ignore:
+      # Usa a cópia ajustada em app/vendor (veja o KEEP.md de lá): mudar de série é manual.
+      - dependency-name: webrtc
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
-      pequenas:
-        update-types: [minor, patch]
+      windows:
+        patterns: ["windows", "windows-core"]
+      # Só correções: para o Cargo, de 0.17 para 0.21 conta como "minor".
+      correcoes:
+        update-types: [patch]
   # Mantém em dia o código exato em que as ações estão fixadas e o comentário da versão.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     groups:
+      # Uma versão grande vai sozinha: algumas ações só rodam ao publicar.
       acoes:
-        patterns: ["*"]
+        update-types: [minor, patch]

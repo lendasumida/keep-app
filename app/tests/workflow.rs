@@ -71,6 +71,21 @@ fn the_key_job_compiles_from_nothing() {
 }
 
 #[test]
+fn updates_are_grouped_only_when_small() {
+    let config = include_str!("../../.github/dependabot.yml").replace("\r\n", "\n");
+    let (cargo, actions) =
+        config.split_once("package-ecosystem: github-actions").expect("as duas seções");
+    // No Cargo, de 0.17 para 0.21 conta como "minor" e pode não compilar: só correções.
+    assert!(cargo.contains("update-types: [patch]"));
+    assert!(!cargo.contains("update-types: [minor"));
+    // As duas andam juntas, e o webrtc depende da cópia ajustada em vendor.
+    assert!(cargo.contains(r#"patterns: ["windows", "windows-core"]"#));
+    assert!(cargo.contains("- dependency-name: webrtc\n"));
+    // Uma versão grande de uma ação só é testada na publicação: um Pull Request cada.
+    assert!(actions.contains("update-types: [minor, patch]"));
+}
+
+#[test]
 fn release_waits_for_the_signature() {
     let release = job("release");
     assert!(release.contains("    needs: [sign]\n"));
