@@ -58,6 +58,9 @@ const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 /// O servidor também guarda a consulta por um minuto.
 const USAGE_REFRESH: Duration = Duration::from_secs(60);
 const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
+const TASK_FAILED: &str = "O Windows não conseguiu iniciar a tarefa. Tente de novo.";
+const CHECK_FAILED: &str = "Não foi possível consultar atualizações.";
+const PREPARE_FAILED: &str = "Não foi possível preparar a atualização.";
 
 enum Event {
     PerAppSupport(bool),
@@ -96,11 +99,19 @@ enum Stream {
     Stopping,
 }
 
+type Task = Box<dyn FnOnce() + Send>;
+
+fn start_thread(name: &str, task: Task) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name.to_owned()).spawn(task).map(drop)
+}
+
 /// Envia eventos para a janela e pede que ela se redesenhe.
 #[derive(Clone)]
 struct Mailbox {
     sender: mpsc::Sender<Event>,
     context: egui::Context,
+    /// Cria a thread de uma tarefa; os testes trocam por uma que falha.
+    start: fn(&str, Task) -> std::io::Result<()>,
 }
 
 impl Mailbox {
@@ -113,8 +124,7 @@ impl Mailbox {
     /// `false` quando o Windows não conseguiu criar a tarefa.
     fn spawn(&self, name: &str, work: impl FnOnce(Mailbox) + Send + 'static) -> bool {
         let mailbox = self.clone();
-        let spawned =
-            std::thread::Builder::new().name(name.to_owned()).spawn(move || work(mailbox));
+        let spawned = (self.start)(name, Box::new(move || work(mailbox)));
         if let Err(error) = &spawned {
             log::error!("não foi possível criar a tarefa {name}: {error}");
         }
@@ -217,9 +227,42 @@ impl KeepApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         widgets::theme(&cc.egui_ctx);
         let (sender, events) = mpsc::channel();
-        let mailbox = Mailbox { sender, context: cc.egui_ctx.clone() };
-        let config = Config::load();
-        let mut app = Self {
+        let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
+        let logo = cc.egui_ctx.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR);
+        let mut app = Self::blank(mailbox, events, Config::load(), logo);
+        #[cfg(debug_assertions)]
+        {
+            app.preview = preview::Preview::from_env();
+        }
+        app.restore_account();
+        app.start_background();
+        app.start_tray();
+        update::finish_startup();
+        #[cfg(debug_assertions)]
+        if app.preview.is_some() {
+            // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
+            let signed_out = std::env::var_os("KEEP_UI_PREVIEW_SIGNED_OUT").is_some();
+            app.account = (!signed_out).then(Account::preview);
+            app.refresh_sources();
+            if signed_out {
+                app.avatar = None;
+            }
+            // `KEEP_UI_PREVIEW_SETTINGS` abre direto nas Configurações.
+            if std::env::var_os("KEEP_UI_PREVIEW_SETTINGS").is_some() {
+                app.screen = Screen::Settings;
+            }
+        }
+        app
+    }
+
+    /// A janela antes de ler a sessão e de ligar as tarefas e o ícone na bandeja.
+    fn blank(
+        mailbox: Mailbox,
+        events: mpsc::Receiver<Event>,
+        config: Config,
+        logo: egui::TextureHandle,
+    ) -> Self {
+        Self {
             mailbox,
             events,
             screen: Screen::Stream,
@@ -231,7 +274,7 @@ impl KeepApp {
             config,
             account: None,
             avatar: None,
-            logo: cc.egui_ctx.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR),
+            logo,
             login: None,
             monitors: Vec::new(),
             windows: Vec::new(),
@@ -270,27 +313,8 @@ impl KeepApp {
             live_list: sidebar::LiveList::default(),
             photos: HashMap::new(),
             #[cfg(debug_assertions)]
-            preview: preview::Preview::from_env(),
-        };
-        app.restore_account();
-        app.start_background();
-        app.start_tray();
-        update::finish_startup();
-        #[cfg(debug_assertions)]
-        if app.preview.is_some() {
-            // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
-            let signed_out = std::env::var_os("KEEP_UI_PREVIEW_SIGNED_OUT").is_some();
-            app.account = (!signed_out).then(Account::preview);
-            app.refresh_sources();
-            if signed_out {
-                app.avatar = None;
-            }
-            // `KEEP_UI_PREVIEW_SETTINGS` abre direto nas Configurações.
-            if std::env::var_os("KEEP_UI_PREVIEW_SETTINGS").is_some() {
-                app.screen = Screen::Settings;
-            }
+            preview: None,
         }
-        app
     }
 
     fn start_background(&self) {
@@ -334,9 +358,13 @@ impl KeepApp {
         self.update_busy = true;
         self.update_status = "Consultando atualizações…".into();
         self.update_deferred = false;
-        self.mailbox.spawn("update-check", |mailbox| {
+        let started = self.mailbox.spawn("update-check", |mailbox| {
             mailbox.post(Event::Update(update::check()));
         });
+        if !started {
+            self.update_busy = false;
+            self.update_status = CHECK_FAILED.into();
+        }
     }
 
     fn download_update(&mut self) {
@@ -348,7 +376,7 @@ impl KeepApp {
         };
         self.update_busy = true;
         self.update_status = "Preparando atualização…".into();
-        self.mailbox.spawn("update-download", move |mailbox| {
+        let started = self.mailbox.spawn("update-download", move |mailbox| {
             let mut last = 0;
             let result = update::prepare(&release, |bytes| {
                 if bytes - last >= 256 * 1024 {
@@ -358,6 +386,11 @@ impl KeepApp {
             });
             mailbox.post(Event::UpdatePrepared(result));
         });
+        if !started {
+            self.update_busy = false;
+            self.update_status = PREPARE_FAILED.into();
+            self.error = Some(TASK_FAILED.into());
+        }
     }
 
     fn start_tray(&mut self) {
@@ -612,10 +645,14 @@ impl KeepApp {
         self.error = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.login = Some(cancel.clone());
-        self.mailbox.spawn("login", move |mailbox| {
+        let started = self.mailbox.spawn("login", move |mailbox| {
             let result = account::login(&server, &cancel);
             mailbox.post(Event::Login(cancel, result));
         });
+        if !started {
+            self.login = None;
+            self.error = Some(TASK_FAILED.into());
+        }
     }
 
     fn cancel_login(&mut self) {
@@ -662,7 +699,7 @@ impl KeepApp {
             max_bitrate_kbps: self.config.max_bitrate_kbps,
             audio: self.selection.clone(),
         };
-        self.mailbox.spawn("start", move |mailbox| {
+        let started = self.mailbox.spawn("start", move |mailbox| {
             // Renova a sessão antes de preparar a captura.
             let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
                 Session::start(options, || server.create_room(&token, listed, announce))
@@ -670,6 +707,10 @@ impl KeepApp {
             });
             mailbox.post(Event::Started(result, Box::new(account)));
         });
+        if !started {
+            self.stream = Stream::Idle;
+            self.fail(TASK_FAILED.into());
+        }
     }
 
     fn stop_stream(&mut self) {
@@ -677,12 +718,27 @@ impl KeepApp {
         self.sync_choice();
         if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Stopping) {
             // Encerrar espera a sala ser avisada; fora da thread da janela.
-            self.mailbox.spawn("stop", move |mailbox| {
+            let started = self.mailbox.spawn("stop", move |mailbox| {
                 drop(session);
                 mailbox.post(Event::Stopped);
             });
+            // Sem a tarefa, a transmissão já foi encerrada aqui mesmo, ao ser descartada.
+            if !started {
+                self.stopped();
+            }
         } else {
             self.stream = Stream::Idle;
+        }
+    }
+
+    /// A transmissão terminou de encerrar.
+    fn stopped(&mut self) {
+        self.stream = Stream::Idle;
+        // A janela escolhida pode ter sido fechada durante a transmissão.
+        self.refresh_sources();
+        // Se parou sozinha, o motivo já foi avisado.
+        if self.error.is_none() {
+            self.notify("Transmissão encerrada.");
         }
     }
 
@@ -769,15 +825,7 @@ impl KeepApp {
                         }
                     }
                 }
-                Event::Stopped => {
-                    self.stream = Stream::Idle;
-                    // A janela escolhida pode ter sido fechada durante a transmissão.
-                    self.refresh_sources();
-                    // Se parou sozinha, o motivo já foi avisado.
-                    if self.error.is_none() {
-                        self.notify("Transmissão encerrada.");
-                    }
-                }
+                Event::Stopped => self.stopped(),
                 Event::AutoCheck => self.check_update(),
                 Event::Update(result) => {
                     self.update_busy = false;
@@ -792,7 +840,7 @@ impl KeepApp {
                         }
                         Err(error) => {
                             log::warn!("consulta de atualização: {error:#}");
-                            self.update_status = "Não foi possível consultar atualizações.".into();
+                            self.update_status = CHECK_FAILED.into();
                         }
                     }
                 }
@@ -806,7 +854,7 @@ impl KeepApp {
                     }
                     Err(error) => {
                         self.update_busy = false;
-                        self.update_status = "Não foi possível preparar a atualização.".into();
+                        self.update_status = PREPARE_FAILED.into();
                         self.error = Some(format!("{error:#}"));
                     }
                 },
@@ -1259,18 +1307,72 @@ mod tests {
     use std::io::Read;
 
     use super::{
-        Choice, SAVE_RETRY, StartWarning, SupportProbe, finish_login, follow_rejected_switch,
-        idle_source, merge_windows, missing_text, newly_shown, save_changes, start_warning,
-        window_label,
+        Choice, KeepApp, Mailbox, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
+        Task, finish_login, follow_rejected_switch, idle_source, logo_image, merge_windows,
+        missing_text, newly_shown, save_changes, start_warning, window_label,
     };
+    use eframe::egui;
     use keep::{
+        account::Account,
         config::{Config, SavedSource},
+        update::Release,
         video::sources::{Source, SourceId},
     };
     use std::{
-        sync::{Arc, atomic::AtomicBool},
+        sync::{Arc, atomic::AtomicBool, mpsc},
         time::{Duration, Instant},
     };
+
+    /// Um app sem disco, rede nem bandeja, em que nenhuma tarefa consegue ser criada.
+    fn app_without_tasks() -> KeepApp {
+        fn refuse(_: &str, _: Task) -> std::io::Result<()> {
+            Err(std::io::Error::other("sem recursos"))
+        }
+        let (sender, events) = mpsc::channel();
+        let context = egui::Context::default();
+        let logo = context.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR);
+        let config = Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() };
+        let mailbox = Mailbox { sender, context, start: refuse };
+        KeepApp::blank(mailbox, events, config, logo)
+    }
+
+    #[test]
+    fn a_login_that_cannot_start_stops_waiting() {
+        let mut app = app_without_tasks();
+        app.log_in();
+        assert!(app.login.is_none());
+        assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
+    }
+
+    #[test]
+    fn a_stream_that_cannot_start_goes_back_to_idle() {
+        let mut app = app_without_tasks();
+        app.account = Some(Account::preview());
+        app.source = Some(SourceId::Monitor(1));
+        app.start_stream();
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
+    }
+
+    #[test]
+    fn an_update_check_that_cannot_start_frees_the_button() {
+        let mut app = app_without_tasks();
+        app.check_update();
+        assert!(!app.update_busy);
+        assert_eq!(app.update_status, "Não foi possível consultar atualizações.");
+        // A consulta também é feita sozinha: não abre um erro na tela.
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn an_update_download_that_cannot_start_frees_the_button() {
+        let mut app = app_without_tasks();
+        app.release = Some(Release { version: "v9.9.9".to_owned(), assets: Vec::new() });
+        app.download_update();
+        assert!(!app.update_busy);
+        assert_eq!(app.update_status, "Não foi possível preparar a atualização.");
+        assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
+    }
 
     #[test]
     fn an_unavailable_choice_never_falls_back_to_a_monitor() {
