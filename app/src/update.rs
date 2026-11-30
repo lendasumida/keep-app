@@ -8,7 +8,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::windows::fs::OpenOptionsExt,
@@ -264,17 +264,30 @@ fn start_and_confirm(target: &Path, ready: &Path, timeout: Duration) -> Result<(
     }
 }
 
+fn own_stage() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|exe| stage_of(&exe).ok())
+}
+
+/// Esta versão foi aberta pelo atualizador, e a anterior espera a confirmação dela.
+pub fn started_by_updater() -> bool {
+    own_stage()
+        .is_some_and(|stage| asks_confirmation(std::env::args_os().skip(1), &stage.join("ready")))
+}
+
+/// `args` sem o nome do programa.
+fn asks_confirmation(mut args: impl Iterator<Item = OsString>, ready: &Path) -> bool {
+    args.next().as_deref() == Some(OsStr::new(ACK_FLAG))
+        && args.next().is_some_and(|path| Path::new(&path) == ready)
+}
+
 /// Chamado depois de criar a interface: confirma ao atualizador que esta versão abriu
 /// e limpa a pasta de atualização quando a anterior já tiver saído.
 pub fn finish_startup() {
-    let Some(stage) = std::env::current_exe().ok().and_then(|exe| stage_of(&exe).ok()) else {
+    let Some(stage) = own_stage() else {
         return;
     };
     let ready = stage.join("ready");
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(OsStr::new(ACK_FLAG))
-        && args.next().is_some_and(|path| Path::new(&path) == ready)
-    {
+    if started_by_updater() {
         let _ = fs::write(&ready, b"ready");
     }
     if !stage.is_dir() {
@@ -305,6 +318,17 @@ mod tests {
         for v in ["0.1.0", "0.0.9", "1.0.0-beta", "1.0"] {
             assert!(!is_newer(v, "0.1.0"));
         }
+    }
+
+    #[test]
+    fn only_the_updater_argument_counts() {
+        let ready = Path::new(r"C:\Keep\.keep-update\ready");
+        let asks = |args: &[&str]| asks_confirmation(args.iter().map(OsString::from), ready);
+        assert!(asks(&["--keep-update-ack", r"C:\Keep\.keep-update\ready"]));
+        assert!(!asks(&["--keep-update-ack", r"C:\Outra\.keep-update\ready"]));
+        assert!(!asks(&["--keep-update-ack"]));
+        assert!(!asks(&["--outro", r"C:\Keep\.keep-update\ready"]));
+        assert!(!asks(&[]));
     }
 
     #[test]
