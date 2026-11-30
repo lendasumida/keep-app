@@ -512,9 +512,9 @@ fn live_warnings(status: &Status) -> Vec<&str> {
         // Primeiro o que muda o que quem assiste vê.
         video.problem.as_deref(),
         video.notice,
-        // Fica até outra troca: não pode esconder o que acontece com a imagem agora.
-        video.switch_problem,
         status.audio_problem.as_deref(),
+        // Fica até outra troca: não pode esconder o que está acontecendo agora.
+        video.switch_problem,
         video.rate_problem,
         software,
     ]
@@ -602,7 +602,7 @@ mod tests {
         status.audio_problem = Some("som".to_owned());
         assert_eq!(
             live_warnings(&status),
-            ["fechada", "minimizada", "troca", "som", "limite", SOFTWARE_ENCODER]
+            ["fechada", "minimizada", "som", "troca", "limite", SOFTWARE_ENCODER]
         );
         status.video.hardware = true;
         assert_eq!(live_warnings(&status).last(), Some(&"limite"));
