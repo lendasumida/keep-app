@@ -7,6 +7,7 @@ pub mod com;
 pub mod config;
 pub mod dpapi;
 pub mod hotkey;
+pub mod instance;
 pub mod lives;
 pub mod presence;
 pub mod rtc;
