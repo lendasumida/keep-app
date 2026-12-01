@@ -77,5 +77,25 @@
   },
   "error": {
     "error": "You are not a member of an allowed server."
-  }
+  },
+  "errors": [
+    { "status": 400, "code": "invalid-json", "error": "Invalid JSON." },
+    { "status": 400, "code": "missing-login-code", "error": "Missing login code." },
+    { "status": 401, "code": "login-required", "error": "Sign in with Discord first." },
+    { "status": 401, "code": "login-required", "error": "Sign in with Discord again." },
+    { "status": 403, "code": "not-a-member", "error": "You are not a member of an allowed server." },
+    { "status": 403, "code": "stream-not-allowed", "error": "You cannot stream yet: accept the server rules or wait for your timeout to end." },
+    { "status": 403, "code": "owner-only", "error": "Only the owner can see this report." },
+    { "status": 404, "code": "not-found", "error": "Not found." },
+    { "status": 413, "code": "request-too-large", "error": "Request too large." },
+    { "status": 426, "code": "websocket-required", "error": "Expected a WebSocket upgrade." },
+    { "status": 429, "code": "rate-limited", "error": "Too many requests. Try again in a minute." },
+    { "status": 500, "code": "room-not-created", "error": "Could not create the room. Try again." },
+    { "status": 502, "code": "announcement-failed", "error": "The bot could not post in the announcement channel. Check View Channel, Send Messages, and Embed Links." },
+    { "status": 502, "code": "discord-unavailable", "error": "Could not reach Discord. Try again." },
+    { "status": 502, "code": "discord-unavailable", "error": "Discord is unavailable. Try again." },
+    { "status": 502, "code": "discord-unavailable", "error": "Discord returned no token." },
+    { "status": 503, "code": "server-not-configured", "error": "Discord login is not configured on this server." },
+    { "status": 503, "code": "server-not-configured", "error": "The Keep server is not configured for the app." }
+  ]
 }

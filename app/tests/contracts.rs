@@ -12,7 +12,7 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use keep::{
     rtc::Host,
-    server::{RelayState, Server},
+    server::{RelayState, Server, Unauthorized},
     signal::{self, Event, Frame, Hello},
 };
 use serde_json::{Value, json};
@@ -89,6 +89,11 @@ impl Asked {
 
 /// Um servidor que responde uma vez a cada pedido, na ordem, e conta o que recebeu.
 fn http_server(answers: Vec<(u16, Value)>) -> (Server, mpsc::Receiver<Asked>) {
+    raw_server(answers.into_iter().map(|(status, body)| (status, body.to_string())).collect())
+}
+
+/// O mesmo, com o corpo exatamente como escrito.
+fn raw_server(answers: Vec<(u16, String)>) -> (Server, mpsc::Receiver<Asked>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = Server::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let (seen, asked) = mpsc::channel();
@@ -114,7 +119,6 @@ fn http_server(answers: Vec<(u16, Value)>) -> (Server, mpsc::Receiver<Asked>) {
             if length > 0 {
                 request.body = serde_json::from_slice(&body).unwrap();
             }
-            let answer = answer.to_string();
             write!(
                 reader.get_mut(),
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
@@ -256,6 +260,131 @@ fn a_refusal_is_explained_without_the_server_text() {
     let shown = server.create_room("acesso-de-exemplo", true, true).unwrap_err().to_string();
     assert!(!shown.contains(text(&http, "/error/error")), "{shown}");
     assert!(shown.contains("autorizado"), "{shown}");
+}
+
+/// O que o app mostra ao receber este status e este corpo ao criar uma sala.
+fn shown(status: u16, body: Value) -> anyhow::Error {
+    let (server, _asked) = http_server(vec![(status, body)]);
+    server.create_room("acesso-de-exemplo", true, true).unwrap_err()
+}
+
+const RULES: &str = "Você ainda não pode transmitir: aceite as regras do servidor no Discord ou espere o castigo terminar.";
+const NOT_MEMBER: &str = "Sua conta não está em um servidor autorizado.";
+const MISSING: &str =
+    "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.";
+const BOT: &str = "O bot não conseguiu publicar o aviso no Discord. Desmarque o aviso para transmitir assim mesmo, ou confira as permissões do bot no canal.";
+const DISCORD: &str = "Não foi possível falar com o Discord. Tente de novo.";
+const NOT_CONFIGURED: &str = "O servidor Keep não está configurado para o app.";
+const UNFINISHED: &str = "O servidor Keep não conseguiu concluir o pedido. Tente de novo.";
+const TOO_MANY: &str = "Muitos pedidos seguidos. Espere um minuto e tente de novo.";
+const OWNER_ONLY: &str = "Só o dono do bot pode ver este relatório.";
+
+fn refused(status: u16) -> String {
+    format!("O servidor Keep recusou o pedido (código {status}).")
+}
+
+#[test]
+fn every_refusal_in_the_catalogue_is_explained() {
+    let http = corpus(HTTP);
+    let catalogue = http["errors"].as_array().unwrap();
+    assert!(!catalogue.is_empty());
+    for entry in catalogue {
+        let status = u16::try_from(entry["status"].as_u64().unwrap()).unwrap();
+        let code = text(entry, "/code");
+        let error = shown(status, json!({ "error": entry["error"], "code": code }));
+        // Só o 401 faz o app renovar a sessão ou pedir um novo login.
+        assert_eq!(error.downcast_ref::<Unauthorized>().is_some(), status == 401, "{code}");
+        if status == 401 {
+            continue;
+        }
+        let expected = match code {
+            "not-a-member" => NOT_MEMBER.to_owned(),
+            "stream-not-allowed" => RULES.to_owned(),
+            "owner-only" => OWNER_ONLY.to_owned(),
+            "not-found" => MISSING.to_owned(),
+            "rate-limited" => TOO_MANY.to_owned(),
+            "room-not-created" => UNFINISHED.to_owned(),
+            "announcement-failed" => BOT.to_owned(),
+            "discord-unavailable" => DISCORD.to_owned(),
+            "server-not-configured" => NOT_CONFIGURED.to_owned(),
+            // Erros do próprio programa: nada a pedir à pessoa.
+            "invalid-json" | "missing-login-code" | "request-too-large" | "websocket-required" => {
+                refused(status)
+            }
+            other => panic!("código sem frase no teste: {other}"),
+        };
+        assert_eq!(error.to_string(), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_server_without_codes_is_explained_as_before() {
+    let http = corpus(HTTP);
+    for entry in http["errors"].as_array().unwrap() {
+        let status = u16::try_from(entry["status"].as_u64().unwrap()).unwrap();
+        let message = text(entry, "/error");
+        let error = shown(status, json!({ "error": message }));
+        assert_eq!(error.downcast_ref::<Unauthorized>().is_some(), status == 401, "{message}");
+        let expected = match status {
+            401 => continue,
+            403 if message.starts_with("You cannot stream yet") => RULES.to_owned(),
+            403 => NOT_MEMBER.to_owned(),
+            404 => MISSING.to_owned(),
+            500 => UNFINISHED.to_owned(),
+            502 if message.starts_with("The bot could not post") => BOT.to_owned(),
+            502 => DISCORD.to_owned(),
+            503 => NOT_CONFIGURED.to_owned(),
+            other => refused(other),
+        };
+        assert_eq!(error.to_string(), expected, "{message}");
+    }
+}
+
+#[test]
+fn the_code_decides_and_remote_text_is_never_shown() {
+    let reworded = json!({ "error": "Reworded text.", "code": "stream-not-allowed" });
+    assert_eq!(shown(403, reworded).to_string(), RULES);
+    // Código que este app não conhece: vale o status, sem olhar a frase.
+    let newer = json!({ "error": "You cannot stream yet: new rule.", "code": "from-the-future" });
+    assert_eq!(shown(403, newer).to_string(), NOT_MEMBER);
+    let unknown = json!({ "error": "Secret detail.", "code": "from-the-future" });
+    assert_eq!(shown(418, unknown).to_string(), refused(418));
+    // Um código que não é texto é ignorado, como se faltasse.
+    let odd = json!({ "error": "The bot could not post.", "code": 7 });
+    assert_eq!(shown(502, odd).to_string(), BOT);
+    // Cada código conhecido decide sozinho, mesmo com um status que não combina.
+    for (code, expected) in [
+        ("not-a-member", NOT_MEMBER),
+        ("stream-not-allowed", RULES),
+        ("owner-only", OWNER_ONLY),
+        ("not-found", MISSING),
+        ("rate-limited", TOO_MANY),
+        ("room-not-created", UNFINISHED),
+        ("announcement-failed", BOT),
+        ("discord-unavailable", DISCORD),
+        ("server-not-configured", NOT_CONFIGURED),
+    ] {
+        let body = json!({ "error": "Any text.", "code": code });
+        assert_eq!(shown(418, body).to_string(), expected, "{code}");
+    }
+    // JSON válido em outro formato.
+    assert_eq!(shown(502, json!("texto")).to_string(), "o servidor Keep respondeu 502");
+}
+
+#[test]
+fn a_body_that_is_not_the_expected_json_is_reported_by_status() {
+    let bodies = ["<html>Bad gateway</html>", r#"{"error":"cortado","code":"#, ""];
+    for status in [401, 429, 502] {
+        for body in bodies {
+            let (server, _asked) = raw_server(vec![(status, body.to_owned())]);
+            let error = server.create_room("acesso-de-exemplo", true, true).unwrap_err();
+            // O 401 vale mesmo sem corpo legível: é o que pede um novo login.
+            assert_eq!(error.downcast_ref::<Unauthorized>().is_some(), status == 401);
+            if status != 401 {
+                assert_eq!(error.to_string(), format!("o servidor Keep respondeu {status}"));
+            }
+        }
+    }
 }
 
 #[tokio::test]

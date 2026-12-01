@@ -266,28 +266,62 @@ fn read<T: DeserializeOwned>(result: Result<Response<Body>, ureq::Error>) -> Res
     #[derive(Deserialize)]
     struct Failure {
         error: String,
+        /// Fixo, diferente da frase; servidores anteriores não o mandam.
+        #[serde(default)]
+        code: Option<serde_json::Value>,
     }
     match response.body_mut().read_json::<Failure>() {
-        Ok(failure) => Err(anyhow!("{}", translate(status, &failure.error))),
+        Ok(failure) => {
+            let code = failure.code.as_ref().and_then(serde_json::Value::as_str);
+            Err(anyhow!("{}", explain(status, code, &failure.error)))
+        }
         Err(_) => bail!("o servidor Keep respondeu {status}"),
     }
 }
 
-/// As mensagens do servidor vêm em inglês.
+/// A frase em português de uma recusa. O código decide; um código desconhecido vale pelo
+/// status, sem olhar o texto; sem código, o servidor é antigo e o texto ainda conta.
+fn explain(status: u16, code: Option<&str>, message: &str) -> String {
+    let Some(code) = code else {
+        return translate(status, message);
+    };
+    let known = match code {
+        "not-a-member" => "Sua conta não está em um servidor autorizado.",
+        "stream-not-allowed" => HELD,
+        "owner-only" => "Só o dono do bot pode ver este relatório.",
+        "not-found" => OUTDATED,
+        "rate-limited" => "Muitos pedidos seguidos. Espere um minuto e tente de novo.",
+        "room-not-created" => UNFINISHED,
+        "announcement-failed" => BOT_FAILED,
+        "discord-unavailable" => DISCORD_FAILED,
+        "server-not-configured" => NOT_CONFIGURED,
+        _ => {
+            log::warn!("servidor Keep respondeu {status} ({code}): {message}");
+            return translate(status, "");
+        }
+    };
+    known.to_owned()
+}
+
+const HELD: &str = "Você ainda não pode transmitir: aceite as regras do servidor no Discord ou espere o castigo terminar.";
+const OUTDATED: &str =
+    "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.";
+const BOT_FAILED: &str = "O bot não conseguiu publicar o aviso no Discord. Desmarque o aviso para transmitir assim mesmo, ou confira as permissões do bot no canal.";
+const DISCORD_FAILED: &str = "Não foi possível falar com o Discord. Tente de novo.";
+const NOT_CONFIGURED: &str = "O servidor Keep não está configurado para o app.";
+const UNFINISHED: &str = "O servidor Keep não conseguiu concluir o pedido. Tente de novo.";
+
+/// Para recusas sem código conhecido. As mensagens do servidor vêm em inglês.
 fn translate(status: u16, message: &str) -> String {
     let known = match status {
-        403 if message.starts_with("You cannot stream yet") => {
-            "Você ainda não pode transmitir: aceite as regras do servidor no Discord ou espere o castigo terminar."
-        }
+        403 if message.starts_with("You cannot stream yet") => HELD,
         403 => "Sua conta não está em um servidor autorizado.",
-        404 => "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.",
+        404 => OUTDATED,
         409 => "Entre em um canal de voz do Discord e tente de novo.",
-        502 if message.starts_with("The bot could not post") => {
-            "O bot não conseguiu publicar o aviso no Discord. Desmarque o aviso para transmitir assim mesmo, ou confira as permissões do bot no canal."
-        }
-        502 => "Não foi possível falar com o Discord. Tente de novo.",
-        503 => "O servidor Keep não está configurado para o app.",
-        500 => "O servidor Keep não conseguiu concluir o pedido. Tente de novo.",
+        502 if message.starts_with("The bot could not post") => BOT_FAILED,
+        502 => DISCORD_FAILED,
+        503 => NOT_CONFIGURED,
+        500 => UNFINISHED,
         _ => {
             log::warn!("servidor Keep respondeu {status}: {message}");
             return format!("O servidor Keep recusou o pedido (código {status}).");

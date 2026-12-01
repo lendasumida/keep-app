@@ -55,21 +55,39 @@ Campos:
 
 ### Recusas
 
-Corpo `{ "error": "<frase em inglês>" }` (`error`). O app escolhe a frase em português pelo
-status e, em dois casos, pelo começo do texto. **401** faz o app pedir novo login.
+Corpo `{ "code": "<código>", "error": "<frase em inglês>" }`. O `code` é fixo e é o que um
+programa deve ler; a frase continua para quem não conhece códigos. O catálogo, com cada
+frase, está em `errors` no `http.json`. Códigos novos podem ser acrescentados; os
+existentes não mudam de nome nem de sentido.
 
-| Status | Quando |
-|---|---|
-| 400 | Pedido de login ou JSON inválido |
-| 401 | Falta o login ou ele não vale mais |
-| 403 | Fora do servidor permitido; regras pendentes ou castigo (`You cannot stream yet…`); relatório sem ser o dono |
-| 404 | Rota desconhecida |
-| 413 | Pedido de login grande demais (em `/api/app/rooms`, um corpo grande vira os padrões) |
-| 426 | `/api/app/lives` sem WebSocket |
-| 429 | Pedidos demais de um endereço (`Retry-After: 60`) |
-| 500 | Não foi possível criar a sala |
-| 502 | Discord indisponível; o bot não publicou o aviso (`The bot could not post…`) |
-| 503 | Servidor sem a configuração necessária |
+| Status | `code` | Quando |
+|---|---|---|
+| 400 | `invalid-json`, `missing-login-code` | Pedido de login mal formado |
+| 401 | `login-required` | Falta o login ou ele não vale mais |
+| 403 | `not-a-member` | Fora do servidor permitido |
+| 403 | `stream-not-allowed` | Regras pendentes ou castigo |
+| 403 | `owner-only` | Relatório pedido por quem não é o dono |
+| 404 | `not-found` | Rota desconhecida em `/api/app/` |
+| 413 | `request-too-large` | Pedido de login grande demais (em `/api/app/rooms`, um corpo grande vira os padrões) |
+| 426 | `websocket-required` | `/api/app/lives` sem WebSocket |
+| 429 | `rate-limited` | Pedidos demais de um endereço (`Retry-After: 60`) |
+| 500 | `room-not-created` | Não foi possível criar a sala |
+| 502 | `announcement-failed` | O bot não publicou o aviso |
+| 502 | `discord-unavailable` | Discord indisponível |
+| 503 | `server-not-configured` | Servidor sem a configuração necessária |
+
+O app:
+
+- trata **401** como pedido de novo login, qualquer que seja o corpo;
+- com um `code` conhecido, mostra a frase dele em português;
+- com um `code` desconhecido, escolhe a frase só pelo status, sem mostrar o texto recebido;
+- sem `code` (servidor anterior), escolhe pelo status e, em dois casos, pelo começo da
+  frase (`You cannot stream yet…`, `The bot could not post…`).
+
+Apps até a 0.3.0 ignoram `code` e dependem da frase: **não mude essas duas frases** enquanto
+eles forem usados. A lista de lives decide só pelo status.
+
+**Ordem de publicação:** primeiro o servidor, depois o app.
 
 ## WebSocket da sala
 
@@ -155,6 +173,6 @@ renovada de hora em hora.
   `x-peek-token` enviado pela página, nem como a tela reage. Fica para os testes no
   navegador.
 - O app lendo as mensagens `serverToViewer`, que são só da página.
-- Das recusas HTTP, só a de quem não está no servidor tem exemplo; `bad-request`,
-  `bad-json` e os estados `blocked` e `off` não têm.
+- Os erros `bad-request` e `bad-json` do WebSocket e os estados `blocked` e `off` não têm
+  exemplo.
 - Uma conexão de vídeo de verdade.
