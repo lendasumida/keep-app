@@ -92,6 +92,10 @@ cargo build --release      # target\release\keep.exe
 O GitHub Actions testa e compila, **espera a aprovação** do dono em **Actions → Review deployments** e só então assina
 e publica o `keep-portable.exe`.
 
+### Cópia no Pull Request do servidor
+
+`node scripts/compare-windows-app.mjs` mostra no que a pasta `windows-app/` do Pull Request difere deste repositório, sem alterar nenhum dos dois. Veja [como usar](design/WINDOWS-APP-SYNC.md).
+
 ### Servidor
 
 O app depende do Worker do Keep (projeto separado):
