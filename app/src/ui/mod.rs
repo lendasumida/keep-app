@@ -1,13 +1,26 @@
 //! A janela do Keep: estado e tarefas em segundo plano. O desenho fica em `view` (a
 //! estrutura), `stream` e `settings` (as telas), `sidebar` e `widgets`.
 
+mod auth;
+mod choice;
 #[cfg(debug_assertions)]
 mod preview;
 mod settings;
 mod sidebar;
 mod stream;
+mod tasks;
+mod updates;
 mod view;
 mod widgets;
+
+use auth::{download_avatar, finish_login};
+#[cfg(test)]
+use choice::{Choice, follow_rejected_switch, idle_source, merge_windows, start_warning};
+use choice::{StartWarning, missing_text, screen_notice, window_label};
+#[cfg(test)]
+use tasks::Task;
+use tasks::{Event, Mailbox, start_thread};
+use updates::{CHECK_FAILED, PREPARE_FAILED};
 
 use std::{
     collections::HashMap,
@@ -20,12 +33,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use eframe::egui;
 use keep::{
-    account::{self, Account},
+    account::Account,
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
-    config::{Config, SavedSource},
+    config::Config,
     hotkey::Hotkey,
     instance::Instance,
     lives,
@@ -35,7 +48,6 @@ use keep::{
     tray::{self, Tray},
     update::{self, Release},
     video::{
-        pipeline::SWITCH_FAILED,
         pipeline::VideoSettings,
         sources::{self, Source, SourceId},
     },
@@ -61,36 +73,7 @@ const SAVE_FAILED: &str = "Não foi possível salvar as configurações. O Keep 
 const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 /// O servidor também guarda a consulta por um minuto.
 const USAGE_REFRESH: Duration = Duration::from_secs(60);
-const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
 const TASK_FAILED: &str = "O Windows não conseguiu iniciar a tarefa. Tente de novo.";
-const CHECK_FAILED: &str = "Não foi possível consultar atualizações.";
-const PREPARE_FAILED: &str = "Não foi possível preparar a atualização.";
-
-enum Event {
-    PerAppSupport(bool),
-    Apps(Vec<sessions::AudioApp>),
-    /// O resultado e a tentativa a que ele pertence.
-    Login(Arc<AtomicBool>, Result<Account>),
-    Avatar(egui::ColorImage),
-    Started(Result<Box<Session>>, Box<Account>),
-    Stopped,
-    Update(Result<Option<Release>>),
-    UpdateProgress(u64),
-    UpdatePrepared(Result<update::Prepared>),
-    /// Hora da consulta feita sozinha depois de abrir.
-    AutoCheck,
-    UpdateApplied(Result<()>),
-    Tray(tray::Command),
-    /// Alguém abriu o Keep de novo.
-    Show,
-    /// O uso e, para o dono do bot, o consumo por live.
-    Usage(Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
-    /// Novidade da lista de lives, com o servidor e a conta da conexão.
-    Lives((String, String), lives::Update),
-    Renewed(Box<Account>),
-    /// Foto de alguém da lista; `None` se não carregou.
-    Photo(String, Option<egui::ColorImage>),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Screen {
@@ -103,12 +86,6 @@ enum Stream {
     Starting,
     Live(Box<Session>),
     Stopping,
-}
-
-type Task = Box<dyn FnOnce() + Send>;
-
-fn start_thread(name: &str, task: Task) -> std::io::Result<()> {
-    std::thread::Builder::new().name(name.to_owned()).spawn(task).map(drop)
 }
 
 /// O que a janela usa do ícone na bandeja; os testes colocam um inventado no lugar.
@@ -151,33 +128,6 @@ impl System {
         data_dir: keep::config::data_dir,
         watch_lives: sidebar::watch_lives,
     };
-}
-
-/// Envia eventos para a janela e pede que ela se redesenhe.
-#[derive(Clone)]
-struct Mailbox {
-    sender: mpsc::Sender<Event>,
-    context: egui::Context,
-    /// Cria a thread de uma tarefa; os testes trocam por uma que falha.
-    start: fn(&str, Task) -> std::io::Result<()>,
-}
-
-impl Mailbox {
-    fn post(&self, event: Event) -> bool {
-        let delivered = self.sender.send(event).is_ok();
-        self.context.request_repaint();
-        delivered
-    }
-
-    /// `false` quando o Windows não conseguiu criar a tarefa.
-    fn spawn(&self, name: &str, work: impl FnOnce(Mailbox) + Send + 'static) -> bool {
-        let mailbox = self.clone();
-        let spawned = (self.start)(name, Box::new(move || work(mailbox)));
-        if let Err(error) = &spawned {
-            log::error!("não foi possível criar a tarefa {name}: {error}");
-        }
-        spawned.is_ok()
-    }
 }
 
 pub struct KeepApp {
@@ -426,47 +376,6 @@ impl KeepApp {
             mailbox.post(Event::AutoCheck);
         });
     }
-    fn check_update(&mut self) {
-        if self.update_busy {
-            return;
-        }
-        self.update_busy = true;
-        self.update_status = "Consultando atualizações…".into();
-        self.update_deferred = false;
-        let started = self.mailbox.spawn("update-check", |mailbox| {
-            mailbox.post(Event::Update(update::check()));
-        });
-        if !started {
-            self.update_busy = false;
-            self.update_status = CHECK_FAILED.into();
-        }
-    }
-
-    fn download_update(&mut self) {
-        if self.update_busy || !matches!(self.stream, Stream::Idle) || self.login.is_some() {
-            return;
-        }
-        let Some(release) = self.release.clone() else {
-            return;
-        };
-        self.update_busy = true;
-        self.update_status = "Preparando atualização…".into();
-        let started = self.mailbox.spawn("update-download", move |mailbox| {
-            let mut last = 0;
-            let result = update::prepare(&release, |bytes| {
-                if bytes - last >= 256 * 1024 {
-                    last = bytes;
-                    mailbox.post(Event::UpdateProgress(bytes));
-                }
-            });
-            mailbox.post(Event::UpdatePrepared(result));
-        });
-        if !started {
-            self.update_busy = false;
-            self.update_status = PREPARE_FAILED.into();
-            self.error = Some(TASK_FAILED.into());
-        }
-    }
 
     fn start_tray(&mut self) {
         #[cfg(debug_assertions)]
@@ -479,43 +388,6 @@ impl KeepApp {
         }) {
             Ok(tray) => self.tray = Some(Box::new(tray)),
             Err(error) => log::warn!("sem ícone na bandeja: {error:#}"),
-        }
-    }
-
-    /// A tela selecionada é a que a pessoa escolheu (ou ela nunca escolheu).
-    fn source_matches_choice(&self) -> bool {
-        let Some(saved) = &self.config.source else {
-            return true;
-        };
-        self.source.is_some_and(|id| {
-            sources::describe(id, &self.monitors, &self.windows).as_ref() == Some(saved)
-        })
-    }
-
-    /// As listas precisam ser relidas: a escolha lembrada não é a selecionada, ou a
-    /// selecionada foi fechada.
-    fn needs_refresh(&self) -> bool {
-        !self.source_matches_choice() || self.source.is_some_and(SourceId::is_gone)
-    }
-
-    /// A escolha lembrada, se ela não está disponível agora.
-    fn missing_source(&self) -> Option<&SavedSource> {
-        let saved = self.config.source.as_ref()?;
-        let found = chosen_source(saved, self.pinned, &self.monitors, &self.windows);
-        found.is_none().then_some(saved)
-    }
-
-    /// O aviso sobre a janela selecionada, se ela não estiver à vista.
-    fn selected_window_warning(&self) -> Option<StartWarning> {
-        let window = self.windows.iter().find(|window| Some(window.id) == self.source)?;
-        start_warning(&window.title, window.id.is_minimized(), window.id.is_hidden())
-    }
-
-    /// Guarda uma escolha feita na lista.
-    fn remember_source(&mut self) {
-        if let Some(id) = self.source {
-            self.config.source = sources::describe(id, &self.monitors, &self.windows);
-            self.pinned = Some(id);
         }
     }
 
@@ -654,29 +526,6 @@ impl KeepApp {
         Server::new(&self.config.server_url)
     }
 
-    fn restore_account(&mut self) {
-        self.avatar = None;
-        self.usage = None;
-        self.account = self.server().ok().and_then(|server| Account::load(&server));
-        self.fetch_avatar();
-        // Listar as janelas só faz sentido para quem já pode transmitir.
-        if self.account.is_some() {
-            self.refresh_sources();
-        }
-    }
-
-    fn fetch_avatar(&self) {
-        let Some(url) = self.account.as_ref().and_then(|a| a.user.avatar_url.clone()) else {
-            return;
-        };
-        self.mailbox.spawn("avatar", move |mailbox| match download_avatar(&url) {
-            Ok(image) => {
-                mailbox.post(Event::Avatar(image));
-            }
-            Err(error) => log::warn!("foto não carregada: {error:#}"),
-        });
-    }
-
     /// Baixa uma foto da lista uma única vez.
     fn fetch_photo(&mut self, url: String) {
         if self.photos.contains_key(&url) {
@@ -691,32 +540,6 @@ impl KeepApp {
         });
     }
 
-    fn refresh_sources(&mut self) {
-        self.monitors = (self.system.monitors)();
-        // O Windows não lista janelas escondidas. A escolhida continua na lista enquanto
-        // existir: sem isso a escolha cairia sozinha no monitor.
-        let selected = self.source;
-        self.windows = merge_windows((self.system.windows)(), &self.windows, |id| {
-            selected == Some(id) && !id.is_gone()
-        });
-        self.select_source();
-    }
-
-    /// Ajusta a seleção às listas atuais.
-    fn select_source(&mut self) {
-        // Durante a transmissão a escolha não muda sozinha: a tela passaria a mostrar
-        // algo que não está no ar.
-        if matches!(self.stream, Stream::Idle) {
-            let saved = self.config.source.as_ref();
-            let (monitors, windows) = (&self.monitors, &self.windows);
-            self.source = idle_source(saved, self.source, self.pinned, monitors, windows);
-            // Uma que só entrou no lugar dela, com outro título, não é fixada.
-            if self.source_matches_choice() {
-                self.pinned = self.source;
-            }
-        }
-    }
-
     fn apply_server(&mut self) {
         match keep::server::normalize_url(&self.server_input) {
             Ok(url) => {
@@ -727,44 +550,6 @@ impl KeepApp {
             }
             Err(error) => self.error = Some(capitalize(&error.to_string())),
         }
-    }
-
-    fn log_in(&mut self) {
-        let server = match self.server() {
-            Ok(server) => server,
-            Err(error) => {
-                self.error = Some(capitalize(&error.to_string()));
-                return;
-            }
-        };
-        self.error = None;
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.login = Some(cancel.clone());
-        let started = self.mailbox.spawn("login", move |mailbox| {
-            let result = account::login(&server, &cancel);
-            mailbox.post(Event::Login(cancel, result));
-        });
-        if !started {
-            self.login = None;
-            self.error = Some(TASK_FAILED.into());
-        }
-    }
-
-    fn cancel_login(&mut self) {
-        if let Some(cancel) = self.login.take() {
-            cancel.store(true, Ordering::Release);
-        }
-    }
-
-    fn log_out(&mut self) {
-        // Fecha a conexão da lista antes de apagar a sessão.
-        self.live_list = sidebar::LiveList::default();
-        Account::forget();
-        self.usage = None;
-        self.report = None;
-        self.account = None;
-        self.avatar = None;
-        self.screen = Screen::Stream;
     }
 
     fn start_stream(&mut self) {
@@ -992,51 +777,6 @@ impl KeepApp {
         }
     }
 
-    /// Abre a versão nova. As configurações são salvas antes, porque ela vai lê-las.
-    fn restart_into(&mut self, prepared: update::Prepared) {
-        let started = self.config.save().and_then(|()| {
-            self.update_status = "Reiniciando…".into();
-            let spawned = self.mailbox.spawn("update-apply", move |mailbox| {
-                mailbox.post(Event::UpdateApplied(prepared.apply()));
-            });
-            spawned.then_some(()).ok_or_else(|| anyhow!("o Windows não deixou iniciar a troca"))
-        });
-        match started {
-            Ok(()) => self.restarting = true,
-            Err(error) => self.update_failed(&error),
-        }
-    }
-
-    fn update_failed(&mut self, error: &anyhow::Error) {
-        self.update_busy = false;
-        self.update_status = "Não foi possível atualizar.".into();
-        self.error = Some(capitalize(&format!("{error:#}")));
-    }
-    /// Desfaz na tela uma troca de fonte ou formato que não deu certo, e avisa.
-    fn sync_choice(&mut self) {
-        let Stream::Live(session) = &self.stream else {
-            return;
-        };
-        let rejected = session.rejected_switches();
-        let requested = session.video_choice();
-        let shown = self.source;
-        let choice = Choice { source: &mut self.source, stretch: &mut self.config.stretch };
-        if !follow_rejected_switch(&mut self.rejected_seen, rejected, requested, choice) {
-            return;
-        }
-        self.live_stretch = self.config.stretch;
-        // Lembra a fonte que ficou no ar; se ela já foi fechada, a lembrança não muda.
-        // Quando só o formato falhou, a janela lembrada continua a mesma.
-        if self.source != shown
-            && let Some(saved) =
-                self.source.and_then(|id| sources::describe(id, &self.monitors, &self.windows))
-        {
-            self.config.source = Some(saved);
-            self.pinned = self.source;
-        }
-        self.notify(SWITCH_FAILED);
-    }
-
     /// O status do Discord existe só com a transmissão no ar e a opção ligada.
     fn sync_presence(&mut self) {
         let activity = match &self.stream {
@@ -1209,155 +949,6 @@ impl SupportProbe {
     }
 }
 
-/// O que dizer antes de iniciar sobre a janela escolhida.
-#[derive(Debug, PartialEq, Eq)]
-enum StartWarning {
-    /// Não dá para iniciar.
-    Blocked(String),
-    /// Dá para iniciar, mas ainda não há o que mostrar.
-    NoPictureYet(String),
-}
-
-fn start_warning(title: &str, minimized: bool, hidden: bool) -> Option<StartWarning> {
-    let title = widgets::shorten(title, 40);
-    if hidden {
-        Some(StartWarning::Blocked(format!(
-            "“{title}” está escondida (como em outra área de trabalho). Traga-a de volta para \
-             transmitir."
-        )))
-    } else {
-        minimized.then(|| {
-            StartWarning::NoPictureYet(format!(
-                "“{title}” está minimizada: quem assiste vê uma tela preta até você restaurar a \
-                 janela."
-            ))
-        })
-    }
-}
-
-/// O nome de uma janela na lista.
-fn window_label(title: &str, minimized: bool) -> String {
-    let title = widgets::shorten(title, 60);
-    if minimized { format!("{title} (minimizada)") } else { title }
-}
-
-/// A lista nova de janelas, mais as que já estavam nela e `keep` manda manter.
-fn merge_windows(
-    mut found: Vec<Source>,
-    before: &[Source],
-    keep: impl Fn(SourceId) -> bool,
-) -> Vec<Source> {
-    let missing: Vec<Source> = before
-        .iter()
-        .filter(|old| !found.iter().any(|new| new.id == old.id) && keep(old.id))
-        .cloned()
-        .collect();
-    found.extend(missing);
-    found
-}
-
-/// A fonte selecionada fora da transmissão, depois de atualizar as listas. A escolha
-/// lembrada volta assim que aparecer. Enquanto uma janela não volta, o primeiro monitor
-/// fica no lugar dela, nunca outra janela; um monitor que sumiu não é substituído.
-fn idle_source(
-    saved: Option<&SavedSource>,
-    selected: Option<SourceId>,
-    pinned: Option<SourceId>,
-    monitors: &[Source],
-    windows: &[Source],
-) -> Option<SourceId> {
-    let Some(saved) = saved else {
-        let known = selected.filter(|&id| monitors.iter().chain(windows).any(|s| s.id == id));
-        return known.or_else(|| monitors.first().map(|s| s.id));
-    };
-    chosen_source(saved, pinned, monitors, windows).or_else(|| {
-        let window = matches!(saved, SavedSource::Window { .. });
-        monitors.first().filter(|_| window).map(|monitor| monitor.id)
-    })
-}
-
-/// A escolha lembrada, se ela está disponível. A janela escolhida continua valendo
-/// enquanto existir, mesmo que mude de título ou que outra passe a ter o título lembrado.
-/// Monitores são lembrados pela posição.
-fn chosen_source(
-    saved: &SavedSource,
-    pinned: Option<SourceId>,
-    monitors: &[Source],
-    windows: &[Source],
-) -> Option<SourceId> {
-    let kept = match saved {
-        SavedSource::Window { app, .. } => {
-            pinned.filter(|&id| windows.iter().any(|w| w.id == id && &w.app == app))
-        }
-        SavedSource::Monitor { .. } => None,
-    };
-    kept.or_else(|| sources::find(saved, monitors, windows))
-}
-
-/// O aviso na tela enquanto a escolha lembrada não está disponível.
-fn screen_notice(saved: &SavedSource, selected: Option<SourceId>) -> String {
-    match (saved, selected) {
-        (SavedSource::Window { .. }, Some(_)) => format!(
-            "“{}” não está disponível: o Monitor 1 inteiro está selecionado.",
-            saved_name(saved)
-        ),
-        _ => missing_text(saved),
-    }
-}
-
-/// O nome da escolha lembrada, curto o bastante para o aviso do Windows.
-fn saved_name(saved: &SavedSource) -> String {
-    match saved {
-        SavedSource::Monitor { index } => format!("Monitor {}", index + 1),
-        SavedSource::Window { title, .. } => widgets::shorten(title, 40),
-    }
-}
-
-/// O que dizer quando a escolha lembrada não está disponível e o atalho não pode valer.
-fn missing_text(saved: &SavedSource) -> String {
-    let action = match saved {
-        SavedSource::Monitor { .. } => "Conecte-o ou escolha outra tela",
-        SavedSource::Window { .. } => "Abra a janela ou inicie a transmissão pelo Keep",
-    };
-    format!("“{}” não está disponível. {action}.", saved_name(saved))
-}
-
-/// O que a tela mostra como escolhido enquanto a transmissão está no ar.
-struct Choice<'a> {
-    source: &'a mut Option<SourceId>,
-    stretch: &'a mut bool,
-}
-
-/// Depois de uma troca que falhou, a tela volta a mostrar o que o vídeo está pedindo, que
-/// é o que está no ar. `true` uma vez por falha.
-fn follow_rejected_switch(
-    seen: &mut u32,
-    rejected: u32,
-    requested: (SourceId, bool),
-    choice: Choice,
-) -> bool {
-    if *seen == rejected {
-        return false;
-    }
-    *seen = rejected;
-    (*choice.source, *choice.stretch) = (Some(requested.0), requested.1);
-    true
-}
-
-/// Conclui um login: só a tentativa em andamento grava a sessão. Roda na thread da
-/// janela, a mesma do botão Cancelar, então um cancelamento não passa despercebido.
-/// `None` quando a resposta é de uma tentativa cancelada.
-fn finish_login<A>(
-    current: &mut Option<Arc<AtomicBool>>,
-    attempt: &Arc<AtomicBool>,
-    result: Result<A>,
-    save: impl FnOnce(&A) -> Result<()>,
-) -> Option<Result<A>> {
-    current.as_ref().filter(|waiting| Arc::ptr_eq(waiting, attempt))?;
-    *current = None;
-    Some(result.and_then(|account| save(&account).map(|()| account)))
-}
-
 /// Grava as configurações que mudaram. `saved` só avança quando a gravação dá certo; uma
 /// falha é tentada de novo depois de `SAVE_RETRY`, porque isto roda a cada redesenho.
 /// `None` quando nada foi decidido nesta vez.
@@ -1442,21 +1033,6 @@ fn capitalize(text: &str) -> String {
         Some(first) => first.to_uppercase().chain(chars).collect(),
         None => String::new(),
     }
-}
-
-/// Foto do Discord, reduzida. Só aceita o endereço de imagens do próprio Discord.
-fn download_avatar(url: &str) -> Result<egui::ColorImage> {
-    if !url.starts_with("https://cdn.discordapp.com/") {
-        return Err(anyhow!("endereço de foto inesperado"));
-    }
-    let mut response = keep::server::http_agent().get(url).call()?;
-    if !response.status().is_success() {
-        return Err(anyhow!("o Discord respondeu {}", response.status()));
-    }
-    let bytes = response.body_mut().with_config().limit(AVATAR_LIMIT).read_to_vec()?;
-    let image = image::load_from_memory(&bytes)?.thumbnail(128, 128).to_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
-    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &image))
 }
 
 #[cfg(test)]
