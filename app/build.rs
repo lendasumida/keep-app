@@ -7,9 +7,14 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/keep.ico");
     println!("cargo:rerun-if-changed=keep.manifest");
     println!("cargo:rerun-if-changed=assets/THIRD-PARTY-LICENSES.txt");
+    println!("cargo:rerun-if-changed=assets/fonts/FONT-LICENSES.txt");
 
     // Comprimidas, as licenças somam poucas dezenas de KB no executável.
-    let licenses = fs::read("assets/THIRD-PARTY-LICENSES.txt").expect("faltam as licenças");
+    let mut licenses = fs::read("assets/THIRD-PARTY-LICENSES.txt").expect("faltam as licenças");
+    let font_licenses =
+        fs::read("assets/fonts/FONT-LICENSES.txt").expect("faltam as licenças das fontes");
+    licenses.extend_from_slice(b"\n\n");
+    licenses.extend_from_slice(&font_licenses);
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
     encoder.write_all(&licenses).expect("falha ao comprimir as licenças");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));

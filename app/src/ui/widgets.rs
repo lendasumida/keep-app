@@ -1,186 +1,760 @@
-//! Cores, tema e as peças que as telas têm em comum.
+//! Componentes reutilizáveis do Keep — Pixelcast e helpers compartilhados.
 
-use std::{path::Path, sync::OnceLock};
+use std::{ops::RangeInclusive, time::Duration};
 
 use eframe::egui::{
-    self, Button, Color32, CornerRadius, Popup, Pos2, RichText, Sense, Shape, Stroke, StrokeKind,
-    Ui, Vec2,
-    epaint::text::{FallbackRequest, FontInsert, FontPriority, InsertFontFamily},
-    vec2,
+    self, Align2, Color32, CornerRadius, Mesh, Popup, Rect, Response, RichText, Sense, Shape,
+    Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
 };
 
-pub const BACKGROUND: Color32 = Color32::from_rgb(30, 31, 34);
-/// Mais escura que o fundo, como a barra de servidores do Discord.
-pub const SIDEBAR: Color32 = Color32::from_rgb(22, 23, 25);
-pub const SURFACE: Color32 = Color32::from_rgb(43, 45, 49);
-pub const ACCENT: Color32 = Color32::from_rgb(88, 101, 242);
-pub const RED: Color32 = Color32::from_rgb(218, 55, 60);
-pub const GREEN: Color32 = Color32::from_rgb(35, 165, 89);
-pub const YELLOW: Color32 = Color32::from_rgb(240, 178, 50);
+use super::assets::{PixelAssets, PixelIcon};
+pub use super::theme::{
+    ACCENT, ACCENT_DARK, ACCENT_GLOW, BACKGROUND, BORDER_STEEL, BROWN, COPPER, COPPER_LIGHT, FOCUS,
+    GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SIDEBAR, SURFACE,
+    SURFACE_ELEVATED, SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    YELLOW, body_font, body_text, mono_font, pixel_font, pixel_heading, pixel_text, theme,
+};
 
-const ICON_BUTTON: f32 = 28.0;
-/// Contorno de quem está selecionado pelo teclado, nos controles desenhados pelo app.
-pub const FOCUS: Color32 = Color32::from_rgb(0, 168, 252);
+const ICON_BUTTON: f32 = 30.0;
 
-/// O contorno em volta de `rect`, enquanto o controle está selecionado.
-pub fn focus_ring(ui: &Ui, response: &egui::Response, rect: egui::Rect, corner: CornerRadius) {
+/// Contorno pixelado em volta de `rect` enquanto o controle está selecionado pelo teclado.
+pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, corner: CornerRadius) {
     if response.has_focus() {
-        // Por dentro, para a borda de uma área com rolagem não o cortar.
         ui.painter().rect_stroke(rect, corner, Stroke::new(2.0, FOCUS), StrokeKind::Inside);
     }
 }
 
-pub fn theme(context: &egui::Context) {
-    context.set_theme(egui::Theme::Dark);
-    context.add_font_provider(std::sync::Arc::new(fallback_font));
-    context.all_styles_mut(|style| {
-        style.spacing.item_spacing = vec2(8.0, 8.0);
-        style.spacing.button_padding = vec2(10.0, 5.0);
-        style.visuals.panel_fill = BACKGROUND;
-        style.visuals.window_fill = SURFACE;
-        style.visuals.selection.bg_fill = ACCENT;
-        style.visuals.selection.stroke.color = Color32::WHITE;
-        style.visuals.hyperlink_color = Color32::from_rgb(0, 168, 252);
-    });
+/// Pinta um bloco com contorno preto, sombra em bloco e realce superior pixelado.
+pub fn paint_pixel_box(
+    ui: &Ui,
+    rect: Rect,
+    fill: Color32,
+    border: Color32,
+    top_highlight: Option<Color32>,
+    shadow: Option<Color32>,
+    corner_rivet: Option<Color32>,
+) {
+    let painter = ui.painter();
+    if let Some(shadow_color) = shadow {
+        painter.rect_filled(
+            rect.translate(vec2(2.0, 2.0)),
+            CornerRadius::same(PIXEL_RADIUS),
+            shadow_color,
+        );
+    }
+    painter.rect_filled(rect, CornerRadius::same(PIXEL_RADIUS), fill);
+    if let Some(highlight) = top_highlight {
+        let inset = rect.shrink(1.0);
+        painter.line_segment(
+            [pos2(inset.left(), inset.top()), pos2(inset.right(), inset.top())],
+            Stroke::new(1.0, highlight),
+        );
+    }
+    if let Some(rivet) = corner_rivet {
+        let s = 2.0;
+        let inner = rect.shrink(3.0);
+        for pos in [
+            pos2(inner.left(), inner.top()),
+            pos2(inner.right() - s, inner.top()),
+            pos2(inner.left(), inner.bottom() - s),
+            pos2(inner.right() - s, inner.bottom() - s),
+        ] {
+            painter.rect_filled(Rect::from_min_size(pos, vec2(s, s)), CornerRadius::ZERO, rivet);
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(PIXEL_RADIUS),
+        Stroke::new(1.5, border),
+        StrokeKind::Inside,
+    );
 }
 
-/// O que a busca de fontes do sistema não encontra, por não pertencer a uma escrita:
-/// símbolos comuns em títulos, como “➤”, e a pontuação japonesa e chinesa, como “【”. Cada
-/// fonte é lida uma vez, no primeiro caractere que precisa dela.
-fn fallback_font(request: &FallbackRequest<'_>) -> Option<FontInsert> {
-    static SYMBOLS: OnceLock<Option<&'static [u8]>> = OnceLock::new();
-    static CJK: OnceLock<Option<&'static [u8]>> = OnceLock::new();
-    let first = request.cluster.chars().next()?;
-    let (name, cache, files): (_, _, &[&str]) = match first {
-        // Inclui a barra de som longo “ー” e as formas de largura inteira.
-        '\u{3000}'..='\u{303F}' | '\u{30FB}'..='\u{30FC}' | '\u{FF00}'..='\u{FFEF}' => {
-            // Sem a MS Gothic: os desenhos prontos dela ignoram a cor do texto.
-            ("Keep CJK", &CJK, &["YuGothM.ttc", "msyh.ttc"])
-        }
-        _ if first.is_alphabetic() => return None,
-        _ => ("Segoe UI Symbol", &SYMBOLS, &["seguisym.ttf"]),
-    };
-    let data = (*cache.get_or_init(|| {
-        let fonts = Path::new(&std::env::var_os("SystemRoot")?).join("Fonts");
-        let bytes = files.iter().find_map(|file| std::fs::read(fonts.join(file)).ok())?;
-        Some(bytes.leak())
-    }))?;
-    Some(FontInsert::new(
-        name,
-        egui::FontData::from_static(data),
-        vec![InsertFontFamily { family: request.family.clone(), priority: FontPriority::Lowest }],
-    ))
+/// Repete o padrão de dithering 8×8 sobre `rect` usando uma única malha texturizada.
+pub fn paint_dither_rect(ui: &Ui, rect: Rect, tile: &TextureHandle) {
+    let size = tile.size_vec2();
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return;
+    }
+    let uv =
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(rect.width() / size.x, rect.height() / size.y));
+    let mut mesh = Mesh::with_texture(tile.id());
+    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+    ui.painter().add(Shape::mesh(mesh));
 }
-/// Bloco de fundo claro que ocupa a largura toda.
-pub fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
+
+pub fn paint_sprite(ui: &Ui, rect: Rect, texture: &TextureHandle, tint: Color32) {
+    egui::Image::new(texture).tint(tint).paint_at(ui, rect);
+}
+
+/// Bloco com moldura pixelada, sombra e cabeçalho em dithering.
+pub fn pixel_panel<R>(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    icon: Option<PixelIcon>,
+    title: &str,
+    badge: Option<(&str, Color32)>,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let available = ui.available_width();
+    let frame = egui::Frame::new()
         .fill(SURFACE)
-        .corner_radius(8)
-        .inner_margin(12)
+        .stroke(Stroke::new(1.5, INK))
+        .corner_radius(CornerRadius::same(PIXEL_RADIUS))
+        .shadow(egui::Shadow { offset: [2, 2], blur: 0, spread: 0, color: PIXEL_SHADOW })
+        .inner_margin(egui::Margin::ZERO);
+
+    frame
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            content(ui)
+            ui.set_width(available);
+            // Faixa de cabeçalho com dithering sutil e detalhe em cobre
+            let (header_rect, _) = ui.allocate_exact_size(vec2(available, 30.0), Sense::hover());
+            ui.painter().rect_filled(header_rect, CornerRadius::ZERO, SURFACE_HEADER);
+            paint_dither_rect(ui, header_rect, &assets.dither_tile);
+            ui.painter().line_segment(
+                [
+                    pos2(header_rect.left() + 1.0, header_rect.top() + 1.0),
+                    pos2(header_rect.right() - 1.0, header_rect.top() + 1.0),
+                ],
+                Stroke::new(1.0, BORDER_STEEL),
+            );
+            ui.painter().line_segment(
+                [
+                    pos2(header_rect.left(), header_rect.bottom()),
+                    pos2(header_rect.right(), header_rect.bottom()),
+                ],
+                Stroke::new(1.5, INK),
+            );
+            // Pequenos rebites em cobre e marrom sombreado nos cantos do cabeçalho
+            for rx in [header_rect.left() + 4.0, header_rect.right() - 6.0] {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(pos2(rx + 1.0, header_rect.center().y), vec2(2.0, 2.0)),
+                    CornerRadius::ZERO,
+                    BROWN,
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_size(pos2(rx, header_rect.center().y - 1.0), vec2(2.0, 2.0)),
+                    CornerRadius::ZERO,
+                    COPPER,
+                );
+            }
+
+            let mut text_x = header_rect.left() + 10.0;
+            if let Some(icon_kind) = icon {
+                let icon_rect = Rect::from_center_size(
+                    pos2(text_x + 8.0, header_rect.center().y),
+                    vec2(16.0, 16.0),
+                );
+                paint_sprite(ui, icon_rect, assets.icon(icon_kind), Color32::WHITE);
+                text_x += 24.0;
+            }
+            ui.painter().text(
+                pos2(text_x, header_rect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                pixel_font(14.0),
+                TEXT_PRIMARY,
+            );
+            if let Some((badge_text, badge_color)) = badge {
+                let galley = ui.painter().layout_no_wrap(
+                    badge_text.to_owned(),
+                    pixel_font(11.0),
+                    badge_color,
+                );
+                let pill_w = galley.size().x + 12.0;
+                let pill_rect = Rect::from_min_size(
+                    pos2(header_rect.right() - 12.0 - pill_w, header_rect.center().y - 9.0),
+                    vec2(pill_w, 18.0),
+                );
+                paint_pixel_box(
+                    ui,
+                    pill_rect,
+                    SURFACE_SUNKEN,
+                    badge_color.gamma_multiply(0.7),
+                    None,
+                    None,
+                    None,
+                );
+                ui.painter().galley(
+                    pos2(pill_rect.left() + 6.0, pill_rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    badge_color,
+                );
+            }
+
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    content(ui)
+                })
+                .inner
         })
         .inner
 }
 
-/// Um bloco com título.
-pub fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
-    card(ui, |ui| {
-        ui.label(heading(title));
-        content(ui);
-    });
-}
-
 pub fn heading(title: &str) -> RichText {
-    RichText::new(title).size(16.0).strong()
+    pixel_heading(title)
 }
 
-/// Botão principal, colorido.
-pub fn primary(text: &str, color: Color32) -> Button<'_> {
-    Button::new(RichText::new(text).size(15.0).strong().color(Color32::WHITE))
-        .fill(color)
-        .corner_radius(8)
+/// Botão pixelado interativo com profundidade 3D e ícone opcional.
+pub fn pixel_button(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    icon: Option<PixelIcon>,
+    text: &str,
+    fill: Color32,
+    shadow_ledge: Color32,
+    min_size: Vec2,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        text_color,
+    );
+    let icon_space = if icon.is_some() { 22.0 } else { 0.0 };
+    let total_w = icon_space + galley.size().x;
+    let alloc_size = vec2(min_size.x.max(total_w + 22.0), min_size.y);
+
+    let (rect, response) = ui.allocate_exact_size(alloc_size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hovered = enabled && response.hovered();
+
+    let (bg, border, highlight) = if !enabled {
+        (SURFACE_SUNKEN, BORDER_STEEL, BORDER_STEEL)
+    } else if pressed {
+        (shadow_ledge, ACCENT_GLOW, shadow_ledge)
+    } else if hovered {
+        (fill.gamma_multiply(1.12), ACCENT_GLOW, TEXT_PRIMARY.gamma_multiply(0.35))
+    } else {
+        (fill, INK, TEXT_PRIMARY.gamma_multiply(0.24))
+    };
+
+    let draw_rect = if pressed { rect.translate(vec2(0.0, 2.0)) } else { rect };
+    if enabled && !pressed {
+        ui.painter().rect_filled(
+            rect.translate(vec2(0.0, 2.0)),
+            CornerRadius::same(PIXEL_RADIUS),
+            PIXEL_SHADOW,
+        );
+        let ledge = Rect::from_min_max(
+            pos2(rect.left() + 1.0, rect.bottom() - 3.0),
+            pos2(rect.right() - 1.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(ledge, CornerRadius::ZERO, shadow_ledge);
+    }
+
+    paint_pixel_box(ui, draw_rect, bg, border, Some(highlight), None, None);
+    focus_ring(ui, &response, draw_rect, CornerRadius::same(PIXEL_RADIUS));
+
+    let start_x = draw_rect.center().x - total_w / 2.0;
+
+    if let Some(kind) = icon {
+        let icon_rect =
+            Rect::from_center_size(pos2(start_x + 8.0, draw_rect.center().y), vec2(16.0, 16.0));
+        let tint = if enabled { Color32::WHITE } else { TEXT_MUTED };
+        paint_sprite(ui, icon_rect, assets.icon(kind), tint);
+    }
+    ui.painter().galley(
+        pos2(start_x + icon_space, draw_rect.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 
-/// Um "?" que abre a explicação da opção ao lado, com um clique.
-/// A explicação aparece na hora e fecha com outro clique no "?", um clique fora ou Esc.
+/// Botão hero de transmissão com contorno pixelado, profundidade 3D e pixels luminosos
+/// percorrendo a borda quando ativo ou sob o cursor.
+#[allow(clippy::too_many_arguments)]
+pub fn broadcast_button(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    icon: PixelIcon,
+    text: &str,
+    shortcut: Option<&str>,
+    fill: Color32,
+    ledge_color: Color32,
+    spark_color: Color32,
+    animate_spark: bool,
+) -> Response {
+    let size = vec2(ui.available_width(), 48.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    let label = match shortcut {
+        Some(keys) => format!("{text} ({keys})"),
+        None => text.to_owned(),
+    };
+    response
+        .widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
+
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hovered = enabled && response.hovered();
+    let active_fx = enabled && (hovered || animate_spark);
+
+    if active_fx {
+        ui.ctx().request_repaint_after(Duration::from_millis(65));
+    }
+
+    let (bg, border, top_rim) = if !enabled {
+        (SURFACE_SUNKEN, BORDER_STEEL, BORDER_STEEL)
+    } else if pressed {
+        (ledge_color, spark_color, ledge_color)
+    } else if hovered {
+        (fill.gamma_multiply(1.14), spark_color, TEXT_PRIMARY.gamma_multiply(0.42))
+    } else {
+        (fill, INK, spark_color.gamma_multiply(0.75))
+    };
+
+    let body = if pressed { rect.translate(vec2(0.0, 2.0)) } else { rect };
+    if enabled && !pressed {
+        ui.painter().rect_filled(
+            rect.translate(vec2(2.0, 3.0)),
+            CornerRadius::same(PIXEL_RADIUS),
+            PIXEL_SHADOW,
+        );
+        let under = Rect::from_min_max(
+            pos2(rect.left() + 1.0, rect.bottom() - 4.0),
+            pos2(rect.right() - 1.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(under, CornerRadius::ZERO, ledge_color);
+    }
+
+    paint_pixel_box(ui, body, bg, border, Some(top_rim), None, Some(COPPER_LIGHT));
+
+    // Pixels luminosos percorrendo o contorno no hover ou durante a transmissão.
+    if active_fx {
+        let t = ui.ctx().input(|i| i.time) as f32;
+        paint_perimeter_spark(ui, body, t * 0.45, spark_color);
+        paint_perimeter_spark(ui, body, t * 0.45 + 0.5, TEXT_PRIMARY);
+    }
+
+    focus_ring(ui, &response, body, CornerRadius::same(PIXEL_RADIUS));
+
+    let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), pixel_font(16.0), text_color);
+    let icon_rect_w = 24.0;
+    let gap = 10.0;
+    let total_w = icon_rect_w + gap + galley.size().x;
+    let icon_x = (body.center().x - total_w / 2.0).max(body.left() + 14.0);
+
+    let icon_rect = Rect::from_center_size(pos2(icon_x + 12.0, body.center().y), vec2(24.0, 24.0));
+    paint_sprite(
+        ui,
+        icon_rect,
+        assets.icon(icon),
+        if enabled { Color32::WHITE } else { TEXT_MUTED },
+    );
+
+    ui.painter().galley(
+        pos2(icon_x + icon_rect_w + gap, body.center().y - galley.size().y / 2.0),
+        galley,
+        text_color,
+    );
+
+    if let Some(keys) = shortcut {
+        let key_galley =
+            ui.painter().layout_no_wrap(keys.to_owned(), mono_font(11.0), TEXT_SECONDARY);
+        let pill_w = key_galley.size().x + 10.0;
+        let pill_rect = Rect::from_min_size(
+            pos2(body.right() - 10.0 - pill_w, body.center().y - 9.0),
+            vec2(pill_w, 18.0),
+        );
+        if pill_rect.left() > icon_x + total_w + 8.0 {
+            ui.painter().rect_filled(
+                pill_rect,
+                CornerRadius::same(PIXEL_RADIUS),
+                Color32::from_rgba_unmultiplied(12, 13, 22, 165),
+            );
+            ui.painter().rect_stroke(
+                pill_rect,
+                CornerRadius::same(PIXEL_RADIUS),
+                Stroke::new(1.0, BORDER_STEEL),
+                StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                pos2(pill_rect.left() + 5.0, pill_rect.center().y - key_galley.size().y / 2.0),
+                key_galley,
+                TEXT_SECONDARY,
+            );
+        }
+    }
+
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
+
+fn paint_perimeter_spark(ui: &Ui, rect: Rect, phase: f32, color: Color32) {
+    let p = phase.rem_euclid(1.0);
+    let w = rect.width();
+    let h = rect.height();
+    let perimeter = 2.0 * (w + h);
+    let d = p * perimeter;
+    let pos = if d < w {
+        pos2(rect.left() + d, rect.top())
+    } else if d < w + h {
+        pos2(rect.right() - 3.0, rect.top() + (d - w))
+    } else if d < 2.0 * w + h {
+        pos2(rect.right() - (d - w - h) - 3.0, rect.bottom() - 3.0)
+    } else {
+        pos2(rect.left(), rect.bottom() - (d - 2.0 * w - h) - 3.0)
+    };
+    ui.painter().rect_filled(Rect::from_min_size(pos, vec2(4.0, 4.0)), CornerRadius::ZERO, color);
+}
+
+/// Interruptor físico em pixel art para opções booleanas, com suporte completo a teclado.
+pub fn pixel_switch(
+    ui: &mut Ui,
+    checked: &mut bool,
+    label: &str,
+    active_color: Color32,
+) -> Response {
+    ui.horizontal(|ui| {
+        let (switch_rect, response) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *checked, label)
+        });
+        if response.clicked() {
+            *checked = !*checked;
+        }
+        let enabled = ui.is_enabled();
+        let housing_fill = if !enabled {
+            SURFACE_SUNKEN
+        } else if *checked {
+            active_color.gamma_multiply(0.32)
+        } else {
+            SURFACE_SUNKEN
+        };
+        let border = if response.hovered() && enabled { ACCENT_GLOW } else { INK };
+        paint_pixel_box(ui, switch_rect, housing_fill, border, None, None, None);
+
+        let knob_x = if *checked { switch_rect.right() - 15.0 } else { switch_rect.left() + 3.0 };
+        let knob_rect =
+            Rect::from_min_size(pos2(knob_x, switch_rect.top() + 3.0), vec2(12.0, 12.0));
+        let knob_color = if !enabled {
+            BORDER_STEEL
+        } else if *checked {
+            active_color
+        } else {
+            TEXT_MUTED
+        };
+        paint_pixel_box(
+            ui,
+            knob_rect,
+            knob_color,
+            INK,
+            Some(TEXT_PRIMARY.gamma_multiply(0.45)),
+            None,
+            None,
+        );
+        focus_ring(ui, &response, switch_rect, CornerRadius::same(PIXEL_RADIUS));
+
+        let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+        let text_response =
+            ui.add(egui::Label::new(body_text(label, 13.5, text_color)).sense(Sense::click()));
+        if text_response.clicked() && enabled {
+            *checked = !*checked;
+        }
+        response | text_response
+    })
+    .inner
+}
+
+/// Banco de teclas segmentado em pixel art (ex.: `720p | 1080p | Original`).
+pub fn pixel_segmented<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let enabled = ui.is_enabled();
+        for (value, label) in options {
+            let selected = *current == *value;
+            let text_galley =
+                ui.painter().layout_no_wrap((*label).to_owned(), body_font(12.5), TEXT_PRIMARY);
+            let width = (text_galley.size().x + 16.0).max(52.0);
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, *label)
+            });
+            if response.clicked() && enabled {
+                *current = *value;
+                changed = true;
+            }
+            let (fill, border, highlight, text_col) = if !enabled {
+                let f = if selected { ACCENT_DARK.gamma_multiply(0.55) } else { SURFACE_SUNKEN };
+                (f, BORDER_STEEL, None, TEXT_MUTED)
+            } else if selected {
+                (ACCENT, ACCENT_GLOW, Some(ACCENT_GLOW), TEXT_PRIMARY)
+            } else if response.hovered() {
+                (SURFACE_ELEVATED, ACCENT_GLOW, Some(BORDER_STEEL), TEXT_PRIMARY)
+            } else {
+                (SURFACE_SUNKEN, INK, None, TEXT_SECONDARY)
+            };
+            paint_pixel_box(ui, rect, fill, border, highlight, None, None);
+            focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+
+            let galley = ui.painter().layout_no_wrap(
+                (*label).to_owned(),
+                if selected { pixel_font(12.5) } else { body_font(12.5) },
+                text_col,
+            );
+            ui.painter().galley(
+                pos2(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                text_col,
+            );
+            if enabled {
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+        }
+    });
+    changed
+}
+
+/// Fader estilo mesa de mixagem retrô com trilha rebaixada, marca de 100% e botão chanfrado.
+pub fn pixel_fader(
+    ui: &mut Ui,
+    value: &mut u32,
+    range: RangeInclusive<u32>,
+    unity_mark: Option<u32>,
+    label: &str,
+) -> Response {
+    let min = *range.start() as f32;
+    let max = *range.end() as f32;
+    let available = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(available, 26.0), Sense::click_and_drag());
+    response.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), label));
+
+    if (response.dragged() || response.clicked())
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let track_left = rect.left() + 8.0;
+        let track_right = rect.right() - 8.0;
+        let t = ((pointer.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
+        let raw = min + t * (max - min);
+        let snapped = ((raw / 5.0).round() * 5.0).clamp(min, max) as u32;
+        *value = snapped;
+    }
+    if response.has_focus() {
+        let delta = ui.input(|i| {
+            let right = i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp);
+            let left = i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown);
+            i32::from(right) * 5 - i32::from(left) * 5
+        });
+        if delta != 0 {
+            let next = (*value as i32 + delta).clamp(*range.start() as i32, *range.end() as i32);
+            *value = next as u32;
+        }
+    }
+
+    let track_rect = Rect::from_min_max(
+        pos2(rect.left() + 6.0, rect.center().y - 4.0),
+        pos2(rect.right() - 6.0, rect.center().y + 4.0),
+    );
+    paint_pixel_box(ui, track_rect, SURFACE_SUNKEN, INK, None, None, None);
+
+    let frac = ((*value as f32 - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
+    let fill_color = if unity_mark.is_some_and(|u| *value > u) { YELLOW } else { ACCENT };
+    let fill_w = (track_rect.width() - 2.0) * frac;
+    if fill_w > 1.0 {
+        let fill_rect = Rect::from_min_size(
+            pos2(track_rect.left() + 1.0, track_rect.top() + 1.0),
+            vec2(fill_w, track_rect.height() - 2.0),
+        );
+        ui.painter().rect_filled(fill_rect, CornerRadius::ZERO, fill_color);
+    }
+
+    if let Some(mark) = unity_mark {
+        let u_frac = ((mark as f32 - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
+        let mx = track_rect.left() + 1.0 + (track_rect.width() - 2.0) * u_frac;
+        ui.painter().line_segment(
+            [pos2(mx, rect.top() + 2.0), pos2(mx, rect.bottom() - 2.0)],
+            Stroke::new(1.5, COPPER),
+        );
+    }
+
+    let cap_x = (track_rect.left() + (track_rect.width() - 14.0) * frac).round();
+    let cap_rect = Rect::from_min_size(pos2(cap_x, rect.center().y - 9.0), vec2(14.0, 18.0));
+    let cap_border = if response.hovered() || response.dragged() { ACCENT_GLOW } else { INK };
+    paint_pixel_box(
+        ui,
+        cap_rect,
+        TEXT_PRIMARY,
+        cap_border,
+        Some(Color32::WHITE),
+        Some(PIXEL_SHADOW),
+        None,
+    );
+    // Ranhura central de cobre no fader
+    ui.painter().line_segment(
+        [
+            pos2(cap_rect.center().x, cap_rect.top() + 4.0),
+            pos2(cap_rect.center().x, cap_rect.bottom() - 4.0),
+        ],
+        Stroke::new(2.0, COPPER),
+    );
+    focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+    response.on_hover_cursor(egui::CursorIcon::Grab)
+}
+
+/// Medidor de áudio segmentado em LEDs pixelados (24 blocos).
+pub fn segmented_vu_meter(ui: &mut Ui, level: f32, active: bool) {
+    const SEGMENTS: usize = 24;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 10.0), Sense::hover());
+    paint_pixel_box(ui, rect, SURFACE_SUNKEN, INK, None, None, None);
+
+    let inner = rect.shrink(2.0);
+    let gap = 2.0;
+    let seg_w = ((inner.width() - gap * (SEGMENTS - 1) as f32) / SEGMENTS as f32).max(2.0);
+    let lit = if active { (level.clamp(0.0, 1.0) * SEGMENTS as f32).round() as usize } else { 0 };
+
+    for i in 0..SEGMENTS {
+        let x = inner.left() + i as f32 * (seg_w + gap);
+        let seg_rect = Rect::from_min_size(pos2(x, inner.top()), vec2(seg_w, inner.height()));
+        let color = if i < lit {
+            if i >= SEGMENTS - 3 {
+                RED
+            } else if i >= SEGMENTS - 7 {
+                YELLOW
+            } else {
+                GREEN
+            }
+        } else {
+            SURFACE
+        };
+        ui.painter().rect_filled(seg_rect, CornerRadius::ZERO, color);
+    }
+}
+
+/// Barras de intensidade de sinal em pixel art (4 degraus).
+pub fn signal_bars(ui: &mut Ui, bars: u8, active_color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 14.0), Sense::hover());
+    for idx in 0..4u8 {
+        let h = 4.0 + f32::from(idx) * 3.0;
+        let x = rect.left() + f32::from(idx) * 5.0;
+        let bar = Rect::from_min_size(pos2(x, rect.bottom() - h), vec2(3.5, h));
+        let color = if idx < bars { active_color } else { SURFACE_SUNKEN };
+        ui.painter().rect_filled(bar, CornerRadius::ZERO, color);
+    }
+}
+
+/// Barra de progresso segmentada em pixel art (ex.: franquia Cloudflare).
+pub fn segmented_progress_bar(ui: &mut Ui, share: f32, fill_color: Color32) {
+    const SEGMENTS: usize = 20;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 12.0), Sense::hover());
+    paint_pixel_box(ui, rect, SURFACE_SUNKEN, INK, None, None, None);
+    let inner = rect.shrink(2.0);
+    let gap = 2.0;
+    let seg_w = ((inner.width() - gap * (SEGMENTS - 1) as f32) / SEGMENTS as f32).max(2.0);
+    let lit = (share.clamp(0.0, 1.0) * SEGMENTS as f32).round() as usize;
+    for i in 0..SEGMENTS {
+        let x = inner.left() + i as f32 * (seg_w + gap);
+        let seg = Rect::from_min_size(pos2(x, inner.top()), vec2(seg_w, inner.height()));
+        let col = if i < lit { fill_color } else { SURFACE };
+        ui.painter().rect_filled(seg, CornerRadius::ZERO, col);
+    }
+}
+
+/// Foto real do usuário dentro de uma moldura pixelada sem filtros destrutivos.
+pub fn pixel_avatar(
+    ui: &mut Ui,
+    rect: Rect,
+    photo: Option<&TextureHandle>,
+    initial_text: &str,
+    ring_color: Color32,
+    badge_fill: Color32,
+) {
+    // Moldura pixelada externa (sombra + borda INK + anel colorido)
+    ui.painter().rect_filled(
+        rect.translate(vec2(1.0, 1.0)),
+        CornerRadius::same(PIXEL_RADIUS),
+        PIXEL_SHADOW,
+    );
+    ui.painter().rect_filled(rect, CornerRadius::same(PIXEL_RADIUS), INK);
+    let ring_rect = rect.shrink(1.0);
+    ui.painter().rect_filled(ring_rect, CornerRadius::same(PIXEL_RADIUS), ring_color);
+    let photo_rect = rect.shrink(3.0);
+
+    match photo {
+        Some(texture) => {
+            egui::Image::new(texture).corner_radius(CornerRadius::same(1)).paint_at(ui, photo_rect);
+        }
+        None => {
+            ui.painter().rect_filled(photo_rect, CornerRadius::ZERO, badge_fill);
+            ui.painter().text(
+                photo_rect.center(),
+                Align2::CENTER_CENTER,
+                initial_text,
+                pixel_font(16.0),
+                TEXT_PRIMARY,
+            );
+        }
+    }
+}
+
+/// Um "?" em moldura pixelada que abre a explicação da opção ao lado com um clique.
 pub fn help(ui: &mut Ui, text: &str) {
     let (area, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
     response.widget_info(|| {
         let name = format!("Ajuda: {text}");
         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
     });
-    focus_ring(ui, &response, area, CornerRadius::same(9));
+    focus_ring(ui, &response, area, CornerRadius::same(PIXEL_RADIUS));
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
-    let color = if open || response.hovered() {
-        ui.visuals().strong_text_color()
-    } else {
-        ui.visuals().text_color()
-    };
-    ui.painter().circle_stroke(area.center(), 8.0, Stroke::new(1.2, color));
-    ui.painter().text(
-        area.center(),
-        egui::Align2::CENTER_CENTER,
-        "?",
-        egui::FontId::proportional(12.0),
-        color,
-    );
+    let active = open || response.hovered();
+    let bg = if active { SURFACE_ELEVATED } else { SURFACE_SUNKEN };
+    let border = if active { ACCENT_GLOW } else { BORDER_STEEL };
+    let fg = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    paint_pixel_box(ui, area, bg, border, None, None, None);
+    ui.painter().text(area.center(), Align2::CENTER_CENTER, "?", pixel_font(12.0), fg);
     Popup::from_toggle_button_response(&response).width(260.0).show(|ui| {
-        ui.add(egui::Label::new(text).wrap());
+        ui.add(egui::Label::new(body_text(text, 13.0, TEXT_PRIMARY)).wrap());
     });
 }
 
-/// Ícones desenhados pelo app, para não depender dos caracteres da fonte.
-#[derive(Clone, Copy)]
-pub enum Icon {
-    Gear,
-    Back,
-    Refresh,
-}
-
-/// Botão quadrado com um ícone; `label` aparece ao passar o mouse.
-pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
+/// Botão quadrado em moldura pixelada com sprite `16×16` em cache.
+pub fn pixel_icon_button(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    icon: PixelIcon,
+    label: &str,
+    selected: bool,
+) -> Response {
     let (area, response) = ui.allocate_exact_size(Vec2::splat(ICON_BUTTON), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let widget = ui.style().interact(&response);
-    ui.painter().rect_filled(area, CornerRadius::same(6), widget.weak_bg_fill);
-    paint(ui, icon, area.center(), Stroke::new(1.6, widget.fg_stroke.color));
-    response.on_hover_text(label)
+    let enabled = ui.is_enabled();
+    let hovered = enabled && response.hovered();
+    let fill = if selected {
+        ACCENT
+    } else if hovered {
+        SURFACE_ELEVATED
+    } else {
+        SURFACE_SUNKEN
+    };
+    let border = if selected || hovered { ACCENT_GLOW } else { INK };
+    paint_pixel_box(ui, area, fill, border, Some(BORDER_STEEL), None, None);
+    focus_ring(ui, &response, area, CornerRadius::same(PIXEL_RADIUS));
+
+    let icon_rect = Rect::from_center_size(area.center(), vec2(16.0, 16.0));
+    paint_sprite(
+        ui,
+        icon_rect,
+        assets.icon(icon),
+        if enabled { Color32::WHITE } else { TEXT_MUTED },
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
 }
 
-fn paint(ui: &Ui, icon: Icon, center: Pos2, stroke: Stroke) {
-    let painter = ui.painter();
-    let at = |angle: f32, radius: f32| center + Vec2::angled(angle) * radius;
-    match icon {
-        Icon::Gear => {
-            painter.circle_stroke(center, 5.0, stroke);
-            painter.circle_stroke(center, 1.8, stroke);
-            for tooth in 0..8 {
-                let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
-                let thick = Stroke::new(stroke.width * 1.5, stroke.color);
-                painter.line_segment([at(angle, 5.5), at(angle, 8.0)], thick);
-            }
-        }
-        Icon::Back => {
-            let tip = center - vec2(7.0, 0.0);
-            painter.line_segment([tip, center + vec2(7.0, 0.0)], stroke);
-            painter
-                .add(Shape::line(vec![tip + vec2(5.0, -5.0), tip, tip + vec2(5.0, 5.0)], stroke));
-        }
-        Icon::Refresh => {
-            // Quase uma volta no sentido horário, com a seta no fim.
-            const SWEEP: f32 = 4.8;
-            let arc = (0..=24).map(|step| at(step as f32 / 24.0 * SWEEP, 6.5)).collect();
-            painter.add(Shape::line(arc, stroke));
-            let ahead = Vec2::angled(SWEEP + std::f32::consts::FRAC_PI_2);
-            let side = Vec2::angled(SWEEP);
-            let tip = at(SWEEP, 6.5) + ahead * 2.5;
-            let back = tip - ahead * 4.0;
-            painter.add(Shape::line(vec![back + side * 3.5, tip, back - side * 3.5], stroke));
-        }
-    }
-}
 /// Corta textos longos, como títulos de janelas.
 pub fn shorten(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
@@ -201,6 +775,7 @@ pub fn watching(count: usize) -> String {
 
 #[cfg(test)]
 pub(in crate::ui) mod tests {
+    use super::super::theme::fallback_font;
     use super::*;
 
     /// Um quadro sem janela, com os nomes para leitores de tela, apertando `keys`.
@@ -284,14 +859,11 @@ pub(in crate::ui) mod tests {
         assert!(!has(&context, '➤'), "a fonte do app já tem o símbolo");
         context.add_font_provider(std::sync::Arc::new(fallback_font));
         assert!(has(&context, '➤'));
-        // Pedir outro símbolo da mesma fonte continua funcionando.
         assert!(has(&context, '❖'));
     }
 
     #[test]
     fn japanese_punctuation_shows_even_when_it_comes_first() {
-        // Um título que começa por “【” pede a fonte antes de qualquer letra japonesa, e a
-        // resposta vale até o Keep fechar.
         for first in ['【', '「', '。', '《', 'ー', '！'] {
             let context = egui::Context::default();
             context.add_font_provider(std::sync::Arc::new(fallback_font));
@@ -299,7 +871,6 @@ pub(in crate::ui) mod tests {
             let mut output = context.run_ui(Default::default(), |ui| {
                 let font = egui::FontId::proportional(14.0);
                 found = ui.fonts_mut(|fonts| fonts.has_glyph(&font, first));
-                // O texto japonês que vem depois sai da mesma fonte.
                 let text = format!("{first}配信ゲーム");
                 let galley =
                     ui.fonts_mut(|fonts| fonts.layout_no_wrap(text, font, Color32::YELLOW));
@@ -307,7 +878,6 @@ pub(in crate::ui) mod tests {
             });
             output.textures_delta.clear();
             assert!(found, "{first}");
-            // Um desenho pronto da fonte ignora a cor do texto (avisos ficariam brancos).
             assert!(painted.iter().all(|&own_color| !own_color), "{first}: {painted:?}");
         }
     }
