@@ -167,12 +167,15 @@ renovada de hora em hora.
 
 ## O que os testes não cobrem
 
-- A página: os testes conferem que `Signal` entrega as mensagens recebidas e envia o que lhe
-  dão, e que `/api/ice` é pedido com a prova de quem assiste. **Não** conferem as mensagens
-  montadas por `useHost.ts` e `useViewer.ts` (`host`, `signal`, `name`, `stop`), o
-  `x-peek-token` enviado pela página, nem como a tela reage. Fica para os testes no
-  navegador.
+A página é conferida num navegador (`pnpm test:browser`, no servidor): as mensagens que ela
+envia (`host`, `signal`, `name`, `stop`), o `x-peek-token` e o `x-peek-pass`, e a reação a
+`hosted`, `viewers`, `viewer-joined`, `viewer-left`, `signal`, `state`, `ended` e aos erros
+`full`, `replaced`, `taken`, `not-issued` e `unknown`.
+
+Não cobrem:
+
 - O app lendo as mensagens `serverToViewer`, que são só da página.
 - Os erros `bad-request` e `bad-json` do WebSocket e os estados `blocked` e `off` não têm
   exemplo.
-- Uma conexão de vídeo de verdade.
+- Navegadores além do Chromium, e um celular de verdade.
+- Uma conexão de vídeo por uma rede real.
