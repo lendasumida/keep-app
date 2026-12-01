@@ -3,14 +3,17 @@
 
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, vec2};
 use keep::{
+    account::Account,
     lives::{Live, Update, Watcher},
+    server::Server,
     shell,
 };
 
 use super::{
-    Event, KeepApp,
+    Event, KeepApp, Mailbox,
     widgets::{ACCENT, GREEN, RED, SIDEBAR, SURFACE, YELLOW, focus_ring, watching},
 };
 
@@ -109,19 +112,7 @@ impl KeepApp {
         else {
             return;
         };
-        // Novidades de uma conexão já trocada são ignoradas pela chave.
-        let (updates, renewals) = (self.mailbox.clone(), self.mailbox.clone());
-        let owner = key.clone();
-        let watcher = Watcher::start(
-            server,
-            account,
-            move |update| {
-                updates.post(Event::Lives(owner.clone(), update));
-            },
-            move |account| {
-                renewals.post(Event::Renewed(Box::new(account)));
-            },
-        );
+        let watcher = (self.system.watch_lives)(server, account, self.mailbox.clone(), key.clone());
         match watcher {
             Ok(watcher) => self.live_list.watcher = Some((key, watcher)),
             Err(error) => {
@@ -221,6 +212,27 @@ impl KeepApp {
     }
 }
 
+/// Abre a conexão da lista de lives; as novidades chegam pela caixa da janela, marcadas
+/// com `owner`: as de uma conexão já trocada são ignoradas por essa chave.
+pub(super) fn watch_lives(
+    server: Server,
+    account: Account,
+    mailbox: Mailbox,
+    owner: (String, String),
+) -> Result<Watcher> {
+    let renewals = mailbox.clone();
+    Watcher::start(
+        server,
+        account,
+        move |update| {
+            mailbox.post(Event::Lives(owner.clone(), update));
+        },
+        move |account| {
+            renewals.post(Event::Renewed(Box::new(account)));
+        },
+    )
+}
+
 /// Ocupa o lugar das fotos: um sinal de transmissão apagado, ou "!" sem a lista. Sem anel,
 /// para não ser confundido com alguém ao vivo, e sem clique.
 fn placeholder_icon(ui: &mut Ui, placeholder: &Placeholder) {
@@ -285,7 +297,7 @@ mod tests {
     fn a_live_photo_can_be_found_with_the_keyboard() {
         use crate::ui::widgets::tests::{frame, has_ring, labels};
 
-        let mut app = crate::ui::tests::app_without_tasks();
+        let mut app = crate::ui::test_support::app_without_tasks();
         let live = Live {
             room_id: "sala".into(),
             host_id: "1".into(),

@@ -255,7 +255,7 @@ impl KeepApp {
 
     /// Onde o Keep grava os arquivos dele e quanto eles ocupam.
     fn storage(&mut self, ui: &mut Ui) {
-        let dir = match keep::config::data_dir() {
+        let dir = match (self.system.data_dir)() {
             Ok(dir) => dir,
             Err(error) => {
                 ui.colored_label(YELLOW, error.to_string());

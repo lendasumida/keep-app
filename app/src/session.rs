@@ -140,6 +140,20 @@ impl Session {
         })
     }
 
+    /// Uma transmissão sem captura, sala nem rede, para os testes da janela.
+    #[cfg(debug_assertions)]
+    pub fn inert(source: SourceId) -> Self {
+        Self {
+            link: "https://keep.invalid/s/teste?v=1".to_owned(),
+            started: 0,
+            video: Arc::new(VideoControl::inert(source)),
+            status: Arc::default(),
+            stop: watch::channel(false).0,
+            task: None,
+            runtime: None,
+        }
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

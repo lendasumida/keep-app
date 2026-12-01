@@ -110,6 +110,19 @@ pub struct VideoControl {
 }
 
 impl VideoControl {
+    /// Pedidos sem vídeo por trás, para os testes da janela.
+    #[cfg(debug_assertions)]
+    pub(crate) fn inert(source: SourceId) -> Self {
+        Self {
+            bitrate_kbps: AtomicU32::new(0),
+            fps_limit: AtomicU32::new(0),
+            keyframe_wanted: Arc::default(),
+            choice: Mutex::new((source, false)),
+            status: Mutex::default(),
+            rejected: AtomicU32::new(0),
+        }
+    }
+
     pub fn set_source(&self, source: SourceId) {
         lock(&self.choice).0 = source;
     }

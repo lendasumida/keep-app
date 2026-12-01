@@ -11,6 +11,7 @@ mod widgets;
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -110,6 +111,48 @@ fn start_thread(name: &str, task: Task) -> std::io::Result<()> {
     std::thread::Builder::new().name(name.to_owned()).spawn(task).map(drop)
 }
 
+/// O que a janela usa do ícone na bandeja; os testes colocam um inventado no lugar.
+trait TrayControl {
+    fn set_state(&self, state: tray::State);
+    /// `false` quando outro programa já usa a combinação.
+    fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool;
+    fn notify(&self, text: &str);
+}
+
+impl TrayControl for Tray {
+    fn set_state(&self, state: tray::State) {
+        Tray::set_state(self, state);
+    }
+
+    fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
+        Tray::set_hotkey(self, hotkey)
+    }
+
+    fn notify(&self, text: &str) {
+        Tray::notify(self, text);
+    }
+}
+
+/// O que a janela pede ao Windows e à rede enquanto desenha e atende cliques; os testes
+/// trocam por versões inventadas.
+#[derive(Clone, Copy)]
+struct System {
+    monitors: fn() -> Vec<Source>,
+    windows: fn() -> Vec<Source>,
+    /// Onde ficam os arquivos do Keep.
+    data_dir: fn() -> Result<PathBuf>,
+    watch_lives: fn(Server, Account, Mailbox, (String, String)) -> Result<lives::Watcher>,
+}
+
+impl System {
+    const WINDOWS: Self = Self {
+        monitors: sources::monitors,
+        windows: sources::windows,
+        data_dir: keep::config::data_dir,
+        watch_lives: sidebar::watch_lives,
+    };
+}
+
 /// Envia eventos para a janela e pede que ela se redesenhe.
 #[derive(Clone)]
 struct Mailbox {
@@ -139,6 +182,7 @@ impl Mailbox {
 
 pub struct KeepApp {
     mailbox: Mailbox,
+    system: System,
     events: mpsc::Receiver<Event>,
     screen: Screen,
     config: Config,
@@ -188,7 +232,7 @@ pub struct KeepApp {
     /// O lugar deste Keep como o único aberto.
     instance: Option<Instance>,
     /// Ausente se o Windows não criou o ícone.
-    tray: Option<Tray>,
+    tray: Option<Box<dyn TrayControl>>,
     tray_state: tray::State,
     /// Atalho já pedido ao Windows (`None` desligado) e se ele foi aceito.
     hotkey: Option<(Option<Hotkey>, bool)>,
@@ -291,6 +335,7 @@ impl KeepApp {
     ) -> Self {
         Self {
             mailbox,
+            system: System::WINDOWS,
             events,
             screen: Screen::Stream,
             saved: config.clone(),
@@ -432,7 +477,7 @@ impl KeepApp {
         match Tray::start(move |command| {
             mailbox.post(Event::Tray(command));
         }) {
-            Ok(tray) => self.tray = Some(tray),
+            Ok(tray) => self.tray = Some(Box::new(tray)),
             Err(error) => log::warn!("sem ícone na bandeja: {error:#}"),
         }
     }
@@ -647,11 +692,11 @@ impl KeepApp {
     }
 
     fn refresh_sources(&mut self) {
-        self.monitors = sources::monitors();
+        self.monitors = (self.system.monitors)();
         // O Windows não lista janelas escondidas. A escolhida continua na lista enquanto
         // existir: sem isso a escolha cairia sozinha no monitor.
         let selected = self.source;
-        self.windows = merge_windows(sources::windows(), &self.windows, |id| {
+        self.windows = merge_windows((self.system.windows)(), &self.windows, |id| {
             selected == Some(id) && !id.is_gone()
         });
         self.select_source();
@@ -1415,488 +1460,6 @@ fn download_avatar(url: &str) -> Result<egui::ColorImage> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::Read;
-
-    use super::{
-        Choice, HOTKEY_RETRY, KeepApp, Mailbox, SAVE_RETRY, StartWarning, Stream, SupportProbe,
-        TASK_FAILED, Task, finish_login, follow_rejected_switch, hotkey_needs_request, idle_source,
-        logo_image, merge_windows, missing_text, newly_shown, save_changes, screen_notice,
-        start_warning, window_label,
-    };
-    use eframe::egui;
-    use keep::{
-        account::Account,
-        config::{Config, SavedSource},
-        hotkey::Hotkey,
-        instance::{self, Launch},
-        update::Release,
-        video::sources::{Source, SourceId},
-    };
-    use std::{
-        sync::{Arc, atomic::AtomicBool, mpsc},
-        time::{Duration, Instant},
-    };
-
-    /// Um app sem disco, rede nem bandeja, em que nenhuma tarefa consegue ser criada.
-    pub(super) fn app_without_tasks() -> KeepApp {
-        fn refuse(_: &str, _: Task) -> std::io::Result<()> {
-            Err(std::io::Error::other("sem recursos"))
-        }
-        let (sender, events) = mpsc::channel();
-        let context = egui::Context::default();
-        let logo = context.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR);
-        let config = Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() };
-        let mailbox = Mailbox { sender, context, start: refuse };
-        KeepApp::blank(mailbox, events, config, logo)
-    }
-
-    /// Um app de teste no lugar do Keep aberto, com um nome só deste teste.
-    fn app_as_only_instance(label: &str) -> (KeepApp, String) {
-        let name = format!(r"Local\keep-teste-ui-{label}-{}", std::process::id());
-        let limit = Duration::from_millis(200);
-        let Launch::Proceed(Some(instance)) = instance::launch(&name, "1.0.0", false, limit) else {
-            panic!("era o primeiro");
-        };
-        let mut app = app_without_tasks();
-        app.attach(instance);
-        (app, name)
-    }
-
-    #[test]
-    fn a_second_opening_is_answered_by_the_window() {
-        let (mut app, name) = app_as_only_instance("abrir");
-        let limit = Duration::from_secs(5);
-        let second = std::thread::spawn(move || instance::launch(&name, "1.0.0", false, limit));
-        let context = egui::Context::default();
-        // Sem a janela atender, a segunda abertura desiste e avisa.
-        while !second.is_finished() {
-            app.receive(&context);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(matches!(second.join().unwrap(), Launch::Shown));
-    }
-
-    #[test]
-    fn closing_lets_another_one_open() {
-        let (mut app, name) = app_as_only_instance("sair");
-        // `on_exit` grava as configurações; sem mudança, nada vai ao disco.
-        app.saved = app.config.clone();
-        eframe::App::on_exit(&mut app, None);
-        let again = instance::launch(&name, "1.0.0", false, Duration::from_millis(200));
-        assert!(matches!(again, Launch::Proceed(Some(_))));
-    }
-
-    #[test]
-    fn a_login_that_cannot_start_stops_waiting() {
-        let mut app = app_without_tasks();
-        app.log_in();
-        assert!(app.login.is_none());
-        assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
-    }
-
-    #[test]
-    fn a_stream_that_cannot_start_goes_back_to_idle() {
-        let mut app = app_without_tasks();
-        app.account = Some(Account::preview());
-        app.source = Some(SourceId::Monitor(1));
-        app.start_stream();
-        assert!(matches!(app.stream, Stream::Idle));
-        assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
-    }
-
-    #[test]
-    fn an_update_check_that_cannot_start_frees_the_button() {
-        let mut app = app_without_tasks();
-        app.check_update();
-        assert!(!app.update_busy);
-        assert_eq!(app.update_status, "Não foi possível consultar atualizações.");
-        // A consulta também é feita sozinha: não abre um erro na tela.
-        assert!(app.error.is_none());
-    }
-
-    #[test]
-    fn an_update_download_that_cannot_start_frees_the_button() {
-        let mut app = app_without_tasks();
-        app.release = Some(Release { version: "v9.9.9".to_owned(), assets: Vec::new() });
-        app.download_update();
-        assert!(!app.update_busy);
-        assert_eq!(app.update_status, "Não foi possível preparar a atualização.");
-        assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
-    }
-
-    #[test]
-    fn a_closed_window_gives_way_to_the_whole_first_monitor() {
-        let source = |id, title: &str, app: &str| Source {
-            id,
-            title: title.to_owned(),
-            app: app.to_owned(),
-        };
-        let monitors = [source(SourceId::Monitor(1), "Monitor 1", "")];
-        let first = Some(SourceId::Monitor(1));
-        let window = |id, title: &str| source(SourceId::Window(id), title, "jogo.exe");
-        let saved = |title: &str| SavedSource::Window {
-            app: "jogo.exe".to_owned(),
-            title: title.to_owned(),
-        };
-        let game = saved("Jogo");
-        let gone = Some(SourceId::Window(9));
-
-        // Quem nunca escolheu começa no primeiro monitor.
-        assert_eq!(idle_source(None, None, None, &monitors, &[]), first);
-        assert_eq!(idle_source(Some(&game), None, None, &monitors, &[]), first);
-        assert_eq!(idle_source(Some(&game), gone, gone, &monitors, &[]), first);
-        // Outra janela do mesmo programa não entra no lugar da fechada.
-        let other = [window(2, "Outra página")];
-        assert_eq!(idle_source(Some(&game), gone, gone, &monitors, &other), first);
-        // Um monitor lembrado que sumiu não é trocado por outro.
-        let second_monitor = SavedSource::Monitor { index: 1 };
-        assert_eq!(idle_source(Some(&second_monitor), None, None, &monitors, &[]), None);
-
-        let open = [window(2, "Jogo")];
-        let back = idle_source(Some(&game), first, None, &monitors, &open);
-        assert_eq!(back, Some(SourceId::Window(2)));
-        // Entre duas de mesmo título, fica a que a pessoa escolheu.
-        let twins = [window(2, "Jogo"), window(3, "Jogo")];
-        let second = Some(SourceId::Window(3));
-        assert_eq!(idle_source(Some(&game), second, second, &monitors, &twins), second);
-        // A escolhida mudou de título: continua sendo a mesma janela.
-        let renamed = [window(2, "Jogo - fase 2"), window(3, "Editor")];
-        let chosen = Some(SourceId::Window(2));
-        assert_eq!(idle_source(Some(&game), chosen, chosen, &monitors, &renamed), chosen);
-    }
-
-    #[test]
-    fn nothing_unrelated_inherits_the_selection() {
-        let source = |id, app: &str| Source { id, title: "Outra".to_owned(), app: app.to_owned() };
-        let monitors = [source(SourceId::Monitor(1), "")];
-        // O monitor que sobrou não vale pelo segundo, que sumiu.
-        let second = SavedSource::Monitor { index: 1 };
-        let left = Some(SourceId::Monitor(1));
-        assert_eq!(idle_source(Some(&second), left, left, &monitors, &[]), None);
-        // O Windows reaproveitou o número da janela para outro programa.
-        let game = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
-        let reused = Some(SourceId::Window(2));
-        let windows = [source(SourceId::Window(2), "banco.exe")];
-        let replaced = idle_source(Some(&game), reused, reused, &monitors, &windows);
-        assert_eq!(replaced, Some(SourceId::Monitor(1)));
-    }
-
-    #[test]
-    fn the_shortcut_knows_when_the_monitor_is_only_standing_in() {
-        let source = |id, title: &str, app: &str| Source {
-            id,
-            title: title.to_owned(),
-            app: app.to_owned(),
-        };
-        let mut app = app_without_tasks();
-        let saved = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
-        app.config.source = Some(saved.clone());
-        app.monitors = vec![source(SourceId::Monitor(1), "Monitor 1", "")];
-        app.windows = vec![source(SourceId::Window(2), "Jogo", "jogo.exe")];
-        app.select_source();
-        // A janela escolhida muda de título: continua sendo ela, e o atalho vale.
-        app.windows = vec![source(SourceId::Window(2), "Jogo - fase 2", "jogo.exe")];
-        app.select_source();
-        assert_eq!(app.source, Some(SourceId::Window(2)));
-        assert_eq!(app.missing_source(), None);
-        // Fechada: o monitor entra no lugar, mas a escolha continua lembrada.
-        app.windows = Vec::new();
-        app.select_source();
-        assert_eq!(app.source, Some(SourceId::Monitor(1)));
-        assert_eq!(app.missing_source(), Some(&saved));
-        assert_eq!(app.config.source, Some(saved));
-    }
-
-    #[test]
-    fn a_selected_window_that_closed_is_noticed() {
-        let mut app = app_without_tasks();
-        app.config.source =
-            Some(SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() });
-        // Um número que não é de nenhuma janela aberta, mas ainda está na lista antiga.
-        app.windows = vec![Source {
-            id: SourceId::Window(2),
-            title: "Jogo".to_owned(),
-            app: "jogo.exe".to_owned(),
-        }];
-        app.source = Some(SourceId::Window(2));
-        assert!(app.needs_refresh());
-        app.config.source = None;
-        app.source = Some(SourceId::TestPattern);
-        assert!(!app.needs_refresh());
-    }
-
-    #[test]
-    fn the_chosen_window_stays_when_another_takes_its_title() {
-        let window = |id, title: &str| Source {
-            id: SourceId::Window(id),
-            title: title.to_owned(),
-            app: "navegador.exe".to_owned(),
-        };
-        let mut app = app_without_tasks();
-        app.config.source = Some(SavedSource::Window {
-            app: "navegador.exe".to_owned(),
-            title: "Vídeo".to_owned(),
-        });
-        // Encontrada pelo título, como ao reabrir o Keep.
-        app.windows = vec![window(2, "Vídeo"), window(3, "Banco")];
-        app.select_source();
-        assert_eq!(app.source, Some(SourceId::Window(2)));
-        app.windows = vec![window(2, "Outro vídeo"), window(3, "Vídeo")];
-        app.select_source();
-        assert_eq!(app.source, Some(SourceId::Window(2)));
-
-        // Escolhida na lista, vale a mesma regra.
-        app.source = Some(SourceId::Window(3));
-        app.remember_source();
-        app.windows = vec![window(2, "Vídeo"), window(3, "Extrato")];
-        app.select_source();
-        assert_eq!(app.source, Some(SourceId::Window(3)));
-    }
-
-    #[test]
-    fn only_a_hidden_window_keeps_a_stream_from_starting() {
-        assert_eq!(start_warning("Jogo", false, false), None);
-        assert_eq!(
-            start_warning("Jogo", true, false),
-            Some(StartWarning::NoPictureYet(
-                "“Jogo” está minimizada: quem assiste vê uma tela preta até você restaurar a \
-                 janela."
-                    .into()
-            ))
-        );
-        let hidden = Some(StartWarning::Blocked(
-            "“Jogo” está escondida (como em outra área de trabalho). Traga-a de volta para \
-             transmitir."
-                .into(),
-        ));
-        assert_eq!(start_warning("Jogo", false, true), hidden);
-        // Minimizada em outra área de trabalho continua escondida.
-        assert_eq!(start_warning("Jogo", true, true), hidden);
-        // Títulos longos são cortados, para o aviso do Windows caber.
-        let Some(StartWarning::Blocked(long)) = start_warning(&"a".repeat(300), false, true) else {
-            panic!("esperava o bloqueio");
-        };
-        assert!(long.chars().count() < 200, "{long}");
-    }
-
-    #[test]
-    fn says_how_to_get_the_choice_back() {
-        let window = |title: &str| SavedSource::Window {
-            app: "jogo.exe".to_owned(),
-            title: title.to_owned(),
-        };
-        assert_eq!(
-            missing_text(&window("Jogo")),
-            "“Jogo” não está disponível. Abra a janela ou inicie a transmissão pelo Keep."
-        );
-        let first = Some(SourceId::Monitor(1));
-        assert_eq!(
-            screen_notice(&window("Jogo"), first),
-            "“Jogo” não está disponível: o Monitor 1 inteiro está selecionado."
-        );
-        assert_eq!(screen_notice(&window("Jogo"), None), missing_text(&window("Jogo")));
-        assert_eq!(
-            missing_text(&SavedSource::Monitor { index: 1 }),
-            "“Monitor 2” não está disponível. Conecte-o ou escolha outra tela."
-        );
-        // Títulos longos são cortados, para o aviso do Windows caber.
-        assert!(missing_text(&window(&"a".repeat(300))).chars().count() < 140);
-    }
-
-    #[test]
-    fn the_list_says_which_windows_are_minimized() {
-        assert_eq!(window_label("Counter-Strike 2", false), "Counter-Strike 2");
-        assert_eq!(window_label("Counter-Strike 2", true), "Counter-Strike 2 (minimizada)");
-        // O corte do título não pode levar a marca junto.
-        let long = window_label(&"a".repeat(200), true);
-        assert!(long.ends_with("… (minimizada)"), "{long}");
-        assert!(long.chars().count() <= 73, "{long}");
-    }
-
-    #[test]
-    fn a_window_to_keep_stays_in_the_list() {
-        let window = |id: isize| Source {
-            id: SourceId::Window(id),
-            title: format!("janela {id}"),
-            app: String::new(),
-        };
-        let ids = |list: Vec<Source>| list.into_iter().map(|s| s.id).collect::<Vec<_>>();
-        let before = [window(1), window(2), window(3)];
-        // A lista nova não traz a 1 (escondida) nem a 2 (fechada).
-        let hidden = |id| id == SourceId::Window(1);
-        let merged = merge_windows(vec![window(3), window(4)], &before, hidden);
-        assert_eq!(ids(merged), [3, 4, 1].map(SourceId::Window));
-        // Uma janela que voltou à lista não aparece duas vezes.
-        let merged = merge_windows(vec![window(1)], &before, hidden);
-        assert_eq!(ids(merged), [SourceId::Window(1)]);
-    }
-
-    #[test]
-    fn settings_that_failed_to_save_are_tried_again_after_a_while() {
-        let start = Instant::now();
-        let mut saved = Config::default();
-        let config = Config { fps: 30, ..Config::default() };
-        let mut failed_at = None;
-        let disk_full = |_: &Config| -> anyhow::Result<()> { anyhow::bail!("disco cheio") };
-        let too_soon = |_: &Config| -> anyhow::Result<()> { panic!("tentou cedo demais") };
-
-        let first = save_changes(&config, &mut saved, &mut failed_at, start, disk_full);
-        assert!(first.unwrap().is_err());
-        assert_ne!(saved, config, "não está salvo");
-        // A janela se redesenha várias vezes por segundo.
-        let soon = start + SAVE_RETRY - Duration::from_millis(1);
-        assert!(save_changes(&config, &mut saved, &mut failed_at, soon, too_soon).is_none());
-        let later = start + SAVE_RETRY;
-        let again = save_changes(&config, &mut saved, &mut failed_at, later, |_| Ok(()));
-        assert!(again.unwrap().is_ok());
-        assert_eq!((&saved, failed_at), (&config, None));
-        assert!(save_changes(&config, &mut saved, &mut failed_at, later, too_soon).is_none());
-    }
-
-    #[test]
-    fn a_hotkey_that_was_refused_is_requested_again_after_a_while() {
-        let start = Instant::now();
-        let keys = Hotkey::default();
-        let other = Hotkey::new(true, false, false, "F8").unwrap();
-        let refused = Some((Some(keys), false));
-        let accepted = Some((Some(keys), true));
-
-        assert!(hotkey_needs_request(None, Some(keys), None, start), "primeira vez");
-        let soon = start + HOTKEY_RETRY - Duration::from_millis(1);
-        assert!(!hotkey_needs_request(refused, Some(keys), Some(start), soon));
-        assert!(hotkey_needs_request(refused, Some(keys), Some(start), start + HOTKEY_RETRY));
-        assert!(!hotkey_needs_request(
-            accepted,
-            Some(keys),
-            Some(start),
-            start + HOTKEY_RETRY * 10
-        ));
-        assert!(hotkey_needs_request(refused, Some(other), Some(start), start), "outra tecla");
-        assert!(!hotkey_needs_request(Some((None, true)), None, None, start), "desligado");
-        assert!(hotkey_needs_request(refused, None, Some(start), start), "desligado agora");
-        assert!(hotkey_needs_request(refused, None, Some(start), start), "logout agora");
-        assert!(
-            hotkey_needs_request(Some((None, true)), Some(keys), None, start),
-            "ligado de novo"
-        );
-    }
-
-    #[test]
-    fn undoing_a_change_that_could_not_be_saved_settles_it() {
-        let start = Instant::now();
-        let mut saved = Config::default();
-        let mut failed_at = Some(start);
-        let nothing_to_write =
-            |_: &Config| -> anyhow::Result<()> { panic!("não há o que gravar") };
-        let config = Config::default();
-        let done = save_changes(&config, &mut saved, &mut failed_at, start, nothing_to_write);
-        assert!(done.unwrap().is_ok());
-        assert_eq!(failed_at, None);
-    }
-
-    #[test]
-    fn only_the_login_still_waited_for_saves_the_session() {
-        let first = Arc::new(AtomicBool::new(false));
-        let second = Arc::new(AtomicBool::new(false));
-        let must_not_save = |_: &u8| -> anyhow::Result<()> { panic!("gravou a sessão") };
-
-        // Cancelado enquanto o código era trocado.
-        let mut current = None;
-        assert!(finish_login(&mut current, &first, Ok(1u8), must_not_save).is_none());
-        // Cancelado e tentado de novo: a resposta antiga não encerra a tentativa nova.
-        let mut current = Some(second.clone());
-        assert!(finish_login(&mut current, &first, Ok(1u8), must_not_save).is_none());
-        assert!(current.is_some());
-
-        let mut saved = None;
-        let done = finish_login(&mut current, &second, Ok(2u8), |account| {
-            saved = Some(*account);
-            Ok(())
-        });
-        assert_eq!((done.unwrap().unwrap(), saved, current.is_none()), (2, Some(2), true));
-
-        // Falha ao gravar é um erro do login, não uma conta pela metade.
-        let mut current = Some(first.clone());
-        let done = finish_login(&mut current, &first, Ok(3u8), |_| anyhow::bail!("disco"));
-        assert!(done.unwrap().is_err());
-    }
-
-    #[test]
-    fn the_screen_goes_back_to_what_is_on_air_after_a_failed_switch() {
-        let (old, new) = (SourceId::Monitor(1), SourceId::Window(2));
-        let (mut seen, mut source, mut stretch) = (0, Some(new), true);
-        let choice = Choice { source: &mut source, stretch: &mut stretch };
-        assert!(!follow_rejected_switch(&mut seen, 0, (old, false), choice));
-        assert_eq!((source, stretch), (Some(new), true), "sem falha, nada muda");
-        let choice = Choice { source: &mut source, stretch: &mut stretch };
-        assert!(follow_rejected_switch(&mut seen, 1, (old, false), choice));
-        assert_eq!((source, stretch, seen), (Some(old), false, 1));
-        // Cada falha vale uma vez: uma escolha nova não é desfeita pela anterior.
-        source = Some(new);
-        let choice = Choice { source: &mut source, stretch: &mut stretch };
-        assert!(!follow_rejected_switch(&mut seen, 1, (old, false), choice));
-        assert_eq!(source, Some(new));
-    }
-
-    #[test]
-    fn the_interface_library_is_built_with_the_system_clipboard() {
-        // Sem o recurso, "Copiar link" diz que copiou e o texto não sai do Keep.
-        let manifest = include_str!("../../Cargo.toml");
-        let eframe = manifest.lines().find(|line| line.starts_with("eframe =")).unwrap();
-        assert!(eframe.contains("\"clipboard\""), "{eframe}");
-    }
-
-    #[test]
-    fn the_interface_library_reads_system_fonts_and_screen_readers() {
-        // Sem eles, títulos em japonês viram quadrados e o leitor de tela não vê o Keep.
-        let manifest = include_str!("../../Cargo.toml");
-        let eframe = manifest.lines().find(|line| line.starts_with("eframe =")).unwrap();
-        for feature in ["\"accesskit\"", "\"system_fonts\""] {
-            assert!(eframe.contains(feature), "{eframe}");
-        }
-    }
-
-    #[test]
-    fn a_failed_support_check_is_tried_again() {
-        let mut probe = SupportProbe::default();
-        assert_eq!(probe.check(|| false), Some(false));
-        // Sem mudança, não há o que avisar.
-        assert_eq!(probe.check(|| false), None);
-        assert_eq!(probe.check(|| true), Some(true));
-        // Depois de dar certo, não pergunta mais.
-        assert_eq!(probe.check(|| panic!("perguntou de novo")), None);
-    }
-
-    #[test]
-    fn a_windows_without_support_is_not_asked_forever() {
-        let mut probe = SupportProbe::default();
-        let mut asked = 0;
-        for _ in 0..100 {
-            probe.check(|| {
-                asked += 1;
-                false
-            });
-        }
-        // Cada tentativa fica no registro, que tem tamanho limitado.
-        assert_eq!(asked, 5);
-    }
-
-    #[test]
-    fn a_notice_is_shown_once_each_time_it_appears() {
-        let mut shown = None;
-        assert_eq!(newly_shown(&mut shown, Some("mudo")), Some("mudo"));
-        assert_eq!(newly_shown(&mut shown, Some("mudo")), None);
-        assert_eq!(newly_shown(&mut shown, Some("outro")), Some("outro"));
-        assert_eq!(newly_shown(&mut shown, None), None);
-        assert_eq!(newly_shown(&mut shown, Some("outro")), Some("outro"));
-    }
-
-    #[test]
-    fn embedded_licenses_unpack() {
-        let mut text = String::new();
-        flate2::read::GzDecoder::new(super::LICENSES).read_to_string(&mut text).unwrap();
-        assert!(text.contains("opusic-sys"));
-        assert!(text.contains("Xiph.Org"));
-    }
-}
+mod test_support;
+#[cfg(test)]
+mod tests;

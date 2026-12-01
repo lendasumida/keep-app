@@ -585,7 +585,7 @@ mod tests {
     fn the_quality_row_opens_with_the_keyboard() {
         use crate::ui::widgets::tests::{frame, has_ring, labels};
 
-        let mut app = crate::ui::tests::app_without_tasks();
+        let mut app = crate::ui::test_support::app_without_tasks();
         let context = egui::Context::default();
         frame(&context, &[], |ui| app.quality_section(ui));
         frame(&context, &[egui::Key::Tab], |ui| app.quality_section(ui));

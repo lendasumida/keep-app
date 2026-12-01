@@ -1,0 +1,208 @@
+//! Peças dos testes da janela: um app sem Windows, disco ou rede, com telas, janelas e
+//! bandeja inventadas, e um jeito de usar os controles de verdade em quadros sem janela.
+//!
+//! O que fica de fora, e só se confere à mão: o ícone e o menu da bandeja, o registro do
+//! atalho no Windows, a captura e o navegador do login.
+
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::mpsc};
+
+use anyhow::{Result, anyhow};
+use eframe::egui::{self, accesskit};
+use keep::{
+    account::Account,
+    config::Config,
+    hotkey::Hotkey,
+    lives::Watcher,
+    server::Server,
+    tray,
+    video::sources::{Source, SourceId},
+};
+
+use super::{KeepApp, Mailbox, System, Task, TrayControl, logo_image};
+
+thread_local! {
+    /// Nomes das tarefas pedidas neste teste.
+    static TASKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// As janelas que o Windows inventado lista.
+    static WINDOWS: RefCell<Vec<Source>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Um app sem disco, rede nem bandeja, em que nenhuma tarefa consegue ser criada.
+pub(super) fn app_without_tasks() -> KeepApp {
+    fn refuse(_: &str, _: Task) -> std::io::Result<()> {
+        Err(std::io::Error::other("sem recursos"))
+    }
+    app_starting_tasks_with(refuse)
+}
+
+/// Como [`app_without_tasks`], mas as tarefas "começam": o nome é anotado e o trabalho,
+/// descartado sem rodar.
+pub(super) fn app_with_recorded_tasks() -> KeepApp {
+    fn record(name: &str, _: Task) -> std::io::Result<()> {
+        TASKS.with_borrow_mut(|tasks| tasks.push(name.to_owned()));
+        Ok(())
+    }
+    app_starting_tasks_with(record)
+}
+
+fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> KeepApp {
+    let (sender, events) = mpsc::channel();
+    let context = egui::Context::default();
+    let logo = context.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR);
+    let config = Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() };
+    let mailbox = Mailbox { sender, context, start };
+    let mut app = KeepApp::blank(mailbox, events, config, logo);
+    app.system = System {
+        monitors: || vec![monitor()],
+        windows: || WINDOWS.with_borrow(Clone::clone),
+        data_dir: || Ok(PathBuf::from(r"Z:\keep-de-teste")),
+        watch_lives: no_lives,
+    };
+    app
+}
+
+fn no_lives(_: Server, _: Account, _: Mailbox, _: (String, String)) -> Result<Watcher> {
+    Err(anyhow!("sem rede nos testes"))
+}
+
+/// As tarefas pedidas desde a última pergunta, menos a consulta de uso, que as
+/// Configurações repetem sozinhas.
+pub(super) fn started() -> Vec<String> {
+    let mut tasks = TASKS.take();
+    tasks.retain(|name| name != "usage");
+    tasks
+}
+
+pub(super) fn monitor() -> Source {
+    Source { id: SourceId::Monitor(1), title: "Monitor 1".to_owned(), app: String::new() }
+}
+
+pub(super) fn window(id: isize, title: &str) -> Source {
+    Source { id: SourceId::Window(id), title: title.to_owned(), app: "jogo.exe".to_owned() }
+}
+
+/// As janelas abertas no Windows inventado.
+pub(super) fn open_windows(windows: Vec<Source>) {
+    WINDOWS.set(windows);
+}
+
+/// Com a conta de mentira e o monitor selecionado, como logo depois de entrar.
+pub(super) fn sign_in(app: &mut KeepApp) {
+    app.account = Some(Account::preview());
+    app.refresh_sources();
+}
+
+/// O que a bandeja inventada recebeu.
+#[derive(Default)]
+pub(super) struct TrayLog {
+    pub states: Vec<tray::State>,
+    pub hotkeys: Vec<Option<Hotkey>>,
+    pub notices: Vec<String>,
+    /// Outro programa já usa a combinação.
+    pub taken: bool,
+}
+
+struct FakeTray(Rc<RefCell<TrayLog>>);
+
+impl TrayControl for FakeTray {
+    fn set_state(&self, state: tray::State) {
+        self.0.borrow_mut().states.push(state);
+    }
+
+    fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
+        let mut log = self.0.borrow_mut();
+        log.hotkeys.push(hotkey);
+        !log.taken
+    }
+
+    fn notify(&self, text: &str) {
+        self.0.borrow_mut().notices.push(text.to_owned());
+    }
+}
+
+pub(super) fn add_tray(app: &mut KeepApp) -> Rc<RefCell<TrayLog>> {
+    let log = Rc::new(RefCell::new(TrayLog::default()));
+    app.tray = Some(Box::new(FakeTray(log.clone())));
+    log
+}
+
+/// A largura da janela do Keep; alta o bastante para as Configurações caberem sem rolar.
+const SIZE: egui::Vec2 = egui::vec2(480.0, 1600.0);
+
+/// Desenha um quadro inteiro da janela, entregando `events`.
+pub(super) fn draw(app: &mut KeepApp, events: Vec<egui::Event>) -> egui::FullOutput {
+    let context = app.mailbox.context.clone();
+    context.enable_accesskit();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE));
+    let input = egui::RawInput { events, screen_rect, focused: true, ..Default::default() };
+    let mut output = context.run_ui(input, |ui| app.draw(ui));
+    output.textures_delta.clear();
+    output
+}
+
+/// Desenha até a janela assentar e devolve o que um leitor de tela encontra.
+fn nodes(app: &mut KeepApp) -> Vec<accesskit::Node> {
+    // Painéis e listas medem o conteúdo num quadro e o posicionam no seguinte.
+    for _ in 0..3 {
+        draw(app, Vec::new());
+    }
+    let output = draw(app, Vec::new());
+    let update = output.platform_output.accesskit_update.expect("árvore para leitores de tela");
+    update.nodes.into_iter().map(|(_, node)| node).collect()
+}
+
+fn name(node: &accesskit::Node) -> Option<&str> {
+    node.label().or_else(|| node.value())
+}
+
+/// Os textos e nomes de controles à vista.
+pub(super) fn texts(app: &mut KeepApp) -> Vec<String> {
+    nodes(app).iter().filter_map(name).map(str::to_owned).collect()
+}
+
+pub(super) fn shows(app: &mut KeepApp, text: &str) -> bool {
+    texts(app).iter().any(|found| found == text)
+}
+
+/// Onde está o único controle chamado `label`.
+pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
+    let nodes = nodes(app);
+    let found: Vec<_> = nodes.iter().filter(|node| name(node) == Some(label)).collect();
+    let [node] = found.as_slice() else {
+        let names: Vec<_> = nodes.iter().filter_map(name).collect();
+        panic!("esperava um “{label}”, há {}: {names:?}", found.len());
+    };
+    let bounds = node.bounds().expect("controle sem posição");
+    egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+}
+
+/// Um clique do mouse naquele ponto, como o Windows o entrega.
+pub(super) fn click_at(app: &mut KeepApp, pos: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    draw(app, vec![egui::Event::PointerMoved(pos)]);
+    draw(app, vec![button(true)]);
+    draw(app, vec![button(false)]);
+}
+
+pub(super) fn click(app: &mut KeepApp, label: &str) {
+    let pos = position(app, label);
+    click_at(app, pos);
+}
+
+/// Aperta e solta uma tecla.
+pub(super) fn press(app: &mut KeepApp, key: egui::Key, modifiers: egui::Modifiers) {
+    let event = |pressed| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    draw(app, vec![event(true)]);
+    draw(app, vec![event(false)]);
+}
