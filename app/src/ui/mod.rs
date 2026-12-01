@@ -116,6 +116,8 @@ impl TrayControl for Tray {
 struct System {
     monitors: fn() -> Vec<Source>,
     windows: fn() -> Vec<Source>,
+    /// Se a janela está minimizada e se está escondida.
+    window_state: fn(SourceId) -> (bool, bool),
     /// Onde ficam os arquivos do Keep.
     data_dir: fn() -> Result<PathBuf>,
     watch_lives: fn(Server, Account, Mailbox, (String, String)) -> Result<lives::Watcher>,
@@ -125,6 +127,7 @@ impl System {
     const WINDOWS: Self = Self {
         monitors: sources::monitors,
         windows: sources::windows,
+        window_state: |id| (id.is_minimized(), id.is_hidden()),
         data_dir: keep::config::data_dir,
         watch_lives: sidebar::watch_lives,
     };

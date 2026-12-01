@@ -25,6 +25,8 @@ thread_local! {
     static TASKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// As janelas que o Windows inventado lista.
     static WINDOWS: RefCell<Vec<Source>> = const { RefCell::new(Vec::new()) };
+    /// Como cada janela inventada está: minimizada e escondida.
+    static WINDOW_STATE: RefCell<Vec<(SourceId, (bool, bool))>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Um app sem disco, rede nem bandeja, em que nenhuma tarefa consegue ser criada.
@@ -55,7 +57,13 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
     app.system = System {
         monitors: || vec![monitor()],
         windows: || WINDOWS.with_borrow(Clone::clone),
-        data_dir: || Ok(PathBuf::from(r"Z:\keep-de-teste")),
+        window_state: |id| {
+            WINDOW_STATE.with_borrow(|states| {
+                states.iter().find(|(window, _)| *window == id).map_or_default(|(_, state)| *state)
+            })
+        },
+        // Um caminho que o Windows não aceita: nenhuma pasta é lida.
+        data_dir: || Ok(PathBuf::from(r"?:\keep-de-teste")),
         watch_lives: no_lives,
     };
     app
@@ -84,6 +92,10 @@ pub(super) fn window(id: isize, title: &str) -> Source {
 /// As janelas abertas no Windows inventado.
 pub(super) fn open_windows(windows: Vec<Source>) {
     WINDOWS.set(windows);
+}
+
+pub(super) fn set_window_state(id: SourceId, minimized: bool, hidden: bool) {
+    WINDOW_STATE.with_borrow_mut(|states| states.push((id, (minimized, hidden))));
 }
 
 /// Com a conta de mentira e o monitor selecionado, como logo depois de entrar.

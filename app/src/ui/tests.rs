@@ -651,4 +651,67 @@ mod controls {
         app.sync_tray();
         assert_eq!(tray.borrow().hotkeys.last(), Some(&None));
     }
+
+    /// Com a janela "Jogo" escolhida e aberta, no estado dado.
+    fn with_the_game(minimized: bool, hidden: bool) -> KeepApp {
+        open_windows(vec![window(2, "Jogo")]);
+        set_window_state(SourceId::Window(2), minimized, hidden);
+        let mut app = app_with_recorded_tasks();
+        app.config.source = Some(game());
+        sign_in(&mut app);
+        assert_eq!(app.source, Some(SourceId::Window(2)));
+        app
+    }
+
+    #[test]
+    fn a_hidden_window_keeps_the_button_the_tray_and_the_shortcut_from_starting() {
+        let reason = "“Jogo” está escondida (como em outra área de trabalho). Traga-a de volta \
+                      para transmitir.";
+        let mut app = with_the_game(false, true);
+        assert!(shows(&mut app, reason));
+        click(&mut app, START);
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(reason));
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn a_minimized_window_is_warned_about_and_can_start() {
+        let warning = "“Jogo” está minimizada: quem assiste vê uma tela preta até você restaurar \
+                       a janela.";
+        let mut app = with_the_game(true, false);
+        assert!(shows(&mut app, warning));
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+        let mut app = with_the_game(true, false);
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn the_tray_and_the_shortcut_look_at_the_windows_again_before_starting() {
+        let mut app = with_the_game(false, false);
+        // Fechada depois da última lista, sem a tela ter sido atualizada.
+        open_windows(Vec::new());
+        from_the_tray(&mut app);
+        assert!(started().is_empty());
+        assert_eq!(
+            app.error.as_deref(),
+            Some("“Jogo” não está disponível. Abra a janela ou inicie a transmissão pelo Keep.")
+        );
+    }
+
+    #[test]
+    fn nothing_starts_or_stops_while_the_new_version_is_opening() {
+        let mut app = ready();
+        app.restarting = true;
+        from_the_tray(&mut app);
+        on_air(&mut app);
+        from_the_tray(&mut app);
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Live(_)));
+    }
 }

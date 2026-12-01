@@ -172,7 +172,8 @@ impl KeepApp {
     /// O aviso sobre a janela selecionada, se ela não estiver à vista.
     pub(super) fn selected_window_warning(&self) -> Option<StartWarning> {
         let window = self.windows.iter().find(|window| Some(window.id) == self.source)?;
-        start_warning(&window.title, window.id.is_minimized(), window.id.is_hidden())
+        let (minimized, hidden) = (self.system.window_state)(window.id);
+        start_warning(&window.title, minimized, hidden)
     }
 
     /// Guarda uma escolha feita na lista.
