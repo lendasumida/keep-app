@@ -1,0 +1,81 @@
+{
+  "oauthSettings": {
+    "clientId": "100000000000000001",
+    "redirectUri": "http://127.0.0.1:53682/callback"
+  },
+  "loginRequest": {
+    "code": "codigo-de-exemplo",
+    "codeVerifier": "verificador-de-exemplo-com-quarenta-e-tres-ou-mais"
+  },
+  "refreshRequest": {
+    "refreshToken": "renovacao-de-exemplo"
+  },
+  "tokens": {
+    "accessToken": "acesso-de-exemplo",
+    "refreshToken": "renovacao-de-exemplo",
+    "expiresIn": 604800,
+    "user": {
+      "id": "200000000000000002",
+      "name": "Pessoa de Exemplo",
+      "avatarUrl": "https://cdn.discordapp.com/avatars/200000000000000002/exemplo.png"
+    }
+  },
+  "roomRequest": {
+    "listed": true,
+    "announce": false
+  },
+  "room": {
+    "roomId": "sala00exemplo",
+    "token": "chave-de-exemplo-000000000000000",
+    "roomUrl": "https://keep.example/s/sala00exemplo",
+    "hostName": "Pessoa de Exemplo",
+    "avatarUrl": "https://cdn.discordapp.com/avatars/200000000000000002/exemplo.png"
+  },
+  "iceOne": {
+    "iceServers": [{ "urls": "stun:stun.example:3478" }]
+  },
+  "iceMany": {
+    "iceServers": [
+      {
+        "urls": ["turn:relay.example:3478?transport=udp", "turn:relay.example:3478?transport=tcp"],
+        "username": "usuario-de-exemplo",
+        "credential": "credencial-de-exemplo"
+      }
+    ],
+    "session": "sessao1"
+  },
+  "usage": {
+    "state": "ok",
+    "usedBytes": 1200,
+    "limitBytes": 750000000000,
+    "windowDays": 31,
+    "owner": true
+  },
+  "usageMinimal": {
+    "state": "unknown",
+    "usedBytes": null,
+    "limitBytes": 750000000000,
+    "windowDays": 31
+  },
+  "report": {
+    "state": "ok",
+    "days": 7,
+    "totalBytes": 3500,
+    "unattributedBytes": 500,
+    "hosts": [
+      {
+        "name": "Pessoa de Exemplo",
+        "bytes": 3000,
+        "hostBytes": 1000,
+        "viewerBytes": 2000,
+        "lives": [
+          { "startedAt": 1790000000000, "endedAt": null, "hostBytes": 600, "viewerBytes": 1200 },
+          { "startedAt": 1789000000000, "endedAt": 1789000600000, "hostBytes": 400, "viewerBytes": 800 }
+        ]
+      }
+    ]
+  },
+  "error": {
+    "error": "You are not a member of an allowed server."
+  }
+}

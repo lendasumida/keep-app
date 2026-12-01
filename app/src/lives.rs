@@ -238,6 +238,26 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_example_shared_with_the_server() {
+        const SOCKET: &str = include_str!("../../contracts/v1/socket.json");
+        let mut frame =
+            serde_json::from_str::<serde_json::Value>(SOCKET).unwrap()["serverToApp"]["lives"]
+                .clone();
+        // Um campo novo não pode esconder a lista.
+        frame["futureField"] = 1.into();
+        frame["lives"][0]["futureField"] = 1.into();
+        let expected = frame["lives"][0].clone();
+        let live = parse(&frame.to_string()).expect("lista").remove(0);
+        let text = |key: &str| expected[key].as_str().unwrap().to_owned();
+        assert_eq!(
+            (live.room_id, live.host_id, live.name, live.url),
+            (text("roomId"), text("hostId"), text("name"), text("url"))
+        );
+        assert_eq!(live.avatar_url, Some(text("avatarUrl")));
+        assert_eq!(u64::from(live.viewers), expected["viewers"].as_u64().unwrap());
+    }
+
+    #[test]
     // O tipo do erro é imposto pela biblioteca.
     #[allow(clippy::result_large_err)]
     fn sends_the_session_and_receives_the_list() {
