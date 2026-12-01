@@ -1,0 +1,131 @@
+{
+  "hostToServer": {
+    "host": {
+      "type": "host",
+      "token": "chave-de-exemplo-000000000000000",
+      "name": "Pessoa de Exemplo",
+      "session": "sessao1"
+    },
+    "offer": {
+      "type": "signal",
+      "to": "conexao-de-exemplo",
+      "data": { "sdp": { "type": "offer", "sdp": "v=0\r\n" } }
+    },
+    "candidate": {
+      "type": "signal",
+      "to": "conexao-de-exemplo",
+      "data": {
+        "candidate": {
+          "candidate": "candidate:1 1 udp 2130706431 192.0.2.10 50000 typ host",
+          "sdpMid": "0",
+          "sdpMLineIndex": 0
+        }
+      }
+    },
+    "name": { "type": "name", "name": "Outro Nome" },
+    "stop": { "type": "stop" }
+  },
+  "viewerToServer": {
+    "answer": { "type": "signal", "data": { "sdp": { "type": "answer", "sdp": "v=0\r\n" } } },
+    "candidate": {
+      "type": "signal",
+      "data": {
+        "candidate": {
+          "candidate": "candidate:1 1 udp 2130706431 192.0.2.20 50001 typ host",
+          "sdpMid": "0",
+          "sdpMLineIndex": 0
+        }
+      }
+    },
+    "name": { "type": "name", "name": "Quem Assiste" }
+  },
+  "serverToHost": {
+    "hosted": {
+      "type": "hosted",
+      "viewers": [{ "id": "pessoa-de-exemplo", "name": "Quem Assiste" }],
+      "connections": [{ "id": "conexao-de-exemplo", "name": "Quem Assiste" }]
+    },
+    "viewerJoined": { "type": "viewer-joined", "id": "conexao-de-exemplo", "name": "Quem Assiste" },
+    "viewerLeft": { "type": "viewer-left", "id": "conexao-de-exemplo" },
+    "viewers": { "type": "viewers", "viewers": [{ "id": "pessoa-de-exemplo", "name": "Quem Assiste" }] },
+    "answer": {
+      "type": "signal",
+      "from": "conexao-de-exemplo",
+      "data": { "sdp": { "type": "answer", "sdp": "v=0\r\n" } }
+    },
+    "candidate": {
+      "type": "signal",
+      "from": "conexao-de-exemplo",
+      "data": {
+        "candidate": {
+          "candidate": "candidate:1 1 udp 2130706431 192.0.2.20 50001 typ host",
+          "sdpMid": "0",
+          "sdpMLineIndex": 0
+        }
+      }
+    },
+    "errorReplaced": { "type": "error", "code": "replaced", "message": "Você começou a transmitir em outra aba." },
+    "errorTaken": { "type": "error", "code": "taken", "message": "Este link pertence a outra pessoa." },
+    "errorNotIssued": {
+      "type": "error",
+      "code": "not-issued",
+      "message": "Este link não transmite. Comece uma nova live com /share no Discord ou pelo app Keep."
+    }
+  },
+  "serverToViewer": {
+    "stateWaiting": {
+      "type": "state",
+      "live": false,
+      "started": false,
+      "hostName": "Pessoa de Exemplo",
+      "session": "0",
+      "viewers": [{ "id": "pessoa-de-exemplo", "name": "Quem Assiste" }],
+      "you": "pessoa-de-exemplo",
+      "pass": "passe-de-exemplo"
+    },
+    "stateLive": {
+      "type": "state",
+      "live": true,
+      "started": true,
+      "hostName": "Pessoa de Exemplo",
+      "session": "sessao1",
+      "viewers": [{ "id": "pessoa-de-exemplo", "name": "Quem Assiste" }],
+      "you": "pessoa-de-exemplo",
+      "pass": "passe-de-exemplo"
+    },
+    "viewers": { "type": "viewers", "viewers": [{ "id": "pessoa-de-exemplo", "name": "Quem Assiste" }] },
+    "offer": { "type": "signal", "from": "host", "data": { "sdp": { "type": "offer", "sdp": "v=0\r\n" } } },
+    "candidate": {
+      "type": "signal",
+      "from": "host",
+      "data": {
+        "candidate": {
+          "candidate": "candidate:1 1 udp 2130706431 192.0.2.10 50000 typ host",
+          "sdpMid": "0",
+          "sdpMLineIndex": 0
+        }
+      }
+    },
+    "ended": { "type": "ended" },
+    "errorFull": { "type": "error", "code": "full", "message": "Esta transmissão está lotada." },
+    "errorUnknown": { "type": "error", "code": "unknown", "message": "Mensagem desconhecida." }
+  },
+  "serverToApp": {
+    "lives": {
+      "type": "lives",
+      "lives": [
+        {
+          "roomId": "sala00exemplo",
+          "hostId": "200000000000000002",
+          "name": "Pessoa de Exemplo",
+          "avatarUrl": "https://cdn.discordapp.com/avatars/200000000000000002/exemplo.png",
+          "url": "https://keep.example/s/sala00exemplo",
+          "viewers": 2,
+          "startedAt": 1790000000000
+        }
+      ]
+    }
+  },
+  "unknown": { "type": "novidade", "campo": 1 },
+  "keepalive": { "request": "ping", "answer": "pong" }
+}
