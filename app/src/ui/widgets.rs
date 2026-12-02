@@ -293,9 +293,10 @@ pub fn broadcast_button(
 
     let pressed = enabled && response.is_pointer_button_down_on();
     let hovered = enabled && response.hovered();
-    let active_fx = enabled && (hovered || animate_spark);
+    let focused = ui.ctx().input(|i| i.focused);
+    let active_fx = enabled && (hovered || (animate_spark && focused));
 
-    if active_fx {
+    if active_fx && focused {
         ui.ctx().request_repaint_after(Duration::from_millis(65));
     }
 
@@ -709,13 +710,13 @@ pub fn help(ui: &mut Ui, text: &str) {
         let name = format!("Ajuda: {text}");
         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
     });
-    focus_ring(ui, &response, area, CornerRadius::same(PIXEL_RADIUS));
     let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
     let active = open || response.hovered();
     let bg = if active { SURFACE_ELEVATED } else { SURFACE_SUNKEN };
     let border = if active { ACCENT_GLOW } else { BORDER_STEEL };
     let fg = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
     paint_pixel_box(ui, area, bg, border, None, None, None);
+    focus_ring(ui, &response, area, CornerRadius::same(PIXEL_RADIUS));
     ui.painter().text(area.center(), Align2::CENTER_CENTER, "?", pixel_font(12.0), fg);
     Popup::from_toggle_button_response(&response).width(260.0).show(|ui| {
         ui.add(egui::Label::new(body_text(text, 13.0, TEXT_PRIMARY)).wrap());
@@ -784,6 +785,11 @@ pub(in crate::ui) mod tests {
         keys: &[egui::Key],
         draw: impl FnMut(&mut Ui),
     ) -> egui::FullOutput {
+        let installed = egui::Id::unique("keep_test_fonts_installed");
+        if !context.data(|d| d.get_temp::<bool>(installed).unwrap_or(false)) {
+            super::super::theme::install_fonts(context);
+            context.data_mut(|d| d.insert_temp(installed, true));
+        }
         context.enable_accesskit();
         let events = keys
             .iter()
@@ -827,12 +833,43 @@ pub(in crate::ui) mod tests {
 
     #[test]
     fn the_help_mark_can_be_found_with_the_keyboard() {
+        fn collect<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
+            match shape {
+                Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect(s, out);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+
         let context = egui::Context::default();
-        let draw = |ui: &mut Ui| help(ui, "Explica.");
+        let has_pixel_glyph = std::cell::Cell::new(false);
+        let draw = |ui: &mut Ui| {
+            has_pixel_glyph.set(ui.fonts_mut(|f| f.has_glyph(&pixel_font(12.0), '?')));
+            help(ui, "Explica.");
+        };
         assert!(!has_ring(&frame(&context, &[], draw)));
+        assert!(has_pixel_glyph.get(), "fonte pixel não registrada no contexto de teste");
         frame(&context, &[egui::Key::Tab], draw);
         let focused = frame(&context, &[], draw);
         assert!(has_ring(&focused));
+
+        let mut flat = Vec::new();
+        for clipped in &focused.shapes {
+            collect(&clipped.shape, &mut flat);
+        }
+        let box_idx = flat
+            .iter()
+            .position(|s| matches!(s, Shape::Rect(r) if r.fill == SURFACE_SUNKEN))
+            .expect("caixa do botão de ajuda");
+        let ring_idx = flat
+            .iter()
+            .position(|s| matches!(s, Shape::Rect(r) if r.stroke.color == FOCUS))
+            .expect("anel de foco");
+        assert!(ring_idx > box_idx, "anel de foco ({ring_idx}) coberto pela caixa ({box_idx})");
+
         let names = labels(&focused);
         assert!(names.contains(&"Ajuda: Explica.".to_owned()), "{names:?}");
     }
@@ -887,5 +924,47 @@ pub(in crate::ui) mod tests {
         assert_eq!(watching(0), "ninguém assistindo");
         assert_eq!(watching(1), "1 pessoa assistindo");
         assert_eq!(watching(3), "3 pessoas assistindo");
+    }
+
+    #[test]
+    fn broadcast_button_only_schedules_fast_repaints_while_focused() {
+        let context = egui::Context::default();
+        super::super::theme::install_fonts(&context);
+        let assets = PixelAssets::load(&context);
+
+        let step = |focused| {
+            let input = egui::RawInput { focused, ..Default::default() };
+            let mut output = context.run_ui(input, |ui| {
+                broadcast_button(
+                    ui,
+                    &assets,
+                    PixelIcon::Stop,
+                    "PARAR TRANSMISSÃO",
+                    None,
+                    RED,
+                    RED_DARK,
+                    RED,
+                    true,
+                );
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+
+        // Os primeiros quadros do egui (incluindo set_fonts) agendam repaints de inicialização.
+        for _ in 0..3 {
+            let _ = step(false);
+        }
+        let unfocused = step(false);
+        assert!(
+            unfocused > Duration::from_millis(500),
+            "sem foco deveria preservar o throttle em background, recebeu {unfocused:?}"
+        );
+
+        let focused = step(true);
+        assert!(
+            focused <= Duration::from_millis(65),
+            "com foco deveria animar a 65 ms, recebeu {focused:?}"
+        );
     }
 }

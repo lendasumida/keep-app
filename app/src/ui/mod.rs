@@ -856,7 +856,7 @@ impl KeepApp {
     }
 
     pub(super) fn mascot_frame(&self, ui: &egui::Ui) -> u8 {
-        if !self.away {
+        if self.attentive {
             ui.ctx().request_repaint_after(Duration::from_millis(650));
         }
         let ticks = (ui.ctx().input(|i| i.time) * 1.5) as u64;
@@ -1508,6 +1508,7 @@ mod tests {
         }
         let (sender, events) = mpsc::channel();
         let context = egui::Context::default();
+        super::theme::install_fonts(&context);
         let assets = Arc::new(PixelAssets::load(&context));
         let config = Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() };
         let mailbox = Mailbox { sender, context, start: refuse };

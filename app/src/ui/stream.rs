@@ -595,7 +595,7 @@ impl KeepApp {
                 RED,
                 RED_DARK,
                 RED,
-                true,
+                self.attentive,
             )
             .clicked()
             {

@@ -164,7 +164,7 @@ pub fn theme(context: &egui::Context) {
     });
 }
 
-fn install_fonts(context: &egui::Context) {
+pub(super) fn install_fonts(context: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts
         .font_data
