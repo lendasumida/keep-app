@@ -142,12 +142,12 @@ impl Session {
 
     /// Uma transmissão sem captura, sala nem rede, para os testes da janela.
     #[cfg(debug_assertions)]
-    pub fn inert(source: SourceId) -> Self {
+    pub fn inert(source: SourceId, phase: Phase) -> Self {
         Self {
             link: "https://keep.invalid/s/teste?v=1".to_owned(),
             started: 0,
             video: Arc::new(VideoControl::inert(source)),
-            status: Arc::default(),
+            status: Arc::new(Mutex::new(Status { phase, ..Status::default() })),
             stop: watch::channel(false).0,
             task: None,
             runtime: None,

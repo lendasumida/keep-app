@@ -12,6 +12,8 @@ use super::{
     widgets::{ACCENT, Icon, RED, YELLOW, card, heading, help, icon_button, section, shorten},
 };
 
+pub(super) const SERVER_INPUT_ID: &str = "keep-server-input";
+
 impl KeepApp {
     pub(super) fn settings_header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -299,6 +301,7 @@ impl KeepApp {
                             let width = (ui.available_width() - 95.0).max(120.0);
                             let field = ui.add(
                                 egui::TextEdit::singleline(&mut self.server_input)
+                                    .id(egui::Id::unique(SERVER_INPUT_ID))
                                     .desired_width(width)
                                     .hint_text("https://keep.exemplo.workers.dev"),
                             );

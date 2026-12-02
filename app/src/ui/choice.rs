@@ -159,7 +159,7 @@ impl KeepApp {
     /// As listas precisam ser relidas: a escolha lembrada não é a selecionada, ou a
     /// selecionada foi fechada.
     pub(super) fn needs_refresh(&self) -> bool {
-        !self.source_matches_choice() || self.source.is_some_and(SourceId::is_gone)
+        !self.source_matches_choice() || self.source.is_some_and(self.system.source_gone)
     }
 
     /// A escolha lembrada, se ela não está disponível agora.
@@ -172,7 +172,8 @@ impl KeepApp {
     /// O aviso sobre a janela selecionada, se ela não estiver à vista.
     pub(super) fn selected_window_warning(&self) -> Option<StartWarning> {
         let window = self.windows.iter().find(|window| Some(window.id) == self.source)?;
-        let (minimized, hidden) = (self.system.window_state)(window.id);
+        let minimized = (self.system.window_minimized)(window.id);
+        let hidden = (self.system.window_hidden)(window.id);
         start_warning(&window.title, minimized, hidden)
     }
 
@@ -190,7 +191,7 @@ impl KeepApp {
         // existir: sem isso a escolha cairia sozinha no monitor.
         let selected = self.source;
         self.windows = merge_windows((self.system.windows)(), &self.windows, |id| {
-            selected == Some(id) && !id.is_gone()
+            selected == Some(id) && !(self.system.source_gone)(id)
         });
         self.select_source();
     }

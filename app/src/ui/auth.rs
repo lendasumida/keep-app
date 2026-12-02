@@ -96,7 +96,7 @@ impl KeepApp {
     pub(super) fn log_out(&mut self) {
         // Fecha a conexão da lista antes de apagar a sessão.
         self.live_list = sidebar::LiveList::default();
-        Account::forget();
+        (self.system.forget_account)();
         self.usage = None;
         self.report = None;
         self.account = None;

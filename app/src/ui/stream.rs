@@ -108,11 +108,12 @@ impl KeepApp {
         section(ui, "Tela", |ui| {
             let previous = self.source;
             let selected = self.source;
+            let is_minimized = self.system.window_minimized;
             let monitor = self.monitors.iter().find(|s| Some(s.id) == selected);
             let window = || self.windows.iter().find(|s| Some(s.id) == selected);
             let title = monitor
                 .map(|s| s.title.clone())
-                .or_else(|| window().map(|s| window_label(&s.title, s.id.is_minimized())));
+                .or_else(|| window().map(|s| window_label(&s.title, is_minimized(s.id))));
             let title = title.unwrap_or_else(|| "Escolha uma tela".to_owned());
             let mut refresh = false;
             ui.horizontal(|ui| {
@@ -136,7 +137,7 @@ impl KeepApp {
                             ui.selectable_value(
                                 &mut self.source,
                                 Some(window.id),
-                                window_label(&window.title, window.id.is_minimized()),
+                                window_label(&window.title, is_minimized(window.id)),
                             );
                         }
                     });

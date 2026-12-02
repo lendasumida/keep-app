@@ -13,6 +13,7 @@ use keep::{
     config::Config,
     hotkey::Hotkey,
     lives::Watcher,
+    presence::Presence,
     server::Server,
     tray,
     video::sources::{Source, SourceId},
@@ -57,14 +58,18 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
     app.system = System {
         monitors: || vec![monitor()],
         windows: || WINDOWS.with_borrow(Clone::clone),
-        window_state: |id| {
-            WINDOW_STATE.with_borrow(|states| {
-                states.iter().find(|(window, _)| *window == id).map_or_default(|(_, state)| *state)
-            })
+        window_minimized: |id| simulated_window_state(id).0,
+        window_hidden: |id| simulated_window_state(id).1,
+        source_gone: |id| {
+            matches!(id, SourceId::Window(_))
+                && !simulated_window_state(id).1
+                && WINDOWS.with_borrow(|windows| !windows.iter().any(|window| window.id == id))
         },
         // Um caminho que o Windows não aceita: nenhuma pasta é lida.
         data_dir: || Ok(PathBuf::from(r"?:\keep-de-teste")),
         watch_lives: no_lives,
+        start_presence: |_| Presence::inert(mpsc::channel().0),
+        forget_account: || {},
     };
     app
 }
@@ -95,7 +100,16 @@ pub(super) fn open_windows(windows: Vec<Source>) {
 }
 
 pub(super) fn set_window_state(id: SourceId, minimized: bool, hidden: bool) {
-    WINDOW_STATE.with_borrow_mut(|states| states.push((id, (minimized, hidden))));
+    WINDOW_STATE.with_borrow_mut(|states| {
+        states.retain(|(window, _)| *window != id);
+        states.push((id, (minimized, hidden)));
+    });
+}
+
+fn simulated_window_state(id: SourceId) -> (bool, bool) {
+    WINDOW_STATE.with_borrow(|states| {
+        states.iter().find(|(window, _)| *window == id).map_or_default(|(_, state)| *state)
+    })
 }
 
 /// Com a conta de mentira e o monitor selecionado, como logo depois de entrar.
@@ -178,8 +192,22 @@ pub(super) fn shows(app: &mut KeepApp, text: &str) -> bool {
 
 /// Onde está o único controle chamado `label`.
 pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
+    position_of(app, label, |node| name(node) == Some(label))
+}
+
+pub(super) fn text_field_position(app: &mut KeepApp, value: &str) -> egui::Pos2 {
+    position_of(app, value, |node| {
+        node.role() == accesskit::Role::TextInput && node.value() == Some(value)
+    })
+}
+
+fn position_of(
+    app: &mut KeepApp,
+    label: &str,
+    matches: impl Fn(&accesskit::Node) -> bool,
+) -> egui::Pos2 {
     let nodes = nodes(app);
-    let found: Vec<_> = nodes.iter().filter(|node| name(node) == Some(label)).collect();
+    let found: Vec<_> = nodes.iter().filter(|node| matches(node)).collect();
     let [node] = found.as_slice() else {
         let names: Vec<_> = nodes.iter().filter_map(name).collect();
         panic!("esperava um “{label}”, há {}: {names:?}", found.len());

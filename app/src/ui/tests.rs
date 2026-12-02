@@ -6,7 +6,8 @@ use super::{
     Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
     finish_login, follow_rejected_switch, hotkey_needs_request, idle_source, merge_windows,
     missing_text, newly_shown, save_changes, screen_notice, start_warning,
-    test_support::app_without_tasks, window_label,
+    test_support::{app_without_tasks, open_windows},
+    window_label,
 };
 use eframe::egui;
 use keep::{
@@ -176,13 +177,16 @@ fn a_selected_window_that_closed_is_noticed() {
     let mut app = app_without_tasks();
     app.config.source =
         Some(SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() });
-    // Um número que não é de nenhuma janela aberta, mas ainda está na lista antiga.
+    // O Windows simulado fecha uma janela que ainda está na lista mostrada.
     app.windows = vec![Source {
         id: SourceId::Window(2),
         title: "Jogo".to_owned(),
         app: "jogo.exe".to_owned(),
     }];
     app.source = Some(SourceId::Window(2));
+    open_windows(app.windows.clone());
+    assert!(!app.needs_refresh());
+    open_windows(Vec::new());
     assert!(app.needs_refresh());
     app.config.source = None;
     app.source = Some(SourceId::TestPattern);
@@ -453,13 +457,18 @@ fn embedded_licenses_unpack() {
 /// Usam os controles de verdade em quadros sem janela e conferem o efeito.
 mod controls {
     use std::{
-        sync::{Arc, atomic::AtomicBool},
+        cell::{Cell, RefCell},
+        sync::{Arc, atomic::AtomicBool, mpsc},
         time::Instant,
     };
 
     use eframe::egui::{Key, Modifiers};
     use keep::{
-        config::SavedSource, hotkey::Hotkey, session::Session, tray::Command,
+        config::SavedSource,
+        hotkey::Hotkey,
+        presence::{Activity, Presence},
+        session::{Phase, Session},
+        tray::{Command, State},
         video::sources::SourceId,
     };
 
@@ -476,7 +485,7 @@ mod controls {
     }
 
     fn on_air(app: &mut KeepApp) {
-        app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1))));
+        app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
     }
 
     fn game() -> SavedSource {
@@ -528,6 +537,21 @@ mod controls {
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert!(!shows(&mut app, explanation));
         assert_eq!(app.screen, Screen::Settings);
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+    }
+
+    #[test]
+    fn esc_leaves_the_server_field_before_leaving_settings() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        click(&mut app, "Avançado");
+        let field = text_field_position(&mut app, "https://keep.invalid");
+        click_at(&mut app, field);
+        assert!(app.mailbox.context.egui_wants_keyboard_input());
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(!app.mailbox.context.egui_wants_keyboard_input());
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert_eq!(app.screen, Screen::Stream);
     }
@@ -652,6 +676,87 @@ mod controls {
         assert_eq!(tray.borrow().hotkeys.last(), Some(&None));
     }
 
+    #[test]
+    fn receive_updates_the_tray_and_only_registers_an_enabled_shortcut_after_login() {
+        let mut app = app_with_recorded_tasks();
+        let tray = add_tray(&mut app);
+        let context = app.mailbox.context.clone();
+        app.config.hotkey = true;
+        app.receive(&context);
+        assert_eq!(tray.borrow().hotkeys, [None]);
+
+        app.config.hotkey = false;
+        sign_in(&mut app);
+        app.receive(&context);
+        assert_eq!(tray.borrow().hotkeys, [None]);
+        app.config.hotkey = true;
+        app.receive(&context);
+        assert_eq!(tray.borrow().hotkeys, [None, Some(app.config.hotkey_keys)]);
+        assert_eq!(tray.borrow().states, [State::SignedOut, State::Idle]);
+
+        from_the_tray(&mut app);
+        on_air(&mut app);
+        app.receive(&context);
+        assert_eq!(tray.borrow().states, [State::SignedOut, State::Idle, State::Busy, State::Live]);
+    }
+
+    #[test]
+    fn receive_shows_a_failure_to_open_the_live_list_for_a_signed_in_user() {
+        let mut app = app_with_recorded_tasks();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.live_list.problem.is_none());
+        sign_in(&mut app);
+        app.receive(&context);
+        assert_eq!(
+            app.live_list.problem.as_deref(),
+            Some("Não foi possível abrir a lista de lives.")
+        );
+    }
+
+    #[test]
+    fn signing_out_forgets_the_session_through_the_window_system() {
+        thread_local! { static FORGOTTEN: Cell<bool> = const { Cell::new(false) }; }
+        let mut app = ready();
+        app.system.forget_account = || FORGOTTEN.set(true);
+        click(&mut app, "Sair da conta");
+        assert!(FORGOTTEN.get());
+        assert!(app.account.is_none());
+        assert!(shows(&mut app, "Entrar com Discord"));
+    }
+
+    #[test]
+    fn a_live_uses_the_configured_presence_and_drops_it_when_disabled() {
+        thread_local! {
+            static ACTIVITIES: RefCell<Option<mpsc::Receiver<Activity>>> = const { RefCell::new(None) };
+        }
+        let mut app = ready();
+        app.system.start_presence = |_| {
+            let (sender, receiver) = mpsc::channel();
+            ACTIVITIES.set(Some(receiver));
+            Presence::inert(sender)
+        };
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(ACTIVITIES.with_borrow(Option::is_none));
+        on_air(&mut app);
+        app.receive(&context);
+        let receiver = ACTIVITIES.take().expect("status foi iniciado");
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            Activity {
+                viewers: 0,
+                started: 0,
+                link: Some("https://keep.invalid/s/teste?v=1".to_owned())
+            }
+        );
+        app.config.discord_status = false;
+        app.receive(&context);
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
     /// Com a janela "Jogo" escolhida e aberta, no estado dado.
     fn with_the_game(minimized: bool, hidden: bool) -> KeepApp {
         open_windows(vec![window(2, "Jogo")]);
@@ -689,6 +794,25 @@ mod controls {
         from_the_tray(&mut app);
         assert_eq!(started(), ["start"]);
         assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn the_selected_window_label_follows_its_simulated_minimize_and_restore() {
+        let mut app = with_the_game(false, false);
+        assert!(!shows(&mut app, "Jogo (minimizada)"));
+        set_window_state(SourceId::Window(2), true, false);
+        assert!(shows(&mut app, "Jogo (minimizada)"));
+        set_window_state(SourceId::Window(2), false, false);
+        assert!(!shows(&mut app, "Jogo (minimizada)"));
+    }
+
+    #[test]
+    fn the_source_menu_labels_an_unselected_minimized_window() {
+        let mut app = with_the_game(false, false);
+        open_windows(vec![window(2, "Jogo"), window(3, "Outra janela")]);
+        set_window_state(SourceId::Window(3), true, false);
+        click(&mut app, "Jogo");
+        assert!(shows(&mut app, "Outra janela (minimizada)"));
     }
 
     #[test]

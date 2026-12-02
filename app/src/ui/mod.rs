@@ -116,20 +116,27 @@ impl TrayControl for Tray {
 struct System {
     monitors: fn() -> Vec<Source>,
     windows: fn() -> Vec<Source>,
-    /// Se a janela está minimizada e se está escondida.
-    window_state: fn(SourceId) -> (bool, bool),
+    window_minimized: fn(SourceId) -> bool,
+    window_hidden: fn(SourceId) -> bool,
+    source_gone: fn(SourceId) -> bool,
     /// Onde ficam os arquivos do Keep.
     data_dir: fn() -> Result<PathBuf>,
     watch_lives: fn(Server, Account, Mailbox, (String, String)) -> Result<lives::Watcher>,
+    start_presence: fn(Server) -> Presence,
+    forget_account: fn(),
 }
 
 impl System {
     const WINDOWS: Self = Self {
         monitors: sources::monitors,
         windows: sources::windows,
-        window_state: |id| (id.is_minimized(), id.is_hidden()),
+        window_minimized: SourceId::is_minimized,
+        window_hidden: SourceId::is_hidden,
+        source_gone: SourceId::is_gone,
         data_dir: keep::config::data_dir,
         watch_lives: sidebar::watch_lives,
+        start_presence: Presence::start,
+        forget_account: Account::forget,
     };
 }
 
@@ -798,7 +805,7 @@ impl KeepApp {
             return;
         };
         if self.presence.is_none() {
-            self.presence = self.server().ok().map(Presence::start);
+            self.presence = self.server().ok().map(self.system.start_presence);
         }
         if let Some(presence) = &mut self.presence {
             presence.update(activity);
