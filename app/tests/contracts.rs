@@ -389,8 +389,21 @@ fn an_internal_failure_has_its_own_message_without_changing_legacy_servers() {
 }
 
 #[test]
+fn a_code_without_the_english_message_still_explains_the_refusal() {
+    assert_eq!(shown(403, json!({ "code": "stream-not-allowed" })).to_string(), RULES);
+    assert_eq!(shown(403, json!({ "code": "stream-not-allowed", "error": 7 })).to_string(), RULES);
+    assert_eq!(shown(403, json!({ "code": "from-the-future" })).to_string(), NOT_MEMBER);
+    assert_eq!(shown(502, json!({})).to_string(), "o servidor Keep respondeu 502");
+}
+
+#[test]
 fn a_body_that_is_not_the_expected_json_is_reported_by_status() {
-    let bodies = ["<html>Bad gateway</html>", r#"{"error":"cortado","code":"#, ""];
+    let bodies = [
+        "<html>Bad gateway</html>",
+        r#"{"error":"cortado","code":"#,
+        r#"[7,"stream-not-allowed"]"#,
+        "",
+    ];
     for status in [401, 429, 502] {
         for body in bodies {
             let (server, _asked) = raw_server(vec![(status, body.to_owned())]);

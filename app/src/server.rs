@@ -263,20 +263,16 @@ fn read<T: DeserializeOwned>(result: Result<Response<Body>, ureq::Error>) -> Res
     if status == 401 {
         return Err(Unauthorized.into());
     }
-    #[derive(Deserialize)]
-    struct Failure {
-        error: String,
-        /// Fixo, diferente da frase; servidores anteriores não o mandam.
-        #[serde(default)]
-        code: Option<serde_json::Value>,
+    let body = response.body_mut().read_json::<serde_json::Value>().ok();
+    let Some(failure) = body.as_ref().and_then(serde_json::Value::as_object) else {
+        bail!("o servidor Keep respondeu {status}");
+    };
+    let code = failure.get("code").and_then(serde_json::Value::as_str);
+    let message = failure.get("error").and_then(serde_json::Value::as_str);
+    if code.is_none() && message.is_none() {
+        bail!("o servidor Keep respondeu {status}");
     }
-    match response.body_mut().read_json::<Failure>() {
-        Ok(failure) => {
-            let code = failure.code.as_ref().and_then(serde_json::Value::as_str);
-            Err(anyhow!("{}", explain(status, code, &failure.error)))
-        }
-        Err(_) => bail!("o servidor Keep respondeu {status}"),
-    }
+    Err(anyhow!("{}", explain(status, code, message.unwrap_or_default())))
 }
 
 /// A frase em português de uma recusa. O código decide; um código desconhecido vale pelo

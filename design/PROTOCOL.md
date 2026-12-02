@@ -60,6 +60,9 @@ programa deve ler; a frase continua para quem não conhece códigos. O catálogo
 frase, está em `errors` no `http.json`. Códigos novos podem ser acrescentados; os
 existentes não mudam de nome nem de sentido.
 
+O formato legado contém apenas `{ "error": "<frase em inglês>" }`. Uma falha não tratada
+em `/api/ice` pode vir da plataforma fora destes formatos; não suponha um corpo JSON.
+
 | Status | `code` | Quando |
 |---|---|---|
 | 400 | `invalid-json`, `missing-login-code` | Pedido de login mal formado |
@@ -80,7 +83,7 @@ existentes não mudam de nome nem de sentido.
 O app:
 
 - trata **401** como pedido de novo login, qualquer que seja o corpo;
-- com um `code` conhecido, mostra a frase dele em português;
+- com um `code` conhecido, mostra a frase dele em português, mesmo sem `error`;
 - com um `code` desconhecido, escolhe a frase só pelo status, sem mostrar o texto recebido;
 - sem `code` (servidor anterior), escolhe pelo status e, em dois casos, pelo começo da
   frase (`You cannot stream yet…`, `The bot could not post…`).
