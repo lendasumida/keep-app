@@ -1,10 +1,15 @@
 //! A estrutura da janela: qual tela aparece, o que fica fixo e os avisos.
 
-use eframe::egui::{self, Align, Button, Layout, ScrollArea, Ui};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, ScrollArea, Stroke, Ui, vec2};
 
 use super::{
     KeepApp, SAVE_FAILED, Screen, Stream,
-    widgets::{BACKGROUND, RED, SURFACE, card},
+    assets::PixelIcon,
+    widgets::{
+        BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, SURFACE,
+        SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text,
+        paint_dither_rect, paint_sprite, pixel_button, pixel_font, pixel_text,
+    },
 };
 
 impl KeepApp {
@@ -15,40 +20,60 @@ impl KeepApp {
         // Antes de tudo: as teclas apertadas agora são do novo atalho.
         self.capture_hotkey(ui);
         if self.screen == Screen::Settings && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            // Com uma lista aberta ou um campo em edição, o Esc é deles.
             let busy = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
             if !busy {
                 self.screen = Screen::Stream;
             }
         }
-        let margin = egui::Margin::symmetric(16, 12);
-        let bar = egui::Frame::new().fill(SURFACE).inner_margin(margin);
+        let header_frame = egui::Frame::new()
+            .fill(SURFACE_HEADER)
+            .stroke(Stroke::new(1.5, INK))
+            .inner_margin(egui::Margin::symmetric(14, 10));
+        let footer_frame = egui::Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.5, INK))
+            .inner_margin(egui::Margin::symmetric(14, 10));
         let signed_in = self.account.is_some();
 
         // Antes das outras áreas, para ocupar a altura toda.
         self.sidebar(ui);
         match self.screen {
-            // Sem login, o logotipo da tela de entrada já identifica o app.
             Screen::Stream if signed_in => {
-                egui::Panel::top("header").frame(bar).show(ui, |ui| self.header(ui));
+                egui::Panel::top("header").frame(header_frame).show_separator_line(false).show(
+                    ui,
+                    |ui| {
+                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
+                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
+                        self.header(ui);
+                    },
+                );
             }
             Screen::Stream => {}
             Screen::Settings => {
                 egui::Panel::top("settings-header")
-                    .frame(bar)
-                    .show(ui, |ui| self.settings_header(ui));
+                    .frame(header_frame)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
+                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
+                        self.settings_header(ui);
+                    });
             }
         }
-        // Parar a transmissão continua à mão nas Configurações; iniciar, só na tela
-        // principal.
         let streaming = !matches!(self.stream, Stream::Idle);
+        #[cfg(debug_assertions)]
+        let streaming = streaming || self.preview_live;
         if signed_in && (self.screen == Screen::Stream || streaming) {
-            egui::Panel::bottom("controls").frame(bar).show(ui, |ui| self.controls(ui));
+            egui::Panel::bottom("controls")
+                .frame(footer_frame)
+                .show_separator_line(false)
+                .show(ui, |ui| self.controls(ui));
         }
-        let body = egui::Frame::new().fill(BACKGROUND).inner_margin(margin);
+        let body =
+            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(14, 12));
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
-            // Cada tela guarda a própria posição de rolagem.
             ScrollArea::vertical().id_salt(self.screen).auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
                 self.messages(ui);
                 match self.screen {
                     Screen::Stream if signed_in => self.stream_screen(ui),
@@ -63,24 +88,66 @@ impl KeepApp {
     fn messages(&mut self, ui: &mut Ui) {
         let release = self.release.as_ref().filter(|_| !self.update_deferred);
         if let Some(version) = release.map(|release| release.version.clone()) {
-            card(ui, |ui| {
+            alert_frame(ui, GREEN, |ui| {
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+                    paint_sprite(
+                        ui,
+                        egui::Rect::from_center_size(icon_rect.center(), vec2(16.0, 16.0)),
+                        self.assets.icon(PixelIcon::Update),
+                        Color32::WHITE,
+                    );
+                    ui.label(pixel_text(format!("NOVA VERSÃO {version}"), 14.0, GREEN));
+                });
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(format!("Versão {version} disponível."));
                     let idle = matches!(self.stream, Stream::Idle) && self.login.is_none();
-                    let update = Button::new("Atualizar e reiniciar");
-                    if ui.add_enabled(!self.update_busy && idle, update).clicked() {
+                    let update_clicked = ui
+                        .add_enabled_ui(!self.update_busy && idle, |ui| {
+                            pixel_button(
+                                ui,
+                                &self.assets,
+                                Some(PixelIcon::Update),
+                                "Atualizar e reiniciar",
+                                GREEN_DARK,
+                                INK,
+                                vec2(176.0, 30.0),
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    if update_clicked {
                         self.download_update();
                     }
-                    if !self.update_busy && ui.button("Depois").clicked() {
+                    if !self.update_busy
+                        && pixel_button(
+                            ui,
+                            &self.assets,
+                            None,
+                            "Depois",
+                            SURFACE_SUNKEN,
+                            INK,
+                            vec2(76.0, 30.0),
+                        )
+                        .clicked()
+                    {
                         self.update_deferred = true;
                     }
                     if !idle {
-                        ui.weak("Encerre a transmissão ou o login antes de atualizar.");
+                        ui.label(body_text(
+                            "Encerre a transmissão ou o login antes de atualizar.",
+                            12.5,
+                            TEXT_MUTED,
+                        ));
                     }
                 });
                 if self.update_busy {
-                    ui.spinner();
-                    ui.label(&self.update_status);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(body_text(&self.update_status, 12.5, TEXT_SECONDARY));
+                    });
                 }
             });
         }
@@ -95,15 +162,35 @@ impl KeepApp {
     }
 }
 
+fn alert_frame(ui: &mut Ui, accent: Color32, content: impl FnOnce(&mut Ui)) {
+    let available = ui.available_width();
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.5, accent))
+        .corner_radius(CornerRadius::same(PIXEL_RADIUS))
+        .shadow(egui::Shadow { offset: [2, 2], blur: 0, spread: 0, color: PIXEL_SHADOW })
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(available - 24.0);
+            content(ui);
+        });
+}
+
 /// Um aviso em destaque; `true` quando a pessoa o fecha.
 fn dismissible(ui: &mut Ui, text: &str) -> bool {
     let mut close = false;
-    card(ui, |ui| {
+    alert_frame(ui, RED, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                close = ui.small_button("×").clicked();
+                let btn = egui::Button::new(
+                    egui::RichText::new("×").font(pixel_font(14.0)).color(TEXT_PRIMARY),
+                )
+                .fill(SURFACE_SUNKEN)
+                .stroke(Stroke::new(1.0, BORDER_STEEL))
+                .corner_radius(CornerRadius::same(PIXEL_RADIUS));
+                close = ui.add(btn).clicked();
                 ui.with_layout(Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
-                    ui.colored_label(RED, text);
+                    ui.label(body_text(text, 13.5, RED));
                 });
             });
         });

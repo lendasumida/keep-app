@@ -33,8 +33,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Keep")
             .with_icon(window_icon())
-            .with_inner_size([480.0, 720.0])
-            .with_min_inner_size([420.0, 520.0]),
+            .with_inner_size([500.0, 760.0])
+            .with_min_inner_size([440.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
