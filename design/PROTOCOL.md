@@ -72,6 +72,7 @@ existentes não mudam de nome nem de sentido.
 | 426 | `websocket-required` | `/api/app/lives` sem WebSocket |
 | 429 | `rate-limited` | Pedidos demais de um endereço (`Retry-After: 60`) |
 | 500 | `room-not-created` | Não foi possível criar a sala |
+| 500 | `internal-error` | Falha interna inesperada, sem detalhes no corpo |
 | 502 | `announcement-failed` | O bot não publicou o aviso |
 | 502 | `discord-unavailable` | Discord indisponível |
 | 503 | `server-not-configured` | Servidor sem a configuração necessária |
@@ -88,6 +89,10 @@ Apps até a 0.3.0 ignoram `code` e dependem da frase: **não mude essas duas fra
 eles forem usados. A lista de lives decide só pelo status.
 
 **Ordem de publicação:** primeiro o servidor, depois o app.
+
+`internal-error` não atribui falhas internas (como armazenamento indisponível) ao Discord.
+Falhas nas operações externas de Discord continuam usando as recusas existentes.
+Apps antigos que ignoram o código recebem o status 500 e mostram falha ao concluir o pedido.
 
 ## WebSocket da sala
 

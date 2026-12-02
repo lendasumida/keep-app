@@ -292,6 +292,7 @@ fn explain(status: u16, code: Option<&str>, message: &str) -> String {
         "not-found" => OUTDATED,
         "rate-limited" => "Muitos pedidos seguidos. Espere um minuto e tente de novo.",
         "room-not-created" => UNFINISHED,
+        "internal-error" => UNFINISHED,
         "announcement-failed" => BOT_FAILED,
         "discord-unavailable" => DISCORD_FAILED,
         "server-not-configured" => NOT_CONFIGURED,

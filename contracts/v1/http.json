@@ -91,6 +91,7 @@
     { "status": 426, "code": "websocket-required", "error": "Expected a WebSocket upgrade." },
     { "status": 429, "code": "rate-limited", "error": "Too many requests. Try again in a minute." },
     { "status": 500, "code": "room-not-created", "error": "Could not create the room. Try again." },
+    { "status": 500, "code": "internal-error", "error": "The Keep server could not complete the request. Try again." },
     { "status": 502, "code": "announcement-failed", "error": "The bot could not post in the announcement channel. Check View Channel, Send Messages, and Embed Links." },
     { "status": 502, "code": "discord-unavailable", "error": "Could not reach Discord. Try again." },
     { "status": 502, "code": "discord-unavailable", "error": "Discord is unavailable. Try again." },
