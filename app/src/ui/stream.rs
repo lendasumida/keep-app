@@ -106,6 +106,7 @@ impl KeepApp {
 
     fn source_section(&mut self, ui: &mut Ui) {
         section(ui, "Tela", |ui| {
+            self.shown_source = self.selected_source().cloned();
             let previous = self.source;
             let selected = self.source;
             let is_minimized = self.system.window_minimized;
@@ -116,6 +117,7 @@ impl KeepApp {
                 .or_else(|| window().map(|s| window_label(&s.title, is_minimized(s.id))));
             let title = title.unwrap_or_else(|| "Escolha uma tela".to_owned());
             let mut refresh = false;
+            let mut chose_monitor = false;
             ui.horizontal(|ui| {
                 // Reserva o botão e as margens da própria caixa.
                 let width = (ui.available_width() - 56.0).max(120.0);
@@ -127,7 +129,13 @@ impl KeepApp {
                     .selected_text(title)
                     .show_ui(ui, |ui| {
                         for monitor in &self.monitors {
-                            ui.selectable_value(&mut self.source, Some(monitor.id), &monitor.title);
+                            chose_monitor |= ui
+                                .selectable_value(
+                                    &mut self.source,
+                                    Some(monitor.id),
+                                    &monitor.title,
+                                )
+                                .clicked();
                         }
                         if !self.windows.is_empty() {
                             ui.separator();
@@ -145,10 +153,17 @@ impl KeepApp {
                 let button = icon_button(ui, Icon::Refresh, "Atualizar a lista");
                 refresh = combo.response.clicked() || button.clicked();
             });
-            if self.source != previous {
-                self.remember_source();
-                if let (Stream::Live(session), Some(source)) = (&self.stream, self.source) {
-                    session.set_source(source);
+            let changed = self.source != previous;
+            if (changed || chose_monitor)
+                && let Some(source) = self.source
+            {
+                if matches!(self.stream, Stream::Idle | Stream::Stopping) {
+                    self.remember_source();
+                } else {
+                    self.record_pending_source(source);
+                    if let Stream::Live(session) = &self.stream {
+                        session.set_source(source);
+                    }
                 }
             }
             if refresh {
@@ -379,7 +394,10 @@ impl KeepApp {
                 });
                 ui.add_enabled_ui(ready, |ui| {
                     if ui.add_sized(wide, primary("Iniciar transmissão", ACCENT)).clicked() {
-                        self.start_stream();
+                        match self.check_start_source(true) {
+                            Ok(()) => self.start_stream(),
+                            Err(reason) => self.fail(reason),
+                        }
                     }
                 });
                 if let Some((Some(keys), true)) = self.hotkey {

@@ -26,6 +26,7 @@ thread_local! {
     static TASKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// As janelas que o Windows inventado lista.
     static WINDOWS: RefCell<Vec<Source>> = const { RefCell::new(Vec::new()) };
+    static MONITORS: RefCell<Option<Vec<Source>>> = const { RefCell::new(None) };
     /// Como cada janela inventada está: minimizada e escondida.
     static WINDOW_STATE: RefCell<Vec<(SourceId, (bool, bool))>> = const { RefCell::new(Vec::new()) };
 }
@@ -56,7 +57,9 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
     let mailbox = Mailbox { sender, context, start };
     let mut app = KeepApp::blank(mailbox, events, config, logo);
     app.system = System {
-        monitors: || vec![monitor()],
+        monitors: || {
+            MONITORS.with_borrow(|monitors| monitors.clone().unwrap_or_else(|| vec![monitor()]))
+        },
         windows: || WINDOWS.with_borrow(Clone::clone),
         window_minimized: |id| simulated_window_state(id).0,
         window_hidden: |id| simulated_window_state(id).1,
@@ -87,11 +90,25 @@ pub(super) fn started() -> Vec<String> {
 }
 
 pub(super) fn monitor() -> Source {
-    Source { id: SourceId::Monitor(1), title: "Monitor 1".to_owned(), app: String::new() }
+    Source {
+        id: SourceId::Monitor(1),
+        title: "Monitor 1".to_owned(),
+        app: String::new(),
+        monitor_device: Some("painel-a".to_owned()),
+    }
 }
 
 pub(super) fn window(id: isize, title: &str) -> Source {
-    Source { id: SourceId::Window(id), title: title.to_owned(), app: "jogo.exe".to_owned() }
+    Source {
+        id: SourceId::Window(id),
+        title: title.to_owned(),
+        app: "jogo.exe".to_owned(),
+        monitor_device: None,
+    }
+}
+
+pub(super) fn plug_monitors(monitors: Vec<Source>) {
+    MONITORS.set(Some(monitors));
 }
 
 /// As janelas abertas no Windows inventado.
@@ -193,6 +210,12 @@ pub(super) fn shows(app: &mut KeepApp, text: &str) -> bool {
 /// Onde está o único controle chamado `label`.
 pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| name(node) == Some(label))
+}
+
+pub(super) fn button_position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
+    position_of(app, label, |node| {
+        node.role() == accesskit::Role::Button && name(node) == Some(label)
+    })
 }
 
 pub(super) fn text_field_position(app: &mut KeepApp, value: &str) -> egui::Pos2 {

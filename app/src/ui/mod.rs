@@ -15,8 +15,10 @@ mod widgets;
 
 use auth::{download_avatar, finish_login};
 #[cfg(test)]
+use choice::missing_text;
+#[cfg(test)]
 use choice::{Choice, follow_rejected_switch, idle_source, merge_windows, start_warning};
-use choice::{StartWarning, missing_text, screen_notice, window_label};
+use choice::{StartWarning, screen_notice, window_label};
 #[cfg(test)]
 use tasks::Task;
 use tasks::{Event, Mailbox, start_thread};
@@ -161,11 +163,16 @@ pub struct KeepApp {
     monitors: Vec<Source>,
     windows: Vec<Source>,
     source: Option<SourceId>,
+    /// Fonte que estava no seletor no último quadro; eventos podem atualizar a lista
+    /// antes de processarmos o clique que a pessoa deu naquele quadro.
+    shown_source: Option<Source>,
     /// A última fonte que a pessoa escolheu na lista ou que apareceu com o título
     /// lembrado.
     pinned: Option<SourceId>,
     /// O formato esticado já enviado à transmissão em andamento.
     live_stretch: bool,
+    /// Escolhas feitas durante a live, ainda por confirmar pela captura.
+    source_choices: Vec<(SourceId, keep::config::SavedSource)>,
     /// Quantas trocas que falharam a tela já acompanhou.
     rejected_seen: u32,
     apps: Vec<sessions::AudioApp>,
@@ -311,8 +318,10 @@ impl KeepApp {
             monitors: Vec::new(),
             windows: Vec::new(),
             source: None,
+            shown_source: None,
             pinned: None,
             live_stretch: false,
+            source_choices: Vec::new(),
             rejected_seen: 0,
             apps: Vec::new(),
             per_app: true,
@@ -459,14 +468,7 @@ impl KeepApp {
                     self.fail("Abra o Keep e entre com o Discord primeiro.".into());
                     return;
                 }
-                self.refresh_sources();
-                // Quem não está olhando a janela não pode transmitir outra coisa sem saber.
-                if let Some(text) = self.missing_source().map(missing_text) {
-                    self.fail(text);
-                    return;
-                }
-                // Minimizada pode iniciar; o aviso da imagem aparece com a transmissão.
-                if let Some(StartWarning::Blocked(reason)) = self.selected_window_warning() {
+                if let Err(reason) = self.check_start_source(false) {
                     self.fail(reason);
                     return;
                 }
@@ -575,6 +577,7 @@ impl KeepApp {
         };
         self.error = None;
         self.link_copied = false;
+        self.source_choices.clear();
         self.stream = Stream::Starting;
         let (listed, announce) = (self.config.list_me, self.config.announce);
         let options = Options {
@@ -586,6 +589,7 @@ impl KeepApp {
                 force_software: false,
             },
             source,
+            expected_source: self.selected_source().cloned(),
             max_bitrate_kbps: self.config.max_bitrate_kbps,
             audio: self.selection.clone(),
         };
@@ -605,6 +609,9 @@ impl KeepApp {
 
     fn stop_stream(&mut self) {
         // Uma troca que falhou há instantes ainda precisa ser desfeita na tela.
+        if let Stream::Live(session) = &self.stream {
+            session.freeze_switches();
+        }
         self.sync_choice();
         if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Stopping) {
             // Encerrar espera a sala ser avisada; fora da thread da janela.
@@ -623,6 +630,7 @@ impl KeepApp {
 
     /// A transmissão terminou de encerrar.
     fn stopped(&mut self) {
+        self.source_choices.clear();
         self.stream = Stream::Idle;
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
@@ -919,6 +927,9 @@ impl eframe::App for KeepApp {
     /// Fechar a janela encerra a transmissão e espera a sala ser avisada.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Última tentativa, sem esperar o intervalo e sem gravar uma troca que falhou.
+        if let Stream::Live(session) = &self.stream {
+            session.freeze_switches();
+        }
         self.sync_choice();
         self.save_failed = None;
         self.persist();

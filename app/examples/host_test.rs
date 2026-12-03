@@ -80,6 +80,7 @@ fn main() -> Result<()> {
             force_software: args.iter().any(|a| a == "--software"),
         },
         source,
+        expected_source: None,
         max_bitrate_kbps: 8_000,
         audio: Arc::new(Mutex::new(audio)),
     };

@@ -105,8 +105,20 @@ pub struct VideoControl {
     pub keyframe_wanted: Arc<AtomicBool>,
     /// A fonte e o formato (esticado ou não) pedidos, sob uma trava só.
     choice: Mutex<(SourceId, bool)>,
+    active: Mutex<ActiveChoice>,
     status: Mutex<VideoStatus>,
     rejected: AtomicU32,
+}
+
+struct ActiveChoice {
+    choice: (SourceId, bool),
+    frozen: bool,
+}
+
+impl ActiveChoice {
+    fn new(source: SourceId, stretch: bool) -> Self {
+        Self { choice: (source, stretch), frozen: false }
+    }
 }
 
 impl VideoControl {
@@ -118,6 +130,7 @@ impl VideoControl {
             fps_limit: AtomicU32::new(0),
             keyframe_wanted: Arc::default(),
             choice: Mutex::new((source, false)),
+            active: Mutex::new(ActiveChoice::new(source, false)),
             status: Mutex::default(),
             rejected: AtomicU32::new(0),
         }
@@ -139,6 +152,23 @@ impl VideoControl {
     /// estão no ar.
     pub fn requested(&self) -> (SourceId, bool) {
         *lock(&self.choice)
+    }
+
+    /// A fonte já aberta pela captura, que pode ser diferente do pedido em andamento.
+    pub(crate) fn active_source(&self) -> SourceId {
+        lock(&self.active).choice.0
+    }
+
+    pub(crate) fn freeze_switches(&self) {
+        lock(&self.active).frozen = true;
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn finish_inert_switch(&self, accepted: bool) {
+        let mut on_air = lock(&self.active).choice;
+        switch(self, &mut (), &mut on_air, self.requested(), |_, _| {
+            if accepted { Ok(()) } else { Err(anyhow!("recusa simulada")) }
+        });
     }
 
     /// Quantas trocas pedidas falharam desde o começo.
@@ -171,6 +201,7 @@ impl VideoPipeline {
             fps_limit: AtomicU32::new(0),
             keyframe_wanted: Arc::default(),
             choice: Mutex::new((source, settings.stretch)),
+            active: Mutex::new(ActiveChoice::new(source, settings.stretch)),
             status: Mutex::default(),
             rejected: AtomicU32::new(0),
         });
@@ -226,8 +257,14 @@ fn switch<S>(
     lock(&control.status).switch_problem = None;
     match open(wanted.0, wanted.1) {
         Ok(new) => {
-            *stage = new;
-            *on_air = wanted;
+            let mut active = lock(&control.active);
+            if !active.frozen {
+                let old = std::mem::replace(stage, new);
+                *on_air = wanted;
+                active.choice = wanted;
+                drop(active);
+                drop(old);
+            }
         }
         Err(error) => {
             log::warn!("troca de fonte ou formato falhou: {error:#}");
@@ -695,6 +732,7 @@ mod tests {
             fps_limit: AtomicU32::new(0),
             keyframe_wanted: Arc::default(),
             choice: Mutex::new((source, false)),
+            active: Mutex::new(ActiveChoice::new(source, false)),
             status: Mutex::default(),
             rejected: AtomicU32::new(0),
         }
@@ -742,6 +780,7 @@ mod tests {
         assert_eq!((stage, on_air), (1, (OLD, false)));
         // A tela lê daqui: nunca mostra uma coisa enquanto se transmite outra.
         assert_eq!(control.requested(), (OLD, false));
+        assert_eq!(control.active_source(), OLD);
         assert_eq!(control.rejected_switches(), 1);
         assert_eq!(control.status().switch_problem, Some(SWITCH_FAILED));
     }
@@ -772,8 +811,21 @@ mod tests {
         });
         assert_eq!((stage, on_air), (2, (NEW, false)));
         assert_eq!(control.requested(), (NEW, false));
+        assert_eq!(control.active_source(), NEW);
         assert_eq!(control.status().switch_problem, None);
         assert_eq!(control.rejected_switches(), 0);
+    }
+
+    #[test]
+    fn a_switch_that_finishes_during_stop_cannot_replace_the_last_active_source() {
+        let control = control(OLD);
+        let (mut stage, mut on_air) = (1, (OLD, false));
+        control.set_source(NEW);
+        switch(&control, &mut stage, &mut on_air, (NEW, false), |_, _| {
+            control.freeze_switches();
+            Ok(2)
+        });
+        assert_eq!((stage, on_air, control.active_source()), (1, (OLD, false), OLD));
     }
 
     #[test]

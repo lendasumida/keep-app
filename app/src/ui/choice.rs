@@ -79,7 +79,8 @@ pub(super) fn idle_source(
 
 /// A escolha lembrada, se ela está disponível. A janela escolhida continua valendo
 /// enquanto existir, mesmo que mude de título ou que outra passe a ter o título lembrado.
-/// Monitores são lembrados pela posição.
+/// Monitores são lembrados pelo dispositivo. Sem identificador, a escolha manual só vale
+/// nesta abertura do Keep, enquanto o monitor segue na lista.
 fn chosen_source(
     saved: &SavedSource,
     pinned: Option<SourceId>,
@@ -90,7 +91,10 @@ fn chosen_source(
         SavedSource::Window { app, .. } => {
             pinned.filter(|&id| windows.iter().any(|w| w.id == id && &w.app == app))
         }
-        SavedSource::Monitor { .. } => None,
+        SavedSource::Monitor { device: None, .. } => {
+            pinned.filter(|&id| monitors.iter().any(|monitor| monitor.id == id))
+        }
+        SavedSource::Monitor { device: Some(_), .. } => None,
     };
     kept.or_else(|| sources::find(saved, monitors, windows))
 }
@@ -109,7 +113,7 @@ pub(super) fn screen_notice(saved: &SavedSource, selected: Option<SourceId>) -> 
 /// O nome da escolha lembrada, curto o bastante para o aviso do Windows.
 fn saved_name(saved: &SavedSource) -> String {
     match saved {
-        SavedSource::Monitor { index } => format!("Monitor {}", index + 1),
+        SavedSource::Monitor { index, .. } => format!("Monitor {}", index + 1),
         SavedSource::Window { title, .. } => widgets::shorten(title, 40),
     }
 }
@@ -117,6 +121,12 @@ fn saved_name(saved: &SavedSource) -> String {
 /// O que dizer quando a escolha lembrada não está disponível e o atalho não pode valer.
 pub(super) fn missing_text(saved: &SavedSource) -> String {
     let action = match saved {
+        SavedSource::Monitor { device: None, .. } => {
+            return format!(
+                "Escolha a tela de novo: o Keep não conseguiu identificar o {} lembrado.",
+                saved_name(saved)
+            );
+        }
         SavedSource::Monitor { .. } => "Conecte-o ou escolha outra tela",
         SavedSource::Window { .. } => "Abra a janela ou inicie a transmissão pelo Keep",
     };
@@ -152,7 +162,7 @@ impl KeepApp {
             return true;
         };
         self.source.is_some_and(|id| {
-            sources::describe(id, &self.monitors, &self.windows).as_ref() == Some(saved)
+            chosen_source(saved, self.pinned, &self.monitors, &self.windows) == Some(id)
         })
     }
 
@@ -160,6 +170,33 @@ impl KeepApp {
     /// selecionada foi fechada.
     pub(super) fn needs_refresh(&self) -> bool {
         !self.source_matches_choice() || self.source.is_some_and(self.system.source_gone)
+    }
+
+    pub(super) fn selected_source(&self) -> Option<&Source> {
+        self.monitors.iter().chain(&self.windows).find(|source| Some(source.id) == self.source)
+    }
+
+    /// Revalida a captura antes de começar. O botão pode usar o Monitor 1 quando o
+    /// aviso já o mostra; o atalho não pode usar esse monitor provisório.
+    pub(super) fn check_start_source(&mut self, from_window: bool) -> Result<(), String> {
+        let shown =
+            if from_window { self.shown_source.clone() } else { self.selected_source().cloned() };
+        self.refresh_sources();
+        let missing = self.missing_source();
+        if !from_window && let Some(saved) = missing {
+            return Err(missing_text(saved));
+        }
+        if (from_window || self.config.source.is_none()) && self.selected_source() != shown.as_ref()
+        {
+            return Err(missing.map_or_else(
+                || "A fonte mudou. Confira a tela ou janela escolhida antes de iniciar.".to_owned(),
+                missing_text,
+            ));
+        }
+        if let Some(StartWarning::Blocked(reason)) = self.selected_window_warning() {
+            return Err(reason);
+        }
+        Ok(())
     }
 
     /// A escolha lembrada, se ela não está disponível agora.
@@ -180,8 +217,21 @@ impl KeepApp {
     /// Guarda uma escolha feita na lista.
     pub(super) fn remember_source(&mut self) {
         if let Some(id) = self.source {
-            self.config.source = sources::describe(id, &self.monitors, &self.windows);
+            self.remember_source_id(id);
+        }
+    }
+
+    fn remember_source_id(&mut self, id: SourceId) {
+        if let Some(saved) = sources::describe(id, &self.monitors, &self.windows) {
+            self.config.source = Some(saved);
             self.pinned = Some(id);
+        }
+    }
+
+    pub(super) fn record_pending_source(&mut self, id: SourceId) {
+        if let Some(saved) = sources::describe(id, &self.monitors, &self.windows) {
+            self.source_choices.retain(|(source, _)| *source != id);
+            self.source_choices.push((id, saved));
         }
     }
 
@@ -198,6 +248,12 @@ impl KeepApp {
 
     /// Ajusta a seleção às listas atuais.
     pub(super) fn select_source(&mut self) {
+        if let Some(id) = self.pinned
+            && !self.monitors.iter().chain(&self.windows).any(|source| source.id == id)
+            && (!matches!(id, SourceId::Window(_)) || (self.system.source_gone)(id))
+        {
+            self.pinned = None;
+        }
         // Durante a transmissão a escolha não muda sozinha: a tela passaria a mostrar
         // algo que não está no ar.
         if matches!(self.stream, Stream::Idle) {
@@ -218,21 +274,20 @@ impl KeepApp {
         };
         let rejected = session.rejected_switches();
         let requested = session.video_choice();
-        let shown = self.source;
+        let active = session.active_source();
+        if let Some(index) = self.source_choices.iter().position(|(source, _)| *source == active) {
+            let (_, saved) = self.source_choices.remove(index);
+            // Se a lista mudou, salva o que foi escolhido, mas não prende um handle antigo.
+            self.pinned = (sources::describe(active, &self.monitors, &self.windows).as_ref()
+                == Some(&saved))
+            .then_some(active);
+            self.config.source = Some(saved);
+        }
         let choice = Choice { source: &mut self.source, stretch: &mut self.config.stretch };
         if !follow_rejected_switch(&mut self.rejected_seen, rejected, requested, choice) {
             return;
         }
         self.live_stretch = self.config.stretch;
-        // Lembra a fonte que ficou no ar; se ela já foi fechada, a lembrança não muda.
-        // Quando só o formato falhou, a janela lembrada continua a mesma.
-        if self.source != shown
-            && let Some(saved) =
-                self.source.and_then(|id| sources::describe(id, &self.monitors, &self.windows))
-        {
-            self.config.source = Some(saved);
-            self.pinned = self.source;
-        }
         self.notify(SWITCH_FAILED);
     }
 }

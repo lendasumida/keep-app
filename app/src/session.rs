@@ -23,7 +23,7 @@ use crate::{
     signal::{self, Event, Frame, Hello},
     video::{
         pipeline::{VideoControl, VideoFrame, VideoPipeline, VideoSettings, VideoStatus},
-        sources::SourceId,
+        sources::{Source, SourceId},
     },
 };
 
@@ -35,6 +35,8 @@ pub struct Options {
     pub server: Server,
     pub video: VideoSettings,
     pub source: SourceId,
+    /// Identidade conferida pela janela; diagnósticos que escolhem sua própria fonte não precisam.
+    pub expected_source: Option<Source>,
     pub max_bitrate_kbps: u32,
     pub audio: SharedSelection,
 }
@@ -84,6 +86,12 @@ impl Session {
 
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(VIDEO_QUEUE);
         let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(AUDIO_QUEUE);
+        if let Some(expected) = &options.expected_source {
+            anyhow::ensure!(
+                options.source == expected.id && expected.is_current(),
+                "a fonte mudou antes de iniciar a captura; confira a tela ou janela escolhida"
+            );
+        }
         let video = VideoPipeline::start(
             options.video,
             options.source,
@@ -181,6 +189,19 @@ impl Session {
     /// A fonte e o formato que o vídeo está pedindo.
     pub fn video_choice(&self) -> (SourceId, bool) {
         self.video.requested()
+    }
+
+    pub fn active_source(&self) -> SourceId {
+        self.video.active_source()
+    }
+
+    pub fn freeze_switches(&self) {
+        self.video.freeze_switches();
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn finish_inert_switch(&self, accepted: bool) {
+        self.video.finish_inert_switch(accepted);
     }
 
     /// Liga ou desliga a imagem esticada sem derrubar ninguém.

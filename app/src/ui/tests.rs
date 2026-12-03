@@ -99,8 +99,12 @@ fn an_update_download_that_cannot_start_frees_the_button() {
 
 #[test]
 fn a_closed_window_gives_way_to_the_whole_first_monitor() {
-    let source =
-        |id, title: &str, app: &str| Source { id, title: title.to_owned(), app: app.to_owned() };
+    let source = |id, title: &str, app: &str| Source {
+        id,
+        title: title.to_owned(),
+        app: app.to_owned(),
+        monitor_device: None,
+    };
     let monitors = [source(SourceId::Monitor(1), "Monitor 1", "")];
     let first = Some(SourceId::Monitor(1));
     let window = |id, title: &str| source(SourceId::Window(id), title, "jogo.exe");
@@ -117,7 +121,7 @@ fn a_closed_window_gives_way_to_the_whole_first_monitor() {
     let other = [window(2, "Outra página")];
     assert_eq!(idle_source(Some(&game), gone, gone, &monitors, &other), first);
     // Um monitor lembrado que sumiu não é trocado por outro.
-    let second_monitor = SavedSource::Monitor { index: 1 };
+    let second_monitor = SavedSource::Monitor { index: 1, device: Some("painel-b".to_owned()) };
     assert_eq!(idle_source(Some(&second_monitor), None, None, &monitors, &[]), None);
 
     let open = [window(2, "Jogo")];
@@ -135,10 +139,15 @@ fn a_closed_window_gives_way_to_the_whole_first_monitor() {
 
 #[test]
 fn nothing_unrelated_inherits_the_selection() {
-    let source = |id, app: &str| Source { id, title: "Outra".to_owned(), app: app.to_owned() };
+    let source = |id, app: &str| Source {
+        id,
+        title: "Outra".to_owned(),
+        app: app.to_owned(),
+        monitor_device: None,
+    };
     let monitors = [source(SourceId::Monitor(1), "")];
     // O monitor que sobrou não vale pelo segundo, que sumiu.
-    let second = SavedSource::Monitor { index: 1 };
+    let second = SavedSource::Monitor { index: 1, device: Some("painel-b".to_owned()) };
     let left = Some(SourceId::Monitor(1));
     assert_eq!(idle_source(Some(&second), left, left, &monitors, &[]), None);
     // O Windows reaproveitou o número da janela para outro programa.
@@ -151,8 +160,12 @@ fn nothing_unrelated_inherits_the_selection() {
 
 #[test]
 fn the_shortcut_knows_when_the_monitor_is_only_standing_in() {
-    let source =
-        |id, title: &str, app: &str| Source { id, title: title.to_owned(), app: app.to_owned() };
+    let source = |id, title: &str, app: &str| Source {
+        id,
+        title: title.to_owned(),
+        app: app.to_owned(),
+        monitor_device: None,
+    };
     let mut app = app_without_tasks();
     let saved = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
     app.config.source = Some(saved.clone());
@@ -182,6 +195,7 @@ fn a_selected_window_that_closed_is_noticed() {
         id: SourceId::Window(2),
         title: "Jogo".to_owned(),
         app: "jogo.exe".to_owned(),
+        monitor_device: None,
     }];
     app.source = Some(SourceId::Window(2));
     open_windows(app.windows.clone());
@@ -199,6 +213,7 @@ fn the_chosen_window_stays_when_another_takes_its_title() {
         id: SourceId::Window(id),
         title: title.to_owned(),
         app: "navegador.exe".to_owned(),
+        monitor_device: None,
     };
     let mut app = app_without_tasks();
     app.config.source =
@@ -260,7 +275,7 @@ fn says_how_to_get_the_choice_back() {
     );
     assert_eq!(screen_notice(&window("Jogo"), None), missing_text(&window("Jogo")));
     assert_eq!(
-        missing_text(&SavedSource::Monitor { index: 1 }),
+        missing_text(&SavedSource::Monitor { index: 1, device: Some("painel-b".to_owned()) }),
         "“Monitor 2” não está disponível. Conecte-o ou escolha outra tela."
     );
     // Títulos longos são cortados, para o aviso do Windows caber.
@@ -283,6 +298,7 @@ fn a_window_to_keep_stays_in_the_list() {
         id: SourceId::Window(id),
         title: format!("janela {id}"),
         app: String::new(),
+        monitor_device: None,
     };
     let ids = |list: Vec<Source>| list.into_iter().map(|s| s.id).collect::<Vec<_>>();
     let before = [window(1), window(2), window(3)];
@@ -469,7 +485,7 @@ mod controls {
         presence::{Activity, Presence},
         session::{Phase, Session},
         tray::{Command, State},
-        video::sources::SourceId,
+        video::sources::{Source, SourceId},
     };
 
     use crate::ui::{Event, HOTKEY_RETRY, KeepApp, Screen, Stream, test_support::*};
@@ -825,6 +841,197 @@ mod controls {
         assert_eq!(
             app.error.as_deref(),
             Some("“Jogo” não está disponível. Abra a janela ou inicie a transmissão pelo Keep.")
+        );
+    }
+
+    #[test]
+    fn explicitly_selecting_the_already_shown_monitor_replaces_the_missing_window() {
+        let mut app = app_with_recorded_tasks();
+        app.config.source = Some(game());
+        sign_in(&mut app);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        click(&mut app, "Monitor 1");
+        assert_eq!(app.config.source, Some(game()), "só abrir a lista não escolhe o monitor");
+        let item = button_position(&mut app, "Monitor 1");
+        click_at(&mut app, item);
+        assert!(matches!(app.config.source, Some(SavedSource::Monitor { .. })));
+        open_windows(vec![window(2, "Jogo")]);
+        from_the_tray(&mut app);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn a_closed_window_handle_does_not_pin_the_next_window_that_gets_it() {
+        let mut app = with_the_game(false, false);
+        open_windows(Vec::new());
+        app.refresh_sources();
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        open_windows(vec![window(2, "Outra janela do jogo")]);
+        from_the_tray(&mut app);
+        assert_eq!(app.config.source, Some(game()));
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert!(started().is_empty(), "não deve transmitir a outra janela");
+    }
+
+    #[test]
+    fn a_window_seen_closed_during_a_live_cannot_be_replaced_afterwards_by_its_handle() {
+        let mut app = with_the_game(false, false);
+        on_air(&mut app);
+        open_windows(Vec::new());
+        app.refresh_sources();
+        assert_eq!(
+            app.source,
+            Some(SourceId::Window(2)),
+            "durante a live o seletor não troca sozinho"
+        );
+        open_windows(vec![window(2, "Outra janela do jogo")]);
+        app.stopped();
+        from_the_tray(&mut app);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn a_button_click_cannot_start_the_provisional_monitor_that_has_not_been_drawn_yet() {
+        let mut app = app_with_recorded_tasks();
+        app.config.source = Some(game());
+        sign_in(&mut app);
+        let start = position(&mut app, START);
+        let mouse = |pressed| eframe::egui::Event::PointerButton {
+            pos: start,
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&mut app, vec![eframe::egui::Event::PointerMoved(start)]);
+        draw(&mut app, vec![mouse(true)]);
+        let replacement = Source { monitor_device: Some("painel-b".to_owned()), ..monitor() };
+        plug_monitors(vec![replacement]);
+        app.mailbox.post(Event::Apps(Vec::new()));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        draw(&mut app, vec![mouse(false)]);
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn the_monitor_in_an_old_config_has_to_be_chosen_again() {
+        let mut app = app_with_recorded_tasks();
+        app.config.source = Some(SavedSource::Monitor { index: 0, device: None });
+        sign_in(&mut app);
+        assert_eq!(app.source, None);
+        from_the_tray(&mut app);
+        assert!(started().is_empty());
+        assert!(app.error.as_deref().unwrap().starts_with("Escolha a tela de novo"));
+        click(&mut app, "Escolha uma tela");
+        click(&mut app, "Monitor 1");
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn the_shortcut_uses_the_same_device_after_the_monitors_change_order() {
+        let mut app = app_with_recorded_tasks();
+        app.config.source =
+            Some(SavedSource::Monitor { index: 0, device: Some("painel-a".to_owned()) });
+        sign_in(&mut app);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        let moved = Source { id: SourceId::Monitor(2), title: "Monitor 2".to_owned(), ..monitor() };
+        let new_first = Source { monitor_device: Some("painel-b".to_owned()), ..monitor() };
+        plug_monitors(vec![new_first, moved]);
+        from_the_tray(&mut app);
+        assert_eq!(app.source, Some(SourceId::Monitor(2)));
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn the_start_button_does_not_share_a_replacement_monitor_from_a_stale_list() {
+        let mut app = app_with_recorded_tasks();
+        app.config.source =
+            Some(SavedSource::Monitor { index: 0, device: Some("painel-a".to_owned()) });
+        sign_in(&mut app);
+        let start = position(&mut app, START);
+        let replacement = Source { monitor_device: Some("painel-b".to_owned()), ..monitor() };
+        plug_monitors(vec![replacement]);
+        click_at(&mut app, start);
+        assert!(started().is_empty());
+        assert_eq!(app.source, None);
+        assert!(app.error.as_deref().unwrap().contains("não está disponível"));
+    }
+
+    fn live_on_temporary_monitor() -> KeepApp {
+        let mut app = app_with_recorded_tasks();
+        app.config.source = Some(game());
+        open_windows(vec![window(3, "Outra janela")]);
+        sign_in(&mut app);
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+        let account = Box::new(app.account.clone().unwrap());
+        let session = Box::new(Session::inert(SourceId::Monitor(1), Phase::Live));
+        app.mailbox.post(Event::Started(Ok(session), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        app
+    }
+
+    #[test]
+    fn a_live_on_the_temporary_monitor_only_remembers_a_switch_when_the_capture_accepts_it() {
+        let mut app = live_on_temporary_monitor();
+        let context = app.mailbox.context.clone();
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Outra janela");
+        assert_eq!(app.source, Some(SourceId::Window(3)));
+        assert_eq!(app.config.source, Some(game()), "ainda não sabemos se abriu a janela");
+        let Stream::Live(session) = &app.stream else { panic!("a transmissão devia estar no ar") };
+        session.finish_inert_switch(false);
+        app.receive(&context);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert_eq!(app.config.source, Some(game()), "a troca recusada manteve a escolha original");
+
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Outra janela");
+        let Stream::Live(session) = &app.stream else { panic!("a transmissão devia estar no ar") };
+        session.finish_inert_switch(true);
+        app.receive(&context);
+        assert_eq!(
+            app.config.source,
+            Some(SavedSource::Window {
+                app: "jogo.exe".to_owned(),
+                title: "Outra janela".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_live_can_confirm_the_monitor_while_a_different_choice_is_pending() {
+        let mut app = live_on_temporary_monitor();
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Outra janela");
+        click(&mut app, "Outra janela");
+        click(&mut app, "Monitor 1");
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(matches!(app.config.source, Some(SavedSource::Monitor { .. })));
+    }
+
+    #[test]
+    fn accepts_the_choice_from_the_click_even_if_the_window_left_the_list_before_polling() {
+        let mut app = live_on_temporary_monitor();
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Outra janela");
+        let Stream::Live(session) = &app.stream else { panic!("a transmissão devia estar no ar") };
+        session.finish_inert_switch(true);
+        open_windows(Vec::new());
+        app.refresh_sources();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(
+            app.config.source,
+            Some(SavedSource::Window {
+                app: "jogo.exe".to_owned(),
+                title: "Outra janela".to_owned()
+            })
         );
     }
 
