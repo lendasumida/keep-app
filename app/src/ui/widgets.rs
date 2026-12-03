@@ -282,7 +282,7 @@ pub(in crate::ui) mod tests {
             found
         };
         assert!(!has(&context, '➤'), "a fonte do app já tem o símbolo");
-        context.add_font_provider(std::sync::Arc::new(fallback_font));
+        theme(&context);
         assert!(has(&context, '➤'));
         // Pedir outro símbolo da mesma fonte continua funcionando.
         assert!(has(&context, '❖'));

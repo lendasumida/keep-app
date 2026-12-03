@@ -29,7 +29,7 @@ Corpos em JSON. `Authorization: Bearer <token do Discord>` onde indicado.
 | `POST /api/app/oauth` | `loginRequest` ou `refreshRequest` | `tokens` |
 | `POST /api/app/rooms` (login) | `roomRequest` | `room` |
 | `GET /api/ice?room=<sala>` | `x-peek-token` (quem transmite) ou `x-peek-pass` (quem assiste) | `iceOne`, `iceMany` |
-| `GET /api/app/usage` (login) | — | `usage`, `usageMinimal` |
+| `GET /api/app/usage` (login) | — | `usage`, `usageMinimal`, `usageBlocked`, `usageOff` |
 | `GET /api/app/report?days=1\|7\|31` (login, só o dono) | — | `report` |
 | `GET /api/app/lives` (login) | WebSocket | veja “Lista de lives” |
 
@@ -128,8 +128,8 @@ Códigos de `error`:
 | `replaced` | Outra conexão de quem transmite assumiu | app e página param |
 | `taken` | A chave não é a desta sala | app e página param |
 | `not-issued` | A sala não foi criada pelo `/share` nem pelo app | app e página param |
-| `bad-request` | Chave em formato inválido | o app registra; a página ignora |
-| `bad-json` | Mensagem ilegível | o app registra; a página ignora |
+| `bad-request` (`errorBadRequest`) | Chave em formato inválido | o app registra; a página ignora |
+| `bad-json` (`errorBadJson`) | Mensagem ilegível | o app registra; a página ignora |
 | `unknown` | `type` desconhecido | o app registra; a página ignora |
 | `full` | Dez espectadores já conectados; a conexão é fechada (1008) | a página avisa |
 
@@ -183,7 +183,5 @@ envia (`host`, `signal`, `name`, `stop`), o `x-peek-token` e o `x-peek-pass`, e 
 Não cobrem:
 
 - O app lendo as mensagens `serverToViewer`, que são só da página.
-- Os erros `bad-request` e `bad-json` do WebSocket e os estados `blocked` e `off` não têm
-  exemplo.
 - Navegadores além do Chromium, e um celular de verdade.
 - Uma conexão de vídeo por uma rede real.

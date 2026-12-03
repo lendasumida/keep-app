@@ -361,20 +361,7 @@ impl TestPattern {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A linha que o GitHub mostra em amarelo na página da execução.
-    fn skip_warning(test: &str, reason: &str) -> String {
-        let reason = reason.replace(['\r', '\n'], " ");
-        format!("::warning title=Teste pulado::{test}: {reason}")
-    }
-
-    /// Um teste que desiste ainda conta como aprovado, então avisa. `print!` não serve: o
-    /// `cargo test` esconde a saída de testes aprovados, mas não a escrita direta.
-    fn skipped(test: &str, reason: impl std::fmt::Display) {
-        use std::io::Write;
-        // A quebra antes garante que o aviso comece uma linha.
-        let _ = writeln!(std::io::stderr(), "\n{}", skip_warning(test, &reason.to_string()));
-    }
+    use crate::video::{skip_warning, skipped};
 
     #[test]
     fn the_picture_shown_while_waiting_is_black() {
@@ -440,8 +427,8 @@ mod tests {
     #[test]
     fn a_skipped_test_warning_fits_in_one_line() {
         assert_eq!(
-            skip_warning("tela_preta", "sem placa\r\nde vídeo"),
-            "::warning title=Teste pulado::tela_preta: sem placa  de vídeo"
+            skip_warning("tela_preta", "100% sem placa\r\nde vídeo"),
+            "::warning title=Teste pulado::tela_preta: 100%25 sem placa  de vídeo"
         );
     }
 

@@ -107,7 +107,11 @@ fn dismissible(ui: &mut Ui, text: &str) -> bool {
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                close = ui.small_button("×").clicked();
+                let button = ui.small_button("×");
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, "Fechar aviso")
+                });
+                close = button.on_hover_text("Fechar aviso").clicked();
                 ui.with_layout(Layout::left_to_right(Align::Min).with_main_wrap(true), |ui| {
                     ui.colored_label(RED, text);
                 });

@@ -37,6 +37,13 @@ impl Log for FileLog {
         if !self.enabled(record.metadata()) {
             return;
         }
+        // Uma fonte de reserva pode não ter o caractere pedido. Não grave caracteres
+        // de títulos ou nomes só porque a próxima fonte da lista precisou ser tentada.
+        if record.target() == "epaint::text::font_provider"
+            && record.args().to_string().contains(" from a font provider has no glyph for ")
+        {
+            return;
+        }
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let (file, lines) = &mut *guard;
         if *lines < MAX_LINES {
@@ -134,5 +141,34 @@ mod tests {
         assert_eq!(fs::read(&current).unwrap(), b"atual");
         assert_eq!(fs::read(&previous).unwrap(), b"anterior");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_fallback_glyph_is_not_written_but_a_broken_font_is() {
+        let dir = test_dir();
+        let logger =
+            FileLog { file: Mutex::new((open_log(&dir).unwrap(), 0)), started: Instant::now() };
+        let target = "epaint::text::font_provider";
+        logger.log(
+            &Record::builder()
+                .target(target)
+                .level(Level::Warn)
+                .args(format_args!(
+                    "Font \"Segoe UI Symbol\" from a font provider has no glyph for '❖'"
+                ))
+                .build(),
+        );
+        logger.log(
+            &Record::builder()
+                .target(target)
+                .level(Level::Warn)
+                .args(format_args!("Failed to parse font \"Segoe UI Symbol\" from a font provider"))
+                .build(),
+        );
+        drop(logger);
+        let output = fs::read_to_string(dir.join("keep.log")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!output.contains("❖"));
+        assert!(output.contains("Failed to parse font"));
     }
 }

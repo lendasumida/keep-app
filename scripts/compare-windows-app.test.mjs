@@ -48,7 +48,7 @@ function pair(app, copy, options = {}) {
   };
 }
 
-function run({ app, copy }, extra = [], changes = {}) {
+function run({ app, copy }, extra = [], changes = {}, env = process.env) {
   const out = changes.out ?? folder("out");
   const options = {
     "--copy-repo": copy.repo,
@@ -60,7 +60,7 @@ function run({ app, copy }, extra = [], changes = {}) {
   };
   delete options.out;
   const args = [TOOL, ...Object.entries(options).flat(), ...extra];
-  const result = spawnSync(process.execPath, args, { encoding: "utf8" });
+  const result = spawnSync(process.execPath, args, { encoding: "utf8", env });
   const file = join(out, "comparacao.json");
   return {
     status: result.status,
@@ -141,7 +141,7 @@ test("a justified difference stays in the report, with its reason", () => {
   );
   assert.deepEqual(result.report.unusedJustifications.map(({ path }) => path), ["nada.txt"]);
   const text = readFileSync(join(result.out, "comparacao.md"), "utf8");
-  assert.match(text, /ci\/x\.yml.*o CI é só do app/);
+  assert.match(text, /ci\/x\.yml.*Só no app.*o CI é só do app/);
   assert.match(text, /nada\.txt/);
 });
 
@@ -154,6 +154,34 @@ test("a justification without a reason is refused", () => {
     assert.equal(result.status, 2, content);
     assert.equal(result.report, null, content);
   }
+});
+
+test("duplicate justifications are rejected explicitly", () => {
+  const repos = pair({ "a.txt": "a" }, { "a.txt": "b" });
+  const allow = join(folder("allow"), "allow.json");
+  writeFileSync(allow, JSON.stringify([{ path: "a.txt", reason: "um" }, { path: "a.txt", reason: "dois" }]));
+  const result = run(repos, ["--allow", allow]);
+  assert.equal(result.status, 2);
+  assert.match(result.output, /repetida.*a\.txt/i);
+});
+
+test("does not inherit an object directory from a different repository", () => {
+  const repos = pair({ "a.txt": "a" }, { "a.txt": "a" });
+  const unrelated = repository({ "b.txt": "b" });
+  const env = { ...process.env, GIT_OBJECT_DIRECTORY: join(unrelated.repo, ".git", "objects") };
+  const result = run(repos, [], {}, env);
+  assert.equal(result.status, 0, result.output);
+  assert.equal(result.report.equal, 1);
+});
+
+test("does not print credentials included in an invalid remote argument", () => {
+  const repos = pair({ "a.txt": "a" }, { "a.txt": "a" });
+  const result = run(repos, [], {
+    "--app-repo": "https://inventado:segredo-sintetico@127.0.0.1:1/repo.git",
+    "--app-ref": "não~é~uma~tag"
+  });
+  assert.equal(result.status, 2);
+  assert.doesNotMatch(result.output, /segredo-sintetico/);
 });
 
 test("a tag is accepted and its commit recorded", () => {
@@ -175,6 +203,30 @@ test("a branch, a short commit or an unknown tag is refused", () => {
     assert.equal(result.status, 2, `${ref}: ${result.output}`);
     assert.equal(result.report, null, ref);
   }
+});
+
+test("a branch with a tag-shaped name cannot stand in for a tag", () => {
+  const repos = pair({ "a.txt": "a" }, { "a.txt": "a" });
+  git(repos.app.repo, "branch", "refs/tags/v1.0.0");
+  for (const origin of [repos.app.repo, pathToFileURL(repos.app.repo).href]) {
+    const result = run(repos, [], { "--app-repo": origin, "--app-ref": "v1.0.0" });
+    assert.equal(result.status, 2, result.output);
+    assert.equal(result.report, null);
+  }
+});
+
+test("distinguishes links from regular files and shows accompanying mode changes", () => {
+  const repos = pair({ "link.txt": "target.txt", "script": "a" }, { "link.txt": "target.txt", "script": "b" }, {
+    appExecutable: ["script"]
+  });
+  const linked = git(repos.copy.repo, "rev-parse", "HEAD:windows-app/link.txt");
+  git(repos.copy.repo, "update-index", "--cacheinfo", `120000,${linked},windows-app/link.txt`);
+  git(repos.copy.repo, "commit", "-q", "-m", "link");
+  repos.copy.commit = git(repos.copy.repo, "rev-parse", "HEAD");
+  const result = run(repos);
+  assert.equal(result.status, 0, result.output);
+  assert.deepEqual(kinds(result.report.differences), [["link.txt", "changed", "type"], ["script", "changed", ""]]);
+  assert.match(readFileSync(join(result.out, "comparacao.md"), "utf8"), /`script` — 100755 → 100644/);
 });
 
 test("an unavailable origin is an error and removes an older report", () => {

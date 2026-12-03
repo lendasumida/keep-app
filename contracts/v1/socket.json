@@ -64,6 +64,8 @@
         }
       }
     },
+    "errorBadJson": { "type": "error", "code": "bad-json", "message": "Mensagem inválida." },
+    "errorBadRequest": { "type": "error", "code": "bad-request", "message": "Chave de transmissão inválida." },
     "errorReplaced": { "type": "error", "code": "replaced", "message": "Você começou a transmitir em outra aba." },
     "errorTaken": { "type": "error", "code": "taken", "message": "Este link pertence a outra pessoa." },
     "errorNotIssued": {

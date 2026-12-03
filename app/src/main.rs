@@ -20,10 +20,16 @@ fn main() -> eframe::Result {
         let version = env!("CARGO_PKG_VERSION");
         let replacing = update::started_by_updater();
         match instance::launch(instance::NAME, version, replacing, instance::ANSWER_LIMIT) {
-            Launch::Proceed(instance) => instance,
+            Launch::Proceed(instance) => Some(instance),
             Launch::Shown => return Ok(()),
             Launch::Blocked(text) => {
                 instance::show_message(text);
+                return Ok(());
+            }
+            Launch::Unavailable(code) => {
+                instance::show_message(&format!(
+                    "Não foi possível verificar se o Keep já está aberto ({code})."
+                ));
                 return Ok(());
             }
         }

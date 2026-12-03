@@ -67,6 +67,7 @@ const UPDATE_DELAY: Duration = Duration::from_secs(10);
 const LIVE_FOCUSED: Duration = Duration::from_millis(100);
 const LIVE_BACKGROUND: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(1);
+const PHOTO_RETRY: Duration = Duration::from_secs(30);
 /// Espera entre tentativas de gravar as configurações depois de uma falha.
 const SAVE_RETRY: Duration = Duration::from_secs(5);
 /// Espera entre pedidos do atalho recusado, que outro programa pode soltar logo depois.
@@ -81,6 +82,12 @@ const TASK_FAILED: &str = "O Windows não conseguiu iniciar a tarefa. Tente de n
 enum Screen {
     Stream,
     Settings,
+}
+
+enum Photo {
+    Loading,
+    Ready(egui::TextureHandle),
+    RetryAt(Instant),
 }
 
 enum Stream {
@@ -124,6 +131,7 @@ struct System {
     /// Onde ficam os arquivos do Keep.
     data_dir: fn() -> Result<PathBuf>,
     watch_lives: fn(Server, Account, Mailbox, (String, String)) -> Result<lives::Watcher>,
+    open_url: fn(&str) -> Result<()>,
     start_presence: fn(Server) -> Presence,
     forget_account: fn() -> Result<()>,
     finish_account: fn(),
@@ -138,6 +146,7 @@ impl System {
         source_gone: SourceId::is_gone,
         data_dir: keep::config::data_dir,
         watch_lives: sidebar::watch_lives,
+        open_url: keep::shell::open_url,
         start_presence: Presence::start,
         forget_account: Account::forget,
         finish_account: Account::finish_process,
@@ -226,8 +235,8 @@ pub struct KeepApp {
     report: Option<Result<RelayReport, String>>,
     report_days: u32,
     live_list: sidebar::LiveList,
-    /// Fotos da lista, por endereço; `None` enquanto carrega ou se falhou.
-    photos: HashMap<String, Option<egui::TextureHandle>>,
+    /// Fotos da lista por endereço, com o estado de cada tentativa.
+    photos: HashMap<String, Photo>,
     #[cfg(debug_assertions)]
     preview: Option<preview::Preview>,
 }
@@ -555,18 +564,22 @@ impl KeepApp {
         Server::new(&self.config.server_url)
     }
 
-    /// Baixa uma foto da lista uma única vez.
-    fn fetch_photo(&mut self, url: String) {
-        if self.photos.contains_key(&url) {
-            return;
+    /// Mantém a foto pronta ou em andamento; tentativas recusadas podem ser repetidas.
+    fn fetch_photo(&mut self, url: &str, now: Instant) {
+        match self.photos.get(url) {
+            Some(Photo::Ready(_) | Photo::Loading) => return,
+            Some(Photo::RetryAt(at)) if *at > now => return,
+            _ => {}
         }
-        self.photos.insert(url.clone(), None);
-        self.mailbox.spawn("photo", move |mailbox| {
-            let image = download_avatar(&url)
+        let requested = url.to_owned();
+        let started = self.mailbox.spawn("photo", move |mailbox| {
+            let image = download_avatar(&requested)
                 .inspect_err(|error| log::warn!("foto não carregada: {error:#}"))
                 .ok();
-            mailbox.post(Event::Photo(url, image));
+            mailbox.post(Event::Photo(requested, image));
         });
+        let state = if started { Photo::Loading } else { Photo::RetryAt(now + PHOTO_RETRY) };
+        self.photos.insert(url.to_owned(), state);
     }
 
     fn apply_server(&mut self) {
@@ -683,10 +696,17 @@ impl KeepApp {
                     }
                 }
                 Event::Photo(url, image) => {
-                    let texture = image.map(|image| {
-                        context.load_texture(&url, image, egui::TextureOptions::LINEAR)
-                    });
-                    self.photos.insert(url, texture);
+                    let state = image.map_or_else(
+                        || Photo::RetryAt(Instant::now() + PHOTO_RETRY),
+                        |image| {
+                            Photo::Ready(context.load_texture(
+                                &url,
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            ))
+                        },
+                    );
+                    self.photos.insert(url, state);
                 }
                 Event::Usage(request, result, account) => {
                     if !self

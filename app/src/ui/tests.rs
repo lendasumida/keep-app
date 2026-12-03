@@ -27,7 +27,7 @@ use std::{
 fn app_as_only_instance(label: &str) -> (KeepApp, String) {
     let name = format!(r"Local\keep-teste-ui-{label}-{}", std::process::id());
     let limit = Duration::from_millis(200);
-    let Launch::Proceed(Some(instance)) = instance::launch(&name, "1.0.0", false, limit) else {
+    let Launch::Proceed(instance) = instance::launch(&name, "1.0.0", false, limit) else {
         panic!("era o primeiro");
     };
     let mut app = app_without_tasks();
@@ -39,14 +39,50 @@ fn app_as_only_instance(label: &str) -> (KeepApp, String) {
 fn a_second_opening_is_answered_by_the_window() {
     let (mut app, name) = app_as_only_instance("abrir");
     let limit = Duration::from_secs(5);
+    let context = app.mailbox.context.clone();
     let second = std::thread::spawn(move || instance::launch(&name, "1.0.0", false, limit));
-    let context = egui::Context::default();
-    // Sem a janela atender, a segunda abertura desiste e avisa.
-    while !second.is_finished() {
-        app.receive(&context);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let event = app.events.recv_timeout(limit).expect("a mensagem não chegou à janela");
+    assert!(matches!(event, super::Event::Show));
+    app.mailbox.post(event);
+    assert!(!second.is_finished(), "confirmou antes de a janela atender");
+    let mut output = context.run_ui(Default::default(), |ui| app.receive(ui.ctx()));
+    output.textures_delta.clear();
+    let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+    assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::Visible(true))));
+    assert!(
+        commands.iter().any(|command| matches!(command, egui::ViewportCommand::Minimized(false)))
+    );
+    assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::Focus)));
     assert!(matches!(second.join().unwrap(), Launch::Shown));
+}
+
+#[test]
+fn a_photo_whose_task_could_not_start_can_be_requested_again() {
+    use std::sync::atomic::Ordering;
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let mut app = app_without_tasks();
+    let url = "https://keep.invalid/foto.png";
+    let now = Instant::now();
+    app.fetch_photo(url, now);
+    app.mailbox.start = |name, _| {
+        assert_eq!(name, "photo");
+        STARTED.store(true, Ordering::Relaxed);
+        Ok(())
+    };
+    app.fetch_photo(url, now);
+    assert!(!STARTED.load(Ordering::Relaxed));
+    app.fetch_photo(url, now + super::PHOTO_RETRY);
+    assert!(STARTED.load(Ordering::Relaxed));
+
+    app.mailbox.post(super::Event::Photo(url.into(), None));
+    let context = app.mailbox.context.clone();
+    app.receive(&context);
+    STARTED.store(false, Ordering::Relaxed);
+    app.fetch_photo(url, Instant::now());
+    assert!(!STARTED.load(Ordering::Relaxed));
+    app.fetch_photo(url, Instant::now() + super::PHOTO_RETRY);
+    assert!(STARTED.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -56,7 +92,7 @@ fn closing_lets_another_one_open() {
     app.saved = app.config.clone();
     eframe::App::on_exit(&mut app, None);
     let again = instance::launch(&name, "1.0.0", false, Duration::from_millis(200));
-    assert!(matches!(again, Launch::Proceed(Some(_))));
+    assert!(matches!(again, Launch::Proceed(_)));
 }
 
 #[test]
@@ -926,6 +962,25 @@ mod controls {
         assert_eq!(app.source, Some(SourceId::Monitor(1)));
         assert_eq!(app.config.source, Some(game()));
         assert!(shows(&mut app, "Monitor 1"));
+    }
+
+    #[test]
+    fn a_missing_remembered_monitor_never_starts_the_other_monitor() {
+        let mut app = ready();
+        app.config.source =
+            Some(SavedSource::Monitor { index: 1, device: Some("monitor-desconectado".into()) });
+        let selected = app.config.source.clone();
+        app.refresh_sources();
+        assert!(app.source.is_none());
+        assert!(shows(
+            &mut app,
+            "“Monitor 2” não está disponível. Conecte-o ou escolha outra tela."
+        ));
+        assert!(app.selected_source().is_none());
+        from_the_tray(&mut app);
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(app.config.source, selected);
     }
 
     #[test]

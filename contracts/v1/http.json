@@ -57,6 +57,20 @@
     "limitBytes": 750000000000,
     "windowDays": 31
   },
+  "usageBlocked": {
+    "state": "blocked",
+    "usedBytes": 750000000000,
+    "limitBytes": 750000000000,
+    "windowDays": 31,
+    "owner": true
+  },
+  "usageOff": {
+    "state": "off",
+    "usedBytes": null,
+    "limitBytes": 750000000000,
+    "windowDays": 31,
+    "owner": true
+  },
   "report": {
     "state": "ok",
     "days": 7,

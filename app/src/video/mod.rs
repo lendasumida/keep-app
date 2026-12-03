@@ -9,3 +9,16 @@ pub mod h264;
 pub mod layout;
 pub mod pipeline;
 pub mod sources;
+
+#[cfg(test)]
+fn skip_warning(test: &str, reason: &str) -> String {
+    let reason = reason.replace('%', "%25").replace(['\r', '\n'], " ");
+    format!("::warning title=Teste pulado::{test}: {reason}")
+}
+
+/// Um teste que desiste ainda conta como aprovado. A escrita direta aparece no CI.
+#[cfg(test)]
+fn skipped(test: &str, reason: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "\n{}", skip_warning(test, &reason.to_string()));
+}

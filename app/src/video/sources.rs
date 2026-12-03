@@ -380,8 +380,12 @@ mod tests {
         let cloak = BOOL::from(true);
         let cloaked =
             unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK, (&raw const cloak).cast(), 4) };
-        if cloaked.is_ok() {
-            assert!(id.is_hidden(), "escondida pelo Windows");
+        match cloaked {
+            Ok(()) => assert!(id.is_hidden(), "escondida pelo Windows"),
+            Err(error) => crate::video::skipped(
+                "tells_apart_a_minimized_a_hidden_and_a_closed_window (DWMWA_CLOAK)",
+                error.code(),
+            ),
         }
         unsafe { DestroyWindow(window) }.unwrap();
         // Fechada é outra situação, tratada à parte.

@@ -362,10 +362,14 @@ impl Driver {
     async fn handle(&mut self, frame: Frame) -> Option<String> {
         match frame {
             Frame::Hosted { viewers, connections } => {
-                self.set_viewers(viewers);
-                self.update(|s| s.phase = Phase::Live);
                 let present: Vec<String> = connections.into_iter().map(|c| c.id).collect();
                 self.host.sync(&present);
+                let connected = self.host.connected();
+                self.update(|s| {
+                    s.viewers = viewers.into_iter().map(|v| v.name).collect();
+                    s.connected = connected;
+                    s.phase = Phase::Live;
+                });
             }
             Frame::ViewerJoined { id } => self.host.offer_to(id),
             Frame::ViewerLeft { id } => self.host.remove(&id),

@@ -9,11 +9,10 @@ use keep::{
     account::Account,
     lives::{Live, Update, Watcher},
     server::Server,
-    shell,
 };
 
 use super::{
-    Event, KeepApp, Mailbox,
+    Event, KeepApp, Mailbox, Photo,
     widgets::{ACCENT, GREEN, RED, SIDEBAR, SURFACE, YELLOW, focus_ring, watching},
 };
 
@@ -36,6 +35,7 @@ pub(super) struct LiveList {
     /// quer dizer nada.
     connected: bool,
     hidden_since: Option<Instant>,
+    focused: Option<egui::Id>,
 }
 
 /// O que a barra mostra quando não há fotos.
@@ -70,6 +70,7 @@ impl LiveList {
         self.lives.clear();
         self.problem = None;
         self.connected = false;
+        self.focused = None;
     }
 
     fn placeholder(&self) -> Option<Placeholder<'_>> {
@@ -127,11 +128,6 @@ impl KeepApp {
         if self.live_list.watcher.as_ref().is_none_or(|(key, _)| *key != owner) {
             return;
         }
-        if let Update::Lives(lives) = &update {
-            for url in lives.iter().filter_map(|live| live.avatar_url.clone()) {
-                self.fetch_photo(url);
-            }
-        }
         self.live_list.apply(update);
     }
 
@@ -153,12 +149,7 @@ impl KeepApp {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        // Emprestada por um instante, para não copiar a lista a cada desenho.
-                        let lives = std::mem::take(&mut self.live_list.lives);
-                        for live in &lives {
-                            self.live_button(ui, live);
-                        }
-                        self.live_list.lives = lives;
+                        self.live_buttons(ui);
                         if let Some(placeholder) = self.live_list.placeholder() {
                             placeholder_icon(ui, &placeholder);
                         }
@@ -166,9 +157,25 @@ impl KeepApp {
             });
     }
 
-    fn live_button(&mut self, ui: &mut Ui, live: &Live) {
-        let (space, response) =
-            ui.allocate_exact_size(vec2(PHOTO, PHOTO) + vec2(RING, RING) * 2.0, Sense::click());
+    fn live_buttons(&mut self, ui: &mut Ui) {
+        // Emprestada por um instante, para não copiar a lista a cada desenho.
+        let lives = std::mem::take(&mut self.live_list.lives);
+        let now = Instant::now();
+        let mut focused = None;
+        for live in &lives {
+            if let Some(url) = &live.avatar_url {
+                self.fetch_photo(url, now);
+            }
+            focused = self.live_button(ui, live).or(focused);
+        }
+        self.live_list.focused = focused;
+        self.live_list.lives = lives;
+    }
+
+    fn live_button(&mut self, ui: &mut Ui, live: &Live) -> Option<egui::Id> {
+        let (_, space) = ui.allocate_space(vec2(PHOTO, PHOTO) + vec2(RING, RING) * 2.0);
+        let id = ui.make_persistent_id(("live", &live.room_id));
+        let response = ui.interact(space, id, Sense::click());
         let area = space.shrink(RING);
         let mine = self.account.as_ref().is_some_and(|a| a.user.id == live.host_id);
         // Como no Discord, o círculo vira um quadrado arredondado sob o mouse.
@@ -176,7 +183,7 @@ impl KeepApp {
         let corner = CornerRadius::same(egui::lerp(PHOTO / 2.0..=12.0, round).round() as u8);
         let photo = live.avatar_url.as_ref().and_then(|url| self.photos.get(url));
         match photo {
-            Some(Some(texture)) => {
+            Some(Photo::Ready(texture)) => {
                 egui::Image::new(texture).corner_radius(corner).paint_at(ui, area);
             }
             _ => {
@@ -197,18 +204,20 @@ impl KeepApp {
             egui::WidgetInfo::labeled(egui::Role::Button, true, name)
         });
         focus_ring(ui, &response, area, corner);
-        // Quem anda pela lista com o Tab não pode ficar com a foto fora da vista.
-        if response.gained_focus() {
+        // As setas resolvem o foco no fim do quadro, depois de `gained_focus`.
+        let focused = response.has_focus().then_some(response.id);
+        if focused.is_some() && (focused != self.live_list.focused || response.gained_focus()) {
             response.scroll_to_me(None);
         }
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(describe(live, mine));
         if response.clicked()
-            && let Err(error) = shell::open_url(&live.url)
+            && let Err(error) = (self.system.open_url)(&live.url)
         {
             self.error = Some(error.to_string());
         }
+        focused
     }
 }
 
@@ -273,6 +282,7 @@ fn placeholder_icon(ui: &mut Ui, placeholder: &Placeholder) {
             }
         }
     };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
     response.on_hover_text(text);
 }
 
@@ -294,6 +304,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moving_to_the_next_live_with_an_arrow_scrolls_it_into_view() {
+        use crate::ui::widgets::tests::{frame, has_ring};
+
+        let mut app = crate::ui::test_support::app_without_tasks();
+        app.live_list.lives = vec![sample_live("ana", "Ana"), sample_live("bia", "Bia")];
+        let context = egui::Context::default();
+        context
+            .all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let offset = std::cell::Cell::new(0.0);
+        let mut draw = |ui: &mut Ui| {
+            let list = egui::ScrollArea::vertical()
+                .min_scrolled_height(0.0)
+                .max_height(44.0)
+                .show(ui, |ui| app.live_buttons(ui));
+            offset.set(list.state.clamped_offset().y);
+        };
+        frame(&context, &[], &mut draw);
+        frame(&context, &[egui::Key::Tab], &mut draw);
+        assert!(has_ring(&frame(&context, &[], &mut draw)));
+        assert_eq!(offset.get(), 0.0);
+        let first = context.memory(|memory| memory.focused());
+        frame(&context, &[egui::Key::ArrowDown], &mut draw);
+        assert_ne!(context.memory(|memory| memory.focused()), first);
+        frame(&context, &[], &mut draw);
+        assert!(has_ring(&frame(&context, &[], draw)));
+        assert!(offset.get() >= 40.0, "a segunda foto ficou fora da vista: {}", offset.get());
+    }
+
+    #[test]
+    fn keyboard_focus_follows_the_live_when_the_list_is_reordered() {
+        use crate::ui::widgets::tests::frame;
+
+        thread_local! {
+            static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut app = crate::ui::test_support::app_without_tasks();
+        app.system.open_url = |url| {
+            OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
+            Ok(())
+        };
+        app.live_list.lives = vec![sample_live("ana", "Ana"), sample_live("bia", "Bia")];
+        let context = egui::Context::default();
+        let mut draw = |ui: &mut Ui| app.live_buttons(ui);
+        frame(&context, &[], &mut draw);
+        frame(&context, &[egui::Key::Tab], &mut draw);
+        let first = frame(&context, &[], draw);
+        let focused = |output: egui::FullOutput| {
+            let update = output.platform_output.accesskit_update.unwrap();
+            update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .and_then(|(_, node)| node.label())
+                .map(str::to_owned)
+        };
+        assert_eq!(focused(first).as_deref(), Some("Ana, ninguém assistindo"));
+        app.live_list.lives.reverse();
+        let reordered = frame(&context, &[egui::Key::Enter], |ui| app.live_buttons(ui));
+        assert_eq!(focused(reordered).as_deref(), Some("Ana, ninguém assistindo"));
+        assert_eq!(OPENED.take(), ["https://keep.invalid/s/ana"]);
+        app.live_list.lives.pop();
+        frame(&context, &[egui::Key::Enter], |ui| app.live_buttons(ui));
+        assert!(OPENED.take().is_empty());
+    }
+
+    fn sample_live(room: &str, name: &str) -> Live {
+        Live {
+            room_id: room.into(),
+            host_id: room.into(),
+            name: name.into(),
+            avatar_url: None,
+            url: format!("https://keep.invalid/s/{room}"),
+            viewers: 0,
+        }
+    }
+
+    #[test]
+    fn the_empty_lives_icon_has_an_accessible_name() {
+        use crate::ui::widgets::tests::{frame, labels};
+        let context = egui::Context::default();
+        let output = frame(&context, &[], |ui| placeholder_icon(ui, &Placeholder::Empty));
+        assert!(labels(&output).iter().any(|name| name == "Ninguém ao vivo agora"));
+    }
+
+    #[test]
     fn a_live_photo_can_be_found_with_the_keyboard() {
         use crate::ui::widgets::tests::{frame, has_ring, labels};
 
@@ -307,9 +402,10 @@ mod tests {
             viewers: 2,
         };
         let context = egui::Context::default();
-        frame(&context, &[], |ui| app.live_button(ui, &live));
-        frame(&context, &[egui::Key::Tab], |ui| app.live_button(ui, &live));
-        let focused = frame(&context, &[], |ui| app.live_button(ui, &live));
+        app.live_list.lives = vec![live];
+        frame(&context, &[], |ui| app.live_buttons(ui));
+        frame(&context, &[egui::Key::Tab], |ui| app.live_buttons(ui));
+        let focused = frame(&context, &[], |ui| app.live_buttons(ui));
         assert!(has_ring(&focused));
         let names = labels(&focused);
         assert!(names.contains(&"Ana, 2 pessoas assistindo".to_owned()), "{names:?}");

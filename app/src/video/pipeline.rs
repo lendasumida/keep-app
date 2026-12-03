@@ -444,16 +444,18 @@ impl RateLimit {
         self.refused_at.map(|_| RATE_REFUSED)
     }
 
-    /// `target` é o limite pedido; `wanted`, o valor ajustado pelos quadros por segundo;
-    /// `current`, o que o codificador tem.
+    /// O limite efetivo segue a cadência atual, mesmo sem um ajuste aceito pelo codificador.
     fn apply(
         &mut self,
         target: u32,
-        wanted: u32,
+        (encoder_fps, fps): (u32, u32),
         current: u32,
         now: Instant,
         set: impl FnOnce(u32) -> Result<()>,
     ) {
+        let fps = fps.max(1);
+        let wanted = target.saturating_mul(encoder_fps) / fps;
+        self.accepted_kbps = current.saturating_mul(fps) / encoder_fps;
         if wanted != current {
             if self.refused_at.is_some_and(|at| now.duration_since(at) < RATE_RETRY) {
                 return;
@@ -467,7 +469,7 @@ impl RateLimit {
                 return;
             }
         }
-        self.accepted_kbps = target;
+        self.accepted_kbps = wanted.saturating_mul(fps) / encoder_fps;
         self.refused_at = None;
     }
 }
@@ -572,11 +574,11 @@ impl Stage {
     /// O encoder reparte o bitrate pelos quadros por segundo com que foi aberto. Com menos
     /// quadros que isso, cada um recebe proporcionalmente mais.
     fn set_rate(&mut self, bitrate_kbps: u32, fps: u32) {
-        let wanted = bitrate_kbps.saturating_mul(self.fps) / fps.max(1);
         let current = self.encoder.bitrate_kbps();
         let encoder = &mut self.encoder;
-        self.rate
-            .apply(bitrate_kbps, wanted, current, Instant::now(), |kbps| encoder.set_bitrate(kbps));
+        self.rate.apply(bitrate_kbps, (self.fps, fps), current, Instant::now(), |kbps| {
+            encoder.set_bitrate(kbps)
+        });
     }
 
     /// Um passo do vídeo. Não devolve nada se não houver o que enviar.
@@ -842,30 +844,78 @@ mod tests {
     const OTHER: SourceId = SourceId::Window(3);
 
     #[test]
+    fn a_refused_limit_reports_the_rate_at_the_new_frame_cadence() {
+        let start = Instant::now();
+        let mut rate = RateLimit::new(8_000);
+        let refuse = |_| Err(anyhow!("recusado"));
+        rate.apply(3_000, (60, 30), 8_000, start, refuse);
+        assert_eq!((rate.accepted_kbps, rate.problem()), (4_000, Some(RATE_REFUSED)));
+    }
+
+    #[test]
+    #[ignore = "precisa de processamento de vídeo no Windows; usa somente uma imagem sintética"]
+    fn the_real_encoder_reports_the_outcome_of_a_rate_change() {
+        let (sent, frames) = mpsc::sync_channel(1);
+        let video = VideoPipeline::start(
+            VideoSettings {
+                resolution: Resolution::P720,
+                fps: 30,
+                stretch: false,
+                force_software: false,
+            },
+            SourceId::TestPattern,
+            6_000,
+            move |_| {
+                let _ = sent.try_send(());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(video.control.status().bitrate_kbps, 6_000);
+        video.control.bitrate_kbps.store(3_000, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            frames.recv_timeout(wait).expect("o vídeo sintético não continuou");
+            let status = video.control.status();
+            if status.rate_problem.is_some() {
+                assert_eq!((status.bitrate_kbps, status.rate_problem), (6_000, Some(RATE_REFUSED)));
+                println!("O encoder real recusou o ajuste (hardware: {}).", status.hardware);
+                break;
+            }
+            if status.bitrate_kbps == 3_000 {
+                println!("O encoder real aceitou o ajuste (hardware: {}).", status.hardware);
+                break;
+            }
+            assert!(Instant::now() < deadline, "nenhum resultado do ajuste");
+        }
+    }
+
+    #[test]
     fn a_refused_limit_is_not_taken_as_applied() {
         let refuse = |_| -> Result<()> { Err(anyhow!("recusado")) };
         let too_soon = |_| -> Result<()> { panic!("pediu cedo demais") };
         let start = Instant::now();
         let mut rate = RateLimit::new(8_000);
 
-        rate.apply(5_000, 5_000, 8_000, start, refuse);
+        rate.apply(5_000, (60, 60), 8_000, start, refuse);
         assert_eq!((rate.accepted_kbps, rate.problem()), (8_000, Some(RATE_REFUSED)));
         // O vídeo passa por aqui a cada quadro, e o limite pedido continua mudando.
         let soon = start + RATE_RETRY - Duration::from_millis(1);
-        rate.apply(4_000, 4_000, 8_000, soon, too_soon);
+        rate.apply(4_000, (60, 60), 8_000, soon, too_soon);
         assert_eq!((rate.accepted_kbps, rate.problem()), (8_000, Some(RATE_REFUSED)));
 
         let later = start + RATE_RETRY;
         let mut asked = None;
-        rate.apply(5_000, 10_000, 8_000, later, |kbps| {
+        rate.apply(5_000, (60, 30), 8_000, later, |kbps| {
             asked = Some(kbps);
             Ok(())
         });
         assert_eq!((asked, rate.accepted_kbps, rate.problem()), (Some(10_000), 5_000, None));
 
         // O pedido voltar ao que o codificador já tem encerra a recusa, sem chamá-lo.
-        rate.apply(3_000, 3_000, 10_000, later, refuse);
-        rate.apply(10_000, 10_000, 10_000, later, too_soon);
+        rate.apply(3_000, (60, 60), 10_000, later, refuse);
+        rate.apply(10_000, (60, 60), 10_000, later, too_soon);
         assert_eq!((rate.accepted_kbps, rate.problem()), (10_000, None));
     }
 

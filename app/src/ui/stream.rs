@@ -251,7 +251,7 @@ impl KeepApp {
             });
             ui.end_row();
 
-            ui.label("Limite");
+            let limit = ui.label("Limite");
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(idle, |ui| {
                     let mut mbps = self.config.max_bitrate_kbps as f32 / 1000.0;
@@ -259,7 +259,7 @@ impl KeepApp {
                         .step_by(0.5)
                         .custom_formatter(|value, _| megabits(value as f32))
                         .custom_parser(parse_megabits);
-                    if ui.add(slider).changed() {
+                    if ui.add(slider).labelled_by(limit.id).changed() {
                         self.config.max_bitrate_kbps = (mbps * 1000.0) as u32;
                     }
                 });
@@ -341,15 +341,19 @@ impl KeepApp {
             ui.separator();
             // Vale para tudo o que sai na transmissão, programas e microfone juntos.
             // Em duas linhas: numa só, não cabe na menor janela.
-            ui.horizontal(|ui| {
-                ui.label("Volume da transmissão");
-                help(
-                    ui,
-                    "Ajusta tudo o que quem assiste ouve, inclusive o microfone se ele estiver \
+            let volume = ui
+                .horizontal(|ui| {
+                    let label = ui.label("Volume da transmissão");
+                    help(
+                        ui,
+                        "Ajusta tudo o que quem assiste ouve, inclusive o microfone se ele estiver \
                      ligado. O som no seu computador não muda.",
-                );
-            });
-            ui.add(egui::Slider::new(&mut audio.volume, 0..=MAX_VOLUME).step_by(5.0).suffix("%"));
+                    );
+                    label
+                })
+                .inner;
+            ui.add(egui::Slider::new(&mut audio.volume, 0..=MAX_VOLUME).step_by(5.0).suffix("%"))
+                .labelled_by(volume.id);
             ui.separator();
             ui.checkbox(&mut audio.microphone, "Incluir meu microfone");
         });
@@ -419,9 +423,11 @@ impl KeepApp {
             let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, color);
             ui.label(RichText::new(text).color(color).strong());
-            let people = ui.label(audience(status.viewers.len(), status.connected));
-            if !status.viewers.is_empty() {
-                people.on_hover_text(status.viewers.join("\n"));
+            if status.phase == Phase::Live {
+                let people = ui.label(audience(status.viewers.len(), status.connected));
+                if !status.viewers.is_empty() {
+                    people.on_hover_text(status.viewers.join("\n"));
+                }
             }
         });
 
@@ -589,6 +595,55 @@ fn summary(config: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_limit_and_volume_sliders_have_names_in_the_accessibility_tree() {
+        use crate::ui::widgets::tests::frame;
+        use eframe::egui::accesskit::Role;
+
+        let mut app = crate::ui::test_support::app_without_tasks();
+        let context = egui::Context::default();
+        let output = frame(&context, &[], |ui| {
+            app.quality_options(ui);
+            app.audio_section(ui);
+        });
+        let update = output.platform_output.accesskit_update.unwrap();
+        for name in ["Limite", "Volume da transmissão"] {
+            let id = update
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == Role::Label
+                        && node.label().or_else(|| node.value()) == Some(name)
+                })
+                .map(|(id, _)| id)
+                .expect("o rótulo precisa estar na árvore");
+            assert!(
+                update.nodes.iter().any(|(_, node)| {
+                    node.role() == Role::Slider && node.labelled_by().contains(id)
+                }),
+                "slider sem o rótulo {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconnecting_does_not_show_the_previous_audience() {
+        use crate::ui::widgets::tests::{frame, labels};
+        let mut app = crate::ui::test_support::app_without_tasks();
+        let status = Status {
+            phase: Phase::Reconnecting,
+            viewers: vec!["Ana".into()],
+            connected: 1,
+            ..Default::default()
+        };
+        let context = egui::Context::default();
+        let output =
+            frame(&context, &[], |ui| app.live_status(ui, &status, "https://keep.invalid"));
+        let names = labels(&output);
+        assert!(names.iter().any(|name| name == "Reconectando…"));
+        assert!(!names.iter().any(|name| name.contains("assistindo") || name.contains("na sala")));
+    }
 
     #[test]
     fn reads_the_limit_typed_in_either_notation() {

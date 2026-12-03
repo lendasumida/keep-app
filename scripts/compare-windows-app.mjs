@@ -28,15 +28,30 @@ function git(dir, ...args) {
   // Sem pedir senha e sem herdar o repositório de quem chamou. Um objeto ausente não é
   // baixado: isso rodaria comandos da configuração da origem.
   const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", GIT_NO_LAZY_FETCH: "1" };
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
+  const local = /^(GIT_(DIR|WORK_TREE|COMMON_DIR|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|INDEX_FILE|NAMESPACE|SHALLOW_FILE|GRAFT_FILE|QUARANTINE_PATH|PREFIX|IMPLICIT_WORK_TREE|CONFIG_PARAMETERS|CONFIG_COUNT)|GIT_CONFIG_(KEY|VALUE)_\d+)$/i;
+  for (const key of Object.keys(env)) if (local.test(key)) delete env[key];
   // `git replace` trocaria o conteúdo mantendo o commit anotado no relatório.
   const all = ["--no-replace-objects", "-C", dir, ...args];
   try {
     return execFileSync(GIT, all, { env, stdio: "pipe", maxBuffer: 256 * 1024 * 1024 });
   } catch (error) {
     if (error.code === "ENOENT") throw new Error("Git não encontrado. Defina KEEP_GIT com o caminho do git.");
-    throw new Error(`git ${args[0]} falhou: ${String(error.stderr ?? error.message).trim()}`);
+    throw new Error(`git ${args[0]} falhou${error.status ? ` (código ${error.status})` : ""}.`);
+  }
+}
+
+/** A origem exibida nunca inclui usuário, senha, parâmetros ou fragmento de uma URL. */
+function shownOrigin(repo) {
+  if (!repo.includes("://")) return repo.replace(/^[^/@]+@(?=[\w.-]+:)/, "");
+  try {
+    const url = new URL(repo);
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.href;
+  } catch {
+    return "(endereço remoto inválido)";
   }
 }
 
@@ -44,7 +59,8 @@ function git(dir, ...args) {
 function open(repo, ref, scratch) {
   const isCommit = /^[0-9a-f]{40}$/i.test(ref);
   const wanted = isCommit ? ref.toLowerCase() : `refs/tags/${ref.replace(/^refs\/tags\//, "")}`;
-  const refused = `"${ref}" não é um commit completo nem uma tag em ${repo}.`;
+  const label = shownOrigin(repo);
+  const refused = `"${ref}" não é um commit completo nem uma tag em ${label}.`;
   // Um ramo muda com o tempo, e "v1~1" apontaria outro commit: nenhum dos dois é aceito.
   if (!isCommit) {
     try {
@@ -59,15 +75,32 @@ function open(repo, ref, scratch) {
     dir = resolve(repo);
     // Numa subpasta, o Git usaria o repositório de cima sem avisar.
     if (git(dir, "rev-parse", "--show-prefix").toString().trim() !== "") {
-      throw new Error(`${repo} não é a raiz de um repositório Git.`);
+      throw new Error(`${label} não é a raiz de um repositório Git.`);
+    }
+    if (!isCommit) {
+      try {
+        spec = git(dir, "show-ref", "--verify", "--hash", wanted).toString().trim();
+      } catch {
+        throw new Error(refused);
+      }
     }
   } else if (repo.includes("://") || /^[\w.-]+@[\w.-]+:/.test(repo)) {
     dir = mkdtempSync(join(scratch, "origem-"));
     git(dir, "init", "-q", "--bare");
+    let expected;
+    if (!isCommit) {
+      const refs = git(dir, "ls-remote", "--refs", "--", repo, wanted).toString().trim();
+      expected = refs.split("\n").map((line) => line.trim().split("\t"))
+        .find(([, name]) => name === wanted)?.[0];
+      if (!expected) throw new Error(refused);
+    }
     git(dir, "fetch", "-q", "--depth=1", "--no-tags", "--end-of-options", repo, wanted);
     spec = "FETCH_HEAD";
+    if (expected && git(dir, "rev-parse", "--verify", spec).toString().trim() !== expected) {
+      throw new Error(`A tag mudou durante a leitura de ${label}.`);
+    }
   } else {
-    throw new Error(`Origem não encontrada: ${repo}`);
+    throw new Error(`Origem não encontrada: ${label}`);
   }
   let commit;
   try {
@@ -106,7 +139,9 @@ function files({ dir, commit }, prefix) {
 
 /** O que distingue duas versões diferentes do mesmo caminho. */
 function describe(app, appEntry, copy, copyEntry) {
-  if (appEntry.type !== copyEntry.type) return { note: "type" };
+  if (appEntry.type !== copyEntry.type || (appEntry.mode === "120000") !== (copyEntry.mode === "120000")) {
+    return { note: "type" };
+  }
   const modes = appEntry.mode === copyEntry.mode ? {} : { modes: { app: appEntry.mode, copy: copyEntry.mode } };
   if (appEntry.sha === copyEntry.sha) return { note: "mode", ...modes };
   if (appEntry.type !== "blob") return modes;
@@ -144,6 +179,11 @@ function justifications(file) {
   if (!Array.isArray(rules) || !rules.every((rule) => text(rule?.path) && text(rule?.reason))) {
     throw new Error(`${file}: cada item precisa de "path" e de "reason" preenchidos.`);
   }
+  const seen = new Set();
+  for (const { path } of rules) {
+    if (seen.has(path)) throw new Error(`Justificativa repetida: ${safe(path)}.`);
+    seen.add(path);
+  }
   return rules.map(({ path, reason }) => ({ path, reason }));
 }
 
@@ -173,7 +213,11 @@ function safe(value) {
 
 function markdown(report) {
   const origin = (name, { repo, ref, commit }) => `| ${name} | ${safe(repo)} | \`${safe(ref)}\` | \`${commit}\` |`;
-  const line = ({ path, note }) => `- \`${safe(path)}\`${note ? ` — ${NOTES[note]}` : ""}`;
+  const line = ({ path, kind, note, modes, reason }) => {
+    const kindLabel = reason ? ` (${KINDS[kind]})` : "";
+    const details = [note && NOTES[note], modes && `${modes.app} → ${modes.copy}`, reason && safe(reason)].filter(Boolean);
+    return `- \`${safe(path)}\`${kindLabel}${details.length ? ` — ${details.join("; ")}` : ""}`;
+  };
   const section = (title, lines) => [`## ${title} (${lines.length})`, "", ...(lines.length ? lines : ["Nenhum."]), ""];
   return [
     `# Comparação da cópia \`${safe(report.copy.prefix)}\` com o app`,
@@ -191,7 +235,7 @@ function markdown(report) {
     ),
     ...section(
       "Diferenças justificadas",
-      report.justified.map((item) => `- \`${safe(item.path)}\` (${KINDS[item.kind]}) — ${safe(item.reason)}`)
+      report.justified.map(line)
     ),
     ...section(
       "Justificativas sem efeito",
@@ -257,8 +301,8 @@ function main(args) {
     const app = open(values["app-repo"], values["app-ref"], scratch);
     const copy = open(values["copy-repo"], values["copy-ref"], scratch);
     const report = {
-      copy: { repo: values["copy-repo"], ref: values["copy-ref"], commit: copy.commit, prefix },
-      app: { repo: values["app-repo"], ref: values["app-ref"], commit: app.commit },
+      copy: { repo: shownOrigin(values["copy-repo"]), ref: values["copy-ref"], commit: copy.commit, prefix },
+      app: { repo: shownOrigin(values["app-repo"]), ref: values["app-ref"], commit: app.commit },
       ...separate(compare(app, copy, prefix), rules)
     };
     try {

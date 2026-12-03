@@ -215,8 +215,8 @@ fn the_room_and_relay_calls_follow_the_examples() {
 #[test]
 fn the_usage_and_report_answers_follow_the_examples() {
     let http = corpus(HTTP);
-    let answers =
-        ["usage", "usageMinimal", "report"].map(|name| (200, with_future_fields(&http[name])));
+    let answers = ["usage", "usageMinimal", "usageBlocked", "usageOff", "report"]
+        .map(|name| (200, with_future_fields(&http[name])));
     let (server, asked) = http_server(answers.to_vec());
 
     let usage = server.relay_usage("acesso-de-exemplo").unwrap();
@@ -235,6 +235,13 @@ fn the_usage_and_report_answers_follow_the_examples() {
     );
 
     asked.recv_timeout(WAIT).unwrap();
+    for (example, state) in [("usageBlocked", RelayState::Blocked), ("usageOff", RelayState::Off)] {
+        let usage = server.relay_usage("acesso-de-exemplo").unwrap();
+        assert_eq!(usage.state, state);
+        assert_eq!(usage.used_bytes, http[example]["usedBytes"].as_u64());
+        assert!(usage.owner);
+        asked.recv_timeout(WAIT).unwrap();
+    }
     let report = server.relay_report("acesso-de-exemplo", 7).unwrap();
     assert_eq!(asked.recv_timeout(WAIT).unwrap().line, "GET /api/app/report?days=7 HTTP/1.1");
     assert_eq!(Some(report.total_bytes), http["report"]["totalBytes"].as_u64());
@@ -492,8 +499,10 @@ async fn the_room_connection_speaks_the_documented_frames() {
             (candidate.sdp_mid.as_deref(), candidate.sdp_mline_index),
             (Some(text(&frames["candidate"], "/data/candidate/sdpMid")), Some(0))
         );
-        // Os códigos que encerram a transmissão no app.
+        // Os códigos de recusa e erro usam o mesmo formato.
         for (name, expected) in [
+            ("errorBadJson", "bad-json"),
+            ("errorBadRequest", "bad-request"),
             ("errorReplaced", "replaced"),
             ("errorTaken", "taken"),
             ("errorNotIssued", "not-issued"),

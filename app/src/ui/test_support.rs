@@ -71,6 +71,7 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
         // Um caminho que o Windows não aceita: nenhuma pasta é lida.
         data_dir: || Ok(PathBuf::from(r"?:\keep-de-teste")),
         watch_lives: no_lives,
+        open_url: |_| Ok(()),
         start_presence: |_| Presence::inert(mpsc::channel().0),
         forget_account: || Ok(()),
         finish_account: || {},
