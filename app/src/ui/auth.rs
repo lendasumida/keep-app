@@ -20,11 +20,11 @@ pub(super) fn finish_login<A>(
     current: &mut Option<Arc<AtomicBool>>,
     attempt: &Arc<AtomicBool>,
     result: Result<A>,
-    save: impl FnOnce(&A) -> Result<()>,
+    save: impl FnOnce(&mut A) -> Result<()>,
 ) -> Option<Result<A>> {
     current.as_ref().filter(|waiting| Arc::ptr_eq(waiting, attempt))?;
     *current = None;
-    Some(result.and_then(|account| save(&account).map(|()| account)))
+    Some(result.and_then(|mut account| save(&mut account).map(|()| account)))
 }
 
 /// Foto do Discord, reduzida. Só aceita o endereço de imagens do próprio Discord.
@@ -44,8 +44,10 @@ pub(super) fn download_avatar(url: &str) -> Result<egui::ColorImage> {
 
 impl KeepApp {
     pub(super) fn restore_account(&mut self) {
+        self.cancel_usage();
         self.avatar = None;
         self.usage = None;
+        self.report = None;
         self.account = self.server().ok().and_then(|server| Account::load(&server));
         self.fetch_avatar();
         // Listar as janelas só faz sentido para quem já pode transmitir.
@@ -96,6 +98,7 @@ impl KeepApp {
     pub(super) fn log_out(&mut self) {
         // Fecha a conexão da lista antes de apagar a sessão.
         self.live_list = sidebar::LiveList::default();
+        self.cancel_usage();
         (self.system.forget_account)();
         self.usage = None;
         self.report = None;

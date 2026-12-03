@@ -174,7 +174,7 @@ impl KeepApp {
                     if icon_button(ui, Icon::Refresh, "Consultar de novo").clicked() {
                         self.refresh_usage(true);
                     }
-                    if self.usage_busy {
+                    if self.usage_request.is_some() {
                         ui.spinner();
                     }
                 });
@@ -211,7 +211,7 @@ impl KeepApp {
                      e não só de quem transmite. Só a sua conta vê.",
                 );
             });
-            ui.add_enabled_ui(!self.usage_busy, |ui| {
+            ui.add_enabled_ui(self.usage_request.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     for (days, label) in [(1, "24 horas"), (7, "7 dias"), (31, "31 dias")] {
                         changed |=

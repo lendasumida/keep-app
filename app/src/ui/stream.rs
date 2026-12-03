@@ -42,7 +42,7 @@ impl KeepApp {
                     self.screen = Screen::Settings;
                 }
                 // Uma consulta em andamento pode renovar a sessão; sair espera por ela.
-                let idle = matches!(self.stream, Stream::Idle) && !self.usage_busy;
+                let idle = matches!(self.stream, Stream::Idle);
                 if ui.add_enabled(idle, Button::new("Sair da conta")).clicked() {
                     self.log_out();
                     return;

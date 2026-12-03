@@ -6,7 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -28,8 +28,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
 static REFRESH: Mutex<()> = Mutex::new(());
-/// Quantas vezes a sessão foi apagada; protege o arquivo durante uma renovação.
-static FORGOTTEN: Mutex<u64> = Mutex::new(0);
+/// A geração da sessão atual. Sair ou gravar outro login encerra a geração anterior.
+static SESSION: Mutex<u64> = Mutex::new(0);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -37,16 +37,25 @@ pub struct Account {
     access_token: String,
     refresh_token: Option<String>,
     expires_at: u64,
+    /// Só vale dentro deste processo, inclusive nas cópias entregues às tarefas.
+    #[serde(skip)]
+    session_generation: u64,
     pub user: User,
 }
 
 impl Account {
-    fn from_tokens(server: &Server, tokens: Tokens, previous_refresh: Option<String>) -> Self {
+    fn from_tokens(
+        server: &Server,
+        tokens: Tokens,
+        previous_refresh: Option<String>,
+        session_generation: u64,
+    ) -> Self {
         Self {
             server: server.url().to_owned(),
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token.or(previous_refresh),
             expires_at: now().saturating_add(tokens.expires_in),
+            session_generation,
             user: tokens.user,
         }
     }
@@ -59,6 +68,7 @@ impl Account {
             access_token: String::new(),
             refresh_token: None,
             expires_at: 0,
+            session_generation: 0,
             user: User { id: "0".into(), name: "Prévia".into(), avatar_url: None },
         }
     }
@@ -71,6 +81,7 @@ impl Account {
             access_token: token.to_owned(),
             refresh_token: None,
             expires_at: now() + 24 * 60 * 60,
+            session_generation: 0,
             user: User { id: "42".into(), name: "Ana".into(), avatar_url: None },
         }
     }
@@ -82,15 +93,29 @@ impl Account {
 
     /// Sessão salva para este servidor, se houver.
     pub fn load(server: &Server) -> Option<Self> {
-        let sealed = fs::read(path().ok()?).ok()?;
+        let generation = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_from(server, &path().ok()?, *generation)
+    }
+
+    fn load_from(server: &Server, path: &Path, session_generation: u64) -> Option<Self> {
+        let sealed = fs::read(path).ok()?;
         let plain = dpapi::unprotect(&sealed).ok()?;
-        let account: Self = serde_json::from_slice(&plain).ok()?;
+        let mut account: Self = serde_json::from_slice(&plain).ok()?;
+        account.session_generation = session_generation;
         (account.server == server.url()).then_some(account)
     }
 
-    /// Grava cifrado: só este usuário do Windows consegue ler.
-    pub fn save(&self) -> Result<()> {
-        self.save_to(&path()?)
+    /// Grava um login novo e invalida as tarefas que ainda usam a conta anterior.
+    pub fn save(&mut self) -> Result<()> {
+        self.save_new_in(&path()?, &SESSION)
+    }
+
+    fn save_new_in(&mut self, file: &Path, generation: &Mutex<u64>) -> Result<()> {
+        let mut current = self.current_session(generation)?;
+        self.save_to(file)?;
+        *current += 1;
+        self.session_generation = *current;
+        Ok(())
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
@@ -99,8 +124,8 @@ impl Account {
     }
 
     pub fn forget() {
-        let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
-        *forgotten += 1;
+        let mut generation = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        *generation += 1;
         if let Ok(path) = path() {
             remove_session(&path);
         }
@@ -108,27 +133,50 @@ impl Account {
 
     /// Token válido, renovando se estiver perto de vencer.
     pub fn access_token(&mut self, server: &Server) -> Result<&str> {
+        self.access_token_in(server, &SESSION, path, |refresh| server.refresh(refresh))
+    }
+
+    fn access_token_in(
+        &mut self,
+        server: &Server,
+        generation: &Mutex<u64>,
+        file: impl Fn() -> Result<PathBuf>,
+        refresh_token: impl FnOnce(&str) -> Result<Tokens>,
+    ) -> Result<&str> {
+        drop(self.current_session(generation)?);
         if self.expiring() {
             // O Discord invalida o token de renovação depois de usado: uma tarefa por
             // vez, aproveitando o que outra acabou de renovar.
             let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(saved) = Self::load(server) {
+            let current = self.current_session(generation)?;
+            if let Some(saved) =
+                file().ok().and_then(|file| Self::load_from(server, &file, *current))
+            {
                 self.adopt(saved);
             }
+            drop(current);
             if self.expiring() {
-                let before = *FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
                 let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
-                let tokens = server.refresh(&refresh)?;
-                *self = Self::from_tokens(server, tokens, Some(refresh));
-                // Se a pessoa saiu enquanto isso, a sessão não pode voltar ao disco.
-                let forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
-                if *forgotten != before {
-                    return Err(Unauthorized.into());
-                }
-                self.save()?;
+                let tokens = refresh_token(&refresh)?;
+                let _current = self.current_session(generation)?;
+                // Login novo e renovação gravam sob a mesma trava, sem segurar a trava
+                // durante a consulta à rede.
+                *self = Self::from_tokens(server, tokens, Some(refresh), self.session_generation);
+                self.save_to(&file()?)?;
             }
         }
+        drop(self.current_session(generation)?);
         Ok(&self.access_token)
+    }
+
+    fn current_session<'a>(&self, generation: &'a Mutex<u64>) -> Result<MutexGuard<'a, u64>> {
+        let current = generation.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == self.session_generation { Ok(current) } else { Err(Unauthorized.into()) }
+    }
+
+    pub fn ensure_current(&self) -> Result<()> {
+        drop(self.current_session(&SESSION)?);
+        Ok(())
     }
 
     fn expiring(&self) -> bool {
@@ -137,9 +185,15 @@ impl Account {
 
     /// Adota uma sessão renovada em outra tarefa, se for da mesma pessoa e mais nova.
     pub fn adopt(&mut self, other: Self) {
-        if other.user.id == self.user.id && other.expires_at > self.expires_at {
+        if self.same_session(&other) && other.expires_at > self.expires_at {
             *self = other;
         }
+    }
+
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.session_generation == other.session_generation
+            && self.server == other.server
+            && self.user.id == other.user.id
     }
 }
 
@@ -172,6 +226,7 @@ fn now() -> u64 {
 
 /// Abre o Discord no navegador e espera a resposta em um endereço local.
 pub fn login(server: &Server, cancel: &AtomicBool) -> Result<Account> {
+    let generation = *SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let settings = server.oauth_settings()?;
     let port = loopback_port(&settings.redirect_uri)?;
     let listener = TcpListener::bind(("127.0.0.1", port))
@@ -190,7 +245,7 @@ pub fn login(server: &Server, cancel: &AtomicBool) -> Result<Account> {
 
     let code = wait_for_code(&listener, &state, cancel)?;
     // Quem chamou grava a sessão, depois de conferir que o login não foi cancelado.
-    Ok(Account::from_tokens(server, server.exchange_code(&code, &verifier)?, None))
+    Ok(Account::from_tokens(server, server.exchange_code(&code, &verifier)?, None, generation))
 }
 
 /// Só endereços do próprio computador são aceitos como retorno.
@@ -295,6 +350,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_task_queued_before_sign_out_cannot_use_an_unexpired_token_afterwards() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut account = Account::signed_in_for_test(&server, "token-de-teste");
+        let signed_out = Mutex::new(1);
+        let result = account.access_token_in(
+            &server,
+            &signed_out,
+            || panic!("uma tarefa cancelada não precisa de disco"),
+            |_| panic!("uma tarefa cancelada não deve fazer pedido"),
+        );
+        assert!(result.unwrap_err().downcast_ref::<Unauthorized>().is_some());
+    }
+
+    #[test]
     fn accepts_only_the_answer_to_this_login() {
         let ok = parse_callback("GET /callback?code=abc&state=s1 HTTP/1.1", "s1");
         assert_eq!(ok.unwrap().unwrap(), "abc");
@@ -360,6 +429,78 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["config.123.tmp", "session.abc.tmp"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refresh_started_before_a_new_login_cannot_replace_it() {
+        let dir = test_dir("session-newer-login");
+        let file = dir.join("session.bin");
+        let generation = Mutex::new(0);
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut previous = Account::signed_in_for_test(&server, "anterior");
+        previous.expires_at = 0;
+        previous.refresh_token = Some("renovar".to_owned());
+        let mut new_login = Account::signed_in_for_test(&server, "login-novo");
+        let refreshed = Tokens {
+            access_token: "resposta-atrasada".to_owned(),
+            refresh_token: None,
+            expires_in: 7_200,
+            user: previous.user.clone(),
+        };
+        let stale = previous.access_token_in(
+            &server,
+            &generation,
+            || Ok(file.clone()),
+            |_| {
+                new_login.save_new_in(&file, &generation)?;
+                Ok(refreshed)
+            },
+        );
+        let rejected = stale.unwrap_err();
+        assert!(rejected.downcast_ref::<Unauthorized>().is_some());
+        let saved = Account::load_from(&server, &file, 1).unwrap();
+        assert!(saved.same_session(&new_login));
+        assert_eq!(saved.access_token, "login-novo");
+        previous.expires_at = u64::MAX;
+        new_login.adopt(previous);
+        assert_eq!(new_login.access_token, "login-novo");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn renewal_preserves_the_current_login_and_saves_the_new_token() {
+        let dir = test_dir("session-refreshed");
+        let file = dir.join("session.bin");
+        let generation = Mutex::new(0);
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut account = Account::signed_in_for_test(&server, "login-novo");
+        account.save_new_in(&file, &generation).unwrap();
+        account.expires_at = 0;
+        account.refresh_token = Some("renovar".to_owned());
+        account.save_to(&file).unwrap();
+        let user = account.user.clone();
+        let token = account
+            .access_token_in(
+                &server,
+                &generation,
+                || Ok(file.clone()),
+                |refresh| {
+                    assert_eq!(refresh, "renovar");
+                    Ok(Tokens {
+                        access_token: "renovado".to_owned(),
+                        refresh_token: Some("renovar-de-novo".to_owned()),
+                        expires_in: 7_200,
+                        user,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(token, "renovado");
+        let saved = Account::load_from(&server, &file, 1).unwrap();
+        assert!(saved.same_session(&account));
+        assert_eq!(saved.access_token, "renovado");
+        assert_eq!(saved.refresh_token.as_deref(), Some("renovar-de-novo"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

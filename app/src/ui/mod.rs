@@ -219,7 +219,7 @@ pub struct KeepApp {
     audio_notice: Option<String>,
     /// Uso da Cloudflare e quando foi consultado.
     usage: Option<(Instant, Result<RelayUsage, String>)>,
-    usage_busy: bool,
+    usage_request: Option<Arc<AtomicBool>>,
     /// Só para o dono: o consumo por live no período escolhido, em dias.
     report: Option<Result<RelayReport, String>>,
     report_days: u32,
@@ -351,7 +351,7 @@ impl KeepApp {
             notice: None,
             audio_notice: None,
             usage: None,
-            usage_busy: false,
+            usage_request: None,
             report: None,
             report_days: 31,
             live_list: sidebar::LiveList::default(),
@@ -413,7 +413,7 @@ impl KeepApp {
     /// Consulta o uso da Cloudflare, se estiver desatualizado ou se a pessoa pedir.
     fn refresh_usage(&mut self, force: bool) {
         let fresh = self.usage.as_ref().is_some_and(|(at, _)| at.elapsed() < USAGE_REFRESH);
-        if self.usage_busy || (fresh && !force) || self.login.is_some() {
+        if self.usage_request.is_some() || (fresh && !force) || self.login.is_some() {
             return;
         }
         let (Some(mut account), Ok(server)) = (self.account.clone(), self.server()) else {
@@ -424,15 +424,30 @@ impl KeepApp {
             return;
         }
         let days = self.report_days;
-        self.usage_busy = self.mailbox.spawn("usage", move |mailbox| {
+        let request = Arc::new(AtomicBool::new(false));
+        let pending = request.clone();
+        if self.mailbox.spawn("usage", move |mailbox| {
             let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
+                if pending.load(Ordering::Acquire) {
+                    return Err(Unauthorized.into());
+                }
                 let usage = server.relay_usage(&token)?;
-                // Na mesma tarefa, para a sessão não ser renovada por duas ao mesmo tempo.
-                let report = usage.owner.then(|| server.relay_report(&token, days));
+                let report = (usage.owner && !pending.load(Ordering::Acquire)).then(|| {
+                    account.ensure_current()?;
+                    server.relay_report(&token, days)
+                });
                 Ok((usage, report))
             });
-            mailbox.post(Event::Usage(result, Box::new(account)));
-        });
+            mailbox.post(Event::Usage(pending, result, Box::new(account)));
+        }) {
+            self.usage_request = Some(request);
+        }
+    }
+
+    fn cancel_usage(&mut self) {
+        if let Some(request) = self.usage_request.take() {
+            request.store(true, Ordering::Release);
+        }
     }
 
     fn show_window(&mut self, context: &egui::Context) {
@@ -671,9 +686,18 @@ impl KeepApp {
                     });
                     self.photos.insert(url, texture);
                 }
-                Event::Usage(result, account) => {
-                    self.usage_busy = false;
-                    if let Some(current) = &mut self.account {
+                Event::Usage(request, result, account) => {
+                    if !self
+                        .usage_request
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &request))
+                    {
+                        continue;
+                    }
+                    self.usage_request = None;
+                    if let Some(current) = &mut self.account
+                        && current.same_session(&account)
+                    {
                         current.adopt(*account);
                         let describe = |error: anyhow::Error| capitalize(&format!("{error:#}"));
                         let result = result.map(|(usage, report)| {
@@ -936,6 +960,7 @@ impl eframe::App for KeepApp {
         // Antes de encerrar a transmissão, que demora: quem reabrir logo não é barrado.
         self.instance = None;
         self.cancel_login();
+        self.cancel_usage();
         self.presence = None;
         self.live_list = sidebar::LiveList::default();
         self.tray = None;

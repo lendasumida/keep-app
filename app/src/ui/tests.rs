@@ -369,7 +369,7 @@ fn undoing_a_change_that_could_not_be_saved_settles_it() {
 fn only_the_login_still_waited_for_saves_the_session() {
     let first = Arc::new(AtomicBool::new(false));
     let second = Arc::new(AtomicBool::new(false));
-    let must_not_save = |_: &u8| -> anyhow::Result<()> { panic!("gravou a sessão") };
+    let must_not_save = |_: &mut u8| -> anyhow::Result<()> { panic!("gravou a sessão") };
 
     // Cancelado enquanto o código era trocado.
     let mut current = None;
@@ -381,10 +381,11 @@ fn only_the_login_still_waited_for_saves_the_session() {
 
     let mut saved = None;
     let done = finish_login(&mut current, &second, Ok(2u8), |account| {
+        *account += 1;
         saved = Some(*account);
         Ok(())
     });
-    assert_eq!((done.unwrap().unwrap(), saved, current.is_none()), (2, Some(2), true));
+    assert_eq!((done.unwrap().unwrap(), saved, current.is_none()), (3, Some(3), true));
 
     // Falha ao gravar é um erro do login, não uma conta pela metade.
     let mut current = Some(first.clone());
@@ -739,6 +740,51 @@ mod controls {
         assert!(FORGOTTEN.get());
         assert!(app.account.is_none());
         assert!(shows(&mut app, "Entrar com Discord"));
+    }
+
+    #[test]
+    fn a_usage_response_from_a_previous_account_does_not_reach_the_current_screen() {
+        let mut app = ready();
+        let mut previous = app.account.clone().unwrap();
+        previous.user.id = "usuario-anterior".to_owned();
+        app.refresh_usage(true);
+        let request = app.usage_request.clone().unwrap();
+        app.mailbox.post(Event::Usage(
+            request,
+            Err(anyhow::anyhow!("resposta antiga")),
+            Box::new(previous),
+        ));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.usage.is_none());
+        assert!(app.report.is_none());
+    }
+
+    #[test]
+    fn the_same_discord_can_sign_back_in_without_waiting_for_the_old_usage_request() {
+        let mut app = ready();
+        app.refresh_usage(true);
+        let request = app.usage_request.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Sair da conta");
+        assert!(app.usage_request.is_none());
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        sign_in(&mut app);
+        app.refresh_usage(true);
+        let next = app.usage_request.clone().unwrap();
+        let context = app.mailbox.context.clone();
+        app.mailbox.post(Event::Usage(
+            request,
+            Err(anyhow::anyhow!("resposta antiga")),
+            account.clone(),
+        ));
+        app.receive(&context);
+        assert!(Arc::ptr_eq(app.usage_request.as_ref().unwrap(), &next));
+        assert!(app.usage.is_none());
+        app.mailbox.post(Event::Usage(next, Err(anyhow::anyhow!("resposta atual")), account));
+        app.receive(&context);
+        assert!(app.usage_request.is_none());
+        assert_eq!(app.usage.unwrap().1.unwrap_err(), "Resposta atual");
     }
 
     #[test]

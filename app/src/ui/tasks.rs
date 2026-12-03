@@ -32,7 +32,7 @@ pub(super) enum Event {
     /// Alguém abriu o Keep de novo.
     Show,
     /// O uso e, para o dono do bot, o consumo por live.
-    Usage(Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
+    Usage(Arc<AtomicBool>, Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
     /// Novidade da lista de lives, com o servidor e a conta da conexão.
     Lives((String, String), lives::Update),
     Renewed(Box<Account>),
