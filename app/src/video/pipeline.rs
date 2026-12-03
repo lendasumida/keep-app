@@ -231,18 +231,20 @@ fn switch<S>(
 }
 
 /// Tudo que depende da fonte e do tamanho do vídeo.
+/// `encoder`, `latest` e `converter` ficam antes de `grabber` para serem soltos antes do
+/// pool de quadros do WGC no `Drop`.
 struct Stage {
     source: SourceId,
-    grabber: Grabber,
-    converter: Converter,
     encoder: Encoder,
+    /// Última imagem convertida, para repetir quando preciso.
+    latest: Option<ID3D11Texture2D>,
+    converter: Converter,
+    grabber: Grabber,
     rate: RateLimit,
     fps: u32,
     /// Tamanho do vídeo e o limite usado para chegar a ele.
     size: (u32, u32),
     bounds: (u32, u32),
-    /// Última imagem convertida, para repetir quando preciso.
-    latest: Option<ID3D11Texture2D>,
     cadence: Cadence,
     black: Option<BlackWatch>,
     /// A janela estava minimizada ao abrir, quando o Windows informa um tamanho mínimo e
@@ -443,11 +445,19 @@ impl Stage {
         self.black.as_mut()?.check(now, image, self.size).then_some(BLACK)
     }
 
-    /// A fonte cresceu (como ao sair de um jogo em 4:3) e o vídeo esticado, que
-    /// preenche o quadro de qualquer jeito, pode ganhar nitidez. Nunca encolhe.
-    fn can_grow(&self) -> bool {
-        let (width, height) = video_size(self.grabber.size(), self.bounds, true);
-        width * height > self.size.0 * self.size.1
+    /// A fonte mudou para um tamanho que exige recriar o vídeo.
+    /// Em `stretch`, só cresce para ganhar nitidez; fora dele, acompanha mudanças de proporção
+    /// e maximização quando o tamanho assentou.
+    fn needs_resize(&self, stretch: bool) -> bool {
+        let size = self.grabber.size();
+        if size.0 == 0 || size.1 == 0 {
+            return false;
+        }
+        if self.opened_minimized {
+            return true;
+        }
+        let target = video_size(size, self.bounds, stretch);
+        if stretch { target.0 * target.1 > self.size.0 * self.size.1 } else { target != self.size }
     }
 
     /// O encoder reparte o bitrate pelos quadros por segundo com que foi aberto. Com menos
@@ -489,7 +499,7 @@ impl Stage {
         };
         let keyframe = keyframes.take(wanted);
         if !self.cadence.due(Instant::now(), changed, keyframe) {
-            return Ok(Vec::new());
+            return self.encoder.drain();
         }
         if keyframe {
             self.encoder.force_keyframe();
@@ -516,7 +526,7 @@ fn run(
 ) -> Result<()> {
     let _com = ComGuard::new()?;
     encoder::startup()?;
-    let gpu = Gpu::new()?;
+    let mut gpu = Gpu::new()?;
     gpu.yield_to_games();
     yield_processor_to_games();
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
@@ -549,6 +559,7 @@ fn run(
 
         let wanted = control.requested();
         if wanted != on_air {
+            let previous = on_air;
             let current = on_air.0;
             switch(control, &mut stage, &mut on_air, wanted, |source, stretch| {
                 // Não se sabe quando uma janela escondida voltará a ter imagem. A recusa é
@@ -560,18 +571,26 @@ fn run(
                 let settings = VideoSettings { stretch, ..settings };
                 Stage::new(&gpu, source, settings, recovery.software, bitrate, control)
             });
+            if on_air != previous {
+                resized = Settled::default();
+            }
             (source, settings.stretch) = on_air;
-        } else if (settings.stretch || stage.opened_minimized)
-            && resized.check_restored(
-                Instant::now(),
-                stage.grabber.size(),
-                stage.opened_minimized && stage.source.is_minimized(),
-            )
-            && (stage.opened_minimized || stage.can_grow())
+        } else if resized.check_restored(
+            Instant::now(),
+            stage.grabber.size(),
+            stage.opened_minimized && stage.source.is_minimized(),
+        ) && stage.needs_resize(settings.stretch)
         {
             match Stage::new(&gpu, stage.source, settings, recovery.software, bitrate, control) {
-                Ok(new) => stage = new,
-                Err(error) => log::warn!("o vídeo continua no tamanho anterior: {error:#}"),
+                Ok(new) => {
+                    stage = new;
+                    resized = Settled::default();
+                }
+                Err(error) => {
+                    log::warn!("o vídeo continua no tamanho anterior: {error:#}");
+                    // Rearma a tentativa para não ficar travado no tamanho antigo após erro transitório.
+                    resized.since = Some(Instant::now());
+                }
             }
         }
         if checked.elapsed() > Duration::from_secs(1) {
@@ -610,9 +629,16 @@ fn run(
             }
             Err(error) => {
                 let reopened = recovery.retry(&mut stage, error, |stage, software| {
+                    if unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
+                        log::warn!("dispositivo Direct3D perdido; recriando");
+                        gpu = Gpu::new()?;
+                        gpu.yield_to_games();
+                    }
                     Stage::new(&gpu, stage.source, settings, software, bitrate, control)
                 })?;
-                if !reopened {
+                if reopened {
+                    resized = Settled::default();
+                } else {
                     // Um respiro para o driver antes da próxima tentativa.
                     std::thread::sleep(RETRY_PAUSE);
                 }

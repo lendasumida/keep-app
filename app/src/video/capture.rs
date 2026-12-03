@@ -1,8 +1,13 @@
 //! Fontes de imagem: Windows.Graphics.Capture ou um padrão de teste.
 
-use anyhow::{Context, Result};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use anyhow::{Context, Result, bail};
 use windows::{
-    Foundation::TimeSpan,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -22,7 +27,7 @@ use windows::{
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
     },
-    core::{Interface, factory},
+    core::{IInspectable, Interface, factory},
 };
 
 use super::{
@@ -76,7 +81,9 @@ impl Grabber {
 
     pub fn size(&self) -> (u32, u32) {
         match self {
-            Self::Screen(screen) => (screen.size.Width as u32, screen.size.Height as u32),
+            Self::Screen(screen) => {
+                (screen.size.Width.max(0) as u32, screen.size.Height.max(0) as u32)
+            }
             Self::Test(_) => (TestPattern::WIDTH, TestPattern::HEIGHT),
         }
     }
@@ -106,6 +113,8 @@ fn update_interval(fps: u32) -> TimeSpan {
 }
 
 pub struct ScreenCapture {
+    _item: GraphicsCaptureItem,
+    closed: Arc<AtomicBool>,
     device: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -126,10 +135,22 @@ impl ScreenCapture {
             }
         }
         .context("não foi possível capturar essa tela ou janela")?;
+        let closed = Arc::new(AtomicBool::new(false));
+        {
+            let closed = closed.clone();
+            let handler =
+                TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                    closed.store(true, Ordering::Release);
+                    Ok(())
+                });
+            let _ = item.Closed(&handler);
+        }
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let device: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        let size = item.Size()?;
+        let raw_size = item.Size()?;
+        let invalid_size = raw_size.Width <= 0 || raw_size.Height <= 0;
+        let size = SizeInt32 { Width: raw_size.Width.max(1), Height: raw_size.Height.max(1) };
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -141,41 +162,51 @@ impl ScreenCapture {
         let _ = session.SetIsCursorCaptureEnabled(true);
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture()?;
-        Ok(Self { device, pool, session, size, resized: false })
+        Ok(Self { _item: item, closed, device, pool, session, size, resized: invalid_size })
     }
 
     fn picture(&mut self) -> Result<Option<Picture>> {
+        if self.closed.load(Ordering::Acquire) {
+            bail!("a captura da tela ou janela foi encerrada");
+        }
         if self.resized {
-            // Só agora o quadro anterior já foi devolvido.
-            self.resized = false;
+            // Só limpa o sinalizador depois que o reservatório é recriado com sucesso.
             self.pool.Recreate(
                 &self.device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 self.size,
             )?;
+            self.resized = false;
         }
         let mut newest = None;
-        // Só o quadro mais novo interessa. Sem quadro, a chamada devolve erro.
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
-            newest = Some(FrameGuard(frame));
+        // Só o quadro mais novo interessa. Fila vazia retorna erro com código S_OK.
+        loop {
+            match self.pool.TryGetNextFrame() {
+                Ok(frame) => newest = Some(FrameGuard(frame)),
+                Err(error) if error.code().is_ok() => break,
+                Err(error) => return Err(error.into()),
+            }
         }
         let Some(frame) = newest else {
             return Ok(None);
         };
         let content = frame.0.ContentSize()?;
+        if content.Width <= 0 || content.Height <= 0 {
+            return Ok(None);
+        }
         let access: IDirect3DDxgiInterfaceAccess = frame.0.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let mut description = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut description) };
-        if content != self.size && content.Width > 0 && content.Height > 0 {
+        if content != self.size {
             self.size = content;
             self.resized = true;
         }
         Ok(Some(Picture {
             texture,
-            width: (content.Width.max(1) as u32).min(description.Width),
-            height: (content.Height.max(1) as u32).min(description.Height),
+            width: (content.Width as u32).min(description.Width),
+            height: (content.Height as u32).min(description.Height),
             _frame: Some(frame),
         }))
     }
