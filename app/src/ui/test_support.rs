@@ -73,6 +73,7 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
         watch_lives: no_lives,
         start_presence: |_| Presence::inert(mpsc::channel().0),
         forget_account: || {},
+        finish_account: || {},
     };
     app
 }

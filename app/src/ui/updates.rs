@@ -1,7 +1,7 @@
 //! A atualização: consultar, preparar o download e reiniciar na versão nova.
 
 use anyhow::anyhow;
-use keep::update;
+use keep::{account::Account, update};
 
 use super::{Event, KeepApp, Stream, TASK_FAILED, capitalize};
 
@@ -57,7 +57,7 @@ impl KeepApp {
         let started = self.config.save().and_then(|()| {
             self.update_status = "Reiniciando…".into();
             let spawned = self.mailbox.spawn("update-apply", move |mailbox| {
-                mailbox.post(Event::UpdateApplied(prepared.apply()));
+                mailbox.post(Event::UpdateApplied(Account::handoff(|| prepared.apply())));
             });
             spawned.then_some(()).ok_or_else(|| anyhow!("o Windows não deixou iniciar a troca"))
         });

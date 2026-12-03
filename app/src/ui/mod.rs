@@ -126,6 +126,7 @@ struct System {
     watch_lives: fn(Server, Account, Mailbox, (String, String)) -> Result<lives::Watcher>,
     start_presence: fn(Server) -> Presence,
     forget_account: fn(),
+    finish_account: fn(),
 }
 
 impl System {
@@ -139,6 +140,7 @@ impl System {
         watch_lives: sidebar::watch_lives,
         start_presence: Presence::start,
         forget_account: Account::forget,
+        finish_account: Account::finish_process,
     };
 }
 
@@ -957,6 +959,7 @@ impl eframe::App for KeepApp {
         self.sync_choice();
         self.save_failed = None;
         self.persist();
+        (self.system.finish_account)();
         // Antes de encerrar a transmissão, que demora: quem reabrir logo não é barrado.
         self.instance = None;
         self.cancel_login();
