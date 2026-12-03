@@ -1,7 +1,7 @@
 //! Atualizações oficiais: manifesto assinado, download limitado e troca do executável
 //! pelo próprio app, voltando à versão anterior se a nova não abrir.
 
-use crate::server::http_agent;
+use crate::server::https_agent_with_timeout;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -57,10 +57,19 @@ pub fn check() -> Result<Option<Release>> {
     let repository = REPOSITORY
         .filter(|r| !r.is_empty())
         .context("este build local não consulta atualizações")?;
-    let mut response = http_agent()
+    let mut response = https_agent_with_timeout(Duration::from_secs(15))
         .get(format!("https://api.github.com/repos/{repository}/releases/latest"))
         .header("Accept", "application/vnd.github+json")
         .call()?;
+    let status = response.status();
+    if matches!(status.as_u16(), 403 | 429) {
+        bail!("o GitHub limitou temporariamente a consulta de atualizações; tente mais tarde");
+    }
+    ensure!(
+        status.is_success(),
+        "o GitHub recusou a consulta de atualização ({})",
+        status.as_u16()
+    );
     let release: Release = response.body_mut().read_json()?;
     Ok(is_newer(release.version.trim_start_matches('v'), env!("CARGO_PKG_VERSION"))
         .then_some(release))
@@ -75,24 +84,29 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     matches!((parse(candidate), parse(current)), (Some(a), Some(b)) if a > b)
 }
 
+fn valid_asset_url(repository: &str, version: &str, name: &str, url: &str) -> bool {
+    !repository.is_empty()
+        && !version.is_empty()
+        && !version.contains(['/', '\\', '?', '#'])
+        && !name.contains(['/', '\\', '?', '#'])
+        && url == format!("https://github.com/{repository}/releases/download/{version}/{name}")
+}
+
 fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a Asset> {
     let mut matches = release.assets.iter().filter(|a| a.name == name);
     let result =
         matches.next().context("a Release ainda não contém todos os arquivos de atualização")?;
     ensure!(matches.next().is_none(), "arquivo duplicado na Release");
-    let repository = REPOSITORY.context("repositório não configurado")?;
+    let repository = REPOSITORY.filter(|r| !r.is_empty()).context("repositório não configurado")?;
     ensure!(
-        result.browser_download_url.starts_with(&format!(
-            "https://github.com/{repository}/releases/download/{}/",
-            release.version
-        )),
+        valid_asset_url(repository, &release.version, name, &result.browser_download_url),
         "endereço de atualização não autorizado"
     );
     Ok(result)
 }
 
 fn download(asset: &Asset, limit: u64, mut progress: impl FnMut(u64)) -> Result<Vec<u8>> {
-    let mut response = crate::server::http_agent_with_timeout(Duration::from_secs(600))
+    let mut response = https_agent_with_timeout(Duration::from_secs(600))
         .get(&asset.browser_download_url)
         .call()?;
     ensure!(response.status().is_success(), "o servidor recusou o download");
@@ -129,19 +143,24 @@ fn verify_manifest(bytes: &[u8], signature: &[u8], key: &str) -> Result<Manifest
 
 pub fn prepare(release: &Release, progress: impl FnMut(u64)) -> Result<Prepared> {
     let key = PUBLIC_KEY
+        .filter(|k| !k.is_empty())
         .context("este build não tem a chave de atualização; baixe uma versão oficial")?;
     let bytes = download(asset(release, "update.json")?, 64 * 1024, |_| {})?;
     let signature = download(asset(release, "update.sig")?, 64, |_| {})?;
     let manifest = verify_manifest(&bytes, &signature, key)?;
     let version = release.version.trim_start_matches('v');
     ensure!(manifest.version == version, "versão do manifesto incorreta");
+    ensure!(
+        is_newer(&manifest.version, env!("CARGO_PKG_VERSION")),
+        "esta versão já está instalada"
+    );
     let entry =
         manifest.files.iter().find(|f| f.name == PACKAGE).context("pacote ausente no manifesto")?;
     // O próprio arquivo em execução é substituído, mesmo que tenha sido renomeado.
     let mut prepared = Prepared::reserve(std::env::current_exe()?)?;
     let package = download(asset(release, PACKAGE)?, LIMIT, progress)?;
+    ensure!(sha256_hex(&package) == entry.sha256, "o pacote está corrompido");
     prepared.store(&package)?;
-    ensure!(prepared.hash == entry.sha256, "o pacote está corrompido");
     Ok(prepared)
 }
 
@@ -221,10 +240,10 @@ impl Prepared {
             sha256_hex(&fs::read(&payload)?) == self.hash,
             "o pacote foi alterado após o download"
         );
-        // O Windows deixa renomear um executável aberto.
-        fs::rename(&self.target, self.stage.join("previous.exe"))
+        // O Windows deixa renomear um executável aberto, mas antivírus pode travar por instantes.
+        rename_with_retry(&self.target, &self.stage.join("previous.exe"))
             .context("não foi possível substituir o executável")?;
-        fs::rename(&payload, &self.target)
+        rename_with_retry(&payload, &self.target)
             .context("não foi possível instalar a versão nova")
             .and_then(|()| start_and_confirm(&self.target, &self.stage.join("ready"), timeout))
             .map_err(|error| self.restore(error))
@@ -232,9 +251,9 @@ impl Prepared {
 
     fn restore(&mut self, cause: anyhow::Error) -> anyhow::Error {
         // A versão nova pode nem existir mais, por exemplo se o antivírus a removeu.
-        let _ = fs::rename(&self.target, self.stage.join("failed.exe"));
+        let _ = rename_with_retry(&self.target, &self.stage.join("failed.exe"));
         let previous = self.stage.join("previous.exe");
-        match fs::rename(&previous, &self.target) {
+        match rename_with_retry(&previous, &self.target) {
             Ok(()) => cause,
             Err(error) => {
                 self.preserve = true;
@@ -243,6 +262,24 @@ impl Prepared {
             }
         }
     }
+}
+
+/// Repete renomeação quando antivírus ou o Explorer seguram brevemente o executável.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 0..25 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < 24
+                    && (error.kind() == ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32))) =>
+            {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    fs::rename(from, to)
 }
 
 fn start_and_confirm(target: &Path, ready: &Path, timeout: Duration) -> Result<()> {
@@ -322,6 +359,34 @@ mod tests {
         for v in ["0.1.0", "0.0.9", "1.0.0-beta", "1.0"] {
             assert!(!is_newer(v, "0.1.0"));
         }
+    }
+
+    #[test]
+    fn validates_exact_github_release_asset_urls() {
+        assert!(valid_asset_url(
+            "lendasumida/keep-app",
+            "v0.4.0",
+            "keep-portable.exe",
+            "https://github.com/lendasumida/keep-app/releases/download/v0.4.0/keep-portable.exe"
+        ));
+        assert!(!valid_asset_url(
+            "lendasumida/keep-app",
+            "v0.4.0",
+            "keep-portable.exe",
+            "https://github.com/lendasumida/keep-app/releases/download/v0.4.0/keep-portable.exe?x=1"
+        ));
+        assert!(!valid_asset_url(
+            "lendasumida/keep-app",
+            "../evil",
+            "keep-portable.exe",
+            "https://github.com/lendasumida/keep-app/releases/download/../evil/keep-portable.exe"
+        ));
+        assert!(!valid_asset_url(
+            "",
+            "v0.4.0",
+            "keep-portable.exe",
+            "https://github.com//releases/download/v0.4.0/keep-portable.exe"
+        ));
     }
 
     #[test]

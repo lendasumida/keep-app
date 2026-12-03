@@ -123,8 +123,10 @@ fn claim(
     let version = object(&format!("versao.{version}"));
 
     // Quem cria fica com o mutex até se apresentar por inteiro, para quem chegar no meio
-    // não concluir que é outra versão.
-    let open = Handle(unsafe { CreateMutexW(None, true, &object("aberto"))? });
+    // não concluir que é outra versão. `open_name` fica vivo até depois de `GetLastError`
+    // para que `HSTRING::drop` não sobrescreva o código de erro do Windows.
+    let open_name = object("aberto");
+    let open = Handle(unsafe { CreateMutexW(None, true, &open_name)? });
     let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let show = Handle(unsafe { CreateEventW(None, false, false, &object("mostrar"))? });
     let answered = Handle(unsafe { CreateEventW(None, true, false, &object("respondido"))? });

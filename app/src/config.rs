@@ -187,18 +187,42 @@ impl Config {
 /// Troca o conteúdo de um arquivo de uma vez: grava ao lado e renomeia por cima. Uma
 /// interrupção no meio deixa o conteúdo antigo inteiro.
 pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // O número do processo evita que duas cópias abertas usem o mesmo arquivo.
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    // Apenas dígitos ASCII no sufixo temporário para manter compatibilidade com
+    // `account::remove_session` (`session.<digitos>.tmp`), evitando colisões no mesmo processo.
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}{seq}.tmp", std::process::id()));
     let written = fs::File::create(&temp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
             file.sync_all()
         })
-        .and_then(|()| fs::rename(&temp, path));
+        .and_then(|()| rename_with_retry(&temp, path));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
     written
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..8 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < 7
+                    && (error.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32))) =>
+            {
+                last = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("falha ao substituir arquivo")))
 }
 
 /// Onde ficam configuração, sessão e registro (`%APPDATA%\Keep`), criada se não existir.

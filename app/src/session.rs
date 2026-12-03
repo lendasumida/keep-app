@@ -238,13 +238,19 @@ impl Driver {
         };
 
         let started = Instant::now();
+        let mut reconnecting_since: Option<Instant> = None;
         let mut second = tokio::time::interval(Duration::from_secs(1));
+        second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut meter = tokio::time::interval(Duration::from_millis(100));
+        meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let ended = loop {
             tokio::select! {
                 _ = stopping.changed() => break None,
                 event = events.recv() => match event {
                     Some(Event::Frame(frame)) => {
+                        if matches!(frame, Frame::Hosted { .. }) {
+                            reconnecting_since = None;
+                        }
                         if let Some(reason) = self.handle(frame).await {
                             break Some(reason);
                         }
@@ -252,6 +258,7 @@ impl Driver {
                     Some(Event::Disconnected(_)) => self.update(|s| {
                         if s.phase == Phase::Live {
                             s.phase = Phase::Reconnecting;
+                            reconnecting_since.get_or_insert_with(Instant::now);
                         }
                     }),
                     None => break Some("A conexão com a sala foi encerrada.".to_owned()),
@@ -282,6 +289,9 @@ impl Driver {
                     if self.phase() == Phase::Connecting && started.elapsed() > Duration::from_secs(30) {
                         break Some("Não foi possível conectar à sala.".to_owned());
                     }
+                    if reconnecting_since.is_some_and(|at| at.elapsed() > Duration::from_secs(60)) {
+                        break Some("A conexão com a sala foi perdida.".to_owned());
+                    }
                 }
                 _ = meter.tick() => {
                     let connected = self.host.connected();
@@ -302,7 +312,10 @@ impl Driver {
         // Fecha a sala primeiro: o aviso no Discord muda e ninguém recebe imagem congelada.
         forward.abort();
         let _ = forward.await;
-        let _ = socket.await;
+        let socket_abort = socket.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(4), socket).await.is_err() {
+            socket_abort.abort();
+        }
         video_task.abort();
         audio_task.abort();
         self.host.close().await;

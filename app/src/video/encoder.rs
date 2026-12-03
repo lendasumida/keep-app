@@ -3,7 +3,7 @@
 
 use std::{
     mem::ManuallyDrop,
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -98,9 +98,17 @@ pub struct Encoder {
     pub name: String,
 }
 
-/// Inicia o Media Foundation (uma vez por processo é suficiente).
+/// Inicia o Media Foundation apenas uma vez por processo, evitando vazar referências.
 pub fn startup() -> Result<()> {
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE).context("o Media Foundation não iniciou") }
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !*started {
+        unsafe {
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).context("o Media Foundation não iniciou")?;
+        }
+        *started = true;
+    }
+    Ok(())
 }
 
 impl Encoder {
@@ -314,6 +322,15 @@ impl Encoder {
         Ok(packets)
     }
 
+    /// Drena quadros que o encoder da placa já terminou em segundo plano, sem enviar nova entrada.
+    pub fn drain(&mut self) -> Result<Vec<Packet>> {
+        let mut packets = Vec::new();
+        if matches!(self.input, Input::Gpu { .. }) {
+            while self.next_event(Duration::ZERO, &mut packets)? {}
+        }
+        Ok(packets)
+    }
+
     fn wants_input(&self) -> bool {
         matches!(self.input, Input::Gpu { wanted: 1.., .. })
     }
@@ -336,78 +353,135 @@ impl Encoder {
         }
         Ok(true)
     }
-    /// Retira um quadro pronto. `false` quando não há mais nada.
-    fn pull(&mut self, packets: &mut Vec<Packet>) -> Result<bool> {
-        unsafe {
-            let info = self.transform.GetOutputStreamInfo(self.output_id)?;
-            let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
-            let ours = if info.dwFlags & provides == 0 {
-                match self.spare.take() {
-                    Some(sample) => Some(sample),
-                    None => {
-                        let sample = MFCreateSample()?;
-                        let size = info.cbSize.max(self.format.width * self.format.height * 2);
-                        sample.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
-                        Some(sample)
-                    }
-                }
-            } else {
-                None
-            };
-            let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: self.output_id,
-                pSample: ManuallyDrop::new(ours),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }];
-            let mut status = 0;
-            let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
-            let sample = ManuallyDrop::take(&mut buffers[0].pSample);
-            drop(ManuallyDrop::take(&mut buffers[0].pEvents));
-            match result {
-                Ok(()) => {}
-                Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                    // A amostra nossa não foi usada: serve para a próxima chamada.
-                    if info.dwFlags & provides == 0 {
-                        self.spare = sample;
-                    }
-                    return Ok(false);
-                }
-                Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    // O tamanho pedido pode ter mudado.
-                    self.spare = None;
-                    let output = self.transform.GetOutputAvailableType(self.output_id, 0)?;
-                    self.transform.SetOutputType(self.output_id, &output, 0)?;
-                    self.read_sequence_header();
-                    return Ok(true);
-                }
-                Err(error) => return Err(error.into()),
-            }
-            let sample = sample.context("o encoder não devolveu o quadro")?;
-            // Com atraso interno, a saída pode ser de um quadro anterior ao último.
-            let time = sample
-                .GetSampleTime()
-                .map_or(self.submitted, |t| Duration::from_nanos(t.max(0) as u64 * 100));
-            let buffer = sample.ConvertToContiguousBuffer()?;
-            let mut start = std::ptr::null_mut();
-            let mut length = 0;
-            buffer.Lock(&mut start, None, Some(&mut length))?;
-            let mut data = std::slice::from_raw_parts(start, length as usize).to_vec();
-            buffer.Unlock()?;
-            if data.is_empty() {
-                return Ok(false);
-            }
 
-            let keyframe = h264::is_keyframe(&data);
-            if keyframe && !h264::has_parameter_sets(&data) {
-                if self.sequence_header.is_empty() {
-                    self.read_sequence_header();
+    /// Retira um quadro pronto (ou vários, se o MFT sinalizar `INCOMPLETE` ou `STREAM_CHANGE`).
+    /// `false` quando não há mais nada.
+    fn pull(&mut self, packets: &mut Vec<Packet>) -> Result<bool> {
+        struct UnlockGuard<'a>(&'a IMFMediaBuffer);
+        impl Drop for UnlockGuard<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = self.0.Unlock();
                 }
-                data.splice(0..0, self.sequence_header.iter().copied());
             }
-            packets.push(Packet { data, keyframe, time });
-            Ok(true)
+        }
+
+        let mut stream_changes = 0u8;
+        let mut produced_any = false;
+        unsafe {
+            loop {
+                let info = self.transform.GetOutputStreamInfo(self.output_id)?;
+                let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32;
+                let ours = if info.dwFlags & provides == 0 {
+                    match self.spare.take() {
+                        Some(sample) => Some(sample),
+                        None => {
+                            let sample = MFCreateSample()?;
+                            let size = info.cbSize.max(self.format.width * self.format.height * 2);
+                            sample.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
+                            Some(sample)
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: self.output_id,
+                    pSample: ManuallyDrop::new(ours),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status = 0;
+                let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                let incomplete =
+                    buffers[0].dwStatus & (MFT_OUTPUT_DATA_BUFFER_INCOMPLETE.0 as u32) != 0;
+                let sample = ManuallyDrop::take(&mut buffers[0].pSample);
+                drop(ManuallyDrop::take(&mut buffers[0].pEvents));
+                match result {
+                    Ok(()) => {}
+                    Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        // A amostra nossa não foi usada: serve para a próxima chamada.
+                        if info.dwFlags & provides == 0 {
+                            self.spare = sample;
+                        }
+                        return Ok(produced_any);
+                    }
+                    Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        stream_changes += 1;
+                        if stream_changes > 4 {
+                            return Err(error.into());
+                        }
+                        // O formato/cabeçalho de saída mudou: renegocia e já puxa a saída pendente.
+                        self.spare = None;
+                        let output = self.select_h264_output_type()?;
+                        self.transform.SetOutputType(self.output_id, &output, 0)?;
+                        self.read_sequence_header();
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                let sample = sample.context("o encoder não devolveu o quadro")?;
+                // Com atraso interno, a saída pode ser de um quadro anterior ao último.
+                let time = sample.GetSampleTime().map_or(self.submitted, |t| {
+                    Duration::from_nanos((t.max(0) as u64).saturating_mul(100))
+                });
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let mut start = std::ptr::null_mut();
+                let mut length = 0;
+                buffer.Lock(&mut start, None, Some(&mut length))?;
+                let mut data = {
+                    let _unlock = UnlockGuard(&buffer);
+                    if length == 0 || start.is_null() {
+                        Vec::new()
+                    } else {
+                        std::slice::from_raw_parts(start, length as usize).to_vec()
+                    }
+                };
+                if !data.is_empty() {
+                    let keyframe = h264::is_keyframe(&data);
+                    if keyframe {
+                        if h264::has_parameter_sets(&data) {
+                            if self.sequence_header.is_empty()
+                                && let Some(params) = h264::extract_parameter_sets(&data)
+                            {
+                                self.sequence_header = params;
+                            }
+                        } else {
+                            if self.sequence_header.is_empty() {
+                                self.read_sequence_header();
+                            }
+                            data.splice(0..0, self.sequence_header.iter().copied());
+                        }
+                    }
+                    packets.push(Packet { data, keyframe, time });
+                    produced_any = true;
+                }
+                if !incomplete {
+                    return Ok(produced_any);
+                }
+            }
+        }
+    }
+
+    /// Escolhe o tipo H.264 anunciado pelo MFT após `MF_E_TRANSFORM_STREAM_CHANGE`.
+    unsafe fn select_h264_output_type(&self) -> Result<IMFMediaType> {
+        unsafe {
+            let mut fallback = None;
+            for index in 0..16 {
+                let Ok(candidate) = self.transform.GetOutputAvailableType(self.output_id, index)
+                else {
+                    break;
+                };
+                if fallback.is_none() {
+                    fallback = Some(candidate.clone());
+                }
+                if candidate.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|sub| sub == MFVideoFormat_H264) {
+                    return Ok(candidate);
+                }
+            }
+            fallback.context("o encoder não informou um tipo de saída após mudança de fluxo")
         }
     }
 

@@ -27,9 +27,15 @@ use crate::{
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
+/// Validade padrão quando o servidor omite `expiresIn` (0).
+const DEFAULT_EXPIRES_IN: u64 = 24 * 60 * 60;
 static REFRESH: Mutex<()> = Mutex::new(());
 /// Quantas vezes a sessão foi apagada; protege o arquivo durante uma renovação.
 static FORGOTTEN: Mutex<u64> = Mutex::new(0);
+
+fn forgotten_generation() -> u64 {
+    *FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -37,16 +43,29 @@ pub struct Account {
     access_token: String,
     refresh_token: Option<String>,
     expires_at: u64,
+    /// Instante a partir do qual o token deve ser renovado (0 em sessões salvas antigas).
+    #[serde(default)]
+    refresh_at: u64,
+    /// Geração de `FORGOTTEN` quando esta sessão foi obtida/carregada.
+    #[serde(skip)]
+    generation: u64,
     pub user: User,
 }
 
 impl Account {
     fn from_tokens(server: &Server, tokens: Tokens, previous_refresh: Option<String>) -> Self {
+        let current = now();
+        let lifetime = if tokens.expires_in == 0 { DEFAULT_EXPIRES_IN } else { tokens.expires_in };
+        let margin = REFRESH_MARGIN.min(lifetime / 2);
+        let expires_at = current.saturating_add(lifetime);
+        let refresh_at = expires_at.saturating_sub(margin);
         Self {
             server: server.url().to_owned(),
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token.or(previous_refresh),
-            expires_at: now().saturating_add(tokens.expires_in),
+            expires_at,
+            refresh_at,
+            generation: forgotten_generation(),
             user: tokens.user,
         }
     }
@@ -59,6 +78,8 @@ impl Account {
             access_token: String::new(),
             refresh_token: None,
             expires_at: 0,
+            refresh_at: 0,
+            generation: forgotten_generation(),
             user: User { id: "0".into(), name: "Prévia".into(), avatar_url: None },
         }
     }
@@ -66,11 +87,14 @@ impl Account {
     /// Sessão válida por um dia, sem passar pelo disco.
     #[cfg(test)]
     pub(crate) fn signed_in_for_test(server: &Server, token: &str) -> Self {
+        let expires_at = now() + DEFAULT_EXPIRES_IN;
         Self {
             server: server.url().to_owned(),
             access_token: token.to_owned(),
             refresh_token: None,
-            expires_at: now() + 24 * 60 * 60,
+            expires_at,
+            refresh_at: expires_at.saturating_sub(REFRESH_MARGIN),
+            generation: forgotten_generation(),
             user: User { id: "42".into(), name: "Ana".into(), avatar_url: None },
         }
     }
@@ -80,16 +104,26 @@ impl Account {
         self.expires_at
     }
 
+    /// `true` se o token ou validade diferem de outra cópia da mesma sessão.
+    pub fn token_changed(&self, other: &Self) -> bool {
+        self.expires_at != other.expires_at
+            || self.access_token != other.access_token
+            || self.refresh_token != other.refresh_token
+    }
+
     /// Sessão salva para este servidor, se houver.
     pub fn load(server: &Server) -> Option<Self> {
+        let generation = forgotten_generation();
         let sealed = fs::read(path().ok()?).ok()?;
         let plain = dpapi::unprotect(&sealed).ok()?;
-        let account: Self = serde_json::from_slice(&plain).ok()?;
+        let mut account: Self = serde_json::from_slice(&plain).ok()?;
+        account.generation = generation;
         (account.server == server.url()).then_some(account)
     }
 
     /// Grava cifrado: só este usuário do Windows consegue ler.
     pub fn save(&self) -> Result<()> {
+        let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
         self.save_to(&path()?)
     }
 
@@ -109,35 +143,60 @@ impl Account {
     /// Token válido, renovando se estiver perto de vencer.
     pub fn access_token(&mut self, server: &Server) -> Result<&str> {
         if self.expiring() {
+            if forgotten_generation() != self.generation {
+                return Err(Unauthorized.into());
+            }
             // O Discord invalida o token de renovação depois de usado: uma tarefa por
             // vez, aproveitando o que outra acabou de renovar.
             let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+            if forgotten_generation() != self.generation {
+                return Err(Unauthorized.into());
+            }
             if let Some(saved) = Self::load(server) {
+                if saved.user.id != self.user.id {
+                    return Err(Unauthorized.into());
+                }
                 self.adopt(saved);
             }
             if self.expiring() {
-                let before = *FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
                 let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
                 let tokens = server.refresh(&refresh)?;
-                *self = Self::from_tokens(server, tokens, Some(refresh));
-                // Se a pessoa saiu enquanto isso, a sessão não pode voltar ao disco.
+                // Se a pessoa saiu ou entrou com outra conta enquanto isso, não regrava.
                 let forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
-                if *forgotten != before {
+                if *forgotten != self.generation {
                     return Err(Unauthorized.into());
                 }
-                self.save()?;
+                if Self::load(server).is_some_and(|saved| saved.user.id != self.user.id) {
+                    return Err(Unauthorized.into());
+                }
+                *self = Self::from_tokens(server, tokens, Some(refresh));
+                self.generation = *forgotten;
+                // O Discord já invalidou o refresh_token antigo: um erro transitório de
+                // disco não pode descartar o novo token em memória.
+                let save_result = path().and_then(|p| self.save_to(&p));
+                drop(forgotten);
+                if let Err(error) = save_result {
+                    log::warn!("sessão renovada em memória, mas não gravada no disco: {error:#}");
+                }
             }
         }
         Ok(&self.access_token)
     }
 
     fn expiring(&self) -> bool {
-        self.expires_at <= now() + REFRESH_MARGIN
+        if self.refresh_at > 0 {
+            now() >= self.refresh_at
+        } else {
+            self.expires_at <= now().saturating_add(REFRESH_MARGIN)
+        }
     }
 
-    /// Adota uma sessão renovada em outra tarefa, se for da mesma pessoa e mais nova.
+    /// Adota uma sessão renovada em outra tarefa, se for da mesma pessoa, servidor e mais nova.
     pub fn adopt(&mut self, other: Self) {
-        if other.user.id == self.user.id && other.expires_at > self.expires_at {
+        if other.server == self.server
+            && other.user.id == self.user.id
+            && other.expires_at > self.expires_at
+        {
             *self = other;
         }
     }
@@ -368,5 +427,51 @@ mod tests {
         let sealed = dpapi::protect(b"token-secreto").unwrap();
         assert!(!sealed.windows(5).any(|w| w == b"token"));
         assert_eq!(dpapi::unprotect(&sealed).unwrap(), b"token-secreto");
+    }
+
+    #[test]
+    fn short_or_zero_expires_in_does_not_immediately_expire() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let make = |expires_in| {
+            Account::from_tokens(
+                &server,
+                Tokens {
+                    access_token: "a".into(),
+                    refresh_token: Some("r".into()),
+                    expires_in,
+                    user: User { id: "1".into(), name: "Ana".into(), avatar_url: None },
+                },
+                None,
+            )
+        };
+        assert!(!make(0).expiring());
+        assert!(!make(600).expiring());
+        assert!(!make(3600).expiring());
+    }
+
+    #[test]
+    fn adopt_checks_server_and_forget_blocks_stale_refresh() {
+        let a = Server::new("https://a.invalid").unwrap();
+        let b = Server::new("https://b.invalid").unwrap();
+        let mut acc = Account::signed_in_for_test(&a, "t1");
+        let mut other = Account::signed_in_for_test(&b, "t2");
+        other.expires_at += 1000;
+        acc.adopt(other);
+        assert_eq!(acc.access_token, "t1", "não pode adotar token de outro servidor");
+
+        let mut stale = Account::from_tokens(
+            &a,
+            Tokens {
+                access_token: "old".into(),
+                refresh_token: Some("ref".into()),
+                expires_in: 1,
+                user: User { id: "1".into(), name: "Ana".into(), avatar_url: None },
+            },
+            None,
+        );
+        stale.refresh_at = 1;
+        stale.generation = forgotten_generation().wrapping_sub(1);
+        let err = stale.access_token(&a).unwrap_err();
+        assert!(err.downcast_ref::<Unauthorized>().is_some());
     }
 }

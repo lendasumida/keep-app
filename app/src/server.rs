@@ -33,6 +33,24 @@ pub fn http_agent_with_timeout(timeout: Duration) -> Agent {
         .into()
 }
 
+/// Agente HTTPS estrito (impede downgrade HTTPS → HTTP em redirects, ex.: downloads do GitHub).
+pub(crate) fn https_agent_with_timeout(timeout: Duration) -> Agent {
+    Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .http_status_as_error(false)
+        .https_only(true)
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .user_agent(USER_AGENT)
+        .build()
+        .into()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthSettings {
@@ -171,9 +189,31 @@ pub struct Server {
     agent: Agent,
 }
 
+/// Agente para a API do Keep: sem redirects (impede vazamento de `x-peek-token` e
+/// downgrade HTTPS → HTTP) e restrito a HTTPS fora de localhost.
+fn api_agent(https_only: bool) -> Agent {
+    Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .https_only(https_only)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .user_agent(USER_AGENT)
+        .build()
+        .into()
+}
+
 impl Server {
     pub fn new(url: &str) -> Result<Self> {
-        Ok(Self { base: normalize_url(url)?, agent: http_agent() })
+        let base = normalize_url(url)?;
+        let https_only = base.starts_with("https://");
+        Ok(Self { base, agent: api_agent(https_only) })
     }
 
     pub fn url(&self) -> &str {
@@ -332,25 +372,42 @@ fn translate(status: u16, message: &str) -> String {
 
 /// Aceita `https`, ou `http` só para o próprio computador (desenvolvimento).
 pub fn normalize_url(url: &str) -> Result<String> {
-    let url = url.trim().trim_end_matches('/');
-    if url.is_empty() {
+    let raw = url.trim().trim_end_matches('/');
+    if raw.is_empty() {
         bail!("informe o endereço do servidor Keep");
     }
-    let url = if url.contains("://") { url.to_owned() } else { format!("https://{url}") };
-    let (scheme, rest) = url.split_once("://").context("endereço inválido")?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') || url.contains(char::is_whitespace) {
+    let normalized = if let Some((scheme, rest)) = raw.split_once("://") {
+        format!("{}://{rest}", scheme.to_ascii_lowercase())
+    } else {
+        if raw.ends_with(':') {
+            bail!("endereço inválido");
+        }
+        format!("https://{raw}")
+    };
+    if normalized.contains(char::is_whitespace)
+        || normalized.contains('?')
+        || normalized.contains('#')
+        || normalized.contains('\\')
+    {
         bail!("endereço inválido");
     }
-    let host = if authority.starts_with('[') {
-        authority.split_inclusive(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
+    let uri: ureq::http::Uri = normalized.parse().context("endereço inválido")?;
+    let authority = uri.authority().context("endereço inválido")?;
+    if authority.as_str().contains('@') || uri.query().is_some() {
+        bail!("endereço inválido");
+    }
+    let host = uri.host().filter(|h| !h.is_empty()).context("endereço inválido")?;
+    let exact_authority = match authority.port_u16() {
+        Some(port) => authority.as_str() == format!("{host}:{port}"),
+        None => authority.as_str() == host,
     };
+    if !exact_authority {
+        bail!("endereço inválido");
+    }
     let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    match scheme {
-        "https" => Ok(url),
-        "http" if local => Ok(url),
+    match uri.scheme_str() {
+        Some("https") => Ok(normalized),
+        Some("http") if local => Ok(normalized),
         _ => bail!("o servidor precisa usar https"),
     }
 }
@@ -362,10 +419,17 @@ mod tests {
     #[test]
     fn requires_https_outside_this_computer() {
         assert_eq!(normalize_url(" keep.example.dev/ ").unwrap(), "https://keep.example.dev");
+        assert_eq!(normalize_url("HTTPS://keep.example.dev").unwrap(), "https://keep.example.dev");
         assert_eq!(normalize_url("http://localhost:3000").unwrap(), "http://localhost:3000");
+        assert_eq!(normalize_url("http://[::1]:3000").unwrap(), "http://[::1]:3000");
         assert!(normalize_url("http://keep.example.dev").is_err());
         assert!(normalize_url("http://localhost@evil.example").is_err());
         assert!(normalize_url("http://localhost.evil.example").is_err());
+        assert!(normalize_url("http://[::1]evil.example").is_err());
+        assert!(normalize_url("http://localhost:80?foo").is_err());
+        assert!(normalize_url("https://keep.example?x=1").is_err());
+        assert!(normalize_url("https://keep.example#frag").is_err());
+        assert!(normalize_url("https://").is_err());
         assert!(normalize_url("ftp://keep.example").is_err());
         assert!(normalize_url("").is_err());
     }

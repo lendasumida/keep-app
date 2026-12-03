@@ -18,30 +18,24 @@ use super::{capture::Picture, gpu::Gpu, layout::placement};
 
 /// Quantos quadros o encoder pode segurar antes de uma textura ser reutilizada.
 const OUTPUTS: usize = 8;
-/// A captura alterna entre poucas imagens; as visões delas ficam guardadas.
-const CACHED_INPUTS: usize = 4;
 
 struct Processor {
     input: (u32, u32),
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     outputs: Vec<ID3D11VideoProcessorOutputView>,
-    /// Cada visão mantém a sua textura viva, então o endereço identifica a textura.
-    inputs: Vec<(usize, ID3D11VideoProcessorInputView)>,
     /// Usada se a placa não aceitar ler a imagem capturada diretamente.
-    copy: Option<ID3D11Texture2D>,
+    copy: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
 }
 
 impl Processor {
+    /// Cria uma visão temporária sem retê-la entre quadros: reter visões de texturas
+    /// do WGC impede `Direct3D11CaptureFramePool::Recreate()` ao redimensionar.
     fn input_view(
-        &mut self,
+        &self,
         video: &ID3D11VideoDevice,
         texture: &ID3D11Texture2D,
     ) -> windows::core::Result<ID3D11VideoProcessorInputView> {
-        let key = texture.as_raw() as usize;
-        if let Some((_, view)) = self.inputs.iter().find(|(cached, _)| *cached == key) {
-            return Ok(view.clone());
-        }
         let description = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -56,12 +50,7 @@ impl Processor {
                 Some(&mut view),
             )?;
         }
-        let view = view.ok_or_else(windows::core::Error::empty)?;
-        if self.inputs.len() >= CACHED_INPUTS {
-            self.inputs.remove(0);
-        }
-        self.inputs.push((key, view.clone()));
-        Ok(view)
+        view.ok_or_else(windows::core::Error::empty)
     }
 }
 
@@ -121,17 +110,18 @@ impl Converter {
         let view = match state.input_view(&self.video, &picture.texture) {
             Ok(view) => view,
             Err(error) => {
-                let copy = match &state.copy {
-                    Some(copy) => copy.clone(),
+                let (copy, view) = match &state.copy {
+                    Some((copy, view)) => (copy.clone(), view.clone()),
                     None => {
                         log::info!("convertendo a partir de uma cópia: {error}");
                         let copy = self.gpu.bgra_texture(input.0, input.1)?;
-                        state.copy = Some(copy.clone());
-                        copy
+                        let view = state.input_view(&self.video, &copy)?;
+                        state.copy = Some((copy.clone(), view.clone()));
+                        (copy, view)
                     }
                 };
                 unsafe { self.gpu.context.CopyResource(&copy, &picture.texture) };
-                state.input_view(&self.video, &copy)?
+                view
             }
         };
         self.next = (self.next + 1) % OUTPUTS;
@@ -169,6 +159,8 @@ impl Converter {
             );
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             result?;
+            // Garante que a fila de vídeo do encoder assíncrono veja a textura NV12 pronta.
+            self.gpu.context.Flush();
         }
         Ok(self.textures[self.next].clone())
     }
@@ -188,6 +180,8 @@ impl Converter {
         unsafe {
             let enumerator = self.video.CreateVideoProcessorEnumerator(&content)?;
             let processor = self.video.CreateVideoProcessor(&enumerator, 0)?;
+            // Evita filtros automáticos do driver que borram texto e interface.
+            self.context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             // Entrada RGB completa; saída BT.709 em faixa de TV (bits: matriz=709, faixa=16–235).
             let rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
             let bt709 = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
@@ -218,7 +212,7 @@ impl Converter {
                     view.context("a placa não criou a saída de vídeo")
                 })
                 .collect::<Result<_>>()?;
-            Ok(Processor { input, enumerator, processor, outputs, inputs: Vec::new(), copy: None })
+            Ok(Processor { input, enumerator, processor, outputs, copy: None })
         }
     }
 }

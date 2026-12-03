@@ -11,6 +11,16 @@ use std::{
 };
 
 use anyhow::Result;
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+            TIMER_ALL_ACCESS, WaitForSingleObject,
+        },
+    },
+    core::PCWSTR,
+};
 
 use super::{
     FRAME_DURATION, FRAME_LEN,
@@ -22,8 +32,49 @@ use crate::config::{AudioMode, AudioSelection};
 
 /// Intervalo para notar apps abertos, fechados ou troca de dispositivo.
 const RESCAN: Duration = Duration::from_millis(1500);
+/// Intervalo menor enquanto "tudo, menos um app" observa se o app excluído foi aberto.
+const RESCAN_EXCEPT: Duration = Duration::from_millis(500);
 /// Limite de instâncias independentes do mesmo programa.
 const MAX_ROOTS: usize = 8;
+
+/// Temporizador de alta resolução do Windows para evitar o passo de 15,6 ms de `sleep`.
+struct HighResTimer(HANDLE);
+
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+            .map(Self)
+        }
+    }
+
+    fn sleep(&self, duration: Duration) {
+        let ticks = i64::try_from(duration.as_nanos() / 100).unwrap_or(i64::MAX).max(1);
+        let due = -ticks;
+        let armed = unsafe { SetWaitableTimer(self.0, &due, 0, None, None, false).is_ok() };
+        if armed {
+            unsafe {
+                WaitForSingleObject(self.0, u32::MAX);
+            }
+        } else {
+            std::thread::sleep(duration);
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 /// Seleção compartilhada com a interface: mudanças valem durante a transmissão.
 pub type SharedSelection = Arc<Mutex<AudioSelection>>;
@@ -59,6 +110,7 @@ impl AudioEngine {
         let mixer = {
             let (stop, level) = (stop.clone(), level.clone());
             std::thread::Builder::new().name("audio-mixer".into()).spawn(move || {
+                let timer = HighResTimer::new();
                 let mut frame = vec![0f32; FRAME_LEN];
                 let mut gain = Gain::default();
                 let mut next = Instant::now();
@@ -66,9 +118,14 @@ impl AudioEngine {
                     next += FRAME_DURATION;
                     let now = Instant::now();
                     if next > now {
-                        std::thread::sleep(next - now);
-                    } else if now - next > Duration::from_millis(500) {
-                        // O computador dormiu ou travou: não tenta recuperar o atraso.
+                        let wait = next - now;
+                        if let Some(timer) = &timer {
+                            timer.sleep(wait);
+                        } else {
+                            std::thread::sleep(wait);
+                        }
+                    } else if now - next > FRAME_DURATION * 2 {
+                        // Evita rajadas de quadros após travadas do agendador ou suspensão.
                         next = now;
                     }
                     frame.fill(0.0);
@@ -81,7 +138,15 @@ impl AudioEngine {
                     level.store(peak.to_bits(), Ordering::Relaxed);
                     sink(&frame);
                 }
-            })?
+            })
+        };
+        let mixer = match mixer {
+            Ok(mixer) => mixer,
+            Err(error) => {
+                stop.store(true, Ordering::Release);
+                let _ = manager.join();
+                return Err(error.into());
+            }
         };
 
         Ok(Self { stop, level, problem, threads: vec![manager, mixer] })
@@ -127,13 +192,13 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
                         .to_owned(),
                 );
             }
+            let list = processes.unwrap_or_default();
+            let mut roots = Vec::new();
             for exe in &selection.apps {
-                plan.captures.extend(
-                    sessions::root_pids(processes.unwrap_or_default(), exe)
-                        .into_iter()
-                        .take(MAX_ROOTS)
-                        .map(CaptureKind::Process),
-                );
+                roots.extend(sessions::root_pids(list, exe).into_iter().take(MAX_ROOTS));
+            }
+            for pid in sessions::prune_descendants(list, roots) {
+                plan.captures.insert(CaptureKind::Process(pid));
             }
         }
         AudioMode::SystemExcept => match except(selection.except.as_deref(), processes) {
@@ -219,6 +284,15 @@ fn captures_changed(applied: Option<&AudioSelection>, current: &AudioSelection) 
     })
 }
 
+fn process_created(kind: CaptureKind, by_pid: &HashMap<u32, u64>) -> u64 {
+    match kind {
+        CaptureKind::Process(pid) | CaptureKind::AllExcept(pid) => {
+            by_pid.get(&pid).copied().unwrap_or(0)
+        }
+        CaptureKind::System | CaptureKind::Microphone => 0,
+    }
+}
+
 fn manage(
     selection: &SharedSelection,
     sources: &Sources,
@@ -226,17 +300,25 @@ fn manage(
     problem: &Mutex<Option<String>>,
     stop: &AtomicBool,
 ) {
-    let mut captures = HashMap::<CaptureKind, Capture>::new();
+    let mut captures = HashMap::<CaptureKind, (u64, Capture)>::new();
     let mut applied = None;
     let mut scanned = Instant::now();
     // Falhas já registradas: cada uma é tentada de novo a cada verificação.
     let mut reported = HashSet::new();
     while !stop.load(Ordering::Acquire) {
         // A escolha só é copiada quando há o que refazer; a trava é solta antes disso.
+        let rescan_interval = if applied.as_ref().is_some_and(|s: &AudioSelection| {
+            s.mode == AudioMode::SystemExcept && s.except.is_some()
+        }) && captures.contains_key(&CaptureKind::System)
+        {
+            RESCAN_EXCEPT
+        } else {
+            RESCAN
+        };
         let changed = {
             let current = selection.lock().unwrap_or_else(|e| e.into_inner());
             volume.store(current.volume, Ordering::Relaxed);
-            (captures_changed(applied.as_ref(), &current) || scanned.elapsed() >= RESCAN)
+            (captures_changed(applied.as_ref(), &current) || scanned.elapsed() >= rescan_interval)
                 .then(|| current.clone())
         };
         if let Some(current) = changed {
@@ -247,13 +329,34 @@ fn manage(
             } else {
                 Some(Vec::new())
             };
+            let created_by_pid: HashMap<u32, u64> = processes
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|p| (p.pid, p.created))
+                .collect();
             let Plan { captures: wanted, blocked } = plan(&current, processes.as_deref());
-            captures.retain(|kind, capture| {
-                wanted.contains(kind)
+
+            // Remove e limpa fontes revogadas *antes* de parar/iniciar capturas para o mixer
+            // não continuar drenando áudio antigo durante `Capture::start` (fail-closed).
+            let mut revoked = Vec::new();
+            captures.retain(|kind, (created, capture)| {
+                let keep = wanted.contains(kind)
                     && capture.is_alive()
+                    && *created == process_created(*kind, &created_by_pid)
                     && (capture.device_id.is_none()
-                        || capture.device_id == default_device_id(*kind))
+                        || capture.device_id == default_device_id(*kind));
+                if !keep {
+                    capture.buffer.clear();
+                    revoked.push(*kind);
+                }
+                keep
             });
+            if !revoked.is_empty() {
+                *sources.lock().unwrap_or_else(|e| e.into_inner()) =
+                    captures.values().map(|(_, c)| c.buffer.clone()).collect();
+            }
+
             let mut failures = BTreeSet::new();
             reported.retain(|kind| wanted.contains(kind));
             for kind in wanted {
@@ -263,7 +366,8 @@ fn manage(
                 match Capture::start(kind) {
                     Ok(capture) => {
                         reported.remove(&kind);
-                        captures.insert(kind, capture);
+                        let created = process_created(kind, &created_by_pid);
+                        captures.insert(kind, (created, capture));
                     }
                     Err(error) => {
                         if reported.insert(kind) {
@@ -275,7 +379,7 @@ fn manage(
             }
             *problem.lock().unwrap_or_else(|e| e.into_inner()) = problem_text(blocked, failures);
             *sources.lock().unwrap_or_else(|e| e.into_inner()) =
-                captures.values().map(|c| c.buffer.clone()).collect();
+                captures.values().map(|(_, c)| c.buffer.clone()).collect();
             applied = Some(current);
             scanned = Instant::now();
         }
@@ -289,7 +393,7 @@ mod tests {
     use super::*;
 
     fn processes() -> Vec<Process> {
-        let p = |pid, parent, exe: &str| Process { pid, parent, exe: exe.into() };
+        let p = |pid, parent, exe: &str| Process { pid, parent, exe: exe.into(), created: 0 };
         vec![p(10, 1, "game.exe"), p(20, 1, "discord.exe"), p(21, 20, "discord.exe")]
     }
 
@@ -303,6 +407,23 @@ mod tests {
         assert_eq!(
             plan(&selection, Some(&processes())).captures,
             HashSet::from([CaptureKind::Process(10), CaptureKind::Microphone])
+        );
+    }
+
+    #[test]
+    fn overlapping_app_trees_are_not_captured_twice() {
+        let list = [
+            Process { pid: 1, parent: 0, exe: "explorer.exe".into(), created: 1 },
+            Process { pid: 10, parent: 1, exe: "steam.exe".into(), created: 2 },
+            Process { pid: 20, parent: 10, exe: "game.exe".into(), created: 3 },
+        ];
+        let selection = AudioSelection {
+            apps: ["steam.exe".to_owned(), "game.exe".to_owned()].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            plan(&selection, Some(&list)).captures,
+            HashSet::from([CaptureKind::Process(10)])
         );
     }
 
@@ -328,8 +449,8 @@ mod tests {
         };
         // O Discord reaberto por um auxiliar dele mesmo continua na mesma árvore.
         let mut nested = processes();
-        nested.push(Process { pid: 30, parent: 31, exe: "discord.exe".into() });
-        nested.push(Process { pid: 31, parent: 20, exe: "helper.exe".into() });
+        nested.push(Process { pid: 30, parent: 31, exe: "discord.exe".into(), created: 0 });
+        nested.push(Process { pid: 31, parent: 20, exe: "helper.exe".into(), created: 0 });
         assert_eq!(
             plan(&selection, Some(&nested)).captures,
             HashSet::from([CaptureKind::AllExcept(20)])
@@ -380,7 +501,7 @@ mod tests {
         };
         // Uma segunda cópia, aberta à parte: nada do computador pode ser capturado.
         let mut twice = processes();
-        twice.push(Process { pid: 30, parent: 1, exe: "discord.exe".into() });
+        twice.push(Process { pid: 30, parent: 1, exe: "discord.exe".into(), created: 0 });
         for list in [Some(twice.as_slice()), None] {
             let plan = plan(&selection, list);
             // O microfone não depende disso.

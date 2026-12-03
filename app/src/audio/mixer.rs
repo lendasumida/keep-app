@@ -9,7 +9,7 @@ const fn millis(ms: usize) -> usize {
 }
 
 /// Folga exigida antes de começar a consumir uma fonte, para absorver a variação do WASAPI.
-const PRIME_EXTRA: usize = millis(10);
+const PRIME_EXTRA: usize = millis(15);
 /// Acima disso a fonte está adiantada demais e é cortada para não acumular atraso.
 const MAX_BUFFERED: usize = millis(120);
 const TRIM_TO: usize = millis(50);
@@ -37,6 +37,13 @@ impl SourceBuffer {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.queue.extend(std::iter::repeat_n(0.0, len));
         trim(&mut state.queue);
+    }
+
+    /// Descarta áudio ainda pendente ao revogar a fonte.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.clear();
+        state.primed = false;
     }
 
     /// Soma o que houver desta fonte em `out`. Fontes sem dados contribuem com silêncio.
@@ -113,12 +120,14 @@ impl Gain {
 pub fn soft_clip(samples: &mut [f32]) {
     const KNEE: f32 = 0.9;
     for sample in samples {
+        if !sample.is_finite() {
+            *sample = 0.0;
+            continue;
+        }
         let magnitude = sample.abs();
         if magnitude > KNEE {
             let room = 1.0 - KNEE;
             *sample = (KNEE + room * ((magnitude - KNEE) / room).tanh()).copysign(*sample);
-        } else if !sample.is_finite() {
-            *sample = 0.0;
         }
     }
 }
@@ -206,11 +215,11 @@ mod tests {
 
     #[test]
     fn soft_clip_limits_peaks_only() {
-        let mut samples = [0.5, -0.9, 3.0, -3.0, f32::NAN];
+        let mut samples = [0.5, -0.9, 3.0, -3.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
         soft_clip(&mut samples);
         assert_eq!(&samples[..2], &[0.5, -0.9]);
         assert!(samples[2] > 0.9 && samples[2] <= 1.0);
         assert!(samples[3] < -0.9 && samples[3] >= -1.0);
-        assert_eq!(samples[4], 0.0);
+        assert_eq!(&samples[4..], &[0.0, 0.0, 0.0]);
     }
 }

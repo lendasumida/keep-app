@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_NO_MORE_FILES},
+        Foundation::{CloseHandle, ERROR_NO_MORE_FILES, FILETIME},
         Media::Audio::{
             AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2,
             IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
@@ -16,6 +16,7 @@ use windows::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
             },
+            Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         },
     },
     core::Interface,
@@ -29,6 +30,8 @@ pub struct Process {
     pub parent: u32,
     /// Nome do executável em minúsculas.
     pub exe: String,
+    /// Horário de criação do processo pelo kernel (100 ns); `0` se indisponível.
+    pub created: u64,
 }
 
 /// Um programa que o usuário pode marcar na lista de áudio.
@@ -57,8 +60,39 @@ pub fn processes() -> Result<Vec<Process>> {
             if first { Process32FirstW(snapshot, entry) } else { Process32NextW(snapshot, entry) }
         });
         let _ = CloseHandle(snapshot);
-        list
+        let mut list = list?;
+        for process in &mut list {
+            process.created = process_creation_time(process.pid);
+        }
+        Ok(list)
     }
+}
+
+/// Horário de criação do processo pelo kernel (em 100 ns); `0` se inacessível.
+fn process_creation_time(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return 0;
+        };
+        let (mut created, mut exit, mut kernel, mut user) =
+            (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        if ok {
+            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+        } else {
+            0
+        }
+    }
+}
+
+/// Um pai real não pode ter sido criado depois do filho; se o PID do pai foi reciclado,
+/// o horário de criação entrega a troca.
+fn valid_parent(child: &Process, parent: &Process) -> bool {
+    child.created == 0 || parent.created == 0 || parent.created <= child.created
 }
 
 /// Percorre a listagem do Windows; `step` recebe `true` no primeiro passo.
@@ -76,6 +110,7 @@ fn walk(
             pid: entry.th32ProcessID,
             parent: entry.th32ParentProcessID,
             exe: String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase(),
+            created: 0,
         });
         match step(false, &mut entry) {
             Ok(()) => {}
@@ -86,6 +121,24 @@ fn walk(
     }
 }
 
+fn descends_from(by_pid: &HashMap<u32, &Process>, child: u32, ancestor: u32) -> bool {
+    let mut seen = HashSet::from([child]);
+    let mut current = by_pid.get(&child).copied();
+    while let Some(proc_now) = current {
+        let Some(&parent) = by_pid.get(&proc_now.parent) else {
+            break;
+        };
+        if !valid_parent(proc_now, parent) || !seen.insert(parent.pid) {
+            break;
+        }
+        if parent.pid == ancestor {
+            return true;
+        }
+        current = Some(parent);
+    }
+    false
+}
+
 /// Processos "raiz" de um programa: capturar a árvore deles pega também os filhos,
 /// que é onde navegadores e o Discord costumam tocar o som.
 pub fn root_pids(processes: &[Process], exe: &str) -> Vec<u32> {
@@ -94,9 +147,9 @@ pub fn root_pids(processes: &[Process], exe: &str) -> Vec<u32> {
     for process in processes.iter().filter(|p| p.exe == exe && p.pid != 0) {
         let mut current = process;
         let mut seen = HashSet::from([current.pid]);
-        while let Some(parent) = by_pid.get(&current.parent) {
-            // PIDs são reaproveitados, então a cadeia pode formar um ciclo.
-            if parent.exe != exe || !seen.insert(parent.pid) {
+        while let Some(&parent) = by_pid.get(&current.parent) {
+            // PIDs são reaproveitados, então a cadeia pode formar um ciclo ou apontar para um processo mais novo.
+            if parent.exe != exe || !valid_parent(current, parent) || !seen.insert(parent.pid) {
                 break;
             }
             current = parent;
@@ -109,29 +162,33 @@ pub fn root_pids(processes: &[Process], exe: &str) -> Vec<u32> {
     roots
 }
 
+/// Remove PIDs que já descendem de outro PID do conjunto, evitando capturar a mesma árvore
+/// duas vezes no modo "só os programas marcados" (o que dobraria o volume e criaria eco).
+pub fn prune_descendants(processes: &[Process], mut roots: Vec<u32>) -> Vec<u32> {
+    roots.sort_unstable();
+    roots.dedup();
+    let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
+    let all = roots.clone();
+    roots.retain(|&pid| {
+        !all.iter().any(|&other| {
+            other != pid
+                && descends_from(&by_pid, pid, other)
+                && !descends_from(&by_pid, other, pid)
+        })
+    });
+    roots
+}
+
 /// Das raízes de um programa, aquela cuja árvore contém todas as outras. Um programa pode
 /// se abrir de novo por meio de outro, e a árvore de cima já inclui a de baixo. `None` se
 /// não há raízes ou se há árvores separadas.
 pub fn covering_root(processes: &[Process], roots: &[u32]) -> Option<u32> {
     let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
-    let descends = |child: u32, from: u32| {
-        let mut seen = HashSet::from([child]);
-        let mut current = by_pid.get(&child);
-        while let Some(parent) = current.and_then(|process| by_pid.get(&process.parent)) {
-            // PIDs reaproveitados podem formar um ciclo.
-            if !seen.insert(parent.pid) {
-                break;
-            }
-            if parent.pid == from {
-                return true;
-            }
-            current = Some(parent);
-        }
-        false
-    };
     // Num ciclo, cada uma parece descender da outra: nenhuma serve.
     roots.iter().copied().find(|&top| {
-        roots.iter().all(|&root| root == top || (descends(root, top) && !descends(top, root)))
+        roots.iter().all(|&root| {
+            root == top || (descends_from(&by_pid, root, top) && !descends_from(&by_pid, top, root))
+        })
     })
 }
 
@@ -193,7 +250,7 @@ mod tests {
     use super::*;
 
     fn p(pid: u32, parent: u32, exe: &str) -> Process {
-        Process { pid, parent, exe: exe.into() }
+        Process { pid, parent, exe: exe.into(), created: 0 }
     }
 
     #[test]
@@ -207,6 +264,26 @@ mod tests {
         ];
         assert_eq!(root_pids(&list, "chrome.exe"), vec![10, 20]);
         assert!(root_pids(&list, "discord.exe").is_empty());
+    }
+
+    #[test]
+    fn prunes_descendant_roots_and_ignores_recycled_newer_parents() {
+        let list = [
+            Process { pid: 1, parent: 0, exe: "explorer.exe".into(), created: 10 },
+            Process { pid: 10, parent: 1, exe: "steam.exe".into(), created: 20 },
+            Process { pid: 20, parent: 10, exe: "game.exe".into(), created: 30 },
+            Process { pid: 30, parent: 10, exe: "helper.exe".into(), created: 35 },
+            Process { pid: 40, parent: 30, exe: "steam.exe".into(), created: 40 },
+        ];
+        assert_eq!(prune_descendants(&list, vec![10, 20, 40]), vec![10]);
+
+        // PID 50 reciclado depois de 60: não pode ser tratado como pai verdadeiro de 60.
+        let reused = [
+            Process { pid: 60, parent: 50, exe: "discord.exe".into(), created: 100 },
+            Process { pid: 50, parent: 1, exe: "discord.exe".into(), created: 200 },
+        ];
+        assert_eq!(root_pids(&reused, "discord.exe"), vec![50, 60]);
+        assert_eq!(covering_root(&reused, &[50, 60]), None);
     }
 
     #[test]
