@@ -78,6 +78,17 @@ fn a_stream_that_cannot_start_goes_back_to_idle() {
 }
 
 #[test]
+fn a_stream_that_cannot_start_the_stop_task_still_goes_back_to_idle() {
+    let mut app = app_without_tasks();
+    app.stream = Stream::Live(Box::new(keep::session::Session::inert(
+        SourceId::Monitor(1),
+        keep::session::Phase::Live,
+    )));
+    app.stop_stream();
+    assert!(matches!(app.stream, Stream::Idle));
+}
+
+#[test]
 fn an_update_check_that_cannot_start_frees_the_button() {
     let mut app = app_without_tasks();
     app.check_update();
@@ -903,6 +914,18 @@ mod controls {
             app.error.as_deref(),
             Some("“Jogo” não está disponível. Abra a janela ou inicie a transmissão pelo Keep.")
         );
+    }
+
+    #[test]
+    fn the_automatic_source_refresh_notices_when_the_selected_window_closes() {
+        let mut app = with_the_game(false, false);
+        open_windows(Vec::new());
+        app.mailbox.post(Event::Apps(Vec::new()));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert_eq!(app.config.source, Some(game()));
+        assert!(shows(&mut app, "Monitor 1"));
     }
 
     #[test]
