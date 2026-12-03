@@ -28,8 +28,10 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 /// Sem nenhuma resposta por esse tempo, a conexão está morta.
 const SILENCE_LIMIT: Duration = Duration::from_secs(70);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
 /// Recusas que só mudam com uma ação da pessoa ou do dono do servidor.
 const REFUSED_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
@@ -99,7 +101,7 @@ async fn watch(
         .await;
         let (failure, wait) = match refreshed {
             Ok(Ok((fresh, token))) => {
-                if fresh.expires_at() != account.expires_at() {
+                if fresh.token_changed(&account) {
                     renewed(fresh.clone());
                 }
                 account = fresh;
@@ -111,6 +113,7 @@ async fn watch(
                         ("A conexão caiu.".to_owned(), backoff)
                     }
                     Err(Refusal::Refused(message)) => (message.to_owned(), REFUSED_BACKOFF),
+                    Err(Refusal::RateLimited(message)) => (message, RATE_LIMIT_BACKOFF),
                     Err(Refusal::Failed(message)) => (message, backoff),
                 }
             }
@@ -129,6 +132,7 @@ async fn watch(
 
 enum Refusal {
     Refused(&'static str),
+    RateLimited(String),
     Failed(String),
 }
 
@@ -147,6 +151,7 @@ fn refusal(error: Error) -> Refusal {
         401 => Refusal::Refused("Entre com o Discord novamente."),
         403 => Refusal::Refused("Sua conta não está em um servidor autorizado."),
         404 => Refusal::Refused("O servidor Keep ainda não tem a lista de lives."),
+        429 => Refusal::RateLimited("Muitas tentativas; aguardando para reconectar.".to_owned()),
         status => Refusal::Failed(format!("O servidor Keep respondeu {status}.")),
     }
 }
@@ -182,9 +187,9 @@ async fn connection(url: &str, token: &str, report: &impl Fn(Update)) -> Result<
                 Some(Ok(_)) => heard = Instant::now(),
             },
             () = sleep_until(ping) => {
-                ping += PING_EVERY;
+                ping = Instant::now() + PING_EVERY;
                 if heard.elapsed() > SILENCE_LIMIT
-                    || sink.send(Message::text("ping")).await.is_err()
+                    || !matches!(timeout(SEND_TIMEOUT, sink.send(Message::text("ping"))).await, Ok(Ok(())))
                 {
                     return Ok(received);
                 }

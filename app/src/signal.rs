@@ -21,6 +21,7 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 /// Sem nenhuma resposta por esse tempo, a conexão está morta.
 const SILENCE_LIMIT: Duration = Duration::from_secs(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(8);
 
@@ -97,15 +98,16 @@ pub async fn run(
                 let (mut sink, mut stream) = socket.split();
                 let mut ping = Instant::now() + PING_EVERY;
                 let mut heard = Instant::now();
-                if let Err(error) = sink.send(Message::text(hello.frame().to_string())).await {
-                    error.to_string()
+                let mut hosted = false;
+                if let Err(error) = send_text(&mut sink, hello.frame().to_string()).await {
+                    error
                 } else {
                     loop {
                         tokio::select! {
                             message = outgoing.recv() => match message {
                                 Some(value) => {
-                                    if let Err(error) = sink.send(Message::text(value.to_string())).await {
-                                        break error.to_string();
+                                    if let Err(error) = send_text(&mut sink, value.to_string()).await {
+                                        break error;
                                     }
                                 }
                                 None => {
@@ -127,10 +129,19 @@ pub async fn run(
                             incoming = stream.next() => match incoming {
                                 Some(Ok(Message::Text(text))) => {
                                     heard = Instant::now();
-                                    backoff = MIN_BACKOFF;
-                                    if text.as_str() != "pong" {
-                                        match serde_json::from_str(text.as_str()) {
-                                            Ok(frame) => { let _ = events.send(Event::Frame(frame)); }
+                                    if text.as_str() == "pong" {
+                                        if hosted {
+                                            backoff = MIN_BACKOFF;
+                                        }
+                                    } else {
+                                        match serde_json::from_str::<Frame>(text.as_str()) {
+                                            Ok(frame) => {
+                                                if matches!(frame, Frame::Hosted { .. }) {
+                                                    hosted = true;
+                                                    backoff = MIN_BACKOFF;
+                                                }
+                                                let _ = events.send(Event::Frame(frame));
+                                            }
                                             Err(error) => log::warn!("mensagem da sala ignorada: {error}"),
                                         }
                                     }
@@ -143,12 +154,12 @@ pub async fn run(
                                 None => break "conexão fechada".to_owned(),
                             },
                             () = sleep_until(ping) => {
-                                ping += PING_EVERY;
+                                ping = Instant::now() + PING_EVERY;
                                 if heard.elapsed() > SILENCE_LIMIT {
                                     break "o servidor parou de responder".to_owned();
                                 }
-                                if let Err(error) = sink.send(Message::text("ping")).await {
-                                    break error.to_string();
+                                if let Err(error) = send_text(&mut sink, "ping".to_owned()).await {
+                                    break error;
                                 }
                             }
                         }
@@ -167,6 +178,17 @@ pub async fn run(
             () = closed(&mut outgoing) => return,
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn send_text<S>(sink: &mut S, text: String) -> Result<(), String>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match timeout(SEND_TIMEOUT, sink.send(Message::text(text))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("tempo esgotado ao enviar mensagem para a sala".to_owned()),
     }
 }
 

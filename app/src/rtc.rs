@@ -12,8 +12,9 @@ use std::{
 
 use anyhow::Result;
 use bytes::Bytes;
+use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinHandle};
 use webrtc::{
     api::{
         API, APIBuilder,
@@ -27,9 +28,10 @@ use webrtc::{
     interceptor::registry::Registry,
     media::Sample,
     peer_connection::{
-        RTCPeerConnection, configuration::RTCConfiguration,
+        RTCPeerConnection,
+        configuration::RTCConfiguration,
         peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription,
+        sdp::{sdp_type::RTCSdpType, session_description::RTCSessionDescription},
     },
     rtcp::{
         payload_feedbacks::{
@@ -113,12 +115,22 @@ struct Peer {
     /// Identifica esta tentativa, para ignorar trabalhos substituídos.
     generation: u64,
     pc: Option<Arc<RTCPeerConnection>>,
+    /// Tarefas `read_feedback` desta tentativa; abortadas ao descartar o peer.
+    feedback: Vec<JoinHandle<()>>,
     /// Candidatos que chegaram antes da resposta.
     pending: Vec<RTCIceCandidateInit>,
     answered: bool,
     reports: Arc<Mutex<Reports>>,
     /// Relays que este espectador anunciou nesta tentativa.
     relays: HashSet<SocketAddr>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        for task in self.feedback.drain(..) {
+            task.abort();
+        }
+    }
 }
 
 impl Peer {
@@ -268,13 +280,14 @@ impl Host {
             Peer {
                 generation,
                 pc: None,
+                feedback: Vec::new(),
                 pending: Vec::new(),
                 answered: false,
                 reports: Arc::default(),
                 relays: HashSet::new(),
             },
         );
-        close_later(previous.and_then(|p| p.pc));
+        close_later(previous.and_then(|mut p| p.pc.take()));
         let host = self.clone();
         tokio::spawn(async move {
             if let Err(error) = host.connect(&viewer, generation).await {
@@ -308,20 +321,15 @@ impl Host {
             RTCConfiguration { ice_servers: self.ice_servers().await, ..Default::default() };
         let pc = Arc::new(self.api.new_peer_connection(configuration).await?);
         let reports = {
-            let mut peers = self.lock();
-            match peers.get_mut(viewer).filter(|p| p.generation == generation) {
-                Some(peer) => {
-                    peer.pc = Some(pc.clone());
-                    Some(peer.reports.clone())
-                }
-                None => None,
-            }
+            let peers = self.lock();
+            peers.get(viewer).filter(|p| p.generation == generation).map(|p| p.reports.clone())
         };
         let Some(reports) = reports else {
-            pc.close().await?;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
             return Ok(());
         };
 
+        let mut feedback = Vec::with_capacity(2);
         for track in [&self.video, &self.audio] {
             let transceiver = pc
                 .add_transceiver_from_track(
@@ -333,14 +341,39 @@ impl Host {
                 )
                 .await?;
             let sender = transceiver.sender().await;
-            tokio::spawn(read_feedback(sender, reports.clone(), self.keyframe_wanted.clone()));
+            feedback.push(tokio::spawn(read_feedback(
+                sender,
+                reports.clone(),
+                self.keyframe_wanted.clone(),
+            )));
+        }
+
+        // Registra as tarefas de feedback antes das próximas esperas para que `Peer::drop`
+        // sempre as aborte caso `create_offer`/`set_local_description` falhe ou seja substituído.
+        let attached = {
+            let mut peers = self.lock();
+            if let Some(peer) = peers.get_mut(viewer).filter(|p| p.generation == generation) {
+                peer.feedback = feedback;
+                true
+            } else {
+                for task in feedback {
+                    task.abort();
+                }
+                false
+            }
+        };
+        if !attached {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
+            return Ok(());
         }
 
         // Fracos: a conexão guarda estes callbacks e não pode manter o host (nem a si mesma) viva.
         let weak = Arc::downgrade(self);
         let id = viewer.to_owned();
         pc.on_ice_candidate(Box::new(move |candidate| {
-            if let (Some(host), Some(candidate)) = (weak.upgrade(), candidate) {
+            if let (Some(host), Some(candidate)) = (weak.upgrade(), candidate)
+                && host.is_current(&id, generation)
+            {
                 match candidate.to_json() {
                     Ok(init) => host.signal(&id, json!({ "candidate": init })),
                     Err(error) => log::warn!("candidato ICE inválido: {error}"),
@@ -366,8 +399,22 @@ impl Host {
 
         let offer = pc.create_offer(None).await?;
         pc.set_local_description(offer.clone()).await?;
-        if self.is_current(viewer, generation) {
+        // Só publica `peer.pc` depois de `set_local_description` para impedir respostas
+        // atrasadas de uma geração anterior contra um `pc` sem oferta.
+        let published = {
+            let mut peers = self.lock();
+            match peers.get_mut(viewer).filter(|p| p.generation == generation) {
+                Some(peer) => {
+                    peer.pc = Some(pc.clone());
+                    true
+                }
+                None => false,
+            }
+        };
+        if published {
             self.signal(viewer, json!({ "sdp": offer }));
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
         }
         Ok(())
     }
@@ -379,24 +426,29 @@ impl Host {
                 log::warn!("resposta SDP inválida");
                 return;
             };
-            let pc = self.lock().get_mut(viewer).and_then(|peer| {
-                // Sem trickle, os candidatos vêm na própria resposta.
-                answer.sdp.lines().for_each(|line| peer.note_candidate(line));
-                peer.pc.clone()
+            if answer.sdp_type != RTCSdpType::Answer {
+                log::warn!("SDP inesperado ignorado: {:?}", answer.sdp_type);
+                return;
+            }
+            let target = self.lock().get(viewer).and_then(|peer| {
+                (!peer.answered).then(|| peer.pc.clone().map(|pc| (pc, peer.generation)))?
             });
-            let Some(pc) = pc else {
+            let Some((pc, generation)) = target else {
                 return;
             };
+            let sdp_text = answer.sdp.clone();
             if let Err(error) = pc.set_remote_description(answer).await {
                 log::warn!("resposta recusada: {error}");
                 return;
             }
             let pending = match self.lock().get_mut(viewer) {
-                Some(peer) => {
+                Some(peer) if peer.generation == generation && !peer.answered => {
+                    // Sem trickle, os candidatos vêm na própria resposta — só depois de aceita.
+                    sdp_text.lines().for_each(|line| peer.note_candidate(line));
                     peer.answered = true;
                     std::mem::take(&mut peer.pending)
                 }
-                None => return,
+                _ => return,
             };
             for candidate in pending {
                 add_candidate(&pc, candidate).await;
@@ -429,7 +481,7 @@ impl Host {
 
     pub fn remove(&self, viewer: &str) {
         let removed = self.lock().remove(viewer);
-        close_later(removed.and_then(|p| p.pc));
+        close_later(removed.and_then(|mut p| p.pc.take()));
     }
 
     /// Remove o espectador só se a tentativa `generation` ainda for a atual. Conferir e
@@ -443,16 +495,18 @@ impl Host {
                 None
             }
         };
-        close_later(removed.and_then(|peer| peer.pc));
+        close_later(removed.and_then(|mut peer| peer.pc.take()));
     }
 
     pub async fn close(&self) {
         let peers: Vec<Peer> = self.lock().drain().map(|(_, peer)| peer).collect();
-        for peer in peers {
-            if let Some(pc) = peer.pc {
-                let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
-            }
-        }
+        let closes = peers.into_iter().filter_map(|mut peer| {
+            let pc = peer.pc.take()?;
+            Some(async move {
+                let _ = pc.close().await;
+            })
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), join_all(closes)).await;
     }
 
     pub fn connected(&self) -> u32 {
@@ -529,18 +583,25 @@ impl Host {
         let token = self.room_token.clone();
         let fetched = tokio::task::spawn_blocking(move || server.ice_servers(&room, &token)).await;
         let servers = match fetched {
-            Ok(Ok(list)) => usable_ice_servers(list),
+            Ok(Ok(list)) => {
+                let usable = usable_ice_servers(list);
+                if usable.is_empty() { default_stun() } else { usable }
+            }
             other => {
                 log::warn!("sem lista de servidores ICE: {other:?}");
-                vec![RTCIceServer {
-                    urls: vec!["stun:stun.cloudflare.com:3478".to_owned()],
-                    ..Default::default()
-                }]
+                default_stun()
             }
         };
         cache.put(Instant::now(), servers.clone());
         servers
     }
+}
+
+fn default_stun() -> Vec<RTCIceServer> {
+    vec![RTCIceServer {
+        urls: vec!["stun:stun.cloudflare.com:3478".to_owned()],
+        ..Default::default()
+    }]
 }
 
 /// Duração que o empacotador converte exatamente em `ticks` de 90 kHz (ele trunca).
@@ -568,7 +629,7 @@ fn usable_ice_servers(list: Vec<IceServer>) -> Vec<RTCIceServer> {
                 .urls
                 .into_iter()
                 .filter(|url| {
-                    if url.starts_with("stun:") {
+                    let allowed = if url.starts_with("stun:") {
                         true
                     } else {
                         has_login
@@ -576,7 +637,8 @@ fn usable_ice_servers(list: Vec<IceServer>) -> Vec<RTCIceServer> {
                             && !url.contains("transport=tcp")
                             && !url.contains(":53?")
                             && !url.ends_with(":53")
-                    }
+                    };
+                    allowed && webrtc::ice::url::Url::parse_url(url).is_ok()
                 })
                 .collect();
             (!urls.is_empty()).then_some(RTCIceServer { urls, username, credential })
@@ -602,7 +664,7 @@ async fn add_candidate(pc: &RTCPeerConnection, candidate: RTCIceCandidateInit) {
 fn close_later(pc: Option<Arc<RTCPeerConnection>>) {
     if let Some(pc) = pc {
         tokio::spawn(async move {
-            let _ = pc.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
         });
     }
 }
@@ -728,6 +790,7 @@ mod tests {
         let peer = |generation| Peer {
             generation,
             pc: None,
+            feedback: Vec::new(),
             pending: Vec::new(),
             answered: false,
             reports: Arc::default(),
@@ -859,7 +922,11 @@ mod tests {
     #[test]
     fn keeps_only_udp_relays_with_credentials() {
         let servers = usable_ice_servers(vec![
-            IceServer { urls: vec!["stun:a:3478".into()], username: None, credential: None },
+            IceServer {
+                urls: vec!["stun:a:3478".into(), "stun:a:3478?transport=udp".into()],
+                username: None,
+                credential: None,
+            },
             IceServer {
                 urls: vec![
                     "turn:a:3478?transport=udp".into(),
@@ -873,6 +940,7 @@ mod tests {
             IceServer { urls: vec!["turn:b".into()], username: None, credential: None },
         ]);
         assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].urls, ["stun:a:3478"]);
         assert_eq!(servers[1].urls, ["turn:a:3478?transport=udp"]);
     }
 }

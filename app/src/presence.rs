@@ -2,14 +2,20 @@
 //! Fechar a conexão apaga o status, então ele nunca fica preso depois da transmissão.
 
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     sync::mpsc::{self, RecvTimeoutError},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use tokio::{
+    io::Interest,
+    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
+    runtime::{Builder, Handle},
+    sync::watch,
+    time::timeout,
+};
 
 use crate::server::Server;
 
@@ -17,7 +23,9 @@ use crate::server::Server;
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Reenvia de tempos em tempos para voltar se o Discord for aberto ou reiniciado.
 const REFRESH: Duration = Duration::from_secs(15);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME: u32 = 64 * 1024;
+const MAX_SKIPPED_FRAMES: usize = 64;
 
 const HANDSHAKE: u32 = 0;
 const FRAME: u32 = 1;
@@ -39,19 +47,27 @@ pub struct Activity {
 /// Enquanto existir, mostra o status. Largar este valor o apaga.
 pub struct Presence {
     sender: mpsc::Sender<Activity>,
+    stop: watch::Sender<bool>,
     last: Option<Activity>,
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
 }
 
 impl Presence {
     pub fn start(server: Server) -> Self {
         let (sender, receiver) = mpsc::channel();
+        let (stop, stop_rx) = watch::channel(false);
         let spawned = std::thread::Builder::new()
             .name("discord-status".into())
-            .spawn(move || run(server, receiver));
+            .spawn(move || run(server, receiver, stop_rx));
         if let Err(error) = spawned {
             log::warn!("status do Discord indisponível: {error}");
         }
-        Self { sender, last: None }
+        Self { sender, stop, last: None }
     }
 
     pub fn update(&mut self, activity: Activity) {
@@ -62,7 +78,10 @@ impl Presence {
     }
 }
 
-fn run(server: Server, receiver: mpsc::Receiver<Activity>) {
+fn run(server: Server, receiver: mpsc::Receiver<Activity>, stop: watch::Receiver<bool>) {
+    let Ok(runtime) = Builder::new_current_thread().enable_all().build() else {
+        return;
+    };
     let Ok(mut activity) = receiver.recv() else {
         return;
     };
@@ -70,13 +89,17 @@ fn run(server: Server, receiver: mpsc::Receiver<Activity>) {
     let mut connection = None;
     let mut reported = false;
     loop {
+        if *stop.borrow() {
+            return;
+        }
         let sent = Instant::now();
-        match publish(&server, &mut client_id, &mut connection, &activity) {
+        match publish(&server, runtime.handle(), &stop, &mut client_id, &mut connection, &activity)
+        {
             Ok(()) => reported = false,
             Err(error) => {
                 connection = None;
                 // Discord fechado é normal: uma linha no registro basta.
-                if !reported {
+                if !reported && !*stop.borrow() {
                     log::info!("status do Discord não enviado: {error:#}");
                     reported = true;
                 }
@@ -84,6 +107,9 @@ fn run(server: Server, receiver: mpsc::Receiver<Activity>) {
         }
         let mut changed = false;
         loop {
+            if *stop.borrow() {
+                return;
+            }
             let wait = if changed { MIN_INTERVAL } else { REFRESH };
             match receiver.recv_timeout(wait.saturating_sub(sent.elapsed())) {
                 Ok(newer) => {
@@ -99,8 +125,10 @@ fn run(server: Server, receiver: mpsc::Receiver<Activity>) {
 
 fn publish(
     server: &Server,
+    runtime: &Handle,
+    stop: &watch::Receiver<bool>,
     client_id: &mut Option<String>,
-    connection: &mut Option<Connection<File>>,
+    connection: &mut Option<Connection<PipeStream>>,
     activity: &Activity,
 ) -> Result<()> {
     if connection.is_none() {
@@ -109,7 +137,7 @@ fn publish(
             // O mesmo aplicativo do Discord usado no login.
             None => client_id.insert(server.oauth_settings()?.client_id),
         };
-        *connection = Some(connect(id)?);
+        *connection = Some(connect(runtime, stop, id)?);
     }
     let image = REPOSITORY.filter(|repository| !repository.is_empty()).map(|repository| {
         format!("https://raw.githubusercontent.com/{repository}/main/app/assets/keep.png")
@@ -117,18 +145,106 @@ fn publish(
     connection.as_mut().context("sem conexão")?.set_activity(payload(activity, image.as_deref()))
 }
 
-/// O Discord atende em uma de dez portas locais.
-fn connect(client_id: &str) -> Result<Connection<File>> {
-    let pipe = (0..10)
-        .find_map(|n| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(format!(r"\\.\pipe\discord-ipc-{n}"))
-                .ok()
+struct PipeStream {
+    pipe: NamedPipeClient,
+    runtime: Handle,
+    stop: watch::Receiver<bool>,
+}
+
+impl PipeStream {
+    fn open(runtime: &Handle, stop: &watch::Receiver<bool>, index: u32) -> io::Result<Self> {
+        let _guard = runtime.enter();
+        // `security_qos_flags(0)` aplica `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`,
+        // impedindo que outro processo no pipe impersone o token do usuário.
+        let pipe = ClientOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(0)
+            .open(format!(r"\\.\pipe\discord-ipc-{index}"))?;
+        Ok(Self { pipe, runtime: runtime.clone(), stop: stop.clone() })
+    }
+}
+
+impl Read for PipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let pipe = &self.pipe;
+        let stop = &mut self.stop;
+        self.runtime.block_on(async move {
+            loop {
+                if *stop.borrow() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "encerrado"));
+                }
+                let ready = tokio::select! {
+                    _ = stop.changed() => return Err(io::Error::new(io::ErrorKind::Interrupted, "encerrado")),
+                    res = timeout(IO_TIMEOUT, pipe.ready(Interest::READABLE)) => res,
+                };
+                match ready {
+                    Ok(Ok(_)) => match pipe.try_read(buf) {
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        other => return other,
+                    },
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "tempo esgotado no Discord"));
+                    }
+                }
+            }
         })
-        .context("o Discord não está aberto")?;
-    Connection::handshake(pipe, client_id)
+    }
+}
+
+impl Write for PipeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let pipe = &self.pipe;
+        let stop = &mut self.stop;
+        self.runtime.block_on(async move {
+            loop {
+                if *stop.borrow() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "encerrado"));
+                }
+                let ready = tokio::select! {
+                    _ = stop.changed() => return Err(io::Error::new(io::ErrorKind::Interrupted, "encerrado")),
+                    res = timeout(IO_TIMEOUT, pipe.ready(Interest::WRITABLE)) => res,
+                };
+                match ready {
+                    Ok(Ok(_)) => match pipe.try_write(buf) {
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        other => return other,
+                    },
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "tempo esgotado no Discord"));
+                    }
+                }
+            }
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// O Discord atende em uma de dez portas locais; testa abertura e handshake em cada uma.
+fn connect(
+    runtime: &Handle,
+    stop: &watch::Receiver<bool>,
+    client_id: &str,
+) -> Result<Connection<PipeStream>> {
+    let mut last_error = None;
+    for n in 0..10 {
+        if *stop.borrow() {
+            bail!("encerrado");
+        }
+        let Ok(pipe) = PipeStream::open(runtime, stop, n) else {
+            continue;
+        };
+        match Connection::handshake(pipe, client_id) {
+            Ok(connection) => return Ok(connection),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("o Discord não está aberto")))
 }
 
 fn payload(activity: &Activity, image: Option<&str>) -> Value {
@@ -178,13 +294,14 @@ impl<S: Read + Write> Connection<S> {
                 "nonce": nonce,
             }),
         )?;
-        loop {
+        for _ in 0..MAX_SKIPPED_FRAMES {
             let answer = self.receive()?;
             if answer["nonce"] == nonce.as_str() {
                 ensure!(answer["evt"] != "ERROR", "o Discord recusou o status: {}", answer["data"]);
                 return Ok(());
             }
         }
+        bail!("o Discord não respondeu à atualização do status");
     }
 
     fn send(&mut self, opcode: u32, body: &Value) -> Result<()> {
