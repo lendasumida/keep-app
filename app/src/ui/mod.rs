@@ -125,7 +125,7 @@ struct System {
     data_dir: fn() -> Result<PathBuf>,
     watch_lives: fn(Server, Account, Mailbox, (String, String)) -> Result<lives::Watcher>,
     start_presence: fn(Server) -> Presence,
-    forget_account: fn(),
+    forget_account: fn() -> Result<()>,
     finish_account: fn(),
 }
 
@@ -748,8 +748,8 @@ impl KeepApp {
                             self.stream = Stream::Idle;
                             // A janela escolhida durante a preparação pode ter sido fechada.
                             self.refresh_sources();
-                            if error.downcast_ref::<Unauthorized>().is_some() {
-                                self.log_out();
+                            if error.downcast_ref::<Unauthorized>().is_some() && !self.log_out() {
+                                continue;
                             }
                             self.fail(capitalize(&describe(&error)));
                         }

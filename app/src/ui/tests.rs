@@ -735,11 +735,26 @@ mod controls {
     fn signing_out_forgets_the_session_through_the_window_system() {
         thread_local! { static FORGOTTEN: Cell<bool> = const { Cell::new(false) }; }
         let mut app = ready();
-        app.system.forget_account = || FORGOTTEN.set(true);
+        app.system.forget_account = || {
+            FORGOTTEN.set(true);
+            Ok(())
+        };
         click(&mut app, "Sair da conta");
         assert!(FORGOTTEN.get());
         assert!(app.account.is_none());
         assert!(shows(&mut app, "Entrar com Discord"));
+    }
+
+    #[test]
+    fn signing_out_reports_if_the_session_cannot_be_removed_from_disk() {
+        let mut app = ready();
+        app.system.forget_account = || anyhow::bail!("arquivo inacessível");
+        click(&mut app, "Sair da conta");
+        assert!(app.account.is_none());
+        assert!(shows(
+            &mut app,
+            "Não foi possível remover a sessão salva. Ela pode voltar ao reabrir o Keep."
+        ));
     }
 
     #[test]

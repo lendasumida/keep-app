@@ -72,7 +72,7 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
         data_dir: || Ok(PathBuf::from(r"?:\keep-de-teste")),
         watch_lives: no_lives,
         start_presence: |_| Presence::inert(mpsc::channel().0),
-        forget_account: || {},
+        forget_account: || Ok(()),
         finish_account: || {},
     };
     app

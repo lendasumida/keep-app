@@ -95,15 +95,24 @@ impl KeepApp {
         }
     }
 
-    pub(super) fn log_out(&mut self) {
+    pub(super) fn log_out(&mut self) -> bool {
         // Fecha a conexão da lista antes de apagar a sessão.
         self.live_list = sidebar::LiveList::default();
         self.cancel_usage();
-        (self.system.forget_account)();
+        let forgotten = (self.system.forget_account)();
         self.usage = None;
         self.report = None;
         self.account = None;
         self.avatar = None;
         self.screen = Screen::Stream;
+        if let Err(error) = forgotten {
+            log::warn!("a saída da conta não foi gravada: {error:#}");
+            self.fail(
+                "Não foi possível remover a sessão salva. Ela pode voltar ao reabrir o Keep."
+                    .into(),
+            );
+            return false;
+        }
+        true
     }
 }

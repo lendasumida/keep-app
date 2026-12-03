@@ -41,7 +41,7 @@ impl KeepApp {
                 if icon_button(ui, Icon::Gear, "Configurações").clicked() {
                     self.screen = Screen::Settings;
                 }
-                // Uma consulta em andamento pode renovar a sessão; sair espera por ela.
+                // Uma live em andamento precisa ser encerrada antes de sair da conta.
                 let idle = matches!(self.stream, Stream::Idle);
                 if ui.add_enabled(idle, Button::new("Sair da conta")).clicked() {
                     self.log_out();
