@@ -23,7 +23,7 @@ use super::{
     encoder::{self, Encoder, Format, Packet},
     gpu::Gpu,
     layout::video_size,
-    sources::SourceId,
+    sources::{Source, SourceId},
 };
 use crate::{com::ComGuard, config::Resolution};
 
@@ -104,18 +104,74 @@ pub struct VideoControl {
     pub fps_limit: AtomicU32,
     pub keyframe_wanted: Arc<AtomicBool>,
     /// A fonte e o formato (esticado ou não) pedidos, sob uma trava só.
-    choice: Mutex<(SourceId, bool)>,
+    choice: Mutex<CaptureChoice>,
+    active: Mutex<ActiveChoice>,
     status: Mutex<VideoStatus>,
     rejected: AtomicU32,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CaptureChoice {
+    source: SourceId,
+    stretch: bool,
+    expected: Option<Source>,
+}
+
+struct ActiveChoice {
+    choice: CaptureChoice,
+    frozen: bool,
+    closed_signal: Option<Arc<AtomicBool>>,
+    closed: Vec<SourceId>,
+}
+
+impl ActiveChoice {
+    fn new(choice: CaptureChoice) -> Self {
+        Self { choice, frozen: false, closed_signal: None, closed: Vec::new() }
+    }
+
+    fn observe_closed(&mut self) {
+        if self.closed_signal.as_ref().is_some_and(|closed| closed.load(Ordering::Acquire)) {
+            self.record_closed();
+        }
+    }
+
+    fn record_closed(&mut self) {
+        if self.closed_signal.take().is_some() {
+            self.closed.push(self.choice.source);
+        }
+    }
+}
+
 impl VideoControl {
+    /// Pedidos sem vídeo por trás, para os testes da janela.
+    #[cfg(debug_assertions)]
+    pub(crate) fn inert(source: SourceId) -> Self {
+        let choice = CaptureChoice { source, stretch: false, expected: None };
+        Self {
+            bitrate_kbps: AtomicU32::new(0),
+            fps_limit: AtomicU32::new(0),
+            keyframe_wanted: Arc::default(),
+            choice: Mutex::new(choice.clone()),
+            active: Mutex::new(ActiveChoice::new(choice)),
+            status: Mutex::default(),
+            rejected: AtomicU32::new(0),
+        }
+    }
+
     pub fn set_source(&self, source: SourceId) {
-        lock(&self.choice).0 = source;
+        let mut choice = lock(&self.choice);
+        choice.source = source;
+        choice.expected = None;
+    }
+
+    pub(crate) fn set_verified_source(&self, source: Source) {
+        let mut choice = lock(&self.choice);
+        choice.source = source.id;
+        choice.expected = Some(source);
     }
 
     pub fn set_stretch(&self, stretch: bool) {
-        lock(&self.choice).1 = stretch;
+        lock(&self.choice).stretch = stretch;
     }
 
     pub fn status(&self) -> VideoStatus {
@@ -125,12 +181,42 @@ impl VideoControl {
     /// A fonte e o formato pedidos. Depois de uma troca que falhou, voltam a ser os que
     /// estão no ar.
     pub fn requested(&self) -> (SourceId, bool) {
-        *lock(&self.choice)
+        let choice = lock(&self.choice);
+        (choice.source, choice.stretch)
+    }
+
+    /// A fonte já aberta pela captura, que pode ser diferente do pedido em andamento.
+    pub(crate) fn active_source(&self) -> (SourceId, Option<Source>) {
+        let active = lock(&self.active);
+        (active.choice.source, active.choice.expected.clone())
+    }
+
+    pub(crate) fn freeze_switches(&self) {
+        lock(&self.active).frozen = true;
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn finish_inert_switch(&self, accepted: bool) {
+        let wanted = lock(&self.choice).clone();
+        switch(self, &mut (), &wanted, |_, _| {
+            if accepted { Ok(((), None)) } else { Err(anyhow!("recusa simulada")) }
+        });
     }
 
     /// Quantas trocas pedidas falharam desde o começo.
     pub fn rejected_switches(&self) -> u32 {
         self.rejected.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_closed_sources(&self) -> Vec<SourceId> {
+        let mut active = lock(&self.active);
+        active.observe_closed();
+        std::mem::take(&mut active.closed)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn mark_inert_source_closed(&self, source: SourceId) {
+        lock(&self.active).closed.push(source);
     }
 }
 
@@ -153,11 +239,23 @@ impl VideoPipeline {
         bitrate_kbps: u32,
         sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
     ) -> Result<Self> {
+        Self::start_verified(settings, source, None, bitrate_kbps, sink)
+    }
+
+    pub(crate) fn start_verified(
+        settings: VideoSettings,
+        source: SourceId,
+        expected: Option<Source>,
+        bitrate_kbps: u32,
+        sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
+    ) -> Result<Self> {
+        let choice = CaptureChoice { source, stretch: settings.stretch, expected };
         let control = Arc::new(VideoControl {
             bitrate_kbps: AtomicU32::new(bitrate_kbps),
             fps_limit: AtomicU32::new(0),
             keyframe_wanted: Arc::default(),
-            choice: Mutex::new((source, settings.stretch)),
+            choice: Mutex::new(choice.clone()),
+            active: Mutex::new(ActiveChoice::new(choice)),
             status: Mutex::default(),
             rejected: AtomicU32::new(0),
         });
@@ -206,34 +304,46 @@ impl Drop for VideoPipeline {
 fn switch<S>(
     control: &VideoControl,
     stage: &mut S,
-    on_air: &mut (SourceId, bool),
-    wanted: (SourceId, bool),
-    open: impl FnOnce(SourceId, bool) -> Result<S>,
-) {
-    lock(&control.status).switch_problem = None;
-    match open(wanted.0, wanted.1) {
-        Ok(new) => {
-            *stage = new;
-            *on_air = wanted;
+    wanted: &CaptureChoice,
+    open: impl FnOnce(&S, &CaptureChoice) -> Result<(S, Option<Arc<AtomicBool>>)>,
+) -> bool {
+    match open(stage, wanted) {
+        Ok((new, closed_signal)) => {
+            let choice = lock(&control.choice);
+            let mut active = lock(&control.active);
+            if !active.frozen && *choice == *wanted {
+                active.observe_closed();
+                let old = std::mem::replace(stage, new);
+                active.choice.clone_from(wanted);
+                active.closed_signal = closed_signal;
+                lock(&control.status).switch_problem = None;
+                drop(active);
+                drop(choice);
+                drop(old);
+                return true;
+            }
         }
         Err(error) => {
             log::warn!("troca de fonte ou formato falhou: {error:#}");
             let mut choice = lock(&control.choice);
             // Um pedido mais novo, feito enquanto este falhava, não é desfeito.
-            if *choice != wanted {
-                return;
+            let active = lock(&control.active);
+            if *choice != *wanted || active.frozen {
+                return false;
             }
-            *choice = *on_air;
+            choice.clone_from(&active.choice);
             lock(&control.status).switch_problem = Some(SWITCH_FAILED);
             control.rejected.fetch_add(1, Ordering::Release);
         }
     }
+    false
 }
 
 /// Tudo que depende da fonte e do tamanho do vídeo.
 struct Stage {
     source: SourceId,
     grabber: Grabber,
+    closed: bool,
     converter: Converter,
     encoder: Encoder,
     rate: RateLimit,
@@ -366,13 +476,12 @@ impl Stage {
     fn new(
         gpu: &Gpu,
         source: SourceId,
+        grabber: Grabber,
         settings: VideoSettings,
         software: bool,
         bitrate_kbps: u32,
-        control: &VideoControl,
     ) -> Result<Self> {
         let opened_minimized = source.is_minimized();
-        let grabber = Grabber::open(gpu, source)?;
         let format = |bounds: (u32, u32), fps| {
             let picture = if opened_minimized {
                 (bounds.0.min(WAITING_BOUNDS.0), bounds.1.min(WAITING_BOUNDS.1))
@@ -405,20 +514,10 @@ impl Stage {
         // Quem assiste não fica com a imagem anterior na tela enquanto a janela não volta.
         let latest = opened_minimized.then(|| converter.black()).transpose()?;
         grabber.limit_rate(format.fps);
-        {
-            let mut status = lock(&control.status);
-            status.encoder = encoder.name.clone();
-            status.hardware = encoder.is_hardware();
-            status.width = format.width;
-            status.height = format.height;
-            status.fps = format.fps;
-            status.problem = None;
-            status.bitrate_kbps = bitrate_kbps;
-            status.rate_problem = None;
-        }
         Ok(Self {
             source,
             grabber,
+            closed: false,
             converter,
             encoder,
             rate: RateLimit::new(bitrate_kbps),
@@ -433,6 +532,26 @@ impl Stage {
                 .ok(),
             opened_minimized,
         })
+    }
+
+    fn report_format(&self, control: &VideoControl) {
+        let mut status = lock(&control.status);
+        status.encoder.clone_from(&self.encoder.name);
+        status.hardware = self.encoder.is_hardware();
+        (status.width, status.height) = self.size;
+        status.fps = self.fps;
+        status.problem = None;
+        status.bitrate_kbps = self.rate.accepted_kbps;
+        status.rate_problem = None;
+    }
+
+    fn report_closure(&mut self, control: &VideoControl) {
+        if !self.closed {
+            self.closed = true;
+            lock(&control.active).record_closed();
+            lock(&control.status).problem =
+                Some("A tela ou janela compartilhada foi fechada. Escolha outra.".to_owned());
+        }
     }
 
     fn notice(&mut self, now: Instant) -> Option<&'static str> {
@@ -520,10 +639,12 @@ fn run(
     gpu.yield_to_games();
     yield_processor_to_games();
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
-    let mut source = control.requested().0;
+    let mut on_air = lock(&control.choice).clone();
     let mut recovery = Recovery::default();
-    let mut stage = Stage::new(&gpu, source, settings, recovery.software, bitrate, control)?;
-    let mut on_air = (source, settings.stretch);
+    let grabber = Grabber::open_verified(&gpu, on_air.source, on_air.expected.as_ref())?;
+    let mut stage = Stage::new(&gpu, on_air.source, grabber, settings, recovery.software, bitrate)?;
+    lock(&control.active).closed_signal = stage.grabber.closed_signal();
+    stage.report_format(control);
     if ready.send(Ok(())).is_err() {
         // Ninguém ficou esperando: não há para quem enviar vídeo.
         return Ok(());
@@ -547,21 +668,38 @@ fn run(
             next = now;
         }
 
-        let wanted = control.requested();
+        if stage.grabber.is_closed() {
+            stage.report_closure(control);
+        }
+        let wanted = lock(&control.choice).clone();
         if wanted != on_air {
-            let current = on_air.0;
-            switch(control, &mut stage, &mut on_air, wanted, |source, stretch| {
+            let changing_source =
+                wanted.source != on_air.source || wanted.expected != on_air.expected;
+            if switch(control, &mut stage, &wanted, |stage, wanted| {
                 // Não se sabe quando uma janela escondida voltará a ter imagem. A recusa é
                 // só aqui, para a recuperação do encoder poder reabri-la; minimizada passa,
                 // com a tela preta.
-                if source != current && source.is_hidden() {
+                if changing_source && wanted.source.is_hidden() {
                     return Err(anyhow!("a janela escolhida está escondida"));
                 }
-                let settings = VideoSettings { stretch, ..settings };
-                Stage::new(&gpu, source, settings, recovery.software, bitrate, control)
-            });
-            (source, settings.stretch) = on_air;
-        } else if (settings.stretch || stage.opened_minimized)
+                let grabber = if changing_source {
+                    Grabber::open_verified(&gpu, wanted.source, wanted.expected.as_ref())?
+                } else {
+                    stage.grabber.reopen(&gpu)?
+                };
+                let settings = VideoSettings { stretch: wanted.stretch, ..settings };
+                let closed = grabber.closed_signal();
+                let stage =
+                    Stage::new(&gpu, wanted.source, grabber, settings, recovery.software, bitrate)?;
+                anyhow::ensure!(!stage.grabber.is_closed(), "a tela ou janela foi fechada");
+                Ok((stage, closed))
+            }) {
+                on_air = wanted;
+                settings.stretch = on_air.stretch;
+                stage.report_format(control);
+            }
+        } else if !stage.closed
+            && (settings.stretch || stage.opened_minimized)
             && resized.check_restored(
                 Instant::now(),
                 stage.grabber.size(),
@@ -569,16 +707,21 @@ fn run(
             )
             && (stage.opened_minimized || stage.can_grow())
         {
-            match Stage::new(&gpu, stage.source, settings, recovery.software, bitrate, control) {
-                Ok(new) => stage = new,
+            let resized = stage.grabber.reopen(&gpu).and_then(|grabber| {
+                Stage::new(&gpu, stage.source, grabber, settings, recovery.software, bitrate)
+            });
+            match resized {
+                Ok(new) => {
+                    stage = new;
+                    stage.report_format(control);
+                }
                 Err(error) => log::warn!("o vídeo continua no tamanho anterior: {error:#}"),
             }
         }
         if checked.elapsed() > Duration::from_secs(1) {
             checked = Instant::now();
-            if stage.source == source && source.is_gone() {
-                lock(&control.status).problem =
-                    Some("A tela ou janela compartilhada foi fechada. Escolha outra.".to_owned());
+            if stage.source.is_gone() {
+                stage.report_closure(control);
             }
             let notice = stage.notice(checked);
             lock(&control.status).notice = notice;
@@ -609,10 +752,15 @@ fn run(
                 }
             }
             Err(error) => {
-                let reopened = recovery.retry(&mut stage, error, |stage, software| {
-                    Stage::new(&gpu, stage.source, settings, software, bitrate, control)
-                })?;
-                if !reopened {
+                if stage.closed || stage.grabber.is_closed() {
+                    continue;
+                }
+                if recovery.retry(&mut stage, error, |stage, software| {
+                    let grabber = stage.grabber.reopen(&gpu)?;
+                    Stage::new(&gpu, stage.source, grabber, settings, software, bitrate)
+                })? {
+                    stage.report_format(control);
+                } else {
                     // Um respiro para o driver antes da próxima tentativa.
                     std::thread::sleep(RETRY_PAUSE);
                 }
@@ -677,11 +825,13 @@ mod tests {
     use super::*;
 
     fn control(source: SourceId) -> VideoControl {
+        let choice = CaptureChoice { source, stretch: false, expected: None };
         VideoControl {
             bitrate_kbps: AtomicU32::new(4_000),
             fps_limit: AtomicU32::new(0),
             keyframe_wanted: Arc::default(),
-            choice: Mutex::new((source, false)),
+            choice: Mutex::new(choice.clone()),
+            active: Mutex::new(ActiveChoice::new(choice)),
             status: Mutex::default(),
             rejected: AtomicU32::new(0),
         }
@@ -722,13 +872,15 @@ mod tests {
     #[test]
     fn a_switch_that_fails_puts_the_request_back_to_what_is_on_air() {
         let control = control(OLD);
-        let (mut stage, mut on_air) = (1, (OLD, false));
+        let mut stage = 1;
         control.set_source(NEW);
         control.set_stretch(true);
-        switch(&control, &mut stage, &mut on_air, (NEW, true), |_, _| Err(anyhow!("janela")));
-        assert_eq!((stage, on_air), (1, (OLD, false)));
+        let wanted = lock(&control.choice).clone();
+        switch(&control, &mut stage, &wanted, |_, _| Err(anyhow!("janela")));
+        assert_eq!(stage, 1);
         // A tela lê daqui: nunca mostra uma coisa enquanto se transmite outra.
         assert_eq!(control.requested(), (OLD, false));
+        assert_eq!(control.active_source().0, OLD);
         assert_eq!(control.rejected_switches(), 1);
         assert_eq!(control.status().switch_problem, Some(SWITCH_FAILED));
     }
@@ -736,31 +888,60 @@ mod tests {
     #[test]
     fn a_newer_choice_made_while_a_switch_fails_is_kept() {
         let control = control(OLD);
-        let (mut stage, mut on_air) = (1, (OLD, false));
+        let mut stage = 1;
         control.set_source(NEW);
-        switch(&control, &mut stage, &mut on_air, (NEW, false), |_, _| {
+        let wanted = lock(&control.choice).clone();
+        switch(&control, &mut stage, &wanted, |_, _| {
             control.set_source(OTHER);
             Err(anyhow!("janela"))
         });
         assert_eq!(control.requested(), (OTHER, false));
-        assert_eq!(on_air, (OLD, false));
+        assert_eq!(control.active_source().0, OLD);
         assert_eq!(control.rejected_switches(), 0);
+    }
+
+    #[test]
+    fn an_opening_window_cannot_go_on_air_after_the_user_returns_to_the_monitor() {
+        let control = control(OLD);
+        let mut stage = 1;
+        control.set_source(NEW);
+        let wanted = lock(&control.choice).clone();
+        switch(&control, &mut stage, &wanted, |_, _| {
+            control.set_source(OLD);
+            Ok((2, None))
+        });
+        assert_eq!((stage, control.active_source().0), (1, OLD));
     }
 
     #[test]
     fn a_switch_that_works_goes_on_air_and_clears_the_warning() {
         let control = control(OLD);
-        let (mut stage, mut on_air) = (1, (OLD, false));
+        let mut stage = 1;
         lock(&control.status).switch_problem = Some(SWITCH_FAILED);
         control.set_source(NEW);
-        switch(&control, &mut stage, &mut on_air, (NEW, false), |source, stretch| {
-            assert_eq!((source, stretch), (NEW, false));
-            Ok(2)
+        let wanted = lock(&control.choice).clone();
+        switch(&control, &mut stage, &wanted, |_, wanted| {
+            assert_eq!((wanted.source, wanted.stretch), (NEW, false));
+            Ok((2, None))
         });
-        assert_eq!((stage, on_air), (2, (NEW, false)));
+        assert_eq!(stage, 2);
         assert_eq!(control.requested(), (NEW, false));
+        assert_eq!(control.active_source().0, NEW);
         assert_eq!(control.status().switch_problem, None);
         assert_eq!(control.rejected_switches(), 0);
+    }
+
+    #[test]
+    fn a_switch_that_finishes_during_stop_cannot_replace_the_last_active_source() {
+        let control = control(OLD);
+        let mut stage = 1;
+        control.set_source(NEW);
+        let wanted = lock(&control.choice).clone();
+        switch(&control, &mut stage, &wanted, |_, _| {
+            control.freeze_switches();
+            Ok((2, None))
+        });
+        assert_eq!((stage, control.active_source().0), (1, OLD));
     }
 
     #[test]

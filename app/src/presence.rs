@@ -43,6 +43,12 @@ pub struct Presence {
 }
 
 impl Presence {
+    /// Recebe o estado nos testes da janela, sem iniciar a conexão com o Discord.
+    #[cfg(debug_assertions)]
+    pub fn inert(sender: mpsc::Sender<Activity>) -> Self {
+        Self { sender, last: None }
+    }
+
     pub fn start(server: Server) -> Self {
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()

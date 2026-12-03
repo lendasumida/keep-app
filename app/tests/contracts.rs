@@ -304,6 +304,7 @@ fn every_refusal_in_the_catalogue_is_explained() {
             "not-found" => MISSING.to_owned(),
             "rate-limited" => TOO_MANY.to_owned(),
             "room-not-created" => UNFINISHED.to_owned(),
+            "internal-error" => UNFINISHED.to_owned(),
             "announcement-failed" => BOT.to_owned(),
             "discord-unavailable" => DISCORD.to_owned(),
             "server-not-configured" => NOT_CONFIGURED.to_owned(),
@@ -360,6 +361,7 @@ fn the_code_decides_and_remote_text_is_never_shown() {
         ("not-found", MISSING),
         ("rate-limited", TOO_MANY),
         ("room-not-created", UNFINISHED),
+        ("internal-error", UNFINISHED),
         ("announcement-failed", BOT),
         ("discord-unavailable", DISCORD),
         ("server-not-configured", NOT_CONFIGURED),
@@ -372,8 +374,36 @@ fn the_code_decides_and_remote_text_is_never_shown() {
 }
 
 #[test]
+fn an_internal_failure_has_its_own_message_without_changing_legacy_servers() {
+    for status in [500, 418] {
+        let error = shown(status, json!({ "code": "internal-error", "error": "Private detail." }));
+        assert_eq!(error.to_string(), UNFINISHED);
+        assert!(error.downcast_ref::<Unauthorized>().is_none());
+    }
+    assert_eq!(shown(500, json!({ "error": "Old server failure." })).to_string(), UNFINISHED);
+    // An old client that does not know the new code can still use the 500 status.
+    assert_eq!(
+        shown(500, json!({ "code": "from-the-future", "error": "Private detail." })).to_string(),
+        UNFINISHED
+    );
+}
+
+#[test]
+fn a_code_without_the_english_message_still_explains_the_refusal() {
+    assert_eq!(shown(403, json!({ "code": "stream-not-allowed" })).to_string(), RULES);
+    assert_eq!(shown(403, json!({ "code": "stream-not-allowed", "error": 7 })).to_string(), RULES);
+    assert_eq!(shown(403, json!({ "code": "from-the-future" })).to_string(), NOT_MEMBER);
+    assert_eq!(shown(502, json!({})).to_string(), "o servidor Keep respondeu 502");
+}
+
+#[test]
 fn a_body_that_is_not_the_expected_json_is_reported_by_status() {
-    let bodies = ["<html>Bad gateway</html>", r#"{"error":"cortado","code":"#, ""];
+    let bodies = [
+        "<html>Bad gateway</html>",
+        r#"{"error":"cortado","code":"#,
+        r#"[7,"stream-not-allowed"]"#,
+        "",
+    ];
     for status in [401, 429, 502] {
         for body in bodies {
             let (server, _asked) = raw_server(vec![(status, body.to_owned())]);

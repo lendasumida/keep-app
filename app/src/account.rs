@@ -2,11 +2,12 @@
 
 use std::{
     fs,
+    io::ErrorKind,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -28,8 +29,57 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
 static REFRESH: Mutex<()> = Mutex::new(());
-/// Quantas vezes a sessão foi apagada; protege o arquivo durante uma renovação.
-static FORGOTTEN: Mutex<u64> = Mutex::new(0);
+static SESSION: Mutex<SessionState> = Mutex::new(SessionState::new());
+
+struct SessionState {
+    /// Sair ou gravar outro login encerra a geração anterior.
+    generation: u64,
+    renewal: Option<Renewal>,
+    forget_pending: bool,
+}
+
+struct Renewal {
+    account: Account,
+    pending_save: bool,
+}
+
+impl SessionState {
+    const fn new() -> Self {
+        Self { generation: 0, renewal: None, forget_pending: false }
+    }
+
+    fn advance(&mut self) {
+        self.generation += 1;
+        self.renewal = None;
+    }
+
+    fn persist_pending(&mut self, file: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
+        if let Some(renewal) = &mut self.renewal
+            && renewal.pending_save
+        {
+            renewal.account.save_to(&file()?)?;
+            renewal.pending_save = false;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, file: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
+        let result = self.flush(file);
+        // Nenhuma tarefa deste processo pode gravar depois que outra instância abrir.
+        self.advance();
+        result
+    }
+
+    fn flush(&mut self, file: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
+        if self.forget_pending {
+            remove_session(&file()?)?;
+            self.forget_pending = false;
+            Ok(())
+        } else {
+            self.persist_pending(file)
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -37,16 +87,25 @@ pub struct Account {
     access_token: String,
     refresh_token: Option<String>,
     expires_at: u64,
+    /// Só vale dentro deste processo, inclusive nas cópias entregues às tarefas.
+    #[serde(skip)]
+    session_generation: u64,
     pub user: User,
 }
 
 impl Account {
-    fn from_tokens(server: &Server, tokens: Tokens, previous_refresh: Option<String>) -> Self {
+    fn from_tokens(
+        server: &Server,
+        tokens: Tokens,
+        previous_refresh: Option<String>,
+        session_generation: u64,
+    ) -> Self {
         Self {
             server: server.url().to_owned(),
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token.or(previous_refresh),
             expires_at: now().saturating_add(tokens.expires_in),
+            session_generation,
             user: tokens.user,
         }
     }
@@ -59,6 +118,7 @@ impl Account {
             access_token: String::new(),
             refresh_token: None,
             expires_at: 0,
+            session_generation: 0,
             user: User { id: "0".into(), name: "Prévia".into(), avatar_url: None },
         }
     }
@@ -71,6 +131,7 @@ impl Account {
             access_token: token.to_owned(),
             refresh_token: None,
             expires_at: now() + 24 * 60 * 60,
+            session_generation: 0,
             user: User { id: "42".into(), name: "Ana".into(), avatar_url: None },
         }
     }
@@ -80,17 +141,51 @@ impl Account {
         self.expires_at
     }
 
-    /// Sessão salva para este servidor, se houver.
+    /// Sessão deste servidor, em memória após uma renovação ou salva no disco.
     pub fn load(server: &Server) -> Option<Self> {
-        let sealed = fs::read(path().ok()?).ok()?;
+        Self::load_in(server, &SESSION, path)
+    }
+
+    fn load_in(
+        server: &Server,
+        session: &Mutex<SessionState>,
+        file: impl FnOnce() -> Result<PathBuf>,
+    ) -> Option<Self> {
+        let current = session.lock().unwrap_or_else(|e| e.into_inner());
+        if current.forget_pending {
+            return None;
+        }
+        if let Some(renewal) = &current.renewal {
+            return (renewal.account.server == server.url()).then(|| renewal.account.clone());
+        }
+        Self::load_from(server, &file().ok()?, current.generation)
+    }
+
+    fn load_from(server: &Server, path: &Path, session_generation: u64) -> Option<Self> {
+        if signed_out_marker(path).try_exists().ok()? {
+            return None;
+        }
+        let sealed = fs::read(path).ok()?;
         let plain = dpapi::unprotect(&sealed).ok()?;
-        let account: Self = serde_json::from_slice(&plain).ok()?;
+        let mut account: Self = serde_json::from_slice(&plain).ok()?;
+        account.session_generation = session_generation;
         (account.server == server.url()).then_some(account)
     }
 
-    /// Grava cifrado: só este usuário do Windows consegue ler.
-    pub fn save(&self) -> Result<()> {
-        self.save_to(&path()?)
+    /// Grava um login novo e invalida as tarefas que ainda usam a conta anterior.
+    pub fn save(&mut self) -> Result<()> {
+        self.save_new_in(&path()?, &SESSION)
+    }
+
+    fn save_new_in(&mut self, file: &Path, session: &Mutex<SessionState>) -> Result<()> {
+        let mut current = self.current_session(session)?;
+        self.save_to(file)?;
+        remove_if_present(&signed_out_marker(file))
+            .context("não foi possível reativar a sessão neste computador")?;
+        current.forget_pending = false;
+        current.advance();
+        self.session_generation = current.generation;
+        Ok(())
     }
 
     fn save_to(&self, path: &Path) -> Result<()> {
@@ -98,37 +193,138 @@ impl Account {
         config::replace_file(path, &sealed).context("não foi possível salvar a sessão")
     }
 
-    pub fn forget() {
-        let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
-        *forgotten += 1;
-        if let Ok(path) = path() {
-            remove_session(&path);
+    pub fn forget() -> Result<()> {
+        Self::forget_in(&SESSION, path)
+    }
+
+    fn forget_in(
+        session: &Mutex<SessionState>,
+        file: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<()> {
+        let mut current = session.lock().unwrap_or_else(|e| e.into_inner());
+        current.advance();
+        current.forget_pending = true;
+        current.flush(file)
+    }
+
+    /// Última tentativa de salvar antes de liberar a instância do Keep.
+    pub fn finish_process() {
+        if let Err(error) = Self::finish_in(&SESSION, path) {
+            log::warn!("a alteração da sessão não foi salva antes de fechar: {error:#}");
         }
+    }
+
+    fn finish_in(
+        session: &Mutex<SessionState>,
+        file: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<()> {
+        // Uma renovação em andamento pode já ter invalidado o token no Discord.
+        let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        session.lock().unwrap_or_else(|e| e.into_inner()).finish(file)
+    }
+
+    /// Entrega a sessão em disco à versão nova antes de ela abrir.
+    pub fn handoff(apply: impl FnOnce() -> Result<()>) -> Result<()> {
+        Self::handoff_in(&SESSION, path, apply)
+    }
+
+    fn handoff_in(
+        session: &Mutex<SessionState>,
+        file: impl FnOnce() -> Result<PathBuf>,
+        apply: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // Enquanto a outra versão abre e carrega o disco, nenhuma tarefa pode renovar
+        // o token que ela está prestes a usar.
+        let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+        session.lock().unwrap_or_else(|e| e.into_inner()).flush(file)?;
+        apply()?;
+        session.lock().unwrap_or_else(|e| e.into_inner()).advance();
+        Ok(())
     }
 
     /// Token válido, renovando se estiver perto de vencer.
     pub fn access_token(&mut self, server: &Server) -> Result<&str> {
+        self.access_token_in(server, &SESSION, path, |refresh| server.refresh(refresh))
+    }
+
+    fn access_token_in(
+        &mut self,
+        server: &Server,
+        session: &Mutex<SessionState>,
+        file: impl Fn() -> Result<PathBuf>,
+        refresh_token: impl FnOnce(&str) -> Result<Tokens>,
+    ) -> Result<&str> {
+        {
+            let mut current = self.current_session(session)?;
+            if self.use_renewal(&current) {
+                // A sessão continua válida se o disco ainda não aceitar a gravação.
+                let _ = current.persist_pending(&file);
+            }
+        }
         if self.expiring() {
             // O Discord invalida o token de renovação depois de usado: uma tarefa por
             // vez, aproveitando o que outra acabou de renovar.
             let _turn = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(saved) = Self::load(server) {
-                self.adopt(saved);
-            }
+            self.use_latest_before_refresh(server, &mut *self.current_session(session)?, &file);
             if self.expiring() {
-                let before = *FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
                 let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
-                let tokens = server.refresh(&refresh)?;
-                *self = Self::from_tokens(server, tokens, Some(refresh));
-                // Se a pessoa saiu enquanto isso, a sessão não pode voltar ao disco.
-                let forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
-                if *forgotten != before {
-                    return Err(Unauthorized.into());
+                let tokens = refresh_token(&refresh)?;
+                let mut current = self.current_session(session)?;
+                // Login novo e renovação gravam sob a mesma trava, sem segurar a trava
+                // durante a consulta à rede.
+                *self = Self::from_tokens(server, tokens, Some(refresh), self.session_generation);
+                current.renewal = Some(Renewal { account: self.clone(), pending_save: true });
+                if let Err(error) = current.persist_pending(file) {
+                    log::warn!(
+                        "a sessão renovada continua na memória; gravação pendente: {error:#}"
+                    );
                 }
-                self.save()?;
             }
         }
+        drop(self.current_session(session)?);
         Ok(&self.access_token)
+    }
+
+    fn use_latest_before_refresh(
+        &mut self,
+        server: &Server,
+        current: &mut SessionState,
+        file: impl Fn() -> Result<PathBuf>,
+    ) {
+        if self.use_renewal(current) {
+            let _ = current.persist_pending(file);
+        } else if let Some(saved) =
+            file().ok().and_then(|file| Self::load_from(server, &file, current.generation))
+        {
+            self.adopt(saved);
+        }
+    }
+
+    fn use_renewal(&mut self, current: &SessionState) -> bool {
+        if let Some(renewal) = &current.renewal
+            && self.same_session(&renewal.account)
+        {
+            self.clone_from(&renewal.account);
+            return true;
+        }
+        false
+    }
+
+    fn current_session<'a>(
+        &self,
+        session: &'a Mutex<SessionState>,
+    ) -> Result<MutexGuard<'a, SessionState>> {
+        let current = session.lock().unwrap_or_else(|e| e.into_inner());
+        if current.generation == self.session_generation {
+            Ok(current)
+        } else {
+            Err(Unauthorized.into())
+        }
+    }
+
+    pub fn ensure_current(&self) -> Result<()> {
+        drop(self.current_session(&SESSION)?);
+        Ok(())
     }
 
     fn expiring(&self) -> bool {
@@ -137,9 +333,15 @@ impl Account {
 
     /// Adota uma sessão renovada em outra tarefa, se for da mesma pessoa e mais nova.
     pub fn adopt(&mut self, other: Self) {
-        if other.user.id == self.user.id && other.expires_at > self.expires_at {
+        if self.same_session(&other) && other.expires_at > self.expires_at {
             *self = other;
         }
+    }
+
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.session_generation == other.session_generation
+            && self.server == other.server
+            && self.user.id == other.user.id
     }
 }
 
@@ -147,11 +349,26 @@ fn path() -> Result<PathBuf> {
     Ok(config::data_dir()?.join("session.bin"))
 }
 
-/// Apaga a sessão e o que uma gravação interrompida tenha deixado ao lado dela.
-fn remove_session(path: &Path) {
-    let _ = fs::remove_file(path);
+fn signed_out_marker(path: &Path) -> PathBuf {
+    path.with_file_name("session-signed-out")
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Se a exclusão não for possível, um registro vazio impede restaurar o arquivo antigo.
+fn remove_session(path: &Path) -> Result<()> {
+    if let Err(error) = remove_if_present(path) {
+        config::replace_file(&signed_out_marker(path), b"").with_context(|| {
+            format!("não foi possível registrar a saída; a sessão não foi removida: {error}")
+        })?;
+    }
     let Some(entries) = path.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         // Os temporários de `config::replace_file`: `session.<processo>.tmp`.
@@ -164,6 +381,7 @@ fn remove_session(path: &Path) {
             let _ = fs::remove_file(entry.path());
         }
     }
+    Ok(())
 }
 
 fn now() -> u64 {
@@ -172,6 +390,7 @@ fn now() -> u64 {
 
 /// Abre o Discord no navegador e espera a resposta em um endereço local.
 pub fn login(server: &Server, cancel: &AtomicBool) -> Result<Account> {
+    let generation = SESSION.lock().unwrap_or_else(|e| e.into_inner()).generation;
     let settings = server.oauth_settings()?;
     let port = loopback_port(&settings.redirect_uri)?;
     let listener = TcpListener::bind(("127.0.0.1", port))
@@ -190,7 +409,7 @@ pub fn login(server: &Server, cancel: &AtomicBool) -> Result<Account> {
 
     let code = wait_for_code(&listener, &state, cancel)?;
     // Quem chamou grava a sessão, depois de conferir que o login não foi cancelado.
-    Ok(Account::from_tokens(server, server.exchange_code(&code, &verifier)?, None))
+    Ok(Account::from_tokens(server, server.exchange_code(&code, &verifier)?, None, generation))
 }
 
 /// Só endereços do próprio computador são aceitos como retorno.
@@ -295,6 +514,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_task_queued_before_sign_out_cannot_use_an_unexpired_token_afterwards() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut account = Account::signed_in_for_test(&server, "token-de-teste");
+        let signed_out = Mutex::new(SessionState { generation: 1, ..SessionState::new() });
+        let result = account.access_token_in(
+            &server,
+            &signed_out,
+            || panic!("uma tarefa cancelada não precisa de disco"),
+            |_| panic!("uma tarefa cancelada não deve fazer pedido"),
+        );
+        assert!(result.unwrap_err().downcast_ref::<Unauthorized>().is_some());
+    }
+
+    #[test]
     fn accepts_only_the_answer_to_this_login() {
         let ok = parse_callback("GET /callback?code=abc&state=s1 HTTP/1.1", "s1");
         assert_eq!(ok.unwrap().unwrap(), "abc");
@@ -348,18 +581,343 @@ mod tests {
     }
 
     #[test]
+    fn a_logout_that_cannot_reach_disk_reports_failure_and_retries_at_exit() {
+        let dir = test_dir("session-logout-without-disk");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let account = Account::signed_in_for_test(&server, "antigo");
+        account.save_to(&file).unwrap();
+
+        let error = Account::forget_in(&session, || bail!("pasta indisponível"));
+        assert!(error.is_err());
+        assert!(account.current_session(&session).is_err());
+        assert!(Account::load_in(&server, &session, || Ok(file.clone())).is_none());
+        assert!(file.is_file());
+        let handoff = Account::handoff_in(
+            &session,
+            || bail!("pasta ainda indisponível"),
+            || panic!("não abra a versão nova sem persistir a saída"),
+        );
+        assert!(handoff.is_err());
+
+        Account::finish_in(&session, || Ok(file.clone())).unwrap();
+        assert!(!file.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_locked_session_file_cannot_sign_the_user_back_in_after_logout() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        let dir = test_dir("session-locked-during-logout");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        Account::signed_in_for_test(&server, "antigo").save_to(&file).unwrap();
+        // FILE_SHARE_READ: a sessão continua legível, mas ninguém pode apagá-la
+        // ou substituí-la enquanto este handle estiver aberto.
+        let locked = OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        assert!(Account::load_from(&server, &file, 0).is_some());
+        assert!(fs::remove_file(&file).is_err());
+
+        remove_session(&file).unwrap();
+        assert!(file.is_file());
+        assert_eq!(fs::metadata(signed_out_marker(&file)).unwrap().len(), 0);
+        assert!(Account::load_from(&server, &file, 0).is_none(), "restaurou a sessão encerrada");
+
+        let session = Mutex::new(SessionState::new());
+        let mut new_login = Account::signed_in_for_test(&server, "novo");
+        assert!(new_login.save_new_in(&file, &session).is_err());
+        assert!(Account::load_from(&server, &file, 0).is_none());
+        drop(locked);
+        new_login.save_new_in(&file, &session).unwrap();
+        assert_eq!(Account::load_from(&server, &file, 0).unwrap().access_token, "novo");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn signing_out_removes_leftovers() {
         let dir = test_dir("session-remove");
         for name in ["session.bin", "session.123.tmp", "session.abc.tmp", "config.123.tmp"] {
             fs::write(dir.join(name), b"x").unwrap();
         }
-        remove_session(&dir.join("session.bin"));
+        remove_session(&dir.join("session.bin")).unwrap();
         let mut left: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
         assert_eq!(left, ["config.123.tmp", "session.abc.tmp"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refresh_started_before_a_new_login_cannot_replace_it() {
+        let dir = test_dir("session-newer-login");
+        let file = dir.join("session.bin");
+        let session = Mutex::new(SessionState::new());
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut previous = Account::signed_in_for_test(&server, "anterior");
+        previous.expires_at = 0;
+        previous.refresh_token = Some("renovar".to_owned());
+        let mut new_login = Account::signed_in_for_test(&server, "login-novo");
+        let refreshed = Tokens {
+            access_token: "resposta-atrasada".to_owned(),
+            refresh_token: None,
+            expires_in: 7_200,
+            user: previous.user.clone(),
+        };
+        let stale = previous.access_token_in(
+            &server,
+            &session,
+            || Ok(file.clone()),
+            |_| {
+                new_login.save_new_in(&file, &session)?;
+                Ok(refreshed)
+            },
+        );
+        let rejected = stale.unwrap_err();
+        assert!(rejected.downcast_ref::<Unauthorized>().is_some());
+        let saved = Account::load_from(&server, &file, 1).unwrap();
+        assert!(saved.same_session(&new_login));
+        assert_eq!(saved.access_token, "login-novo");
+        previous.expires_at = u64::MAX;
+        new_login.adopt(previous);
+        assert_eq!(new_login.access_token, "login-novo");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn renewal_preserves_the_current_login_and_saves_the_new_token() {
+        let dir = test_dir("session-refreshed");
+        let file = dir.join("session.bin");
+        let session = Mutex::new(SessionState::new());
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut account = Account::signed_in_for_test(&server, "login-novo");
+        account.save_new_in(&file, &session).unwrap();
+        account.expires_at = 0;
+        account.refresh_token = Some("renovar".to_owned());
+        account.save_to(&file).unwrap();
+        let user = account.user.clone();
+        let token = account
+            .access_token_in(
+                &server,
+                &session,
+                || Ok(file.clone()),
+                |refresh| {
+                    assert_eq!(refresh, "renovar");
+                    Ok(Tokens {
+                        access_token: "renovado".to_owned(),
+                        refresh_token: Some("renovar-de-novo".to_owned()),
+                        expires_in: 7_200,
+                        user,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(token, "renovado");
+        let saved = Account::load_from(&server, &file, 1).unwrap();
+        assert!(saved.same_session(&account));
+        assert_eq!(saved.access_token, "renovado");
+        assert_eq!(saved.refresh_token.as_deref(), Some("renovar-de-novo"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn adopting_a_rotation_after_waiting_for_the_refresh_lock_retries_the_save() {
+        let dir = test_dir("session-rotated-while-queued");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut waiting = Account::signed_in_for_test(&server, "antigo");
+        waiting.expires_at = 0;
+        let account = Account::signed_in_for_test(&server, "novo");
+        let mut current = SessionState {
+            renewal: Some(Renewal { account, pending_save: true }),
+            ..SessionState::new()
+        };
+        // Estado encontrado ao obter a trava: a outra tarefa já renovou, mas o disco falhou.
+        waiting.use_latest_before_refresh(&server, &mut current, || Ok(file.clone()));
+        assert_eq!(waiting.access_token, "novo");
+        assert_eq!(
+            Account::load_from(&server, &file, 0).map(|a| a.access_token).as_deref(),
+            Some("novo")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_rotated_token_available_and_retries_the_save() {
+        let dir = test_dir("session-rotated-token");
+        let file = dir.join("session.bin");
+        // Windows não pode substituir uma pasta pelo arquivo de sessão.
+        fs::create_dir(&file).unwrap();
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = Account::signed_in_for_test(&server, "antigo");
+        account.expires_at = 0;
+        account.refresh_token = Some("refresh-antigo".to_owned());
+        let mut waiting = account.clone();
+        let user = account.user.clone();
+        let renewed = account.access_token_in(
+            &server,
+            &session,
+            || Ok(file.clone()),
+            |_| {
+                Ok(Tokens {
+                    access_token: "novo".to_owned(),
+                    refresh_token: Some("refresh-novo".to_owned()),
+                    expires_in: 7_200,
+                    user,
+                })
+            },
+        );
+        assert_eq!(renewed.unwrap(), "novo");
+        assert!(file.is_dir());
+
+        let token = waiting.access_token_in(
+            &server,
+            &session,
+            || Ok(file.clone()),
+            |_| panic!("outra tarefa já renovou a sessão; não envie o token antigo"),
+        );
+        assert_eq!(token.unwrap(), "novo");
+        fs::remove_dir(&file).unwrap();
+
+        let token = waiting.access_token_in(
+            &server,
+            &session,
+            || Ok(file.clone()),
+            |_| panic!("só a gravação precisa ser refeita"),
+        );
+        assert_eq!(token.unwrap(), "novo");
+        let persisted = Account::load_from(&server, &file, 0).unwrap();
+        assert_eq!(persisted.access_token, "novo");
+        assert_eq!(persisted.refresh_token.as_deref(), Some("refresh-novo"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn closing_saves_a_pending_renewal_without_another_request() {
+        let dir = test_dir("session-rotated-on-exit");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = Account::signed_in_for_test(&server, "antigo");
+        account.expires_at = 0;
+        account.refresh_token = Some("refresh-antigo".to_owned());
+        account.save_to(&file).unwrap();
+        let user = account.user.clone();
+        let token = account.access_token_in(
+            &server,
+            &session,
+            || bail!("pasta da sessão indisponível"),
+            |_| {
+                Ok(Tokens {
+                    access_token: "novo".to_owned(),
+                    refresh_token: Some("refresh-novo".to_owned()),
+                    expires_in: 7_200,
+                    user,
+                })
+            },
+        );
+        assert_eq!(token.unwrap(), "novo");
+        assert_eq!(Account::load_from(&server, &file, 0).unwrap().access_token, "antigo");
+
+        session.lock().unwrap().finish(|| Ok(file.clone())).unwrap();
+        let reopened = Account::load_from(&server, &file, 0).unwrap();
+        assert_eq!(reopened.refresh_token.as_deref(), Some("refresh-novo"));
+        assert!(account.current_session(&session).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn closing_waits_for_the_refresh_that_can_invalidate_the_saved_token() {
+        let dir = test_dir("session-exit-during-refresh");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = Account::signed_in_for_test(&server, "antigo");
+        account.expires_at = 0;
+        account.refresh_token = Some("refresh-antigo".to_owned());
+        account.save_to(&file).unwrap();
+        let user = account.user.clone();
+        let (refresh_started, refreshing) = std::sync::mpsc::channel();
+        let (reply, response) = std::sync::mpsc::channel();
+        let (finished, closing) = std::sync::mpsc::channel();
+
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                account
+                    .access_token_in(
+                        &server,
+                        &session,
+                        || Ok(file.clone()),
+                        move |_| {
+                            refresh_started.send(()).unwrap();
+                            response.recv().unwrap();
+                            Ok(Tokens {
+                                access_token: "novo".to_owned(),
+                                refresh_token: Some("refresh-novo".to_owned()),
+                                expires_in: 7_200,
+                                user,
+                            })
+                        },
+                    )
+                    .map(str::to_owned)
+            });
+            refreshing.recv().unwrap();
+            threads.spawn(|| {
+                finished.send(Account::finish_in(&session, || Ok(file.clone()))).unwrap()
+            });
+            let early_close = closing.recv_timeout(Duration::from_millis(100)).is_ok();
+            reply.send(()).unwrap();
+            assert!(!early_close, "fechou enquanto o Discord ainda renovava o token");
+        });
+
+        assert_eq!(Account::load_from(&server, &file, 0).unwrap().access_token, "novo");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_replacement_process_reads_the_renewal_before_it_confirms_startup() {
+        let dir = test_dir("session-on-update");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = Account::signed_in_for_test(&server, "antigo");
+        account.expires_at = 0;
+        account.refresh_token = Some("refresh-antigo".to_owned());
+        account.save_to(&file).unwrap();
+        let user = account.user.clone();
+        assert_eq!(
+            account
+                .access_token_in(
+                    &server,
+                    &session,
+                    || bail!("sem acesso ao disco"),
+                    |_| Ok(Tokens {
+                        access_token: "novo".to_owned(),
+                        refresh_token: Some("refresh-novo".to_owned()),
+                        expires_in: 7_200,
+                        user,
+                    }),
+                )
+                .unwrap(),
+            "novo",
+        );
+
+        let failed = Account::handoff_in(
+            &session,
+            || Ok(file.clone()),
+            || {
+                assert_eq!(Account::load_from(&server, &file, 0).unwrap().access_token, "novo");
+                bail!("a versão nova não abriu")
+            },
+        );
+        assert!(failed.is_err());
+        assert!(account.current_session(&session).is_ok());
+        Account::handoff_in(&session, || Ok(file.clone()), || Ok(())).unwrap();
+        assert!(account.current_session(&session).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

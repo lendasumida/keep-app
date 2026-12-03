@@ -1,8 +1,16 @@
 //! Fontes de imagem: Windows.Graphics.Capture ou um padrão de teste.
 
-use anyhow::{Context, Result};
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, ensure};
 use windows::{
-    Foundation::TimeSpan,
+    Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -27,8 +35,26 @@ use windows::{
 
 use super::{
     gpu::Gpu,
-    sources::{SourceId, hwnd},
+    sources::{Source, SourceId, hwnd},
 };
+
+fn verified_item<T>(
+    expected: Option<&Source>,
+    is_current: impl Fn(&Source) -> bool,
+    open: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let check = || -> Result<()> {
+        ensure!(
+            expected.is_none_or(&is_current),
+            "a fonte mudou antes de iniciar a captura; confira a tela ou janela escolhida"
+        );
+        Ok(())
+    };
+    check()?;
+    let item = open()?;
+    check()?;
+    Ok(item)
+}
 
 /// Um quadro novo. `width` e `height` são a área útil da textura. Converta e descarte
 /// logo: enquanto existir, o Windows não pode reaproveitar a imagem.
@@ -68,10 +94,41 @@ pub enum Grabber {
 
 impl Grabber {
     pub fn open(gpu: &Gpu, source: SourceId) -> Result<Self> {
+        Self::open_verified(gpu, source, None)
+    }
+
+    pub(crate) fn open_verified(
+        gpu: &Gpu,
+        source: SourceId,
+        expected: Option<&Source>,
+    ) -> Result<Self> {
         Ok(match source {
             SourceId::TestPattern => Self::Test(TestPattern::new(gpu)?),
-            other => Self::Screen(Box::new(ScreenCapture::new(gpu, other)?)),
+            other => Self::Screen(Box::new(ScreenCapture::new(gpu, other, expected)?)),
         })
+    }
+
+    pub(crate) fn reopen(&self, gpu: &Gpu) -> Result<Self> {
+        Ok(match self {
+            Self::Screen(screen) => {
+                Self::Screen(Box::new(ScreenCapture::from_target(gpu, screen.target.clone())?))
+            }
+            Self::Test(_) => Self::Test(TestPattern::new(gpu)?),
+        })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Screen(screen) => screen.target.closed.load(Ordering::Acquire),
+            Self::Test(_) => false,
+        }
+    }
+
+    pub(crate) fn closed_signal(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::Screen(screen) => Some(screen.target.closed.clone()),
+            Self::Test(_) => None,
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -106,6 +163,7 @@ fn update_interval(fps: u32) -> TimeSpan {
 }
 
 pub struct ScreenCapture {
+    target: Rc<CaptureTarget>,
     device: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
@@ -114,34 +172,66 @@ pub struct ScreenCapture {
     resized: bool,
 }
 
+struct CaptureTarget {
+    item: GraphicsCaptureItem,
+    closed: Arc<AtomicBool>,
+    subscription: i64,
+}
+
+impl Drop for CaptureTarget {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.subscription);
+    }
+}
+
 impl ScreenCapture {
-    fn new(gpu: &Gpu, source: SourceId) -> Result<Self> {
+    fn new(gpu: &Gpu, source: SourceId, expected: Option<&Source>) -> Result<Self> {
+        ensure!(
+            expected.is_none_or(|expected| expected.id == source),
+            "fonte de captura incorreta"
+        );
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .context("este Windows não tem captura de tela moderna")?;
-        let item: GraphicsCaptureItem = unsafe {
-            match source {
-                SourceId::Monitor(handle) => interop.CreateForMonitor(HMONITOR(handle as *mut _)),
-                SourceId::Window(handle) => interop.CreateForWindow(hwnd(handle)),
-                SourceId::TestPattern => unreachable!("tratado por Grabber::open"),
+        let target = verified_item(expected, Source::is_current, || {
+            let item: GraphicsCaptureItem = unsafe {
+                match source {
+                    SourceId::Monitor(handle) => {
+                        interop.CreateForMonitor(HMONITOR(handle as *mut _))
+                    }
+                    SourceId::Window(handle) => interop.CreateForWindow(hwnd(handle)),
+                    SourceId::TestPattern => unreachable!("tratado por Grabber::open"),
+                }
             }
-        }
-        .context("não foi possível capturar essa tela ou janela")?;
+            .context("não foi possível capturar essa tela ou janela")?;
+            let closed = Arc::new(AtomicBool::new(false));
+            let signal = closed.clone();
+            let subscription = item.Closed(&TypedEventHandler::new(move |_, _| {
+                signal.store(true, Ordering::Release);
+                Ok(())
+            }))?;
+            Ok(Rc::new(CaptureTarget { item, closed, subscription }))
+        })?;
+        Self::from_target(gpu, target)
+    }
+
+    fn from_target(gpu: &Gpu, target: Rc<CaptureTarget>) -> Result<Self> {
+        ensure!(!target.closed.load(Ordering::Acquire), "a tela ou janela foi fechada");
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let device: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-        let size = item.Size()?;
+        let size = target.item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
             size,
         )?;
-        let session = pool.CreateCaptureSession(&item)?;
+        let session = pool.CreateCaptureSession(&target.item)?;
         // Opcionais: versões antigas do Windows não têm essas opções.
         let _ = session.SetIsCursorCaptureEnabled(true);
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture()?;
-        Ok(Self { device, pool, session, size, resized: false })
+        Ok(Self { target, device, pool, session, size, resized: false })
     }
 
     fn picture(&mut self) -> Result<Option<Picture>> {
@@ -185,6 +275,27 @@ impl Drop for ScreenCapture {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_capture_item_for_a_reused_window_handle_is_discarded() {
+    let source = Source {
+        id: SourceId::Window(42),
+        title: "Janela escolhida".to_owned(),
+        app: "jogo.exe".to_owned(),
+        monitor_device: None,
+    };
+    let same_window = std::cell::Cell::new(true);
+    let opening = verified_item(
+        Some(&source),
+        |_| same_window.get(),
+        || {
+            same_window.set(false);
+            Ok(())
+        },
+    );
+    assert!(opening.is_err());
 }
 
 /// Barras coloridas com um marcador em movimento.

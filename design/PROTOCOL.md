@@ -60,6 +60,9 @@ programa deve ler; a frase continua para quem não conhece códigos. O catálogo
 frase, está em `errors` no `http.json`. Códigos novos podem ser acrescentados; os
 existentes não mudam de nome nem de sentido.
 
+O formato legado contém apenas `{ "error": "<frase em inglês>" }`. Uma falha não tratada
+em `/api/ice` pode vir da plataforma fora destes formatos; não suponha um corpo JSON.
+
 | Status | `code` | Quando |
 |---|---|---|
 | 400 | `invalid-json`, `missing-login-code` | Pedido de login mal formado |
@@ -72,6 +75,7 @@ existentes não mudam de nome nem de sentido.
 | 426 | `websocket-required` | `/api/app/lives` sem WebSocket |
 | 429 | `rate-limited` | Pedidos demais de um endereço (`Retry-After: 60`) |
 | 500 | `room-not-created` | Não foi possível criar a sala |
+| 500 | `internal-error` | Falha interna inesperada, sem detalhes no corpo |
 | 502 | `announcement-failed` | O bot não publicou o aviso |
 | 502 | `discord-unavailable` | Discord indisponível |
 | 503 | `server-not-configured` | Servidor sem a configuração necessária |
@@ -79,7 +83,7 @@ existentes não mudam de nome nem de sentido.
 O app:
 
 - trata **401** como pedido de novo login, qualquer que seja o corpo;
-- com um `code` conhecido, mostra a frase dele em português;
+- com um `code` conhecido, mostra a frase dele em português, mesmo sem `error`;
 - com um `code` desconhecido, escolhe a frase só pelo status, sem mostrar o texto recebido;
 - sem `code` (servidor anterior), escolhe pelo status e, em dois casos, pelo começo da
   frase (`You cannot stream yet…`, `The bot could not post…`).
@@ -88,6 +92,10 @@ Apps até a 0.3.0 ignoram `code` e dependem da frase: **não mude essas duas fra
 eles forem usados. A lista de lives decide só pelo status.
 
 **Ordem de publicação:** primeiro o servidor, depois o app.
+
+`internal-error` não atribui falhas internas (como armazenamento indisponível) ao Discord.
+Falhas nas operações externas de Discord continuam usando as recusas existentes.
+Apps antigos que ignoram o código recebem o status 500 e mostram falha ao concluir o pedido.
 
 ## WebSocket da sala
 
@@ -167,12 +175,15 @@ renovada de hora em hora.
 
 ## O que os testes não cobrem
 
-- A página: os testes conferem que `Signal` entrega as mensagens recebidas e envia o que lhe
-  dão, e que `/api/ice` é pedido com a prova de quem assiste. **Não** conferem as mensagens
-  montadas por `useHost.ts` e `useViewer.ts` (`host`, `signal`, `name`, `stop`), o
-  `x-peek-token` enviado pela página, nem como a tela reage. Fica para os testes no
-  navegador.
+A página é conferida num navegador (`pnpm test:browser`, no servidor): as mensagens que ela
+envia (`host`, `signal`, `name`, `stop`), o `x-peek-token` e o `x-peek-pass`, e a reação a
+`hosted`, `viewers`, `viewer-joined`, `viewer-left`, `signal`, `state`, `ended` e aos erros
+`full`, `replaced`, `taken`, `not-issued` e `unknown`.
+
+Não cobrem:
+
 - O app lendo as mensagens `serverToViewer`, que são só da página.
 - Os erros `bad-request` e `bad-json` do WebSocket e os estados `blocked` e `off` não têm
   exemplo.
-- Uma conexão de vídeo de verdade.
+- Navegadores além do Chromium, e um celular de verdade.
+- Uma conexão de vídeo por uma rede real.

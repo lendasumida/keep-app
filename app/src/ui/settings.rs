@@ -12,6 +12,8 @@ use super::{
     widgets::{ACCENT, Icon, RED, YELLOW, card, heading, help, icon_button, section, shorten},
 };
 
+pub(super) const SERVER_INPUT_ID: &str = "keep-server-input";
+
 impl KeepApp {
     pub(super) fn settings_header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -172,7 +174,7 @@ impl KeepApp {
                     if icon_button(ui, Icon::Refresh, "Consultar de novo").clicked() {
                         self.refresh_usage(true);
                     }
-                    if self.usage_busy {
+                    if self.usage_request.is_some() {
                         ui.spinner();
                     }
                 });
@@ -209,7 +211,7 @@ impl KeepApp {
                      e não só de quem transmite. Só a sua conta vê.",
                 );
             });
-            ui.add_enabled_ui(!self.usage_busy, |ui| {
+            ui.add_enabled_ui(self.usage_request.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     for (days, label) in [(1, "24 horas"), (7, "7 dias"), (31, "31 dias")] {
                         changed |=
@@ -255,7 +257,7 @@ impl KeepApp {
 
     /// Onde o Keep grava os arquivos dele e quanto eles ocupam.
     fn storage(&mut self, ui: &mut Ui) {
-        let dir = match keep::config::data_dir() {
+        let dir = match (self.system.data_dir)() {
             Ok(dir) => dir,
             Err(error) => {
                 ui.colored_label(YELLOW, error.to_string());
@@ -299,6 +301,7 @@ impl KeepApp {
                             let width = (ui.available_width() - 95.0).max(120.0);
                             let field = ui.add(
                                 egui::TextEdit::singleline(&mut self.server_input)
+                                    .id(egui::Id::unique(SERVER_INPUT_ID))
                                     .desired_width(width)
                                     .hint_text("https://keep.exemplo.workers.dev"),
                             );

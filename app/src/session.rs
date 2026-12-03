@@ -23,7 +23,7 @@ use crate::{
     signal::{self, Event, Frame, Hello},
     video::{
         pipeline::{VideoControl, VideoFrame, VideoPipeline, VideoSettings, VideoStatus},
-        sources::SourceId,
+        sources::{Source, SourceId},
     },
 };
 
@@ -35,6 +35,8 @@ pub struct Options {
     pub server: Server,
     pub video: VideoSettings,
     pub source: SourceId,
+    /// Identidade conferida pela janela; diagnósticos que escolhem sua própria fonte não precisam.
+    pub expected_source: Option<Source>,
     pub max_bitrate_kbps: u32,
     pub audio: SharedSelection,
 }
@@ -84,9 +86,10 @@ impl Session {
 
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(VIDEO_QUEUE);
         let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(AUDIO_QUEUE);
-        let video = VideoPipeline::start(
+        let video = VideoPipeline::start_verified(
             options.video,
             options.source,
+            options.expected_source,
             Controller::new(options.max_bitrate_kbps).update(Default::default()),
             move |frame| video_tx.try_send(frame).is_ok(),
         )
@@ -140,6 +143,20 @@ impl Session {
         })
     }
 
+    /// Uma transmissão sem captura, sala nem rede, para os testes da janela.
+    #[cfg(debug_assertions)]
+    pub fn inert(source: SourceId, phase: Phase) -> Self {
+        Self {
+            link: "https://keep.invalid/s/teste?v=1".to_owned(),
+            started: 0,
+            video: Arc::new(VideoControl::inert(source)),
+            status: Arc::new(Mutex::new(Status { phase, ..Status::default() })),
+            stop: watch::channel(false).0,
+            task: None,
+            runtime: None,
+        }
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -169,6 +186,28 @@ impl Session {
         self.video.requested()
     }
 
+    pub fn active_source(&self) -> (SourceId, Option<Source>) {
+        self.video.active_source()
+    }
+
+    pub fn freeze_switches(&self) {
+        self.video.freeze_switches();
+    }
+
+    pub fn take_closed_sources(&self) -> Vec<SourceId> {
+        self.video.take_closed_sources()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn mark_inert_source_closed(&self, source: SourceId) {
+        self.video.mark_inert_source_closed(source);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn finish_inert_switch(&self, accepted: bool) {
+        self.video.finish_inert_switch(accepted);
+    }
+
     /// Liga ou desliga a imagem esticada sem derrubar ninguém.
     pub fn set_stretch(&self, stretch: bool) {
         self.video.set_stretch(stretch);
@@ -177,6 +216,10 @@ impl Session {
     /// Troca a tela ou janela sem derrubar ninguém.
     pub fn set_source(&self, source: SourceId) {
         self.video.set_source(source);
+    }
+
+    pub fn set_verified_source(&self, source: Source) {
+        self.video.set_verified_source(source);
     }
 }
 

@@ -7,14 +7,18 @@ use windows::{
         Foundation::{HWND, LPARAM, RECT},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-            Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+            Gdi::{
+                DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors,
+                GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+            },
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetShellWindow, GetWindowLongW, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
+            EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows, GWL_EXSTYLE, GetShellWindow,
+            GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+            IsWindowVisible, WS_EX_TOOLWINDOW,
         },
     },
-    core::BOOL,
+    core::{BOOL, PCWSTR},
 };
 
 use crate::{audio::sessions, config::SavedSource};
@@ -47,24 +51,58 @@ impl SourceId {
     pub fn is_gone(self) -> bool {
         match self {
             Self::Window(handle) => unsafe { !IsWindow(Some(hwnd(handle))).as_bool() },
-            Self::Monitor(handle) => !monitors().iter().any(|m| m.id == Self::Monitor(handle)),
+            Self::Monitor(handle) => {
+                let mut info =
+                    MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                !unsafe { GetMonitorInfoW(HMONITOR(handle as *mut _), &mut info) }.as_bool()
+            }
             Self::TestPattern => false,
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
     pub id: SourceId,
     pub title: String,
     /// Executável dono da janela, em minúsculas; vazio nos monitores.
     pub app: String,
+    /// Caminho da interface da tela dado pelo Windows. Não é o número do monitor.
+    pub monitor_device: Option<String>,
+}
+
+impl Source {
+    /// A captura vai usar um handle. Confira sua identidade de novo depois de esperar o login;
+    /// o Windows pode ter reaproveitado o handle enquanto isso.
+    pub(crate) fn is_current(&self) -> bool {
+        let current = match self.id {
+            SourceId::Monitor(_) => monitors(),
+            SourceId::Window(_) => windows(),
+            SourceId::TestPattern => return true,
+        };
+        current.iter().any(|source| self.matches_capture(source))
+    }
+
+    fn matches_capture(&self, source: &Self) -> bool {
+        self.id == source.id
+            && match self.id {
+                SourceId::Monitor(_) => self.monitor_device == source.monitor_device,
+                SourceId::Window(_) => self.app == source.app && self.title == source.title,
+                SourceId::TestPattern => true,
+            }
+    }
 }
 
 /// Como lembrar uma escolha.
 pub fn describe(id: SourceId, monitors: &[Source], windows: &[Source]) -> Option<SavedSource> {
-    if let Some(index) = monitors.iter().position(|monitor| monitor.id == id) {
-        return Some(SavedSource::Monitor { index });
+    if let Some((index, monitor)) =
+        monitors.iter().enumerate().find(|(_, monitor)| monitor.id == id)
+    {
+        let device = monitor
+            .monitor_device
+            .as_ref()
+            .filter(|device| find_monitor(device, monitors) == Some(id));
+        return Some(SavedSource::Monitor { index, device: device.cloned() });
     }
     let window = windows.iter().find(|window| window.id == id)?;
     Some(SavedSource::Window { app: window.app.clone(), title: window.title.clone() })
@@ -74,12 +112,26 @@ pub fn describe(id: SourceId, monitors: &[Source], windows: &[Source]) -> Option
 /// título lembrado: outra do mesmo programa pode ser algo que a pessoa não quer mostrar.
 pub fn find(saved: &SavedSource, monitors: &[Source], windows: &[Source]) -> Option<SourceId> {
     match saved {
-        SavedSource::Monitor { index } => monitors.get(*index).map(|monitor| monitor.id),
-        SavedSource::Window { app, title } => windows
-            .iter()
-            .find(|w| !app.is_empty() && &w.app == app && &w.title == title)
-            .map(|window| window.id),
+        SavedSource::Monitor { device, .. } => find_monitor(device.as_deref()?, monitors),
+        SavedSource::Window { app, title } => {
+            let mut matching = windows
+                .iter()
+                .filter(|window| !app.is_empty() && &window.app == app && &window.title == title);
+            let found = matching.next()?;
+            matching.next().is_none().then_some(found.id)
+        }
     }
+}
+
+fn find_monitor(device: &str, monitors: &[Source]) -> Option<SourceId> {
+    if device.is_empty() {
+        return None;
+    }
+    let mut matching = monitors.iter().filter(|monitor| {
+        monitor.monitor_device.as_ref().is_some_and(|path| path.eq_ignore_ascii_case(device))
+    });
+    let found = matching.next()?;
+    matching.next().is_none().then_some(found.id)
 }
 
 pub fn hwnd(handle: isize) -> HWND {
@@ -90,36 +142,72 @@ pub fn hwnd(handle: isize) -> HWND {
 pub fn monitors() -> Vec<Source> {
     unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
         unsafe {
-            let list = &mut *(list.0 as *mut Vec<(bool, i32, HMONITOR, RECT)>);
-            let mut info =
-                MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let primary = info.dwFlags & MONITOR_IS_PRIMARY != 0;
-                list.push((primary, info.rcMonitor.left, monitor, info.rcMonitor));
+            let list = &mut *(list.0 as *mut Vec<(HMONITOR, MONITORINFOEXW)>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool() {
+                list.push((monitor, info));
             }
         }
         true.into()
     }
-    let mut found: Vec<(bool, i32, HMONITOR, RECT)> = Vec::new();
+    let mut found: Vec<(HMONITOR, MONITORINFOEXW)> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut found as isize));
     }
-    found.sort_by_key(|(primary, left, ..)| (!*primary, *left));
+    found.sort_by_key(|(_, info)| {
+        (info.monitorInfo.dwFlags & MONITOR_IS_PRIMARY == 0, info.monitorInfo.rcMonitor.left)
+    });
     found
         .into_iter()
         .enumerate()
-        .map(|(index, (primary, _, monitor, rect))| Source {
-            id: SourceId::Monitor(monitor.0 as isize),
-            title: format!(
-                "Monitor {} · {}×{}{}",
-                index + 1,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                if primary { " (principal)" } else { "" }
-            ),
-            app: String::new(),
+        .map(|(index, (monitor, info))| {
+            let rect = info.monitorInfo.rcMonitor;
+            let primary = info.monitorInfo.dwFlags & MONITOR_IS_PRIMARY != 0;
+            Source {
+                id: SourceId::Monitor(monitor.0 as isize),
+                title: format!(
+                    "Monitor {} · {}×{}{}",
+                    index + 1,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    if primary { " (principal)" } else { "" }
+                ),
+                app: String::new(),
+                monitor_device: monitor_device(&info.szDevice),
+            }
         })
         .collect()
+}
+
+fn monitor_device(display: &[u16; 32]) -> Option<String> {
+    let mut path = None;
+    let mut index = 0;
+    loop {
+        let mut device =
+            DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        let found = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(display.as_ptr()),
+                index,
+                &mut device,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if !found.as_bool() {
+            return path;
+        }
+        index += 1;
+        if device.StateFlags.0 & DISPLAY_DEVICE_ACTIVE.0 == 0 {
+            continue;
+        }
+        let end = device.DeviceID.iter().position(|&unit| unit == 0)?;
+        // Um monitor sem caminho, ou uma saída com vários monitores, não dá um ID único.
+        if end == 0 || path.is_some() {
+            return None;
+        }
+        path = Some(String::from_utf16(&device.DeviceID[..end]).ok()?);
+    }
 }
 
 /// Janelas abertas com título, inclusive as minimizadas, fora as do próprio Keep.
@@ -129,7 +217,7 @@ pub fn windows() -> Vec<Source> {
             let list = &mut *(list.0 as *mut Vec<(u32, Source)>);
             if let Some((pid, title)) = shareable_title(window) {
                 let id = SourceId::Window(window.0 as isize);
-                list.push((pid, Source { id, title, app: String::new() }));
+                list.push((pid, Source { id, title, app: String::new(), monitor_device: None }));
             }
         }
         true.into()
@@ -189,7 +277,12 @@ mod tests {
     use super::*;
 
     fn window(handle: isize, app: &str, title: &str) -> Source {
-        Source { id: SourceId::Window(handle), title: title.into(), app: app.into() }
+        Source {
+            id: SourceId::Window(handle),
+            title: title.into(),
+            app: app.into(),
+            monitor_device: None,
+        }
     }
 
     #[test]
@@ -211,6 +304,30 @@ mod tests {
             Some(browser),
             "descreve o que foi escolhido"
         );
+    }
+
+    #[test]
+    fn windows_with_the_same_title_and_executable_do_not_restore_automatically() {
+        let saved = SavedSource::Window { app: "browser.exe".into(), title: "Reunião".into() };
+        let windows = [window(1, "browser.exe", "Reunião"), window(2, "browser.exe", "Reunião")];
+        assert_eq!(find(&saved, &[], &windows), None);
+    }
+
+    #[test]
+    fn capture_revalidation_distinguishes_reused_handles_but_ignores_monitor_number() {
+        let old = window(2, "browser.exe", "Reunião");
+        assert!(!old.matches_capture(&window(2, "browser.exe", "Banco")));
+        assert!(!old.matches_capture(&window(2, "editor.exe", "Reunião")));
+        let monitor = Source {
+            id: SourceId::Monitor(1),
+            title: "Monitor 1".into(),
+            app: String::new(),
+            monitor_device: Some("painel-a".into()),
+        };
+        let moved = Source { title: "Monitor 2".into(), ..monitor.clone() };
+        let replacement = Source { monitor_device: Some("painel-b".into()), ..monitor.clone() };
+        assert!(monitor.matches_capture(&moved));
+        assert!(!monitor.matches_capture(&replacement));
     }
 
     #[test]
@@ -313,10 +430,50 @@ mod tests {
     }
 
     #[test]
-    fn monitors_are_remembered_by_position() {
-        let monitors = [Source { id: SourceId::Monitor(9), title: "1".into(), app: String::new() }];
-        let saved = describe(SourceId::Monitor(9), &monitors, &[]).unwrap();
-        assert_eq!(find(&saved, &monitors, &[]), Some(SourceId::Monitor(9)));
-        assert_eq!(find(&SavedSource::Monitor { index: 1 }, &monitors, &[]), None);
+    fn a_saved_monitor_follows_its_device_when_order_or_handle_changes() {
+        let monitor = |id, path: &str| Source {
+            id: SourceId::Monitor(id),
+            title: String::new(),
+            app: String::new(),
+            monitor_device: Some(path.to_owned()),
+        };
+        let before = [monitor(1, "painel-a"), monitor(2, "painel-b")];
+        let saved = describe(SourceId::Monitor(2), &before, &[]).unwrap();
+        let after = [monitor(3, "PAINEL-B"), monitor(2, "painel-a")];
+        assert_eq!(find(&saved, &after, &[]), Some(SourceId::Monitor(3)));
+        assert_eq!(find(&saved, &after[1..], &[]), None);
+        let ambiguous = [monitor(3, "painel-b"), monitor(4, "PAINEL-B")];
+        assert_eq!(find(&saved, &ambiguous, &[]), None);
+    }
+
+    #[test]
+    fn a_legacy_monitor_index_cannot_authorize_the_display_that_now_has_it() {
+        // Um arquivo antigo só indica qual posição foi escolhida, não qual tela estava nela.
+        let saved = toml::from_str::<SavedSource>("kind = \"monitor\"\nindex = 0").unwrap();
+        let remaining = [Source {
+            id: SourceId::Monitor(9),
+            title: "Monitor 1".into(),
+            app: String::new(),
+            monitor_device: Some("painel-novo".to_owned()),
+        }];
+        assert_eq!(find(&saved, &remaining, &[]), None);
+    }
+
+    #[test]
+    fn finds_the_same_identifiable_displays_in_two_windows_enumerations() {
+        let before = monitors();
+        let after = monitors();
+        let mut identifiable = 0;
+        for monitor in &before {
+            if let Some(saved @ SavedSource::Monitor { device: Some(_), .. }) =
+                describe(monitor.id, &before, &[])
+            {
+                identifiable += 1;
+                assert_eq!(find(&saved, &after, &[]), Some(monitor.id));
+            }
+        }
+        if identifiable == 0 {
+            eprintln!("Windows não informou um identificador único para nenhum monitor.");
+        }
     }
 }

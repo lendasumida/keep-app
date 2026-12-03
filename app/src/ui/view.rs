@@ -4,6 +4,7 @@ use eframe::egui::{self, Align, Button, Layout, ScrollArea, Ui};
 
 use super::{
     KeepApp, SAVE_FAILED, Screen, Stream,
+    settings::SERVER_INPUT_ID,
     widgets::{BACKGROUND, RED, SURFACE, card},
 };
 
@@ -16,7 +17,12 @@ impl KeepApp {
         self.capture_hotkey(ui);
         if self.screen == Screen::Settings && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Com uma lista aberta ou um campo em edição, o Esc é deles.
-            let busy = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
+            // O egui já retirou o foco do campo antes de começar este quadro.
+            let was_editing_server =
+                ui.memory(|m| m.had_focus_last_frame(egui::Id::unique(SERVER_INPUT_ID)));
+            let busy = was_editing_server
+                || egui::Popup::is_any_open(ui.ctx())
+                || ui.ctx().egui_wants_keyboard_input();
             if !busy {
                 self.screen = Screen::Stream;
             }

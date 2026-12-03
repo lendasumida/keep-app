@@ -91,8 +91,13 @@ impl Default for AudioSelection {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SavedSource {
-    /// Posição na lista, com o principal primeiro.
-    Monitor { index: usize },
+    Monitor {
+        /// Posição antiga, mantida para o nome no aviso e para ler as configurações anteriores.
+        index: usize,
+        /// Identificação do Windows. Só o índice não identifica a tela com segurança.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+    },
     /// Programa (nome do executável) e título da janela.
     Window { app: String, title: String },
 }
@@ -275,7 +280,8 @@ mod tests {
         config.audio.except = Some("discord.exe".into());
         for source in [
             None,
-            Some(SavedSource::Monitor { index: 1 }),
+            Some(SavedSource::Monitor { index: 1, device: None }),
+            Some(SavedSource::Monitor { index: 1, device: Some("monitor-b".to_owned()) }),
             Some(SavedSource::Window { app: "cs2.exe".into(), title: "Counter-Strike 2".into() }),
         ] {
             config.source = source;

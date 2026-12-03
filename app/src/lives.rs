@@ -99,6 +99,9 @@ async fn watch(
         .await;
         let (failure, wait) = match refreshed {
             Ok(Ok((fresh, token))) => {
+                if fresh.ensure_current().is_err() {
+                    return;
+                }
                 if fresh.expires_at() != account.expires_at() {
                     renewed(fresh.clone());
                 }
