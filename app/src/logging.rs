@@ -37,18 +37,20 @@ impl Log for FileLog {
         if !self.enabled(record.metadata()) {
             return;
         }
+        // Formata fora do mutex: se um `Display` entrar em pânico, o panic hook registra
+        // sem deadlocar no próprio lock do arquivo.
+        let line = format!(
+            "{:9.3} {} {}: {}\n",
+            self.started.elapsed().as_secs_f64(),
+            record.level(),
+            record.target(),
+            record.args()
+        );
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let (file, lines) = &mut *guard;
         if *lines < MAX_LINES {
             *lines += 1;
-            let _ = writeln!(
-                file,
-                "{:9.3} {} {}: {}",
-                self.started.elapsed().as_secs_f64(),
-                record.level(),
-                record.target(),
-                record.args()
-            );
+            let _ = file.write_all(line.as_bytes());
         }
     }
 

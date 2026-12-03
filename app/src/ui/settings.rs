@@ -146,12 +146,14 @@ impl KeepApp {
         };
         if key == "Escape" && modifiers.is_none() {
             self.capturing = false;
+            self.capture_problem = None;
             return;
         }
         match Hotkey::new(modifiers.ctrl, modifiers.alt, modifiers.shift, key) {
             Ok(keys) => {
                 self.config.hotkey_keys = keys;
                 self.capturing = false;
+                self.capture_problem = None;
             }
             Err(problem) => self.capture_problem = Some(problem),
         }
@@ -324,7 +326,7 @@ fn take_keys(events: &mut Vec<egui::Event>) -> Option<(&'static str, egui::Modif
     let mut pressed = None;
     events.retain(|event| match event {
         egui::Event::Key { key, physical_key, pressed: down, repeat, modifiers } => {
-            if *down && !*repeat && pressed.is_none() {
+            if *down && !*repeat && !is_modifier(*key) && pressed.is_none() {
                 pressed = Some((key_name(*key, *physical_key), *modifiers));
             }
             false
@@ -333,6 +335,22 @@ fn take_keys(events: &mut Vec<egui::Event>) -> Option<(&'static str, egui::Modif
         _ => true,
     });
     pressed
+}
+
+/// Ignora modificadores sozinhos durante a captura, para `Ctrl`, `Alt` ou `Shift`
+/// pressionados primeiro não dispararem erro antes da tecla principal.
+fn is_modifier(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+            | egui::Key::SuperLeft
+            | egui::Key::SuperRight
+    )
 }
 
 /// Com Shift, as teclas de número viram símbolos; por isso números e teclas F valem
@@ -511,6 +529,18 @@ mod tests {
         assert_eq!(take_keys(&mut events), None);
         // Num teclado em outra disposição, a letra é a que está desenhada na tecla.
         assert_eq!(key_name(egui::Key::A, Some(egui::Key::Q)), "A");
+
+        // Modificadores sozinhos são ignorados até a tecla principal chegar.
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let mut only_mod = vec![key(egui::Key::ControlLeft, egui::Key::ControlLeft, ctrl)];
+        assert_eq!(take_keys(&mut only_mod), None);
+        assert!(only_mod.is_empty());
+
+        let mut mod_then_key = vec![
+            key(egui::Key::ControlLeft, egui::Key::ControlLeft, ctrl),
+            key(egui::Key::F8, egui::Key::F8, ctrl),
+        ];
+        assert_eq!(take_keys(&mut mod_then_key), Some(("F8", ctrl)));
     }
 
     #[test]
