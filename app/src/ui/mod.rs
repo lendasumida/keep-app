@@ -174,7 +174,7 @@ pub struct KeepApp {
     /// O formato esticado já enviado à transmissão em andamento.
     live_stretch: bool,
     /// Escolhas feitas durante a live, ainda por confirmar pela captura.
-    source_choices: Vec<(SourceId, keep::config::SavedSource)>,
+    source_choices: Vec<(Source, keep::config::SavedSource)>,
     /// Quantas trocas que falharam a tela já acompanhou.
     rejected_seen: u32,
     apps: Vec<sessions::AudioApp>,
@@ -734,8 +734,8 @@ impl KeepApp {
                             context.copy_text(session.link.clone());
                             self.link_copied = true;
                             // O que foi escolhido enquanto a transmissão era preparada.
-                            if let Some(source) = self.source {
-                                session.set_source(source);
+                            if let Some((source, _)) = self.source_choices.last() {
+                                session.set_verified_source(source.clone());
                             }
                             session.set_stretch(self.config.stretch);
                             self.live_stretch = self.config.stretch;

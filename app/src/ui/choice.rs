@@ -228,11 +228,12 @@ impl KeepApp {
         }
     }
 
-    pub(super) fn record_pending_source(&mut self, id: SourceId) {
-        if let Some(saved) = sources::describe(id, &self.monitors, &self.windows) {
-            self.source_choices.retain(|(source, _)| *source != id);
-            self.source_choices.push((id, saved));
-        }
+    pub(super) fn record_pending_source(&mut self, id: SourceId) -> Option<Source> {
+        let source = self.selected_source()?.clone();
+        let saved = sources::describe(id, &self.monitors, &self.windows)?;
+        self.source_choices.retain(|(source, _)| source.id != id);
+        self.source_choices.push((source.clone(), saved));
+        Some(source)
     }
 
     pub(super) fn refresh_sources(&mut self) {
@@ -272,10 +273,18 @@ impl KeepApp {
         let Stream::Live(session) = &self.stream else {
             return;
         };
+        for closed in session.take_closed_sources() {
+            if self.pinned == Some(closed) {
+                self.pinned = None;
+            }
+            self.source_choices.retain(|(source, _)| source.id != closed);
+        }
         let rejected = session.rejected_switches();
         let requested = session.video_choice();
-        let active = session.active_source();
-        if let Some(index) = self.source_choices.iter().position(|(source, _)| *source == active) {
+        let (active, expected) = session.active_source();
+        if let Some(index) = self.source_choices.iter().position(|(source, _)| {
+            source.id == active && expected.as_ref().is_none_or(|s| s == source)
+        }) {
             let (_, saved) = self.source_choices.remove(index);
             // Se a lista mudou, salva o que foi escolhido, mas não prende um handle antigo.
             self.pinned = (sources::describe(active, &self.monitors, &self.windows).as_ref()

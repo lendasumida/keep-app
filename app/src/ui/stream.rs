@@ -159,11 +159,10 @@ impl KeepApp {
             {
                 if matches!(self.stream, Stream::Idle | Stream::Stopping) {
                     self.remember_source();
-                } else {
-                    self.record_pending_source(source);
-                    if let Stream::Live(session) = &self.stream {
-                        session.set_source(source);
-                    }
+                } else if let Some(source) = self.record_pending_source(source)
+                    && let Stream::Live(session) = &self.stream
+                {
+                    session.set_verified_source(source);
                 }
             }
             if refresh {

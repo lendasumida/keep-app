@@ -939,6 +939,20 @@ mod controls {
     }
 
     #[test]
+    fn a_window_seen_closed_by_capture_is_not_kept_by_its_reused_handle() {
+        let mut app = with_the_game(false, false);
+        on_air(&mut app);
+        let Stream::Live(session) = &app.stream else { panic!("esperava uma live") };
+        session.mark_inert_source_closed(SourceId::Window(2));
+        open_windows(vec![window(2, "Outra janela do jogo")]);
+        app.stop_stream();
+        app.stopped();
+        from_the_tray(&mut app);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert_ne!(started().last().map(String::as_str), Some("start"));
+    }
+
+    #[test]
     fn a_button_click_cannot_start_the_provisional_monitor_that_has_not_been_drawn_yet() {
         let mut app = app_with_recorded_tasks();
         app.config.source = Some(game());

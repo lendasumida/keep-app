@@ -86,15 +86,10 @@ impl Session {
 
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(VIDEO_QUEUE);
         let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>(AUDIO_QUEUE);
-        if let Some(expected) = &options.expected_source {
-            anyhow::ensure!(
-                options.source == expected.id && expected.is_current(),
-                "a fonte mudou antes de iniciar a captura; confira a tela ou janela escolhida"
-            );
-        }
-        let video = VideoPipeline::start(
+        let video = VideoPipeline::start_verified(
             options.video,
             options.source,
+            options.expected_source,
             Controller::new(options.max_bitrate_kbps).update(Default::default()),
             move |frame| video_tx.try_send(frame).is_ok(),
         )
@@ -191,12 +186,21 @@ impl Session {
         self.video.requested()
     }
 
-    pub fn active_source(&self) -> SourceId {
+    pub fn active_source(&self) -> (SourceId, Option<Source>) {
         self.video.active_source()
     }
 
     pub fn freeze_switches(&self) {
         self.video.freeze_switches();
+    }
+
+    pub fn take_closed_sources(&self) -> Vec<SourceId> {
+        self.video.take_closed_sources()
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn mark_inert_source_closed(&self, source: SourceId) {
+        self.video.mark_inert_source_closed(source);
     }
 
     #[cfg(debug_assertions)]
@@ -212,6 +216,10 @@ impl Session {
     /// Troca a tela ou janela sem derrubar ninguém.
     pub fn set_source(&self, source: SourceId) {
         self.video.set_source(source);
+    }
+
+    pub fn set_verified_source(&self, source: Source) {
+        self.video.set_verified_source(source);
     }
 }
 
