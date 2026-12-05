@@ -238,6 +238,8 @@ pub struct KeepApp {
     frame_handle: Option<isize>,
     /// Com ou sem foco na última vez em que a moldura foi pintada.
     frame_focus: Option<bool>,
+    /// Quadros que faltam para ajustar a janela ao tamanho da interface e à tela.
+    fit_window: Option<u8>,
     /// Último aviso sobre a imagem já mostrado.
     notice: Option<&'static str>,
     /// Último problema de som já mostrado.
@@ -318,6 +320,12 @@ impl KeepApp {
             if std::env::var_os("KEEP_UI_PREVIEW_SETTINGS").is_some() {
                 app.screen = Screen::Settings;
             }
+            // `KEEP_UI_PREVIEW_SCALE=150` testa o tamanho da interface.
+            if let Some(scale) =
+                std::env::var("KEEP_UI_PREVIEW_SCALE").ok().and_then(|text| text.parse().ok())
+            {
+                app.config.ui_scale = scale;
+            }
             // `KEEP_UI_PREVIEW_LIVE` mostra o HUD de transmissão ativa em desenvolvimento.
             if std::env::var_os("KEEP_UI_PREVIEW_LIVE").is_some() && !signed_out {
                 app.preview_live = true;
@@ -385,6 +393,7 @@ impl KeepApp {
             attentive: true,
             frame_handle: None,
             frame_focus: None,
+            fit_window: Some(FIT_WAIT),
             notice: None,
             audio_notice: None,
             usage: None,
@@ -715,6 +724,43 @@ impl KeepApp {
             self.last_stream_ended = Some(Instant::now());
             self.notify("Transmissão encerrada.");
         }
+    }
+
+    /// Aplica o tamanho da interface e mantém a janela dentro da tela e do tamanho mínimo.
+    ///
+    /// O tamanho escolhido soma-se à escala do Windows. Como o egui mede a janela em pontos,
+    /// aumentar a interface faz a janela caber menos pontos: sem este ajuste, ela ficaria
+    /// menor que o mínimo e o conteúdo seria cortado.
+    fn sync_scale(&mut self, context: &egui::Context, minimized: bool) {
+        let zoom = self.config.ui_scale as f32 / 100.0;
+        if (context.zoom_factor() - zoom).abs() > 0.001 {
+            context.set_zoom_factor(zoom);
+            self.fit_window = Some(FIT_WAIT);
+        }
+        let Some(wait) = self.fit_window else {
+            return;
+        };
+        if minimized {
+            return;
+        }
+        // O tamanho da janela em pontos só reflete o novo zoom alguns quadros depois.
+        if wait > 0 {
+            self.fit_window = Some(wait - 1);
+            context.request_repaint();
+            return;
+        }
+        let (inner, monitor) =
+            context.input(|i| (i.viewport().inner_rect, i.viewport().monitor_size));
+        let (Some(inner), Some(monitor)) = (inner, monitor) else {
+            context.request_repaint();
+            return;
+        };
+        let (min, size) = fit_window(inner.size(), monitor);
+        context.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+        if (size - inner.size()).abs().max_elem() > 1.0 {
+            context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        self.fit_window = None;
     }
 
     pub(super) fn mascot_state(&self) -> (assets::MascotState, &'static str) {
@@ -1054,6 +1100,7 @@ impl eframe::App for KeepApp {
         self.was_minimized = minimized;
         let away = minimized || self.hidden;
         self.attentive = focused && !away;
+        self.sync_scale(context, minimized);
         // Só quando o foco muda: a barra de título e a borda acompanham a janela em uso.
         if let Some(handle) = self.frame_handle
             && self.frame_focus != Some(focused)
@@ -1237,6 +1284,21 @@ fn show_licenses() -> Result<()> {
     let path = keep::config::data_dir()?.join("licencas.txt");
     std::fs::write(&path, text)?;
     keep::shell::open_text_file(&path)
+}
+
+/// Quadros de espera depois de mudar o zoom, até o egui informar o tamanho certo da janela.
+const FIT_WAIT: u8 = 3;
+/// O menor tamanho em que a interface cabe, em pontos.
+const MIN_WINDOW: egui::Vec2 = egui::vec2(440.0, 560.0);
+/// O que a barra de título, as bordas e a barra de tarefas tomam da tela.
+const SCREEN_MARGIN: egui::Vec2 = egui::vec2(16.0, 90.0);
+
+/// O tamanho mínimo e o tamanho da janela, em pontos, para a tela e o tamanho de interface
+/// de agora: nunca menor que o mínimo, nunca maior que a tela, e o mínimo cede à tela.
+fn fit_window(current: egui::Vec2, monitor: egui::Vec2) -> (egui::Vec2, egui::Vec2) {
+    let room = (monitor - SCREEN_MARGIN).max(egui::vec2(320.0, 320.0));
+    let min = MIN_WINDOW.min(room);
+    (min, current.max(min).min(room))
 }
 
 fn describe(error: &anyhow::Error) -> String {

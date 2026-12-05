@@ -136,10 +136,15 @@ pub struct Config {
     pub list_me: bool,
     /// O bot avisa no canal do Discord quando a transmissão começa.
     pub announce: bool,
+    /// Tamanho da interface, em porcentagem, somado à escala do Windows. Veja [`UI_SCALES`].
+    pub ui_scale: u32,
     /// Última tela ou janela escolhida.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SavedSource>,
 }
+
+/// Os tamanhos de interface oferecidos; qualquer outro valor no arquivo vira o mais próximo.
+pub const UI_SCALES: [u32; 4] = [90, 100, 125, 150];
 
 impl Default for Config {
     fn default() -> Self {
@@ -158,6 +163,7 @@ impl Default for Config {
             minimize_to_tray: false,
             list_me: true,
             announce: true,
+            ui_scale: 100,
             source: None,
         }
     }
@@ -193,6 +199,8 @@ impl Config {
         self.fps = if self.fps <= 30 { 30 } else { 60 };
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, 20_000);
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
+        self.ui_scale =
+            UI_SCALES.into_iter().min_by_key(|scale| scale.abs_diff(self.ui_scale)).unwrap_or(100);
         if self.server_url.trim().is_empty() {
             self.server_url = BUILD_SERVER_URL.unwrap_or_default().to_owned();
         }
@@ -323,5 +331,21 @@ mod tests {
         let mut loud: Config = toml::from_str("[audio]\nvolume = 999").unwrap();
         loud.sanitize();
         assert_eq!(loud.audio.volume, MAX_VOLUME);
+    }
+
+    #[test]
+    fn the_interface_size_is_one_of_the_offered_sizes() {
+        // Quem atualiza sem o campo fica no tamanho normal.
+        assert_eq!(Config::default().ui_scale, 100);
+        let scale = |text: &str| {
+            let mut config: Config = toml::from_str(text).unwrap();
+            config.sanitize();
+            config.ui_scale
+        };
+        assert_eq!(scale("fps = 60"), 100);
+        assert_eq!(scale("ui_scale = 125"), 125);
+        assert_eq!(scale("ui_scale = 130"), 125);
+        assert_eq!(scale("ui_scale = 5"), 90);
+        assert_eq!(scale("ui_scale = 9000"), 150);
     }
 }

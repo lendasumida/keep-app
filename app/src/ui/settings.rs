@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke, Ui, vec2};
 use keep::{
+    config::UI_SCALES,
     hotkey::Hotkey,
     server::{RelayReport, RelayState, RelayUsage},
     shell,
@@ -140,6 +141,20 @@ impl KeepApp {
                     );
                 });
             });
+            // Fora do bloqueio da bandeja: o tamanho vale em qualquer computador.
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(body_text("Tamanho da interface", 13.0, TEXT_SECONDARY));
+                help(
+                    ui,
+                    "Aumenta ou diminui tudo na janela, além da escala do Windows. A janela \
+                     se ajusta sozinha para o conteúdo caber.",
+                );
+            });
+            let sizes = UI_SCALES.map(|scale| (scale, format!("{scale}%")));
+            let options: Vec<(u32, &str)> =
+                sizes.iter().map(|(scale, label)| (*scale, label.as_str())).collect();
+            pixel_segmented(ui, &mut self.config.ui_scale, &options);
         });
     }
 

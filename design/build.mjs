@@ -1,5 +1,5 @@
 // Gera o logotipo e o ícone do Keep em SVG. Uso: node design/build.mjs
-// Depois, scripts/make-icon.ps1 converte para os formatos usados pelo app.
+// Depois, scripts/make-pixel-art.ps1 converte para os formatos usados pelo app.
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 

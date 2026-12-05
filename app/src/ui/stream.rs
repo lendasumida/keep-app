@@ -152,9 +152,10 @@ impl KeepApp {
         });
 
         ui.vertical_centered(|ui| {
-            // Logotipo oficial preservado em moldura pixelada.
-            let width = ui.available_width().min(280.0);
-            let height = (width * 9.0 / 16.0).round();
+            // Logotipo completo em pixel art (128×72), sempre em múltiplo inteiro para que
+            // cada ponto continue sendo um bloco do mesmo tamanho.
+            let scale = if ui.available_width() >= 128.0 * 2.0 + 8.0 { 2.0 } else { 1.0 };
+            let (width, height) = (128.0 * scale, 72.0 * scale);
             let (logo_box, _) =
                 ui.allocate_exact_size(vec2(width + 8.0, height + 8.0), Sense::hover());
             paint_pixel_box(
@@ -802,28 +803,28 @@ impl KeepApp {
                 let hw_color = if status.video.hardware { GREEN } else { YELLOW };
                 ui.label(pixel_text(hw_tag, 11.5, hw_color));
             }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // O botão mantém nome e posição; o aviso de cópia aparece ao lado.
-                let fill = if self.link_copied { GREEN_DARK } else { SURFACE_ELEVATED };
-                if pixel_button(
-                    ui,
-                    &self.assets,
-                    Some(PixelIcon::Copy),
-                    "Copiar link",
-                    fill,
-                    INK,
-                    vec2(106.0, 26.0),
-                )
-                .clicked()
-                {
-                    ui.ctx().copy_text(link.to_owned());
-                    self.link_copied = true;
-                }
-                if self.link_copied {
-                    ui.label(body_text("Link copiado", 12.0, GREEN));
-                }
-            });
+        });
+        // Em outra linha: na janela mais estreita, os dados e o botão não cabem juntos.
+        ui.horizontal(|ui| {
+            // O botão mantém nome e posição; o aviso de cópia aparece ao lado.
+            let fill = if self.link_copied { GREEN_DARK } else { SURFACE_ELEVATED };
+            if pixel_button(
+                ui,
+                &self.assets,
+                Some(PixelIcon::Copy),
+                "Copiar link",
+                fill,
+                INK,
+                vec2(106.0, 26.0),
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(link.to_owned());
+                self.link_copied = true;
+            }
+            if self.link_copied {
+                ui.label(body_text("Link copiado", 12.0, GREEN));
+            }
         });
 
         let warnings = live_warnings(status);

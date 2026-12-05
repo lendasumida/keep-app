@@ -58,9 +58,9 @@ pub struct PixelAssets {
 impl PixelAssets {
     pub fn load(context: &egui::Context) -> Self {
         let logo = context.load_texture(
-            "official-logo",
-            decode_png(include_bytes!("../../assets/logo.png")),
-            TextureOptions::LINEAR,
+            "pixel-logo",
+            decode_png(include_bytes!("../../assets/pixel/logo.png")),
+            TextureOptions::NEAREST,
         );
 
         let dither_tile = context.load_texture(
