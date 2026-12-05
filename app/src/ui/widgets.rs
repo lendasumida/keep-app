@@ -108,7 +108,16 @@ pub fn pixel_panel<R>(
         .show(ui, |ui| {
             ui.set_width(available);
             // Faixa de cabeçalho com dithering sutil e detalhe em cobre
-            let (header_rect, _) = ui.allocate_exact_size(vec2(available, 30.0), Sense::hover());
+            let (header_rect, header) =
+                ui.allocate_exact_size(vec2(available, 30.0), Sense::hover());
+            // O título e o selo são desenhados à mão; sem isto, leitores de tela não os veem.
+            header.widget_info(|| {
+                let name = match badge {
+                    Some((badge_text, _)) => format!("{title}, {badge_text}"),
+                    None => title.to_owned(),
+                };
+                egui::WidgetInfo::labeled(egui::Role::Heading, true, name)
+            });
             ui.painter().rect_filled(header_rect, CornerRadius::ZERO, SURFACE_HEADER);
             paint_dither_rect(ui, header_rect, &assets.dither_tile);
             ui.painter().line_segment(
@@ -563,24 +572,44 @@ pub fn pixel_fader(
                 },
             );
         });
-        let delta = ui.input_mut(|i| {
-            let mut delta = 0;
+        let (start, end) = (*range.start() as i32, *range.end() as i32);
+        let mut next = *value as i32;
+        ui.input_mut(|i| {
             for (key, step) in [
                 (egui::Key::ArrowRight, 5),
                 (egui::Key::ArrowUp, 5),
                 (egui::Key::ArrowLeft, -5),
                 (egui::Key::ArrowDown, -5),
+                (egui::Key::PageUp, 25),
+                (egui::Key::PageDown, -25),
             ] {
                 while i.consume_key(egui::Modifiers::NONE, key) {
-                    delta += step;
+                    next = (next + step).clamp(start, end);
                 }
             }
-            delta
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                next = start;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                next = end;
+            }
         });
-        if delta != 0 {
-            let next = (*value as i32 + delta).clamp(*range.start() as i32, *range.end() as i32);
-            *value = next as u32;
-        }
+        *value = next as u32;
+    }
+    // Leitores de tela ajustam o volume pelas ações de aumentar e diminuir, como no `Slider`.
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.add_action(egui::accesskit::Action::Increment);
+        node.add_action(egui::accesskit::Action::Decrement);
+    });
+    let (more, less) = ui.input(|i| {
+        (
+            i.num_accesskit_action_requests(response.id, egui::accesskit::Action::Increment),
+            i.num_accesskit_action_requests(response.id, egui::accesskit::Action::Decrement),
+        )
+    });
+    if more != 0 || less != 0 {
+        let next = *value as i32 + 5 * (more as i32 - less as i32);
+        *value = next.clamp(*range.start() as i32, *range.end() as i32) as u32;
     }
 
     let track_rect = Rect::from_min_max(
@@ -963,9 +992,40 @@ pub(in crate::ui) mod tests {
         frame(&context, &[], &mut draw);
         // Enter no controle que já tem o foco equivale ao clique.
         frame(&context, &[egui::Key::Tab], &mut draw);
+        assert!(context.memory(|memory| memory.focused()).is_some(), "nada recebeu o foco");
         frame(&context, &[egui::Key::Enter], &mut draw);
         frame(&context, &[], &mut draw);
         assert!(!changed);
+    }
+
+    #[test]
+    fn a_screen_reader_can_raise_and_lower_the_fader() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let context = egui::Context::default();
+        let mut volume = 100_u32;
+        let id = std::cell::Cell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            id.set(Some(pixel_fader(ui, &mut volume, 0..=300, Some(100), "Volume").id));
+        };
+        frame(&context, &[], &mut draw);
+        let target = id.get().expect("o fader foi desenhado").accesskit_id();
+        for (action, times) in [(Action::Increment, 2), (Action::Decrement, 1)] {
+            let events = (0..times)
+                .map(|_| {
+                    egui::Event::AccessKitActionRequest(ActionRequest {
+                        action,
+                        target_tree: TreeId::ROOT,
+                        target_node: target,
+                        data: None,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = context.run_ui(input, &mut draw);
+            output.textures_delta.clear();
+        }
+        assert_eq!(volume, 105);
     }
 
     #[test]

@@ -707,11 +707,12 @@ impl KeepApp {
     fn stopped(&mut self) {
         self.source_choices.clear();
         self.stream = Stream::Idle;
-        self.last_stream_ended = Some(Instant::now());
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
-        // Se parou sozinha, o motivo já foi avisado.
+        // Se parou sozinha, o motivo já foi avisado; e uma queda não é "encerrada com
+        // sucesso" para o mascote.
         if self.error.is_none() {
+            self.last_stream_ended = Some(Instant::now());
             self.notify("Transmissão encerrada.");
         }
     }

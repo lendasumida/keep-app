@@ -955,13 +955,27 @@ mod controls {
     }
 
     #[test]
+    fn a_stream_that_dropped_does_not_make_the_mascot_celebrate() {
+        use crate::ui::assets::MascotState;
+
+        let mut app = ready();
+        app.error = Some("A transmissão caiu.".to_owned());
+        app.stopped();
+        app.error = None;
+        assert!(!matches!(app.mascot_state().0, MascotState::Ended));
+        app.stopped();
+        assert!(matches!(app.mascot_state().0, MascotState::Ended));
+    }
+
+    #[test]
     fn the_monitor_capture_preference_cannot_change_while_on_air() {
         use keep::config::MonitorCapture;
 
         let mut app = ready();
+        app.config.monitor_capture = MonitorCapture::Compatibility;
         on_air(&mut app);
-        click(&mut app, "Compatibilidade");
-        assert_eq!(app.config.monitor_capture, MonitorCapture::Standard);
+        click(&mut app, "Padrão");
+        assert_eq!(app.config.monitor_capture, MonitorCapture::Compatibility);
         // O botão de parar continua à mão, e escolher o método não o tira da tela.
         assert!(shows(&mut app, STOP));
     }

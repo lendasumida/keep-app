@@ -34,7 +34,7 @@ impl KeepApp {
             ui.label(pixel_text("CONFIGURAÇÕES", 17.0, TEXT_PRIMARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (esc_rect, esc_resp) =
-                    ui.allocate_exact_size(vec2(48.0, 24.0), egui::Sense::click());
+                    ui.allocate_exact_size(vec2(48.0, 24.0), egui::Sense::hover());
                 paint_pixel_box(ui, esc_rect, SURFACE_SUNKEN, BORDER_STEEL, None, None, None);
                 ui.painter().text(
                     esc_rect.center(),
@@ -43,9 +43,8 @@ impl KeepApp {
                     pixel_font_small(),
                     TEXT_SECONDARY,
                 );
-                if esc_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.screen = Screen::Stream;
-                }
+                // Só uma dica da tecla: quem clica usa a seta ao lado.
+                esc_resp.on_hover_text("A tecla Esc também volta");
             });
         });
     }
@@ -299,7 +298,7 @@ impl KeepApp {
                 }
                 Some(Ok(report)) if report.days == self.report_days => relay_report(ui, report),
                 _ => {
-                    ui.label(body_text("Consultando…", 12.5, TEXT_MUTED));
+                    ui.label(body_text("Consultando o consumo…", 12.5, TEXT_MUTED));
                 }
             }
         });
