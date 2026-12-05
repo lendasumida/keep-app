@@ -68,6 +68,9 @@ const LIVE_FOCUSED: Duration = Duration::from_millis(100);
 const LIVE_BACKGROUND: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(1);
 const PHOTO_RETRY: Duration = Duration::from_secs(30);
+/// Fotos da lista guardadas, e baixadas ao mesmo tempo.
+const PHOTO_LIMIT: usize = 64;
+const PHOTO_TASKS: usize = 4;
 /// Espera entre tentativas de gravar as configurações depois de uma falha.
 const SAVE_RETRY: Duration = Duration::from_secs(5);
 /// Espera entre pedidos do atalho recusado, que outro programa pode soltar logo depois.
@@ -162,6 +165,8 @@ pub struct KeepApp {
     saved: Config,
     /// Quando a gravação das configurações falhou pela última vez.
     save_failed: Option<Instant>,
+    /// O último volume visto e quando ele mudou: ajustes seguidos viram uma gravação só.
+    volume_seen: (u32, Instant),
     /// O aviso dessa falha, separado para não esconder nem ser escondido por outro erro.
     save_warning: bool,
     server_input: String,
@@ -318,6 +323,7 @@ impl KeepApp {
             screen: Screen::Stream,
             saved: config.clone(),
             save_failed: None,
+            volume_seen: (config.audio.volume, Instant::now()),
             save_warning: false,
             server_input: config.server_url.clone(),
             selection: Arc::new(Mutex::new(config.audio.clone())),
@@ -565,11 +571,16 @@ impl KeepApp {
     }
 
     /// Mantém a foto pronta ou em andamento; tentativas recusadas podem ser repetidas.
+    /// Só `PHOTO_TASKS` baixam ao mesmo tempo; as outras esperam a vez.
     fn fetch_photo(&mut self, url: &str, now: Instant) {
         match self.photos.get(url) {
             Some(Photo::Ready(_) | Photo::Loading) => return,
             Some(Photo::RetryAt(at)) if *at > now => return,
             _ => {}
+        }
+        let loading = self.photos.values().filter(|photo| matches!(photo, Photo::Loading)).count();
+        if loading >= PHOTO_TASKS {
+            return;
         }
         let requested = url.to_owned();
         let started = self.mailbox.spawn("photo", move |mailbox| {
@@ -580,6 +591,16 @@ impl KeepApp {
         });
         let state = if started { Photo::Loading } else { Photo::RetryAt(now + PHOTO_RETRY) };
         self.photos.insert(url.to_owned(), state);
+    }
+
+    /// Larga as fotos que a lista não mostra mais. Uma que ainda baixa fica até terminar:
+    /// ela conta no limite de tarefas, e o resultado só vale para quem a pediu.
+    fn keep_photos(&mut self, wanted: &[String]) {
+        // Lista vazia é a queda passageira da conexão: as fotos ficam para a volta, sem baixar de novo.
+        if wanted.is_empty() {
+            return;
+        }
+        self.photos.retain(|url, photo| matches!(photo, Photo::Loading) || wanted.contains(url));
     }
 
     fn apply_server(&mut self) {
@@ -697,6 +718,10 @@ impl KeepApp {
                     }
                 }
                 Event::Photo(url, image) => {
+                    // Só quem ainda espera a resposta a recebe: uma foto largada não volta.
+                    if !matches!(self.photos.get(&url), Some(Photo::Loading)) {
+                        continue;
+                    }
                     let state = image.map_or_else(
                         || Photo::RetryAt(Instant::now() + PHOTO_RETRY),
                         |image| {
@@ -880,7 +905,7 @@ impl KeepApp {
     }
 
     /// Leva mudanças da tela para o disco e para a transmissão em andamento.
-    fn persist(&mut self) {
+    fn persist(&mut self, flush: bool) {
         // Só quando muda: repetir desfaria a volta de uma troca que falhou.
         if let Stream::Live(session) = &self.stream
             && self.config.stretch != self.live_stretch
@@ -898,9 +923,21 @@ impl KeepApp {
         if self.preview.is_some() {
             return;
         }
+        // O som já acompanha o controle (acima); só a gravação do volume espera a mão soltar.
+        let now = Instant::now();
+        let pointer_down = self.mailbox.context.input(|i| i.pointer.any_down());
+        let deferred = !flush
+            && volume_deferred(&self.config, &self.saved, &mut self.volume_seen, pointer_down, now);
+        if deferred {
+            self.mailbox.context.request_repaint_after(VOLUME_SETTLE);
+        }
+        let to_save = config_to_save(&self.config, &self.saved, deferred);
+        if deferred && to_save == self.saved {
+            return;
+        }
         let already_failing = self.save_failed.is_some();
         let result = save_changes(
-            &self.config,
+            &to_save,
             &mut self.saved,
             &mut self.save_failed,
             Instant::now(),
@@ -946,7 +983,7 @@ impl eframe::App for KeepApp {
         self.receive(context);
         // Também aqui: com a janela escondida `ui` não roda, e uma gravação que falhou
         // precisa ser tentada de novo.
-        self.persist();
+        self.persist(false);
         // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
         if self.restarting && context.input(|i| i.viewport().close_requested()) {
             context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -968,7 +1005,7 @@ impl eframe::App for KeepApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
-        self.persist();
+        self.persist(false);
     }
 
     /// Fechar a janela encerra a transmissão e espera a sala ser avisada.
@@ -979,7 +1016,7 @@ impl eframe::App for KeepApp {
         }
         self.sync_choice();
         self.save_failed = None;
-        self.persist();
+        self.persist(true);
         (self.system.finish_account)();
         // Antes de encerrar a transmissão, que demora: quem reabrir logo não é barrado.
         self.instance = None;
@@ -1017,6 +1054,35 @@ impl SupportProbe {
         self.answer = found;
         found
     }
+}
+
+/// Quanto tempo o volume fica parado antes de ser gravado, se a mão não o está segurando.
+const VOLUME_SETTLE: Duration = Duration::from_millis(300);
+
+/// Se só a gravação do volume deve esperar: ele mudou e ainda está sendo ajustado, com o
+/// ponteiro apertado ou há menos de `VOLUME_SETTLE` da última mudança.
+fn volume_deferred(
+    config: &Config,
+    saved: &Config,
+    seen: &mut (u32, Instant),
+    pointer_down: bool,
+    now: Instant,
+) -> bool {
+    let volume = config.audio.volume;
+    if volume != seen.0 {
+        *seen = (volume, now);
+    }
+    volume != saved.audio.volume
+        && (pointer_down || now.saturating_duration_since(seen.1) < VOLUME_SETTLE)
+}
+
+/// O que gravar agora: tudo o que a pessoa mudou, com o volume antigo enquanto ele espera.
+fn config_to_save(config: &Config, saved: &Config, defer_volume: bool) -> Config {
+    let mut copy = config.clone();
+    if defer_volume {
+        copy.audio.volume = saved.audio.volume;
+    }
+    copy
 }
 
 /// Grava as configurações que mudaram. `saved` só avança quando a gravação dá certo; uma

@@ -12,7 +12,7 @@ use keep::{
 };
 
 use super::{
-    Event, KeepApp, Mailbox, Photo,
+    Event, KeepApp, Mailbox, PHOTO_LIMIT, Photo,
     widgets::{ACCENT, GREEN, RED, SIDEBAR, SURFACE, YELLOW, focus_ring, watching},
 };
 
@@ -162,10 +162,12 @@ impl KeepApp {
         let lives = std::mem::take(&mut self.live_list.lives);
         let now = Instant::now();
         let mut focused = None;
+        let wanted = wanted_photos(&lives);
+        self.keep_photos(&wanted);
+        for url in &wanted {
+            self.fetch_photo(url, now);
+        }
         for live in &lives {
-            if let Some(url) = &live.avatar_url {
-                self.fetch_photo(url, now);
-            }
             focused = self.live_button(ui, live).or(focused);
         }
         self.live_list.focused = focused;
@@ -219,6 +221,21 @@ impl KeepApp {
         }
         focused
     }
+}
+
+/// As fotos que a lista pede, sem repetir e só as primeiras `PHOTO_LIMIT`: as outras lives
+/// mostram a inicial.
+pub(super) fn wanted_photos(lives: &[Live]) -> Vec<String> {
+    let mut wanted: Vec<String> = Vec::new();
+    for url in lives.iter().filter_map(|live| live.avatar_url.as_ref()) {
+        if wanted.len() == PHOTO_LIMIT {
+            break;
+        }
+        if !wanted.contains(url) {
+            wanted.push(url.clone());
+        }
+    }
+    wanted
 }
 
 /// Abre a conexão da lista de lives; as novidades chegam pela caixa da janela, marcadas
