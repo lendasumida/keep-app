@@ -4,10 +4,11 @@ use std::io::Read;
 
 use super::{
     Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
-    finish_login, follow_rejected_switch, hotkey_needs_request, idle_source, merge_windows,
-    missing_text, newly_shown, save_changes, screen_notice, start_warning,
-    test_support::{app_without_tasks, open_windows},
-    window_label,
+    VOLUME_SETTLE, config_to_save, finish_login, follow_rejected_switch, hotkey_needs_request,
+    idle_source, merge_windows, missing_text, newly_shown, save_changes, screen_notice,
+    start_warning,
+    test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started},
+    volume_deferred, window_label,
 };
 use eframe::egui;
 use keep::{
@@ -1212,4 +1213,186 @@ mod controls {
         assert!(started().is_empty());
         assert!(matches!(app.stream, Stream::Live(_)));
     }
+}
+
+/// Um redesenho de `persist`: o que seria gravado agora, sem tocar no disco.
+fn persist_step(
+    config: &Config,
+    saved: &mut Config,
+    seen: &mut (u32, Instant),
+    failed_at: &mut Option<Instant>,
+    pointer_down: bool,
+    now: Instant,
+    writes: &mut Vec<u32>,
+) {
+    let deferred = volume_deferred(config, saved, seen, pointer_down, now);
+    let to_save = config_to_save(config, saved, deferred);
+    if deferred && to_save == *saved {
+        return;
+    }
+    save_changes(&to_save, saved, failed_at, now, |c| {
+        writes.push(c.audio.volume);
+        Ok(())
+    });
+}
+
+#[test]
+fn dragging_volume_does_not_write_and_releasing_writes_once() {
+    let mut config = Config::default();
+    let mut saved = config.clone();
+    let start = Instant::now();
+    let mut seen = (config.audio.volume, start);
+    let (mut failed, mut writes) = (None, Vec::new());
+    for step in 1..=100u32 {
+        config.audio.volume = 100 + step;
+        let now = start + Duration::from_millis(u64::from(step) * 50);
+        // Segurando o ponteiro, mesmo parado por muito tempo.
+        persist_step(&config, &mut saved, &mut seen, &mut failed, true, now, &mut writes);
+    }
+    assert!(writes.is_empty());
+    let released = start + Duration::from_millis(5_100);
+    persist_step(&config, &mut saved, &mut seen, &mut failed, false, released, &mut writes);
+    // Soltou, mas a última mudança foi há 100 ms: ainda espera.
+    assert!(writes.is_empty());
+    let later = start + Duration::from_millis(5_000) + VOLUME_SETTLE;
+    persist_step(&config, &mut saved, &mut seen, &mut failed, false, later, &mut writes);
+    persist_step(&config, &mut saved, &mut seen, &mut failed, false, later, &mut writes);
+    assert_eq!(writes, vec![200]);
+}
+
+#[test]
+fn keyboard_volume_waits_300ms() {
+    let mut config = Config::default();
+    let saved = config.clone();
+    let start = Instant::now();
+    let mut seen = (config.audio.volume, start);
+    config.audio.volume = 105;
+    assert!(volume_deferred(&config, &saved, &mut seen, false, start));
+    let almost = start + VOLUME_SETTLE - Duration::from_millis(1);
+    assert!(volume_deferred(&config, &saved, &mut seen, false, almost));
+    assert!(!volume_deferred(&config, &saved, &mut seen, false, start + VOLUME_SETTLE));
+}
+
+#[test]
+fn other_settings_save_while_volume_is_deferred() {
+    let mut config = Config::default();
+    let mut saved = config.clone();
+    let start = Instant::now();
+    let mut seen = (config.audio.volume, start);
+    let (mut failed, mut writes) = (None, Vec::new());
+    config.audio.volume = 150;
+    config.stretch = !config.stretch;
+    persist_step(&config, &mut saved, &mut seen, &mut failed, true, start, &mut writes);
+    // Gravou a outra preferência com o volume antigo, e o volume segue pendente.
+    assert_eq!(writes, vec![100]);
+    assert_eq!(saved.stretch, config.stretch);
+    assert_eq!(saved.audio.volume, 100);
+    // Voltar ao volume salvo não deixa nada pendente.
+    config.audio.volume = 100;
+    persist_step(&config, &mut saved, &mut seen, &mut failed, false, start, &mut writes);
+    assert_eq!(writes, vec![100]);
+}
+
+#[test]
+fn a_failed_volume_write_is_retried_and_exit_flushes_it() {
+    let mut config = Config::default();
+    let mut saved = config.clone();
+    let start = Instant::now();
+    config.audio.volume = 130;
+    let mut failed = None;
+    // Na saída, `persist(true)` não adia: grava o último valor, e uma falha não avança `saved`.
+    let result = save_changes(
+        &config_to_save(&config, &saved, false),
+        &mut saved,
+        &mut failed,
+        start,
+        |_| Err(anyhow::anyhow!("disco cheio")),
+    );
+    assert!(matches!(result, Some(Err(_))));
+    assert_eq!(saved.audio.volume, 100);
+    assert!(failed.is_some());
+}
+fn live_with_photo(index: usize) -> keep::lives::Live {
+    keep::lives::Live {
+        room_id: format!("sala{index}"),
+        host_id: index.to_string(),
+        name: format!("Pessoa {index}"),
+        avatar_url: Some(format!("https://cdn.discordapp.com/{}.png", index % 150)),
+        url: String::new(),
+        viewers: 0,
+    }
+}
+
+#[test]
+fn only_the_first_distinct_photos_of_the_list_are_wanted() {
+    let lives: Vec<_> = (0..400).map(live_with_photo).collect();
+    let wanted = super::sidebar::wanted_photos(&lives);
+    assert_eq!(wanted.len(), super::PHOTO_LIMIT);
+    assert_eq!(wanted.iter().collect::<std::collections::HashSet<_>>().len(), wanted.len());
+    assert_eq!(wanted[0], "https://cdn.discordapp.com/0.png");
+}
+
+#[test]
+fn photos_download_four_at_a_time_and_a_finished_one_frees_a_place() {
+    let mut app = app_with_recorded_tasks();
+    started();
+    let now = Instant::now();
+    let urls: Vec<String> =
+        (0..10).map(|i| format!("https://cdn.discordapp.com/{i}.png")).collect();
+    for _ in 0..3 {
+        for url in &urls {
+            app.fetch_photo(url, now);
+        }
+    }
+    assert_eq!(started().len(), 4);
+    // Uma termina com erro: a vaga é liberada, e ela mesma só volta depois de 30 s.
+    app.mailbox.post(super::Event::Photo(urls[0].clone(), None));
+    let context = app.mailbox.context.clone();
+    app.receive(&context);
+    for url in &urls {
+        app.fetch_photo(url, now);
+    }
+    assert_eq!(started().len(), 1);
+    assert_ne!(started_url(&app, &urls[0]), "carregando");
+}
+
+fn started_url(app: &KeepApp, url: &str) -> &'static str {
+    match app.photos.get(url) {
+        Some(super::Photo::Loading) => "carregando",
+        Some(super::Photo::RetryAt(_)) => "depois",
+        Some(super::Photo::Ready(_)) => "pronta",
+        None => "ausente",
+    }
+}
+
+#[test]
+fn a_dropped_photo_stays_dropped_when_its_late_answer_arrives() {
+    let mut app = app_with_recorded_tasks();
+    started();
+    let now = Instant::now();
+    let (kept, left, loading) = (
+        "https://cdn.discordapp.com/1.png".to_owned(),
+        "https://cdn.discordapp.com/2.png".to_owned(),
+        "https://cdn.discordapp.com/3.png".to_owned(),
+    );
+    app.fetch_photo(&left, now);
+    app.mailbox.post(super::Event::Photo(left.clone(), None));
+    let context = app.mailbox.context.clone();
+    app.receive(&context);
+    app.fetch_photo(&loading, now);
+    app.photos.insert(kept.clone(), super::Photo::RetryAt(now));
+    // A lista já não pede a 2 nem a 1; a 3 ainda baixa e fica até terminar.
+    // Lista vazia (conexão caída por um instante) não larga nada.
+    app.keep_photos(&[]);
+    assert_eq!(started_url(&app, &kept), "depois");
+    app.keep_photos(&["https://cdn.discordapp.com/9.png".to_owned()]);
+    assert_eq!(started_url(&app, &left), "ausente");
+    assert_eq!(started_url(&app, &kept), "ausente");
+    assert_eq!(started_url(&app, &loading), "carregando");
+    // Uma resposta atrasada de quem foi largado não recria a entrada; a da que baixa vale.
+    app.mailbox.post(super::Event::Photo(left.clone(), None));
+    app.mailbox.post(super::Event::Photo(loading.clone(), None));
+    app.receive(&context);
+    assert_eq!(started_url(&app, &left), "ausente");
+    assert_eq!(started_url(&app, &loading), "depois");
 }
