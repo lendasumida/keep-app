@@ -1,10 +1,10 @@
-//! Barra lateral com quem está ao vivo, à maneira da lista de servidores do Discord:
-//! só as fotos, e o nome ao passar o mouse.
+//! Barra lateral em pixel art com navegação do Keep, quem está ao vivo e atalho de
+//! configurações: preserva as fotos reais dentro de molduras pixeladas sem filtros.
 
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use keep::{
     account::Account,
     lives::{Live, Update, Watcher},
@@ -12,16 +12,17 @@ use keep::{
 };
 
 use super::{
-    Event, KeepApp, Mailbox, PHOTO_LIMIT, Photo,
-    widgets::{ACCENT, GREEN, RED, SIDEBAR, SURFACE, YELLOW, focus_ring, watching},
+    Event, KeepApp, Mailbox, PHOTO_LIMIT, Photo, Screen,
+    assets::{PixelAssets, PixelIcon},
+    widgets::{
+        ACCENT, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, INK, PIXEL_RADIUS, RED, SIDEBAR, SURFACE,
+        SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, YELLOW, focus_ring,
+        paint_pixel_box, paint_sprite, pixel_avatar, pixel_font, watching,
+    },
 };
 
-const WIDTH: f32 = 60.0;
-const PHOTO: f32 = 40.0;
-/// Espaço em volta da foto para o anel não ser cortado.
-const RING: f32 = 2.0;
-/// Cinza dos avisos da barra.
-const MUTED: Color32 = Color32::from_rgb(128, 132, 142);
+const WIDTH: f32 = 68.0;
+const PHOTO: f32 = 42.0;
 /// Janela fora de vista por esse tempo fecha a conexão: ninguém está olhando a lista.
 const HIDDEN_LIMIT: Duration = Duration::from_secs(30);
 
@@ -83,6 +84,10 @@ impl LiveList {
             None => Placeholder::Loading,
         })
     }
+
+    pub(super) fn is_confirmed_empty(&self) -> bool {
+        self.connected && self.lives.is_empty() && self.problem.is_none()
+    }
 }
 
 impl KeepApp {
@@ -136,25 +141,119 @@ impl KeepApp {
         if self.account.is_none() {
             return;
         }
-        let side = ((WIDTH - PHOTO - 2.0 * RING) / 2.0) as i8;
-        let margin = egui::Margin::symmetric(side, 8);
-        let frame = egui::Frame::new().fill(SIDEBAR).inner_margin(margin);
+        let side = ((WIDTH - PHOTO) / 2.0) as i8;
+        let margin = egui::Margin::symmetric(side, 10);
+        let frame =
+            egui::Frame::new().fill(SIDEBAR).stroke(Stroke::new(1.5, INK)).inner_margin(margin);
+
         egui::Panel::left("lives")
             .frame(frame)
             .resizable(false)
             .show_separator_line(false)
             .exact_size(WIDTH)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        self.live_buttons(ui);
-                        if let Some(placeholder) = self.live_list.placeholder() {
-                            placeholder_icon(ui, &placeholder);
-                        }
-                    });
+                self.rail_home_button(ui);
+                paint_copper_divider(ui);
+
+                // Reserva espaço inferior para o botão de configurações e LED de conexão.
+                let footer_reserve = 56.0;
+                let list_h = (ui.available_height() - footer_reserve).max(80.0);
+                ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
+                    egui::ScrollArea::vertical()
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            self.live_buttons(ui);
+                            if let Some(placeholder) = self.live_list.placeholder() {
+                                placeholder_icon(ui, &self.assets, &placeholder);
+                            }
+                        });
+                });
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    self.rail_status_led(ui);
+                    ui.add_space(4.0);
+                    self.rail_settings_button(ui);
+                });
             });
+    }
+
+    fn rail_home_button(&mut self, ui: &mut Ui) {
+        let active = self.screen == Screen::Stream;
+        let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, PHOTO), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, "Central de Transmissão")
+        });
+        let hovered = response.hovered();
+        if active || hovered {
+            paint_left_indicator(ui, rect, if active { 26.0 } else { 14.0 }, ACCENT_GLOW);
+        }
+        let bg = if active {
+            ACCENT
+        } else if hovered {
+            SURFACE_ELEVATED
+        } else {
+            SURFACE
+        };
+        let border = if active || hovered { ACCENT_GLOW } else { INK };
+        paint_pixel_box(ui, rect, bg, border, Some(BORDER_STEEL), None, None);
+        let badge_rect = Rect::from_center_size(rect.center(), vec2(32.0, 32.0));
+        paint_sprite(ui, badge_rect, self.assets.icon(PixelIcon::KeepBadge), Color32::WHITE);
+        focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+
+        let resp = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Keep · Central de Transmissão");
+        if resp.clicked() {
+            self.screen = Screen::Stream;
+        }
+    }
+
+    fn rail_settings_button(&mut self, ui: &mut Ui) {
+        let active = self.screen == Screen::Settings;
+        let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, 36.0), Sense::click());
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Configurações"));
+        let hovered = response.hovered();
+        if active || hovered {
+            paint_left_indicator(ui, rect, if active { 22.0 } else { 12.0 }, COPPER);
+        }
+        let bg = if active {
+            SURFACE_ELEVATED
+        } else if hovered {
+            SURFACE
+        } else {
+            SURFACE_SUNKEN
+        };
+        let border = if active {
+            COPPER
+        } else if hovered {
+            ACCENT_GLOW
+        } else {
+            INK
+        };
+        paint_pixel_box(ui, rect, bg, border, Some(BORDER_STEEL), None, None);
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
+        paint_sprite(ui, icon_rect, self.assets.icon(PixelIcon::Gear), Color32::WHITE);
+        focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+
+        let resp =
+            response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Configurações");
+        if resp.clicked() {
+            self.screen = Screen::Settings;
+        }
+    }
+
+    fn rail_status_led(&self, ui: &mut Ui) {
+        let (color, label) = match (&self.live_list.problem, self.live_list.connected) {
+            (Some(problem), _) => (YELLOW, format!("Lista de lives: {problem}")),
+            (None, true) => (GREEN, "Conectado à lista de lives".to_owned()),
+            (None, false) => (TEXT_MUTED, "Conectando à lista de lives…".to_owned()),
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(18.0, 8.0), Sense::hover());
+        paint_pixel_box(ui, rect, SURFACE_SUNKEN, INK, None, None, None);
+        ui.painter().rect_filled(rect.shrink(2.0), CornerRadius::ZERO, color);
+        response.on_hover_text(label);
     }
 
     fn live_buttons(&mut self, ui: &mut Ui) {
@@ -175,37 +274,56 @@ impl KeepApp {
     }
 
     fn live_button(&mut self, ui: &mut Ui, live: &Live) -> Option<egui::Id> {
-        let (_, space) = ui.allocate_space(vec2(PHOTO, PHOTO) + vec2(RING, RING) * 2.0);
+        // O identificador vem da sala, não da posição: o foco acompanha a live se a lista
+        // mudar de ordem.
+        let (_, rect) = ui.allocate_space(vec2(PHOTO, PHOTO));
         let id = ui.make_persistent_id(("live", &live.room_id));
-        let response = ui.interact(space, id, Sense::click());
-        let area = space.shrink(RING);
+        let response = ui.interact(rect, id, Sense::click());
         let mine = self.account.as_ref().is_some_and(|a| a.user.id == live.host_id);
-        // Como no Discord, o círculo vira um quadrado arredondado sob o mouse.
-        let round = ui.ctx().animate_bool(response.id, response.hovered());
-        let corner = CornerRadius::same(egui::lerp(PHOTO / 2.0..=12.0, round).round() as u8);
-        let photo = live.avatar_url.as_ref().and_then(|url| self.photos.get(url));
-        match photo {
-            Some(Photo::Ready(texture)) => {
-                egui::Image::new(texture).corner_radius(corner).paint_at(ui, area);
-            }
-            _ => {
-                ui.painter().rect_filled(area, corner, ACCENT);
-                ui.painter().text(
-                    area.center(),
-                    egui::Align2::CENTER_CENTER,
-                    initial(&live.name),
-                    egui::FontId::proportional(18.0),
-                    Color32::WHITE,
-                );
-            }
+        let hovered = response.hovered();
+        let ring = if hovered {
+            ACCENT_GLOW
+        } else if mine {
+            GREEN
+        } else {
+            RED
+        };
+        paint_left_indicator(
+            ui,
+            rect,
+            if hovered { 22.0 } else { 10.0 },
+            if mine { GREEN } else { RED },
+        );
+
+        let photo = match live.avatar_url.as_ref().and_then(|url| self.photos.get(url)) {
+            Some(Photo::Ready(texture)) => Some(texture),
+            _ => None,
+        };
+        pixel_avatar(ui, rect, photo, &initial(&live.name), ring, ACCENT);
+
+        // Indicador numérico compacto de espectadores no canto inferior direito
+        if live.viewers > 0 {
+            let count = live.viewers.min(99).to_string();
+            let badge_w = if live.viewers >= 10 { 18.0 } else { 14.0 };
+            let badge_rect = Rect::from_min_size(
+                pos2(rect.right() - badge_w + 1.0, rect.bottom() - 13.0),
+                vec2(badge_w, 14.0),
+            );
+            paint_pixel_box(ui, badge_rect, if mine { GREEN } else { RED }, INK, None, None, None);
+            ui.painter().text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                count,
+                pixel_font(10.0),
+                INK,
+            );
         }
-        let ring = if mine { GREEN } else { RED };
-        ui.painter().rect_stroke(area, corner, Stroke::new(RING, ring), StrokeKind::Outside);
+
         response.widget_info(|| {
             let name = format!("{}, {}", live_name(live, mine), watching(live.viewers as usize));
             egui::WidgetInfo::labeled(egui::Role::Button, true, name)
         });
-        focus_ring(ui, &response, area, corner);
+        focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
         // As setas resolvem o foco no fim do quadro, depois de `gained_focus`.
         let focused = response.has_focus().then_some(response.id);
         if focused.is_some() && (focused != self.live_list.focused || response.gained_focus()) {
@@ -259,47 +377,51 @@ pub(super) fn watch_lives(
     )
 }
 
-/// Ocupa o lugar das fotos: um sinal de transmissão apagado, ou "!" sem a lista. Sem anel,
-/// para não ser confundido com alguém ao vivo, e sem clique.
-fn placeholder_icon(ui: &mut Ui, placeholder: &Placeholder) {
-    let (space, response) =
-        ui.allocate_exact_size(vec2(PHOTO, PHOTO) + vec2(RING, RING) * 2.0, Sense::hover());
-    let center = space.center();
-    let painter = ui.painter();
-    painter.circle_filled(center, PHOTO / 2.0, SURFACE);
-    let text = match placeholder {
+fn paint_left_indicator(ui: &Ui, item_rect: Rect, height: f32, color: Color32) {
+    let pill = Rect::from_center_size(
+        pos2(item_rect.left() - 8.0, item_rect.center().y),
+        vec2(4.0, height),
+    );
+    ui.painter().rect_filled(pill, CornerRadius::ZERO, color);
+}
+
+fn paint_copper_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)],
+        Stroke::new(1.5, BORDER_STEEL),
+    );
+    ui.painter().rect_filled(
+        Rect::from_center_size(pos2(rect.center().x, y), vec2(4.0, 4.0)),
+        CornerRadius::ZERO,
+        COPPER,
+    );
+}
+
+/// Ocupa o lugar das fotos: antena pixelada apagada ou alerta sem a lista. Sem clique.
+fn placeholder_icon(ui: &mut Ui, assets: &PixelAssets, placeholder: &Placeholder) {
+    let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, PHOTO), Sense::hover());
+    paint_pixel_box(ui, rect, SURFACE_SUNKEN, INK, Some(BORDER_STEEL), None, None);
+    let (icon, text) = match placeholder {
         Placeholder::Unavailable(problem) => {
-            painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                "!",
-                egui::FontId::proportional(20.0),
-                YELLOW,
-            );
-            format!("Lista de lives indisponível\n{problem}")
+            (PixelIcon::RadioWarn, format!("Lista de lives indisponível\n{problem}"))
         }
-        Placeholder::Loading | Placeholder::Empty => {
-            painter.circle_filled(center, 2.6, MUTED);
-            // Duas ondas de cada lado do ponto.
-            for radius in [7.0, 12.0] {
-                for middle in [0.0, std::f32::consts::PI] {
-                    let arc = (0..=16)
-                        .map(|step| {
-                            let angle = middle - 0.75 + step as f32 / 16.0 * 1.5;
-                            center + egui::Vec2::angled(angle) * radius
-                        })
-                        .collect();
-                    painter.add(egui::Shape::line(arc, Stroke::new(1.6, MUTED)));
-                }
-            }
-            if *placeholder == Placeholder::Empty {
-                "Ninguém ao vivo agora".to_owned()
-            } else {
-                "Carregando a lista de lives…".to_owned()
-            }
-        }
+        Placeholder::Empty => (PixelIcon::RadioOff, "Ninguém ao vivo agora".to_owned()),
+        Placeholder::Loading => (PixelIcon::RadioOff, "Carregando a lista de lives…".to_owned()),
     };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &text));
+    let icon_rect = Rect::from_center_size(rect.center(), vec2(24.0, 24.0));
+    paint_sprite(ui, icon_rect, assets.icon(icon), Color32::WHITE);
+    if matches!(placeholder, Placeholder::Loading) {
+        ui.painter().text(
+            pos2(rect.center().x, rect.bottom() - 7.0),
+            Align2::CENTER_CENTER,
+            "...",
+            pixel_font(10.0),
+            TEXT_PRIMARY,
+        );
+    }
     response.on_hover_text(text);
 }
 
@@ -401,7 +523,8 @@ mod tests {
     fn the_empty_lives_icon_has_an_accessible_name() {
         use crate::ui::widgets::tests::{frame, labels};
         let context = egui::Context::default();
-        let output = frame(&context, &[], |ui| placeholder_icon(ui, &Placeholder::Empty));
+        let assets = crate::ui::assets::PixelAssets::load(&context);
+        let output = frame(&context, &[], |ui| placeholder_icon(ui, &assets, &Placeholder::Empty));
         assert!(labels(&output).iter().any(|name| name == "Ninguém ao vivo agora"));
     }
 
@@ -434,11 +557,8 @@ mod tests {
         assert_eq!(list.placeholder(), Some(Placeholder::Loading));
         list.apply(Update::Lives(Vec::new()));
         assert_eq!(list.placeholder(), Some(Placeholder::Empty));
-        // Uma queda de rotina (o servidor renova a conexão de hora em hora) não é alarme:
-        // só quando a nova tentativa também falha.
         list.apply(Update::Offline("A conexão caiu.".into()));
         assert_eq!(list.placeholder(), Some(Placeholder::Loading));
-        // Sem conexão não se sabe se há alguém ao vivo.
         list.apply(Update::Offline("Sem rede.".into()));
         assert_eq!(list.placeholder(), Some(Placeholder::Unavailable("Sem rede.")));
         let live = Live {

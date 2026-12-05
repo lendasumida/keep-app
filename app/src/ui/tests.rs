@@ -610,7 +610,7 @@ mod controls {
     fn esc_leaves_the_server_field_before_leaving_settings() {
         let mut app = ready();
         click(&mut app, "Configurações");
-        click(&mut app, "Avançado");
+        click(&mut app, "AVANÇADO");
         let field = text_field_position(&mut app, "https://keep.invalid");
         click_at(&mut app, field);
         assert!(app.mailbox.context.egui_wants_keyboard_input());
@@ -952,6 +952,18 @@ mod controls {
 
         let mut app = with_the_game(false, false);
         assert!(!shows(&mut app, "Compatibilidade"));
+    }
+
+    #[test]
+    fn the_monitor_capture_preference_cannot_change_while_on_air() {
+        use keep::config::MonitorCapture;
+
+        let mut app = ready();
+        on_air(&mut app);
+        click(&mut app, "Compatibilidade");
+        assert_eq!(app.config.monitor_capture, MonitorCapture::Standard);
+        // O botão de parar continua à mão, e escolher o método não o tira da tela.
+        assert!(shows(&mut app, STOP));
     }
 
     #[test]

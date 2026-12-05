@@ -1,6 +1,7 @@
 //! A janela do Keep: estado e tarefas em segundo plano. O desenho fica em `view` (a
-//! estrutura), `stream` e `settings` (as telas), `sidebar` e `widgets`.
+//! estrutura), `stream` e `settings` (as telas), `sidebar`, `widgets`, `theme` e `assets`.
 
+mod assets;
 mod auth;
 mod choice;
 #[cfg(debug_assertions)]
@@ -9,6 +10,7 @@ mod settings;
 mod sidebar;
 mod stream;
 mod tasks;
+mod theme;
 mod updates;
 mod view;
 mod widgets;
@@ -172,8 +174,8 @@ pub struct KeepApp {
     server_input: String,
     account: Option<Account>,
     avatar: Option<egui::TextureHandle>,
-    /// Logotipo da tela de entrada.
-    logo: egui::TextureHandle,
+    /// Cache de texturas pixel art e logotipo oficial.
+    assets: Arc<assets::PixelAssets>,
     /// Presente enquanto o login está em andamento; ligar cancela.
     login: Option<Arc<AtomicBool>>,
     monitors: Vec<Source>,
@@ -199,6 +201,8 @@ pub struct KeepApp {
     /// Janela minimizada ou só na bandeja.
     away: bool,
     stream: Stream,
+    /// Instante do encerramento recente para o mascote exibir a reação correspondente.
+    last_stream_ended: Option<Instant>,
     error: Option<String>,
     link_copied: bool,
     release: Option<Release>,
@@ -244,6 +248,8 @@ pub struct KeepApp {
     photos: HashMap<String, Photo>,
     #[cfg(debug_assertions)]
     preview: Option<preview::Preview>,
+    #[cfg(debug_assertions)]
+    preview_live: bool,
 }
 
 impl KeepApp {
@@ -279,8 +285,8 @@ impl KeepApp {
         widgets::theme(&cc.egui_ctx);
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
-        let logo = cc.egui_ctx.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR);
-        let mut app = Self::blank(mailbox, events, Config::load(), logo);
+        let assets = Arc::new(assets::PixelAssets::load(&cc.egui_ctx));
+        let mut app = Self::blank(mailbox, events, Config::load(), assets);
         #[cfg(debug_assertions)]
         {
             app.preview = preview::Preview::from_env();
@@ -305,6 +311,10 @@ impl KeepApp {
             if std::env::var_os("KEEP_UI_PREVIEW_SETTINGS").is_some() {
                 app.screen = Screen::Settings;
             }
+            // `KEEP_UI_PREVIEW_LIVE` mostra o HUD de transmissão ativa em desenvolvimento.
+            if std::env::var_os("KEEP_UI_PREVIEW_LIVE").is_some() && !signed_out {
+                app.preview_live = true;
+            }
         }
         app
     }
@@ -314,7 +324,7 @@ impl KeepApp {
         mailbox: Mailbox,
         events: mpsc::Receiver<Event>,
         config: Config,
-        logo: egui::TextureHandle,
+        assets: Arc<assets::PixelAssets>,
     ) -> Self {
         Self {
             mailbox,
@@ -330,7 +340,7 @@ impl KeepApp {
             config,
             account: None,
             avatar: None,
-            logo,
+            assets,
             login: None,
             monitors: Vec::new(),
             windows: Vec::new(),
@@ -345,6 +355,7 @@ impl KeepApp {
             apps_wanted: Arc::default(),
             away: false,
             stream: Stream::Idle,
+            last_stream_ended: None,
             error: None,
             link_copied: false,
             release: None,
@@ -375,6 +386,8 @@ impl KeepApp {
             photos: HashMap::new(),
             #[cfg(debug_assertions)]
             preview: None,
+            #[cfg(debug_assertions)]
+            preview_live: false,
         }
     }
 
@@ -627,6 +640,7 @@ impl KeepApp {
             }
         };
         self.error = None;
+        self.last_stream_ended = None;
         self.link_copied = false;
         self.source_choices.clear();
         self.stream = Stream::Starting;
@@ -684,12 +698,69 @@ impl KeepApp {
     fn stopped(&mut self) {
         self.source_choices.clear();
         self.stream = Stream::Idle;
+        self.last_stream_ended = Some(Instant::now());
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
         // Se parou sozinha, o motivo já foi avisado.
         if self.error.is_none() {
             self.notify("Transmissão encerrada.");
         }
+    }
+
+    pub(super) fn mascot_state(&self) -> (assets::MascotState, &'static str) {
+        use assets::MascotState;
+        #[cfg(debug_assertions)]
+        if self.preview_live {
+            return (MascotState::Live, "NO AR");
+        }
+        match &self.stream {
+            Stream::Live(session) => {
+                let status = session.status();
+                let problem = matches!(status.phase, Phase::Reconnecting)
+                    || status.video.problem.is_some()
+                    || status.video.notice.is_some()
+                    || status.video.switch_problem.is_some()
+                    || status.video.rate_problem.is_some()
+                    || status.audio_problem.is_some();
+                if problem {
+                    (MascotState::Warn, "ATENÇÃO")
+                } else if matches!(status.phase, Phase::Connecting) {
+                    (MascotState::Prep, "CONECTANDO")
+                } else {
+                    (MascotState::Live, "NO AR")
+                }
+            }
+            Stream::Starting | Stream::Stopping => (MascotState::Prep, "PREPARANDO"),
+            Stream::Idle => {
+                if self.login.is_some() {
+                    (MascotState::Prep, "CONECTANDO")
+                } else if self.error.is_some()
+                    || self.selected_window_warning().is_some()
+                    || self.missing_source().is_some()
+                {
+                    (MascotState::Warn, "VERIFIQUE")
+                } else if self.release.is_some() && !self.update_deferred {
+                    (MascotState::Update, "NOVA VERSÃO")
+                } else if self
+                    .last_stream_ended
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
+                {
+                    (MascotState::Ended, "ENCERRADA")
+                } else if self.account.is_some() && self.live_list.is_confirmed_empty() {
+                    (MascotState::Empty, "SEM LIVES")
+                } else {
+                    (MascotState::Idle, "EM ESPERA")
+                }
+            }
+        }
+    }
+
+    pub(super) fn mascot_frame(&self, ui: &egui::Ui) -> u8 {
+        if self.attentive {
+            ui.ctx().request_repaint_after(Duration::from_millis(650));
+        }
+        let ticks = (ui.ctx().input(|i| i.time) * 1.5) as u64;
+        (ticks % 2) as u8
     }
 
     fn receive(&mut self, context: &egui::Context) {
@@ -1149,14 +1220,6 @@ fn show_licenses() -> Result<()> {
     let path = keep::config::data_dir()?.join("licencas.txt");
     std::fs::write(&path, text)?;
     keep::shell::open_text_file(&path)
-}
-
-fn logo_image() -> egui::ColorImage {
-    let image = image::load_from_memory(include_bytes!("../../assets/logo.png"))
-        .expect("logotipo embutido")
-        .to_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
-    egui::ColorImage::from_rgba_unmultiplied(size, &image)
 }
 
 fn describe(error: &anyhow::Error) -> String {
