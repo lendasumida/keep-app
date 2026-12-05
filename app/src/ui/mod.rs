@@ -4,6 +4,7 @@
 mod assets;
 mod auth;
 mod choice;
+mod frame;
 #[cfg(debug_assertions)]
 mod preview;
 mod settings;
@@ -233,6 +234,10 @@ pub struct KeepApp {
     was_minimized: bool,
     /// A pessoa está olhando para o Keep: dispensa os avisos do Windows.
     attentive: bool,
+    /// A janela do Windows, para pintar a barra de título e a borda.
+    frame_handle: Option<isize>,
+    /// Com ou sem foco na última vez em que a moldura foi pintada.
+    frame_focus: Option<bool>,
     /// Último aviso sobre a imagem já mostrado.
     notice: Option<&'static str>,
     /// Último problema de som já mostrado.
@@ -283,10 +288,12 @@ impl KeepApp {
 
     pub fn new(cc: &eframe::CreationContext<'_>, instance: Option<Instance>) -> Self {
         widgets::theme(&cc.egui_ctx);
+        let frame_handle = frame::handle_of(cc);
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
         let assets = Arc::new(assets::PixelAssets::load(&cc.egui_ctx));
         let mut app = Self::blank(mailbox, events, Config::load(), assets);
+        app.frame_handle = frame_handle;
         #[cfg(debug_assertions)]
         {
             app.preview = preview::Preview::from_env();
@@ -376,6 +383,8 @@ impl KeepApp {
             hidden: false,
             was_minimized: false,
             attentive: true,
+            frame_handle: None,
+            frame_focus: None,
             notice: None,
             audio_notice: None,
             usage: None,
@@ -1044,6 +1053,13 @@ impl eframe::App for KeepApp {
         self.was_minimized = minimized;
         let away = minimized || self.hidden;
         self.attentive = focused && !away;
+        // Só quando o foco muda: a barra de título e a borda acompanham a janela em uso.
+        if let Some(handle) = self.frame_handle
+            && self.frame_focus != Some(focused)
+        {
+            frame::apply(handle, focused);
+            self.frame_focus = Some(focused);
+        }
         self.away = away;
         // Quem saiu da janela desistiu de escolher o atalho.
         self.capturing &= focused && !away;

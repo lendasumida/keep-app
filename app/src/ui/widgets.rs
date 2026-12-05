@@ -455,7 +455,8 @@ pub fn pixel_switch(
 
         let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
         let text_response =
-            ui.add(egui::Label::new(body_text(label, 13.5, text_color)).sense(Sense::click()));
+            // Clicável, mas sem foco próprio: o interruptor é um só ponto do Tab.
+            ui.add(egui::Label::new(body_text(label, 13.5, text_color)).sense(Sense::CLICK));
         if text_response.clicked() && enabled {
             *checked = !*checked;
         }
@@ -483,10 +484,11 @@ pub fn pixel_segmented<T: PartialEq + Copy>(
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, *label)
             });
-            if response.clicked() && enabled {
+            if response.clicked() && enabled && !selected {
                 *current = *value;
                 changed = true;
             }
+            let selected = *current == *value;
             let (fill, border, highlight, text_col) = if !enabled {
                 let f = if selected { ACCENT_DARK.gamma_multiply(0.55) } else { SURFACE_SUNKEN };
                 (f, BORDER_STEEL, None, TEXT_MUTED)
@@ -500,11 +502,15 @@ pub fn pixel_segmented<T: PartialEq + Copy>(
             paint_pixel_box(ui, rect, fill, border, highlight, None, None);
             focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
 
-            let galley = ui.painter().layout_no_wrap(
-                (*label).to_owned(),
-                if selected { pixel_font(12.5) } else { body_font(12.5) },
-                text_col,
-            );
+            // A mesma fonte nas duas situações: a seleção aparece no fundo, na borda e no
+            // marcador, e o texto não muda de largura nem de desenho ao ser escolhido.
+            if selected {
+                let pip = Rect::from_min_size(rect.left_top() + vec2(3.0, 3.0), vec2(3.0, 3.0));
+                let pip_color = if enabled { COPPER_LIGHT } else { TEXT_MUTED };
+                ui.painter().rect_filled(pip, CornerRadius::ZERO, pip_color);
+            }
+            let galley =
+                ui.painter().layout_no_wrap((*label).to_owned(), body_font(12.5), text_col);
             ui.painter().galley(
                 pos2(
                     rect.center().x - galley.size().x / 2.0,
@@ -654,18 +660,6 @@ pub fn segmented_vu_meter(ui: &mut Ui, level: f32, active: bool) {
             SURFACE
         };
         ui.painter().rect_filled(seg_rect, CornerRadius::ZERO, color);
-    }
-}
-
-/// Barras de intensidade de sinal em pixel art (4 degraus).
-pub fn signal_bars(ui: &mut Ui, bars: u8, active_color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 14.0), Sense::hover());
-    for idx in 0..4u8 {
-        let h = 4.0 + f32::from(idx) * 3.0;
-        let x = rect.left() + f32::from(idx) * 5.0;
-        let bar = Rect::from_min_size(pos2(x, rect.bottom() - h), vec2(3.5, h));
-        let color = if idx < bars { active_color } else { SURFACE_SUNKEN };
-        ui.painter().rect_filled(bar, CornerRadius::ZERO, color);
     }
 }
 
@@ -913,6 +907,65 @@ pub(in crate::ui) mod tests {
         frame(&context, &[], &mut draw);
         assert_eq!(context.memory(|memory| memory.focused()), focused);
         assert_eq!(volume, 105);
+    }
+
+    /// Cada texto desenhado e a fonte dele, na ordem em que aparece.
+    fn text_fonts(output: &egui::FullOutput) -> Vec<(String, egui::FontFamily)> {
+        fn collect(shape: &Shape, out: &mut Vec<(String, egui::FontFamily)>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                Shape::Text(text) => {
+                    let section = &text.galley.job.sections[0];
+                    out.push((
+                        text.galley.text().to_owned(),
+                        section.format.font_id.family.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut found));
+        found
+    }
+
+    #[test]
+    fn choosing_an_option_does_not_change_its_font() {
+        let context = egui::Context::default();
+        let options = [(1_u8, "Padrão"), (2, "Compatibilidade")];
+        let mut drawn = Vec::new();
+        for current in [1_u8, 2] {
+            let mut value = current;
+            let output = frame(&context, &[], |ui| {
+                pixel_segmented(ui, &mut value, &options);
+            });
+            // O primeiro quadro só mede; confere o seguinte, já assentado.
+            let output = if drawn.is_empty() {
+                frame(&context, &[], |ui| {
+                    pixel_segmented(ui, &mut value, &options);
+                })
+            } else {
+                output
+            };
+            drawn.push(text_fonts(&output));
+        }
+        assert_eq!(drawn[0].len(), 2, "{:?}", drawn[0]);
+        assert_eq!(drawn[0], drawn[1], "a escolha mudou a fonte de uma opção");
+    }
+
+    #[test]
+    fn clicking_the_option_already_chosen_is_not_a_change() {
+        let context = egui::Context::default();
+        let options = [(1_u8, "Um"), (2, "Dois")];
+        let mut value = 1_u8;
+        let mut changed = false;
+        let mut draw = |ui: &mut Ui| changed |= pixel_segmented(ui, &mut value, &options);
+        frame(&context, &[], &mut draw);
+        // Enter no controle que já tem o foco equivale ao clique.
+        frame(&context, &[egui::Key::Tab], &mut draw);
+        frame(&context, &[egui::Key::Enter], &mut draw);
+        frame(&context, &[], &mut draw);
+        assert!(!changed);
     }
 
     #[test]

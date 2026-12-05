@@ -28,7 +28,7 @@ use super::{
         TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
         focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite, pixel_avatar,
         pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_segmented, pixel_switch,
-        pixel_text, segmented_vu_meter, signal_bars, watching,
+        pixel_text, segmented_vu_meter, watching,
     },
     window_label,
 };
@@ -250,15 +250,30 @@ impl KeepApp {
                         YELLOW,
                         "Primeiro informe o servidor em Configurações, em Avançado.",
                     );
+                    if pixel_button(
+                        ui,
+                        &self.assets,
+                        Some(PixelIcon::Gear),
+                        "Configurar servidor",
+                        SURFACE_ELEVATED,
+                        INK,
+                        vec2(190.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        self.screen = Screen::Settings;
+                    }
                 }
             }
         });
     }
 
     pub(super) fn stream_screen(&mut self, ui: &mut Ui) {
+        // Na ordem em que se confere antes de entrar no ar: o que aparece, o que se ouve e,
+        // por último, a qualidade, que quase ninguém precisa mexer.
         self.source_section(ui);
-        self.quality_section(ui);
         self.audio_section(ui);
+        self.quality_section(ui);
     }
 
     fn source_section(&mut self, ui: &mut Ui) {
@@ -374,8 +389,9 @@ impl KeepApp {
                     "Proporção: Original"
                 };
                 ui.label(body_text(aspect_tag, 12.0, TEXT_MUTED));
-                if self.is_live_or_preview() {
-                    ui.label(body_text("· Troca instantânea ao vivo", 12.0, GREEN));
+                // A troca durante a live só vale depois que a captura a confirma.
+                if matches!(self.stream, Stream::Live(_)) && !self.source_choices.is_empty() {
+                    ui.label(body_text("· Confirmando a troca…", 12.0, YELLOW));
                 }
             });
             if matches!(self.stream, Stream::Idle)
@@ -605,6 +621,12 @@ impl KeepApp {
                 .labelled_by(volume.id);
 
             ui.add_space(2.0);
+            if audio.mode == AudioMode::Off && !audio.microphone {
+                ui.colored_label(
+                    YELLOW,
+                    "Sem som de apps e sem microfone: a transmissão fica sem som.",
+                );
+            }
             ui.horizontal(|ui| {
                 let mic_icon = if audio.microphone { PixelIcon::MicOn } else { PixelIcon::MicOff };
                 let mic_color = if audio.microphone { GREEN } else { ACCENT };
@@ -721,13 +743,13 @@ impl KeepApp {
     }
 
     fn live_status(&mut self, ui: &mut Ui, status: &Status, link: &str, started: u64) {
-        let (phase_color, phase_text, bars) = match status.phase {
-            Phase::Live => (RED, "AO VIVO", 4u8),
-            Phase::Reconnecting => (YELLOW, "Reconectando…", 2u8),
-            _ => (YELLOW, "Conectando…", 1u8),
+        let (phase_color, phase_text) = match status.phase {
+            Phase::Live => (RED, "AO VIVO"),
+            Phase::Reconnecting => (YELLOW, "Reconectando…"),
+            _ => (YELLOW, "Conectando…"),
         };
 
-        // HUD Superior: LED pulsante + AO VIVO + Tempo real + Barras de sinal + Espectadores
+        // HUD superior: LED pulsante, estado em texto, tempo no ar e espectadores.
         ui.horizontal(|ui| {
             let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
             let pulse = (ui.ctx().input(|i| i.time) * 2.5).sin() > 0.0;
@@ -747,7 +769,6 @@ impl KeepApp {
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                signal_bars(ui, bars, if bars >= 4 { GREEN } else { YELLOW });
                 // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
                 if status.phase == Phase::Live {
                     let people = ui.label(body_text(
@@ -783,16 +804,13 @@ impl KeepApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (label, fill) = if self.link_copied {
-                    ("Copiado!", GREEN_DARK)
-                } else {
-                    ("Copiar link", SURFACE_ELEVATED)
-                };
+                // O botão mantém nome e posição; o aviso de cópia aparece ao lado.
+                let fill = if self.link_copied { GREEN_DARK } else { SURFACE_ELEVATED };
                 if pixel_button(
                     ui,
                     &self.assets,
                     Some(PixelIcon::Copy),
-                    label,
+                    "Copiar link",
                     fill,
                     INK,
                     vec2(106.0, 26.0),
@@ -801,6 +819,9 @@ impl KeepApp {
                 {
                     ui.ctx().copy_text(link.to_owned());
                     self.link_copied = true;
+                }
+                if self.link_copied {
+                    ui.label(body_text("Link copiado", 12.0, GREEN));
                 }
             });
         });

@@ -89,6 +89,9 @@ impl KeepApp {
                 }
             });
         });
+        // Por último, para ficar por cima de tudo: a borda da janela.
+        let focused = ui.input(|i| i.viewport().focused != Some(false));
+        super::frame::paint_border(ui, focused);
     }
 
     /// Atualização disponível e erros, no topo de qualquer tela.
