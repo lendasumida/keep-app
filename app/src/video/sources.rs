@@ -83,13 +83,21 @@ impl Source {
         current.iter().any(|source| self.matches_capture(source))
     }
 
-    fn matches_capture(&self, source: &Self) -> bool {
+    pub(super) fn matches_capture(&self, source: &Self) -> bool {
         self.id == source.id
             && match self.id {
                 SourceId::Monitor(_) => self.monitor_device == source.monitor_device,
                 SourceId::Window(_) => self.app == source.app && self.title == source.title,
                 SourceId::TestPattern => true,
             }
+    }
+
+    /// Compatibilidade só abre uma saída quando o caminho do dispositivo identifica o
+    /// mesmo monitor sem ambiguidades. O handle do Windows pode ser reaproveitado.
+    pub(super) fn has_same_monitor_identity(&self, displays: &[Self]) -> bool {
+        matches!(self.id, SourceId::Monitor(_))
+            && self.monitor_device.as_deref().and_then(|path| find_monitor(path, displays))
+                == Some(self.id)
     }
 }
 
@@ -442,11 +450,18 @@ mod tests {
             monitor_device: Some(path.to_owned()),
         };
         let before = [monitor(1, "painel-a"), monitor(2, "painel-b")];
+        let mut unidentified = before[1].clone();
+        unidentified.monitor_device = None;
+        assert!(!unidentified.has_same_monitor_identity(&[unidentified.clone()]));
+        assert!(before[1].has_same_monitor_identity(&before));
         let saved = describe(SourceId::Monitor(2), &before, &[]).unwrap();
         let after = [monitor(3, "PAINEL-B"), monitor(2, "painel-a")];
+        assert!(!before[1].has_same_monitor_identity(&after));
+        assert!(!before[1].has_same_monitor_identity(&[]));
         assert_eq!(find(&saved, &after, &[]), Some(SourceId::Monitor(3)));
         assert_eq!(find(&saved, &after[1..], &[]), None);
         let ambiguous = [monitor(3, "painel-b"), monitor(4, "PAINEL-B")];
+        assert!(!after[0].has_same_monitor_identity(&ambiguous));
         assert_eq!(find(&saved, &ambiguous, &[]), None);
     }
 

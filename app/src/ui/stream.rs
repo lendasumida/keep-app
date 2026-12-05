@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use keep::{
     audio::sessions::AudioApp,
-    config::{AudioMode, AudioSelection, Config, MAX_VOLUME, Resolution},
+    config::{AudioMode, AudioSelection, Config, MAX_VOLUME, MonitorCapture, Resolution},
     session::{Phase, Status},
 };
 
@@ -167,6 +167,29 @@ impl KeepApp {
             }
             if refresh {
                 self.refresh_sources();
+            }
+            if self.monitors.iter().any(|monitor| Some(monitor.id) == self.source) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Captura do monitor");
+                    ui.add_enabled_ui(matches!(self.stream, Stream::Idle), |ui| {
+                        ui.selectable_value(
+                            &mut self.config.monitor_capture,
+                            MonitorCapture::Standard,
+                            "Padrão",
+                        );
+                        ui.selectable_value(
+                            &mut self.config.monitor_capture,
+                            MonitorCapture::Compatibility,
+                            "Compatibilidade",
+                        );
+                    });
+                    help(
+                        ui,
+                        "Experimente Compatibilidade se compartilhar o monitor afetar o jogo. \
+                         Esse modo não usa a borda de captura do Windows. A escolha só vale \
+                         para monitores e pode ser alterada com a transmissão parada.",
+                    );
+                });
             }
             if matches!(self.stream, Stream::Idle)
                 && let Some(saved) = self.missing_source()

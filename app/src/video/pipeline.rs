@@ -20,12 +20,16 @@ use super::{
     black::BlackWatch,
     capture::Grabber,
     convert::Converter,
+    desktop::device_lost,
     encoder::{self, Encoder, Format, Packet},
     gpu::Gpu,
     layout::video_size,
     sources::{Source, SourceId},
 };
-use crate::{com::ComGuard, config::Resolution};
+use crate::{
+    com::ComGuard,
+    config::{MonitorCapture, Resolution},
+};
 
 /// Quanto a captura e o encoder podem levar para ficar prontos.
 const START_LIMIT: Duration = Duration::from_secs(20);
@@ -52,6 +56,8 @@ const WAITING: &str =
 const WAITING_BOUNDS: (u32, u32) = (1920, 1080);
 const BLACK: &str =
     "A imagem transmitida está preta. Em jogos, use tela cheia em janela (sem bordas).";
+const MONITOR_WAITING: &str =
+    "O Keep está tentando retomar a captura. Se o monitor foi reconectado, selecione-o novamente.";
 /// Espera antes de pedir de novo um limite que o codificador recusou.
 const RATE_RETRY: Duration = Duration::from_secs(5);
 const RATE_REFUSED: &str =
@@ -61,6 +67,7 @@ const RATE_REFUSED: &str =
 pub struct VideoSettings {
     pub resolution: Resolution,
     pub fps: u32,
+    pub monitor_capture: MonitorCapture,
     /// Estica imagens mais estreitas que 16:9 até preencher a tela.
     pub stretch: bool,
     /// Ignora o encoder da placa (diagnóstico).
@@ -514,7 +521,13 @@ impl Stage {
         };
         let mut converter = Converter::new(gpu, format.width, format.height, settings.stretch)?;
         // Quem assiste não fica com a imagem anterior na tela enquanto a janela não volta.
-        let latest = opened_minimized.then(|| converter.black()).transpose()?;
+        let latest = if opened_minimized {
+            Some(converter.black()?)
+        } else if let Some(picture) = grabber.cached_desktop_picture() {
+            Some(converter.convert(&picture)?)
+        } else {
+            None
+        };
         grabber.limit_rate(format.fps);
         Ok(Self {
             source,
@@ -557,6 +570,9 @@ impl Stage {
     }
 
     fn notice(&mut self, now: Instant) -> Option<&'static str> {
+        if self.grabber.monitor_waiting() {
+            return Some(MONITOR_WAITING);
+        }
         if self.source.is_minimized() {
             return Some(if self.black_on_air { WAITING } else { MINIMIZED });
         }
@@ -643,7 +659,12 @@ fn run(
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
     let mut on_air = lock(&control.choice).clone();
     let mut recovery = Recovery::default();
-    let grabber = Grabber::open_verified(&gpu, on_air.source, on_air.expected.as_ref())?;
+    let grabber = Grabber::open_verified(
+        &gpu,
+        on_air.source,
+        on_air.expected.as_ref(),
+        settings.monitor_capture,
+    )?;
     let mut stage = Stage::new(&gpu, on_air.source, grabber, settings, recovery.software, bitrate)?;
     lock(&control.active).closed_signal = stage.grabber.closed_signal();
     stage.report_format(control);
@@ -684,10 +705,19 @@ fn run(
                 if changing_source && wanted.source.is_hidden() {
                     return Err(anyhow!("a janela escolhida está escondida"));
                 }
-                let grabber = if changing_source {
-                    Grabber::open_verified(&gpu, wanted.source, wanted.expected.as_ref())?
-                } else {
+                let grabber = if !changing_source {
                     stage.grabber.reopen(&gpu)?
+                } else if let Some(grabber) =
+                    stage.grabber.reuse_desktop(wanted.source, wanted.expected.as_ref())
+                {
+                    grabber
+                } else {
+                    Grabber::open_verified(
+                        &gpu,
+                        wanted.source,
+                        wanted.expected.as_ref(),
+                        settings.monitor_capture,
+                    )?
                 };
                 let settings = VideoSettings { stretch: wanted.stretch, ..settings };
                 let closed = grabber.closed_signal();
@@ -722,7 +752,7 @@ fn run(
         }
         if checked.elapsed() > Duration::from_secs(1) {
             checked = Instant::now();
-            if stage.source.is_gone() {
+            if !stage.grabber.is_desktop() && stage.source.is_gone() {
                 stage.report_closure(control);
             }
             let notice = stage.notice(checked);
@@ -754,6 +784,14 @@ fn run(
                 }
             }
             Err(error) => {
+                if stage.grabber.is_desktop()
+                    && (device_lost(&error)
+                        || unsafe { gpu.device.GetDeviceRemovedReason().is_err() })
+                {
+                    return Err(error.context(
+                        "a placa de vídeo deixou de responder; inicie a transmissão novamente",
+                    ));
+                }
                 if stage.closed || stage.grabber.is_closed() {
                     continue;
                 }
@@ -844,6 +882,42 @@ mod tests {
     const OTHER: SourceId = SourceId::Window(3);
 
     #[test]
+    #[ignore = "precisa de um monitor local; codifica sem gravar ou enviar o vídeo"]
+    fn desktop_duplication_keeps_encoding_after_a_format_change() {
+        let monitor = crate::video::sources::monitors().into_iter().next().unwrap();
+        let (sent, frames) = mpsc::sync_channel(1);
+        let video = VideoPipeline::start_verified(
+            VideoSettings {
+                resolution: Resolution::P720,
+                fps: 30,
+                monitor_capture: MonitorCapture::Compatibility,
+                stretch: false,
+                force_software: false,
+            },
+            monitor.id,
+            Some(monitor),
+            4_000,
+            move |frame| {
+                let _ = sent.try_send((frame.time, frame.keyframe));
+                true
+            },
+        )
+        .unwrap();
+        let (first, _) = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        video.control.set_stretch(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let (time, keyframe) = frames.recv_timeout(wait).unwrap();
+            assert_eq!(video.control.rejected_switches(), 0);
+            assert!(video.control.status().failure.is_none());
+            if time > first && lock(&video.control.active).choice.stretch && keyframe {
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn a_refused_limit_reports_the_rate_at_the_new_frame_cadence() {
         let start = Instant::now();
         let mut rate = RateLimit::new(8_000);
@@ -860,6 +934,7 @@ mod tests {
             VideoSettings {
                 resolution: Resolution::P720,
                 fps: 30,
+                monitor_capture: MonitorCapture::Standard,
                 stretch: false,
                 force_software: false,
             },

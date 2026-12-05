@@ -615,6 +615,7 @@ impl KeepApp {
             video: VideoSettings {
                 resolution: self.config.resolution,
                 fps: self.config.fps,
+                monitor_capture: self.config.monitor_capture,
                 stretch: self.config.stretch,
                 force_software: false,
             },

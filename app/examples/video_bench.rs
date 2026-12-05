@@ -91,6 +91,7 @@ fn main() -> Result<()> {
     let settings = VideoSettings {
         resolution: Resolution::P1080,
         fps,
+        monitor_capture: Default::default(),
         stretch: args.iter().any(|a| a == "--stretch"),
         force_software: args.iter().any(|a| a == "--software"),
     };

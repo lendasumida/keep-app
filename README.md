@@ -22,6 +22,7 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 
 **Imagem**
 - Monitor ou janela, em 720p, 1080p ou original, a 30 ou 60 fps. Dá para trocar de tela durante a transmissão. Janelas minimizadas aparecem na lista; até você restaurá-las, quem assiste vê uma tela preta.
+- Ao compartilhar um monitor, experimente **Tela → Captura do monitor → Compatibilidade** se o método padrão afetar o jogo. Esse modo usa DXGI e não desenha a borda amarela da captura padrão. Ele precisa que o monitor esteja ligado à placa de vídeo usada pelo Keep.
 - **Esticada (16:9)** para jogos em 4:3 ou 5:4: quem assiste vê a tela cheia, como quem joga.
 - Codificação pela placa de vídeo (NVIDIA, AMD ou Intel). Sem ela, usa o processador em até 720p30.
 
@@ -110,7 +111,7 @@ Nenhum segredo fica no app nem neste repositório.
 
 | Parte | Implementação |
 |---|---|
-| Tela | Windows.Graphics.Capture, redimensionada na placa de vídeo |
+| Tela | Windows.Graphics.Capture ou DXGI Desktop Duplication (monitor, modo Compatibilidade), redimensionada na placa de vídeo |
 | Vídeo | H.264 pelo Media Foundation |
 | Áudio | WASAPI *process loopback*, mixer próprio e Opus |
 | Transporte | WebRTC (`webrtc-rs`) |

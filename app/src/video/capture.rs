@@ -1,6 +1,7 @@
 //! Fontes de imagem: Windows.Graphics.Capture ou um padrão de teste.
 
 use std::{
+    cell::RefCell,
     rc::Rc,
     sync::{
         Arc,
@@ -34,9 +35,11 @@ use windows::{
 };
 
 use super::{
+    desktop::DesktopCapture,
     gpu::Gpu,
     sources::{Source, SourceId, hwnd},
 };
+use crate::config::MonitorCapture;
 
 fn verified_item<T>(
     expected: Option<&Source>,
@@ -66,6 +69,10 @@ pub struct Picture {
 }
 
 impl Picture {
+    pub(super) fn desktop(texture: ID3D11Texture2D, (width, height): (u32, u32)) -> Self {
+        Self { texture, width, height, _frame: None }
+    }
+
     /// Uma imagem preta, para mostrar enquanto a fonte não entrega nenhuma.
     pub fn black(gpu: &Gpu) -> Result<Self> {
         const SIDE: u32 = 64;
@@ -89,19 +96,33 @@ impl Drop for FrameGuard {
 
 pub enum Grabber {
     Screen(Box<ScreenCapture>),
+    Desktop(Rc<RefCell<DesktopCapture>>),
     Test(TestPattern),
+}
+
+fn desktop_monitor(method: MonitorCapture, source: SourceId) -> Option<isize> {
+    match (method, source) {
+        (MonitorCapture::Compatibility, SourceId::Monitor(monitor)) => Some(monitor),
+        _ => None,
+    }
 }
 
 impl Grabber {
     pub fn open(gpu: &Gpu, source: SourceId) -> Result<Self> {
-        Self::open_verified(gpu, source, None)
+        Self::open_verified(gpu, source, None, MonitorCapture::Standard)
     }
 
     pub(crate) fn open_verified(
         gpu: &Gpu,
         source: SourceId,
         expected: Option<&Source>,
+        method: MonitorCapture,
     ) -> Result<Self> {
+        if let Some(monitor) = desktop_monitor(method, source) {
+            return Ok(Self::Desktop(Rc::new(RefCell::new(DesktopCapture::new(
+                gpu, monitor, expected,
+            )?))));
+        }
         Ok(match source {
             SourceId::TestPattern => Self::Test(TestPattern::new(gpu)?),
             other => Self::Screen(Box::new(ScreenCapture::new(gpu, other, expected)?)),
@@ -113,27 +134,41 @@ impl Grabber {
             Self::Screen(screen) => {
                 Self::Screen(Box::new(ScreenCapture::from_target(gpu, screen.target.clone())?))
             }
+            // DXGI não permite duas duplicações da mesma saída no processo.
+            Self::Desktop(desktop) => Self::Desktop(desktop.clone()),
             Self::Test(_) => Self::Test(TestPattern::new(gpu)?),
         })
+    }
+
+    pub(super) fn reuse_desktop(
+        &self,
+        source: SourceId,
+        expected: Option<&Source>,
+    ) -> Option<Self> {
+        let Self::Desktop(desktop) = self else {
+            return None;
+        };
+        desktop.borrow().matches(source, expected).then(|| Self::Desktop(desktop.clone()))
     }
 
     pub(crate) fn is_closed(&self) -> bool {
         match self {
             Self::Screen(screen) => screen.target.closed.load(Ordering::Acquire),
-            Self::Test(_) => false,
+            Self::Desktop(_) | Self::Test(_) => false,
         }
     }
 
     pub(crate) fn closed_signal(&self) -> Option<Arc<AtomicBool>> {
         match self {
             Self::Screen(screen) => Some(screen.target.closed.clone()),
-            Self::Test(_) => None,
+            Self::Desktop(_) | Self::Test(_) => None,
         }
     }
 
     pub fn size(&self) -> (u32, u32) {
         match self {
             Self::Screen(screen) => (screen.size.Width as u32, screen.size.Height as u32),
+            Self::Desktop(desktop) => desktop.borrow().size(),
             Self::Test(_) => (TestPattern::WIDTH, TestPattern::HEIGHT),
         }
     }
@@ -150,8 +185,24 @@ impl Grabber {
     pub fn picture(&mut self) -> Result<Option<Picture>> {
         match self {
             Self::Screen(screen) => screen.picture(),
+            Self::Desktop(desktop) => desktop.borrow_mut().picture(),
             Self::Test(test) => Ok(Some(test.next())),
         }
+    }
+
+    pub(super) fn monitor_waiting(&self) -> bool {
+        matches!(self, Self::Desktop(desktop) if desktop.borrow().waiting())
+    }
+
+    pub(super) fn cached_desktop_picture(&self) -> Option<Picture> {
+        match self {
+            Self::Desktop(desktop) => desktop.borrow().cached_picture(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_desktop(&self) -> bool {
+        matches!(self, Self::Desktop(_))
     }
 }
 
@@ -228,8 +279,12 @@ impl ScreenCapture {
         )?;
         let session = pool.CreateCaptureSession(&target.item)?;
         // Opcionais: versões antigas do Windows não têm essas opções.
-        let _ = session.SetIsCursorCaptureEnabled(true);
-        let _ = session.SetIsBorderRequired(false);
+        if let Err(error) = session.SetIsCursorCaptureEnabled(true) {
+            log::debug!("a captura padrão não aceitou a opção de cursor: {error}");
+        }
+        if let Err(error) = session.SetIsBorderRequired(false) {
+            log::debug!("a captura padrão não aceitou a opção de borda: {error}");
+        }
         session.StartCapture()?;
         Ok(Self { target, device, pool, session, size, resized: false })
     }
@@ -275,6 +330,18 @@ impl Drop for ScreenCapture {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compatibility_applies_only_to_monitors() {
+    use crate::config::MonitorCapture;
+
+    let compatibility = MonitorCapture::Compatibility;
+    assert_eq!(desktop_monitor(compatibility, SourceId::Monitor(1)), Some(1));
+    assert_eq!(desktop_monitor(compatibility, SourceId::Window(1)), None);
+    assert_eq!(desktop_monitor(compatibility, SourceId::TestPattern), None);
+    assert_eq!(desktop_monitor(MonitorCapture::Standard, SourceId::Monitor(1)), None);
 }
 
 #[cfg(test)]

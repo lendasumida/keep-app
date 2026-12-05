@@ -16,6 +16,14 @@ use crate::hotkey::Hotkey;
 pub const BUILD_SERVER_URL: Option<&str> = option_env!("KEEP_SERVER_URL");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorCapture {
+    #[default]
+    Standard,
+    Compatibility,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Resolution {
     P720,
@@ -108,6 +116,7 @@ pub struct Config {
     pub server_url: String,
     pub resolution: Resolution,
     pub fps: u32,
+    pub monitor_capture: MonitorCapture,
     /// Teto do vídeo por espectador.
     pub max_bitrate_kbps: u32,
     pub audio: AudioSelection,
@@ -138,6 +147,7 @@ impl Default for Config {
             server_url: BUILD_SERVER_URL.unwrap_or_default().to_owned(),
             resolution: Resolution::default(),
             fps: 60,
+            monitor_capture: MonitorCapture::default(),
             max_bitrate_kbps: 8_000,
             audio: AudioSelection::default(),
             stretch: false,
@@ -274,7 +284,8 @@ mod tests {
 
     #[test]
     fn round_trips_through_toml() {
-        let mut config = Config::default();
+        let mut config =
+            Config { monitor_capture: MonitorCapture::Compatibility, ..Default::default() };
         config.audio.apps.insert("chrome.exe".into());
         config.audio.mode = AudioMode::SystemExcept;
         config.audio.except = Some("discord.exe".into());
@@ -305,6 +316,7 @@ mod tests {
         assert_eq!(config.fps, 60);
         assert_eq!(config.max_bitrate_kbps, 1_500);
         assert_eq!(config.resolution, Resolution::P1080);
+        assert_eq!(config.monitor_capture, MonitorCapture::Standard);
         assert_eq!(config.audio.volume, 100);
         // Quem atualiza continua com o aviso ligado.
         assert!(config.announce);

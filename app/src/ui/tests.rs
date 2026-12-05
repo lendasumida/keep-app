@@ -940,6 +940,20 @@ mod controls {
     }
 
     #[test]
+    fn the_monitor_capture_preference_can_be_selected_without_changing_the_source() {
+        use keep::config::MonitorCapture;
+
+        let mut app = ready();
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        click(&mut app, "Compatibilidade");
+        assert_eq!(app.config.monitor_capture, MonitorCapture::Compatibility);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+
+        let mut app = with_the_game(false, false);
+        assert!(!shows(&mut app, "Compatibilidade"));
+    }
+
+    #[test]
     fn the_tray_and_the_shortcut_look_at_the_windows_again_before_starting() {
         let mut app = with_the_game(false, false);
         // Fechada depois da última lista, sem a tela ter sido atualizada.

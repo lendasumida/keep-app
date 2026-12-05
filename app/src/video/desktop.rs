@@ -1,0 +1,328 @@
+//! Captura exclusiva de monitor pelo DXGI Desktop Duplication.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use windows::{
+    Win32::Graphics::{
+        Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
+        Dxgi::{
+            Common::{
+                DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+                DXGI_MODE_ROTATION_ROTATE270,
+            },
+            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
+            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1,
+            IDXGIOutputDuplication, IDXGIResource,
+        },
+    },
+    core::Interface,
+};
+
+use super::{
+    capture::Picture,
+    desktop_composite::{Compositor, DesktopImage},
+    desktop_cursor::DesktopCursor,
+    gpu::Gpu,
+    sources::{self, Source, SourceId},
+};
+
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+const FIRST_FRAME_WAIT_MS: u32 = 250;
+const OPEN_ERROR: &str =
+    "não foi possível capturar este monitor em Compatibilidade; tente o modo Padrão";
+
+pub(super) fn device_lost(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<windows::core::Error>().is_some_and(|error| {
+        matches!(
+            error.code(),
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG
+        )
+    })
+}
+
+struct Output {
+    duplication: IDXGIOutputDuplication,
+    rotation: DXGI_MODE_ROTATION,
+    size: (u32, u32),
+}
+
+impl Output {
+    fn open(gpu: &Gpu, monitor: isize) -> Result<Self> {
+        let adapter = unsafe { gpu.device.cast::<IDXGIDevice>()?.GetAdapter()? };
+        for index in 0.. {
+            let output = match unsafe { adapter.EnumOutputs(index) } {
+                Ok(output) => output,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(error) => return Err(error.into()),
+            };
+            let description = unsafe { output.GetDesc()? };
+            if description.Monitor.0 as isize != monitor || !description.AttachedToDesktop.as_bool()
+            {
+                continue;
+            }
+            let rect = description.DesktopCoordinates;
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            ensure!(width > 0 && height > 0, "o monitor está sem uma área de captura");
+            let output = output.cast::<IDXGIOutput1>()?;
+            let duplication = unsafe { output.DuplicateOutput(&gpu.device)? };
+            let rotation = unsafe { duplication.GetDesc() }.Rotation;
+            return Ok(Self { duplication, rotation, size: (width as u32, height as u32) });
+        }
+        bail!("o monitor não é uma saída da placa de vídeo usada pelo Keep")
+    }
+}
+
+struct DeskFrame {
+    duplication: IDXGIOutputDuplication,
+    resource: Option<IDXGIResource>,
+    info: DXGI_OUTDUPL_FRAME_INFO,
+}
+
+impl DeskFrame {
+    fn acquire(duplication: &IDXGIOutputDuplication, wait_ms: u32) -> windows::core::Result<Self> {
+        let mut resource = None;
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        unsafe { duplication.AcquireNextFrame(wait_ms, &mut info, &mut resource)? };
+        Ok(Self { duplication: duplication.clone(), resource, info })
+    }
+}
+
+impl Drop for DeskFrame {
+    fn drop(&mut self) {
+        drop(self.resource.take());
+        let _ = unsafe { self.duplication.ReleaseFrame() };
+    }
+}
+
+pub struct DesktopCapture {
+    gpu: Gpu,
+    monitor: Source,
+    acquired: Option<DeskFrame>,
+    output: Option<Output>,
+    size: (u32, u32),
+    desktop: Option<DesktopImage>,
+    compositor: Option<Compositor>,
+    cursor: DesktopCursor,
+    retry_at: Instant,
+    latest: Option<Picture>,
+}
+
+impl DesktopCapture {
+    pub(super) fn new(gpu: &Gpu, monitor: isize, expected: Option<&Source>) -> Result<Self> {
+        let id = SourceId::Monitor(monitor);
+        let target = match expected {
+            Some(expected) => expected.clone(),
+            None => sources::monitors()
+                .into_iter()
+                .find(|source| source.id == id)
+                .context("o monitor escolhido não está mais disponível")?,
+        };
+        ensure!(
+            target.id == id && target.has_same_monitor_identity(&sources::monitors()),
+            "não foi possível confirmar a identidade do monitor; confira a tela ou use o modo Padrão"
+        );
+        let output = Output::open(gpu, monitor).context(OPEN_ERROR)?;
+        let first =
+            DeskFrame::acquire(&output.duplication, FIRST_FRAME_WAIT_MS).context(OPEN_ERROR)?;
+        let rotation = output.rotation;
+        let mut capture = Self {
+            gpu: gpu.clone(),
+            monitor: target,
+            acquired: None,
+            size: output.size,
+            output: Some(output),
+            desktop: None,
+            compositor: None,
+            cursor: DesktopCursor::default(),
+            retry_at: Instant::now(),
+            latest: None,
+        };
+        capture.latest = Some(capture.compose(&first, rotation).context(OPEN_ERROR)?);
+        capture.acquired = Some(first);
+        ensure!(
+            capture.monitor.has_same_monitor_identity(&sources::monitors()),
+            "o monitor mudou; confira a tela escolhida"
+        );
+        log::info!("captura de monitor iniciada em Compatibilidade (DXGI)");
+        Ok(capture)
+    }
+
+    pub(super) fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        self.output.is_none()
+    }
+
+    pub(super) fn matches(&self, id: SourceId, expected: Option<&Source>) -> bool {
+        self.monitor.id == id
+            && expected.is_none_or(|expected| self.monitor.matches_capture(expected))
+            && self.monitor.has_same_monitor_identity(&sources::monitors())
+    }
+
+    pub(super) fn cached_picture(&self) -> Option<Picture> {
+        let picture = self.latest.as_ref()?;
+        Some(Picture::desktop(picture.texture.clone(), (picture.width, picture.height)))
+    }
+
+    pub(super) fn picture(&mut self) -> Result<Option<Picture>> {
+        if self.output.is_none() {
+            self.retry()?;
+        }
+        let Some(output) = &self.output else {
+            return Ok(None);
+        };
+        let rotation = output.rotation;
+        // Enquanto seguramos o quadro, o Windows acumula mudanças sem recopiá-las à toa.
+        self.acquired = None;
+        let frame = match DeskFrame::acquire(&output.duplication, 0) {
+            Ok(frame) => frame,
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_SESSION_DISCONNECTED
+                ) =>
+            {
+                log::info!("a duplicação do monitor foi interrompida: {error}");
+                self.output = None;
+                self.desktop = None;
+                self.compositor = None;
+                self.cursor = DesktopCursor::default();
+                self.retry_at = Instant::now() + RETRY_DELAY;
+                // Durante a espera a imagem anterior não continua sendo enviada.
+                self.latest = None;
+                let black = Picture::black(&self.gpu)?;
+                return Ok(Some(self.cache_picture(black)));
+            }
+            Err(error) => return Err(error).context("não foi possível ler a imagem do monitor"),
+        };
+        let picture = self.compose(&frame, rotation)?;
+        self.acquired = Some(frame);
+        Ok(Some(self.cache_picture(picture)))
+    }
+
+    fn cache_picture(&mut self, picture: Picture) -> Picture {
+        let current = Picture::desktop(picture.texture.clone(), (picture.width, picture.height));
+        self.latest = Some(picture);
+        current
+    }
+
+    fn retry(&mut self) -> Result<()> {
+        if Instant::now() < self.retry_at {
+            return Ok(());
+        }
+        self.retry_at = Instant::now() + RETRY_DELAY;
+        unsafe { self.gpu.device.GetDeviceRemovedReason()? };
+        // Depois de uma troca de modo, o handle sozinho não prova que é o monitor original.
+        if !self.monitor.has_same_monitor_identity(&sources::monitors()) {
+            return Ok(());
+        }
+        let SourceId::Monitor(monitor) = self.monitor.id else {
+            unreachable!("validado ao abrir");
+        };
+        match Output::open(&self.gpu, monitor) {
+            Ok(output) if self.monitor.has_same_monitor_identity(&sources::monitors()) => {
+                self.size = output.size;
+                self.output = Some(output);
+                log::info!("a duplicação do monitor foi retomada");
+            }
+            Err(error) if device_lost(&error) => return Err(error),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn compose(&mut self, frame: &DeskFrame, rotation: DXGI_MODE_ROTATION) -> Result<Picture> {
+        let source: ID3D11Texture2D =
+            frame.resource.as_ref().context("quadro DXGI vazio")?.cast()?;
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut description) };
+        let input = (description.Width, description.Height);
+        let size = match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 => (input.1, input.0),
+            _ => input,
+        };
+
+        let initialize = self.desktop.as_ref().is_none_or(|image| image.size != input);
+        if initialize {
+            self.desktop = Some(DesktopImage::new(&self.gpu, input)?);
+        }
+        let desktop = self.desktop.as_ref().expect("a textura foi criada acima");
+        if initialize || frame.info.LastPresentTime != 0 {
+            unsafe { self.gpu.context.CopyResource(&desktop.texture, &source) };
+        }
+        self.cursor.update(&self.gpu, &frame.duplication, &frame.info);
+        let pointer = self.cursor.image();
+        let rotated = matches!(
+            rotation,
+            DXGI_MODE_ROTATION_ROTATE90
+                | DXGI_MODE_ROTATION_ROTATE180
+                | DXGI_MODE_ROTATION_ROTATE270
+        );
+        let texture = if pointer.is_some() || rotated {
+            if self.compositor.is_none() || self.size != size {
+                self.compositor = Some(Compositor::new(&self.gpu, size)?);
+            }
+            self.compositor
+                .as_ref()
+                .expect("a composição foi criada acima")
+                .draw(&self.gpu, desktop, rotation, pointer)
+        } else {
+            if self.size != size {
+                self.compositor = None;
+            }
+            desktop.texture.clone()
+        };
+        self.size = size;
+        Ok(Picture::desktop(texture, size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_devices_are_distinguished_from_temporary_capture_errors() {
+        use windows::core::Error;
+
+        let removed = anyhow::Error::from(Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED))
+            .context("falha de duplicação");
+        assert!(device_lost(&removed));
+        let unavailable = anyhow::Error::from(Error::from_hresult(DXGI_ERROR_ACCESS_LOST));
+        assert!(!device_lost(&unavailable));
+    }
+
+    #[test]
+    fn a_rebuilt_stage_can_use_the_cached_frame_when_no_new_frame_arrives() {
+        let gpu = Gpu::new().unwrap();
+        let picture = Picture::black(&gpu).unwrap();
+        let texture = picture.texture.clone();
+        let mut desktop = DesktopCapture {
+            gpu,
+            monitor: Source {
+                id: SourceId::Monitor(1),
+                title: "Monitor escolhido".to_owned(),
+                app: String::new(),
+                monitor_device: None,
+            },
+            acquired: None,
+            output: None,
+            size: (1920, 1080),
+            desktop: None,
+            compositor: None,
+            cursor: DesktopCursor::default(),
+            retry_at: Instant::now() + Duration::from_secs(60),
+            latest: Some(picture),
+        };
+        assert!(desktop.picture().unwrap().is_none());
+        let replayed = desktop.cached_picture().unwrap();
+        assert_eq!(replayed.texture, texture);
+        assert_eq!((replayed.width, replayed.height), (64, 64));
+        assert!(desktop.picture().unwrap().is_none());
+    }
+}

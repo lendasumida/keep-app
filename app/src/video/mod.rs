@@ -3,6 +3,9 @@
 pub mod black;
 pub mod capture;
 pub mod convert;
+mod desktop;
+mod desktop_composite;
+mod desktop_cursor;
 pub mod encoder;
 pub mod gpu;
 pub mod h264;
