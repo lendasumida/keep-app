@@ -1,23 +1,29 @@
 //! Captura exclusiva de monitor pelo DXGI Desktop Duplication.
 
-use std::time::{Duration, Instant};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::{
-    Win32::Graphics::{
-        Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
-        Dxgi::{
-            Common::{
-                DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-                DXGI_MODE_ROTATION_ROTATE270,
+    Win32::{
+        Foundation::E_ACCESSDENIED,
+        Graphics::{
+            Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
+            Dxgi::{
+                Common::{
+                    DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
+                    DXGI_MODE_ROTATION_ROTATE270,
+                },
+                DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+                DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
+                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1,
+                IDXGIOutputDuplication, IDXGIResource,
             },
-            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
-            DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
-            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput1,
-            IDXGIOutputDuplication, IDXGIResource,
         },
     },
-    core::Interface,
+    core::{Error, Interface},
 };
 
 use super::{
@@ -29,18 +35,40 @@ use super::{
 };
 
 const RETRY_DELAY: Duration = Duration::from_millis(500);
+const RECOVERY_FRAME_WAIT: Duration = Duration::from_secs(2);
+const RECOVERY_ATTEMPTS: u8 = 3;
 const FIRST_FRAME_WAIT_MS: u32 = 250;
 const OPEN_ERROR: &str =
     "não foi possível capturar este monitor em Compatibilidade; tente o modo Padrão";
 
 pub(super) fn device_lost(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<windows::core::Error>().is_some_and(|error| {
+    error.downcast_ref::<Error>().is_some_and(|error| {
         matches!(
             error.code(),
             DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG
         )
     })
 }
+
+fn capture_transition(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Error>().is_some_and(|error| {
+        matches!(
+            error.code(),
+            DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_SESSION_DISCONNECTED | E_ACCESSDENIED
+        )
+    })
+}
+
+#[derive(Debug)]
+pub(super) struct MonitorRecoveryExhausted;
+
+impl fmt::Display for MonitorRecoveryExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a captura do monitor não retomou em Compatibilidade; tente o modo Padrão")
+    }
+}
+
+impl std::error::Error for MonitorRecoveryExhausted {}
 
 struct Output {
     duplication: IDXGIOutputDuplication,
@@ -78,6 +106,7 @@ struct DeskFrame {
     duplication: IDXGIOutputDuplication,
     resource: Option<IDXGIResource>,
     info: DXGI_OUTDUPL_FRAME_INFO,
+    released: bool,
 }
 
 impl DeskFrame {
@@ -85,14 +114,23 @@ impl DeskFrame {
         let mut resource = None;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         unsafe { duplication.AcquireNextFrame(wait_ms, &mut info, &mut resource)? };
-        Ok(Self { duplication: duplication.clone(), resource, info })
+        Ok(Self { duplication: duplication.clone(), resource, info, released: false })
+    }
+
+    fn release(&mut self) -> windows::core::Result<()> {
+        if std::mem::replace(&mut self.released, true) {
+            return Ok(());
+        }
+        drop(self.resource.take());
+        unsafe { self.duplication.ReleaseFrame() }
     }
 }
 
 impl Drop for DeskFrame {
     fn drop(&mut self) {
-        drop(self.resource.take());
-        let _ = unsafe { self.duplication.ReleaseFrame() };
+        if let Err(error) = self.release() {
+            log::warn!("falha ao liberar o quadro DXGI no descarte: {error}");
+        }
     }
 }
 
@@ -105,7 +143,10 @@ pub struct DesktopCapture {
     desktop: Option<DesktopImage>,
     compositor: Option<Compositor>,
     cursor: DesktopCursor,
+    /// Próxima abertura ou, com uma nova sessão aberta, prazo para seu primeiro quadro.
     retry_at: Instant,
+    /// Limita falhas inesperadas até a nova duplicação entregar um quadro de verdade.
+    recovery_attempts: Option<u8>,
     latest: Option<Picture>,
 }
 
@@ -137,6 +178,7 @@ impl DesktopCapture {
             compositor: None,
             cursor: DesktopCursor::default(),
             retry_at: Instant::now(),
+            recovery_attempts: None,
             latest: None,
         };
         capture.latest = Some(capture.compose(&first, rotation).context(OPEN_ERROR)?);
@@ -154,7 +196,7 @@ impl DesktopCapture {
     }
 
     pub(super) fn waiting(&self) -> bool {
-        self.output.is_none()
+        self.desktop.is_none()
     }
 
     pub(super) fn matches(&self, id: SourceId, expected: Option<&Source>) -> bool {
@@ -172,37 +214,80 @@ impl DesktopCapture {
         if self.output.is_none() {
             self.retry()?;
         }
+        // Segura o quadro até a próxima leitura para evitar cópias extras no Windows.
+        if let Some(mut frame) = self.acquired.take()
+            && let Err(error) = frame.release()
+        {
+            return self.interrupt(
+                anyhow::Error::from(error).context("não foi possível liberar o quadro do monitor"),
+            );
+        }
         let Some(output) = &self.output else {
             return Ok(None);
         };
         let rotation = output.rotation;
-        // Enquanto seguramos o quadro, o Windows acumula mudanças sem recopiá-las à toa.
-        self.acquired = None;
         let frame = match DeskFrame::acquire(&output.duplication, 0) {
             Ok(frame) => frame,
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-            Err(error)
-                if matches!(
-                    error.code(),
-                    DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_SESSION_DISCONNECTED
-                ) =>
-            {
-                log::info!("a duplicação do monitor foi interrompida: {error}");
-                self.output = None;
-                self.desktop = None;
-                self.compositor = None;
-                self.cursor = DesktopCursor::default();
-                self.retry_at = Instant::now() + RETRY_DELAY;
-                // Durante a espera a imagem anterior não continua sendo enviada.
-                self.latest = None;
-                let black = Picture::black(&self.gpu)?;
-                return Ok(Some(self.cache_picture(black)));
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                if self.recovery_attempts.is_some() && Instant::now() >= self.retry_at {
+                    return self.interrupt(
+                        anyhow::Error::from(error).context("a nova captura não entregou imagem"),
+                    );
+                }
+                return Ok(None);
             }
-            Err(error) => return Err(error).context("não foi possível ler a imagem do monitor"),
+            Err(error) => {
+                return self.interrupt(
+                    anyhow::Error::from(error).context("não foi possível ler a imagem do monitor"),
+                );
+            }
         };
-        let picture = self.compose(&frame, rotation)?;
+        let first_after_reopen = self.waiting();
+        let picture = self.compose(&frame, rotation);
         self.acquired = Some(frame);
+        self.accept_picture(picture, first_after_reopen)
+    }
+
+    fn accept_picture(
+        &mut self,
+        picture: Result<Picture>,
+        first_after_reopen: bool,
+    ) -> Result<Option<Picture>> {
+        let picture = match picture {
+            Err(error) if first_after_reopen => {
+                return self.interrupt(error.context(
+                    "não foi possível preparar a primeira imagem após reabrir o monitor",
+                ));
+            }
+            result => result?,
+        };
+        if self.recovery_attempts.take().is_some() {
+            log::info!("o monitor voltou a entregar quadros");
+        }
         Ok(Some(self.cache_picture(picture)))
+    }
+
+    fn interrupt(&mut self, error: anyhow::Error) -> Result<Option<Picture>> {
+        if device_lost(&error) {
+            return Err(error);
+        }
+        log::warn!("a duplicação do monitor foi interrompida: {error:#}");
+        // Trocas normais de modo e bloqueio podem demorar até o monitor voltar.
+        if capture_transition(&error) {
+            self.recovery_attempts = None;
+        } else {
+            self.recovery_attempts.get_or_insert(RECOVERY_ATTEMPTS);
+        }
+        self.acquired = None;
+        self.output = None;
+        self.desktop = None;
+        self.compositor = None;
+        self.cursor = DesktopCursor::default();
+        self.retry_at = Instant::now() + RETRY_DELAY;
+        // Durante a espera a imagem anterior não continua sendo enviada.
+        self.latest = None;
+        let black = Picture::black(&self.gpu)?;
+        Ok(Some(self.cache_picture(black)))
     }
 
     fn cache_picture(&mut self, picture: Picture) -> Picture {
@@ -217,6 +302,9 @@ impl DesktopCapture {
         }
         self.retry_at = Instant::now() + RETRY_DELAY;
         unsafe { self.gpu.device.GetDeviceRemovedReason()? };
+        if self.recovery_attempts == Some(0) {
+            return Err(MonitorRecoveryExhausted.into());
+        }
         // Depois de uma troca de modo, o handle sozinho não prova que é o monitor original.
         if !self.monitor.has_same_monitor_identity(&sources::monitors()) {
             return Ok(());
@@ -224,14 +312,30 @@ impl DesktopCapture {
         let SourceId::Monitor(monitor) = self.monitor.id else {
             unreachable!("validado ao abrir");
         };
-        match Output::open(&self.gpu, monitor) {
+        let output = match Output::open(&self.gpu, monitor) {
             Ok(output) if self.monitor.has_same_monitor_identity(&sources::monitors()) => {
-                self.size = output.size;
-                self.output = Some(output);
-                log::info!("a duplicação do monitor foi retomada");
+                Some(output)
             }
+            Ok(_) => return Ok(()),
             Err(error) if device_lost(&error) => return Err(error),
-            _ => {}
+            Err(error) if capture_transition(&error) => return Ok(()),
+            Err(error) => {
+                if self.recovery_attempts.is_some() {
+                    log::warn!("não foi possível reabrir a duplicação do monitor: {error:#}");
+                }
+                None
+            }
+        };
+        if let Some(attempts) = &mut self.recovery_attempts {
+            *attempts -= 1;
+        }
+        if let Some(output) = output {
+            self.size = output.size;
+            self.output = Some(output);
+            if self.recovery_attempts.is_some() {
+                self.retry_at = Instant::now() + RECOVERY_FRAME_WAIT;
+            }
+            log::info!("a duplicação do monitor foi reaberta");
         }
         Ok(())
     }
@@ -283,13 +387,51 @@ impl DesktopCapture {
 }
 
 #[cfg(test)]
+pub(super) fn monitor_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    // O DXGI só permite uma duplicação da mesma saída por processo.
+    static MONITOR_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    MONITOR_TEST.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn lost_devices_are_distinguished_from_temporary_capture_errors() {
-        use windows::core::Error;
+    #[ignore = "precisa de um monitor local; não grava nem envia a imagem"]
+    fn invalid_call_reopens_the_same_monitor_duplication() {
+        let _monitor = monitor_test_guard();
+        let gpu = Gpu::new().unwrap();
+        let monitor = sources::monitors().into_iter().next().unwrap();
+        let SourceId::Monitor(id) = monitor.id else { unreachable!() };
+        let mut desktop = DesktopCapture::new(&gpu, id, Some(&monitor)).unwrap();
 
+        // Mantém um quadro adquirido para o próprio DXGI recusar a próxima aquisição.
+        let held_frame = desktop.acquired.take().unwrap();
+        let interrupted = desktop.picture();
+        drop(held_frame);
+        let black = interrupted.expect("a captura deve se recuperar de DXGI_ERROR_INVALID_CALL");
+        assert!(black.is_some());
+        assert!(desktop.waiting());
+        assert!(desktop.output.is_none(), "a sessão antiga precisa ser descartada");
+        assert_eq!(desktop.recovery_attempts, Some(RECOVERY_ATTEMPTS));
+
+        desktop.retry_at = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(picture) = desktop.picture().unwrap() {
+                assert_eq!((picture.width, picture.height), desktop.size());
+                assert!(!desktop.waiting());
+                assert!(desktop.matches(monitor.id, Some(&monitor)));
+                break;
+            }
+            assert!(Instant::now() < deadline, "a sessão não voltou a entregar quadros");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn lost_devices_are_distinguished_from_temporary_capture_errors() {
         let removed = anyhow::Error::from(Error::from_hresult(DXGI_ERROR_DEVICE_REMOVED))
             .context("falha de duplicação");
         assert!(device_lost(&removed));
@@ -302,7 +444,50 @@ mod tests {
         let gpu = Gpu::new().unwrap();
         let picture = Picture::black(&gpu).unwrap();
         let texture = picture.texture.clone();
-        let mut desktop = DesktopCapture {
+        let mut desktop = waiting_desktop(gpu);
+        desktop.latest = Some(picture);
+        assert!(desktop.picture().unwrap().is_none());
+        let replayed = desktop.cached_picture().unwrap();
+        assert_eq!(replayed.texture, texture);
+        assert_eq!((replayed.width, replayed.height), (64, 64));
+        assert!(desktop.picture().unwrap().is_none());
+    }
+
+    #[test]
+    fn exhausted_recovery_returns_a_capture_error_before_reopening() {
+        let mut desktop = waiting_desktop(Gpu::new().unwrap());
+        desktop.recovery_attempts = Some(0);
+        desktop.retry_at = Instant::now();
+        let error = desktop.picture().err().expect("a captura esgotada precisa parar");
+        assert!(error.is::<MonitorRecoveryExhausted>());
+        assert!(desktop.output.is_none());
+    }
+
+    #[test]
+    fn a_normal_transition_does_not_exhaust_an_invalid_session_recovery() {
+        let mut desktop = waiting_desktop(Gpu::new().unwrap());
+        desktop.recovery_attempts = Some(0);
+        desktop.interrupt(Error::from_hresult(DXGI_ERROR_ACCESS_LOST).into()).unwrap();
+        assert_eq!(desktop.recovery_attempts, None);
+        desktop.retry_at = Instant::now();
+        assert!(desktop.picture().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_first_picture_is_retried_in_capture() {
+        let mut desktop = waiting_desktop(Gpu::new().unwrap());
+        desktop.recovery_attempts = Some(2);
+        let picture = desktop
+            .accept_picture(Err(anyhow::anyhow!("primeiro quadro inválido")), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!((picture.width, picture.height), (64, 64));
+        assert_eq!(desktop.recovery_attempts, Some(2));
+        assert!(desktop.waiting());
+    }
+
+    fn waiting_desktop(gpu: Gpu) -> DesktopCapture {
+        DesktopCapture {
             gpu,
             monitor: Source {
                 id: SourceId::Monitor(1),
@@ -317,12 +502,8 @@ mod tests {
             compositor: None,
             cursor: DesktopCursor::default(),
             retry_at: Instant::now() + Duration::from_secs(60),
-            latest: Some(picture),
-        };
-        assert!(desktop.picture().unwrap().is_none());
-        let replayed = desktop.cached_picture().unwrap();
-        assert_eq!(replayed.texture, texture);
-        assert_eq!((replayed.width, replayed.height), (64, 64));
-        assert!(desktop.picture().unwrap().is_none());
+            recovery_attempts: None,
+            latest: None,
+        }
     }
 }

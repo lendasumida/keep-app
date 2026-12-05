@@ -20,7 +20,7 @@ use super::{
     black::BlackWatch,
     capture::Grabber,
     convert::Converter,
-    desktop::device_lost,
+    desktop::{MonitorRecoveryExhausted, device_lost},
     encoder::{self, Encoder, Format, Packet},
     gpu::Gpu,
     layout::video_size,
@@ -784,6 +784,9 @@ fn run(
                 }
             }
             Err(error) => {
+                if error.is::<MonitorRecoveryExhausted>() {
+                    return Err(error);
+                }
                 if stage.grabber.is_desktop()
                     && (device_lost(&error)
                         || unsafe { gpu.device.GetDeviceRemovedReason().is_err() })
@@ -883,7 +886,8 @@ mod tests {
 
     #[test]
     #[ignore = "precisa de um monitor local; codifica sem gravar ou enviar o vídeo"]
-    fn desktop_duplication_keeps_encoding_after_a_format_change() {
+    fn desktop_duplication_keeps_encoding_for_a_minute_and_after_a_format_change() {
+        let _monitor = super::super::desktop::monitor_test_guard();
         let monitor = crate::video::sources::monitors().into_iter().next().unwrap();
         let (sent, frames) = mpsc::sync_channel(1);
         let video = VideoPipeline::start_verified(
@@ -903,15 +907,28 @@ mod tests {
             },
         )
         .unwrap();
+        let check_capture = || {
+            let status = video.control.status();
+            assert!(status.failure.is_none());
+            assert_ne!(status.notice, Some(MONITOR_WAITING));
+            assert_ne!(status.notice, Some(BLACK));
+        };
         let (first, _) = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        let before_switch = loop {
+            let (time, _) = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            check_capture();
+            if time.saturating_sub(first) >= Duration::from_secs(60) {
+                break time;
+            }
+        };
         video.control.set_stretch(true);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
             let (time, keyframe) = frames.recv_timeout(wait).unwrap();
             assert_eq!(video.control.rejected_switches(), 0);
-            assert!(video.control.status().failure.is_none());
-            if time > first && lock(&video.control.active).choice.stretch && keyframe {
+            check_capture();
+            if time > before_switch && lock(&video.control.active).choice.stretch && keyframe {
                 break;
             }
         }
