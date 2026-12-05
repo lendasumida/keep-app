@@ -1429,16 +1429,19 @@ fn the_window_never_ends_smaller_than_the_minimum_or_bigger_than_the_screen() {
 
     use crate::ui::fit_window;
 
+    let margin = vec2(16.0, 90.0);
+
     // Janela normal numa tela grande: não muda.
-    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(1920.0, 1080.0));
+    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(1920.0, 1080.0), margin);
     assert_eq!((min, size), (vec2(440.0, 560.0), vec2(500.0, 760.0)));
     // Interface a 150%: a mesma janela passa a ter 333×507 pontos e cresce até o mínimo.
-    let (_, size) = fit_window(vec2(500.0 / 1.5, 760.0 / 1.5), vec2(1920.0 / 1.5, 1080.0 / 1.5));
+    let (_, size) =
+        fit_window(vec2(500.0 / 1.5, 760.0 / 1.5), vec2(1920.0 / 1.5, 1080.0 / 1.5), margin / 1.5);
     assert_eq!(size, vec2(440.0, 560.0));
     // Tela baixa: a janela cabe nela, mesmo que o padrão seja mais alto.
-    let (_, size) = fit_window(vec2(500.0, 760.0), vec2(1280.0, 720.0));
+    let (_, size) = fit_window(vec2(500.0, 760.0), vec2(1280.0, 720.0), margin);
     assert_eq!(size, vec2(500.0, 630.0));
     // Tela menor que o mínimo: o mínimo cede.
-    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(400.0, 500.0));
+    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(400.0, 500.0), margin);
     assert_eq!((min, size), (vec2(384.0, 410.0), vec2(384.0, 410.0)));
 }

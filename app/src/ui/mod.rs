@@ -290,6 +290,8 @@ impl KeepApp {
 
     pub fn new(cc: &eframe::CreationContext<'_>, instance: Option<Instance>) -> Self {
         widgets::theme(&cc.egui_ctx);
+        // O tamanho da interface é uma opção do app: Ctrl +/- brigaria com ela.
+        cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let frame_handle = frame::handle_of(cc);
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
@@ -321,10 +323,11 @@ impl KeepApp {
                 app.screen = Screen::Settings;
             }
             // `KEEP_UI_PREVIEW_SCALE=150` testa o tamanho da interface.
-            if let Some(scale) =
-                std::env::var("KEEP_UI_PREVIEW_SCALE").ok().and_then(|text| text.parse().ok())
+            if let Some(scale) = std::env::var("KEEP_UI_PREVIEW_SCALE")
+                .ok()
+                .and_then(|text| text.parse::<u32>().ok())
             {
-                app.config.ui_scale = scale;
+                app.config.ui_scale = scale.clamp(90, 150);
             }
             // `KEEP_UI_PREVIEW_LIVE` mostra o HUD de transmissão ativa em desenvolvimento.
             if std::env::var_os("KEEP_UI_PREVIEW_LIVE").is_some() && !signed_out {
@@ -393,7 +396,7 @@ impl KeepApp {
             attentive: true,
             frame_handle: None,
             frame_focus: None,
-            fit_window: Some(FIT_WAIT),
+            fit_window: Some(FIT_FRAMES),
             notice: None,
             audio_notice: None,
             usage: None,
@@ -735,34 +738,40 @@ impl KeepApp {
         let zoom = self.config.ui_scale as f32 / 100.0;
         if (context.zoom_factor() - zoom).abs() > 0.001 {
             context.set_zoom_factor(zoom);
-            self.fit_window = Some(FIT_WAIT);
+            self.fit_window = Some(FIT_FRAMES);
         }
-        let Some(wait) = self.fit_window else {
+        let Some(left) = self.fit_window else {
             return;
         };
         if minimized {
             return;
         }
         // O tamanho da janela em pontos só reflete o novo zoom alguns quadros depois.
-        if wait > 0 {
-            self.fit_window = Some(wait - 1);
+        if left > FIT_FRAMES - FIT_WAIT {
+            self.fit_window = Some(left - 1);
             context.request_repaint();
             return;
         }
-        let (inner, monitor) =
-            context.input(|i| (i.viewport().inner_rect, i.viewport().monitor_size));
+        let (inner, monitor, maximized) = context.input(|i| {
+            let viewport = i.viewport();
+            (viewport.inner_rect, viewport.monitor_size, viewport.maximized == Some(true))
+        });
         let (Some(inner), Some(monitor)) = (inner, monitor) else {
+            // Desiste depois de algumas tentativas, em vez de redesenhar para sempre.
+            self.fit_window = left.checked_sub(1).filter(|left| *left > 0);
             context.request_repaint();
             return;
         };
-        let (min, size) = fit_window(inner.size(), monitor);
+        let margin = SCREEN_MARGIN / context.pixels_per_point();
+        let (min, size) = fit_window(inner.size(), monitor, margin);
         context.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
-        if (size - inner.size()).abs().max_elem() > 1.0 {
+        // Maximizada ou encaixada, a janela já ocupa o que o Windows lhe deu: pedir outro
+        // tamanho a tiraria desse estado.
+        if !maximized && (size - inner.size()).abs().max_elem() > 1.0 {
             context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
         self.fit_window = None;
     }
-
     pub(super) fn mascot_state(&self) -> (assets::MascotState, &'static str) {
         use assets::MascotState;
         #[cfg(debug_assertions)]
@@ -1288,6 +1297,8 @@ fn show_licenses() -> Result<()> {
 
 /// Quadros de espera depois de mudar o zoom, até o egui informar o tamanho certo da janela.
 const FIT_WAIT: u8 = 3;
+/// Quadros em que a janela tenta se ajustar, contando a espera, antes de desistir.
+const FIT_FRAMES: u8 = 30;
 /// O menor tamanho em que a interface cabe, em pontos.
 const MIN_WINDOW: egui::Vec2 = egui::vec2(440.0, 560.0);
 /// O que a barra de título, as bordas e a barra de tarefas tomam da tela.
@@ -1295,8 +1306,12 @@ const SCREEN_MARGIN: egui::Vec2 = egui::vec2(16.0, 90.0);
 
 /// O tamanho mínimo e o tamanho da janela, em pontos, para a tela e o tamanho de interface
 /// de agora: nunca menor que o mínimo, nunca maior que a tela, e o mínimo cede à tela.
-fn fit_window(current: egui::Vec2, monitor: egui::Vec2) -> (egui::Vec2, egui::Vec2) {
-    let room = (monitor - SCREEN_MARGIN).max(egui::vec2(320.0, 320.0));
+fn fit_window(
+    current: egui::Vec2,
+    monitor: egui::Vec2,
+    margin: egui::Vec2,
+) -> (egui::Vec2, egui::Vec2) {
+    let room = (monitor - margin).max(egui::vec2(320.0, 320.0));
     let min = MIN_WINDOW.min(room);
     (min, current.max(min).min(room))
 }
