@@ -210,8 +210,17 @@ impl Config {
 /// Troca o conteúdo de um arquivo de uma vez: grava ao lado e renomeia por cima. Uma
 /// interrupção no meio deixa o conteúdo antigo inteiro.
 pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let temp = temp_path(path);
-    let written = fs::File::create(&temp)
+    // `create_new`: nunca escreve por cima de um temporário que já exista.
+    let mut temp = temp_path(path);
+    let mut created = create_new(&temp);
+    for _ in 0..4 {
+        if !matches!(&created, Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists) {
+            break;
+        }
+        temp = temp_path(path);
+        created = create_new(&temp);
+    }
+    let written = created
         .and_then(|mut file| {
             file.write_all(bytes)?;
             file.sync_all()
@@ -221,6 +230,10 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     written
+}
+
+fn create_new(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 /// Arquivo ao lado do destino, de nome único: `<nome>.<processo>-<sequência>.tmp`. O número

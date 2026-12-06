@@ -210,15 +210,26 @@ pub fn prepare(release: &Release, progress: impl FnMut(u64)) -> Result<Prepared>
     let manifest = verify_manifest(&bytes, &signature, key)?;
     let version = release.version.trim_start_matches('v');
     ensure!(manifest.version == version, "versão do manifesto incorreta");
-    ensure_upgrade(&manifest.version, env!("CARGO_PKG_VERSION"))?;
     let entry =
         manifest.files.iter().find(|f| f.name == PACKAGE).context("pacote ausente no manifesto")?;
     // O próprio arquivo em execução é substituído, mesmo que tenha sido renomeado.
-    let mut prepared = Prepared::reserve(std::env::current_exe()?)?;
+    let mut prepared =
+        reserve_upgrade(&manifest.version, env!("CARGO_PKG_VERSION"), std::env::current_exe()?)?;
     let package = download(asset(release, PACKAGE)?, LIMIT, progress)?;
-    check_package(&package, &entry.sha256)?;
-    prepared.store(&package)?;
+    store_verified(&mut prepared, &package, &entry.sha256)?;
     Ok(prepared)
+}
+
+/// Recusa versão que não é mais nova antes de criar qualquer arquivo.
+fn reserve_upgrade(candidate: &str, current: &str, target: PathBuf) -> Result<Prepared> {
+    ensure_upgrade(candidate, current)?;
+    Prepared::reserve(target)
+}
+
+/// Só grava o pacote depois de conferir o hash do manifesto assinado.
+fn store_verified(prepared: &mut Prepared, package: &[u8], expected_sha256: &str) -> Result<()> {
+    check_package(package, expected_sha256)?;
+    prepared.store(package)
 }
 
 /// Apaga a pasta de atualização, a menos que ela esteja em uso. A trava de uma
@@ -510,6 +521,62 @@ mod tests {
         assert!(check_package(b"abd", &hash).is_err());
         assert!(check_package(b"abc", &hash.to_uppercase()).is_err(), "o manifesto usa minúsculas");
         assert!(check_package(b"", &hash).is_err());
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("keep {label} {}", rand::random::<u32>()));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_package_that_does_not_match_is_not_written_to_the_stage() {
+        let root = scratch("hash-order");
+        let mut prepared = Prepared::reserve(root.join("keep.exe")).unwrap();
+        let wrong = sha256_hex(b"outro");
+        assert!(store_verified(&mut prepared, b"abc", &wrong).is_err());
+        assert!(!root.join(STAGE).join("payload.exe").exists(), "gravou antes de conferir");
+        store_verified(&mut prepared, b"abc", &sha256_hex(b"abc")).unwrap();
+        assert!(root.join(STAGE).join("payload.exe").is_file());
+        drop(prepared);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_old_version_is_refused_before_the_stage_exists() {
+        let root = scratch("downgrade");
+        let target = root.join("keep.exe");
+        assert!(reserve_upgrade("0.3.5", "0.3.6", target.clone()).is_err());
+        assert!(!root.join(STAGE).exists(), "reservou a pasta antes de recusar");
+        let prepared = reserve_upgrade("0.3.7", "0.3.6", target).unwrap();
+        assert!(root.join(STAGE).is_dir());
+        drop(prepared);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_held_for_a_moment_does_not_stop_the_swap_or_the_rollback() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("held");
+        let target = root.join("keep.exe");
+        fs::write(&target, b"antigo").unwrap();
+        let mut prepared = Prepared::reserve(target.clone()).unwrap();
+        prepared.store(b"isto nao e um programa").unwrap();
+        // Como um antivírus: o executável fica aberto sem compartilhamento por instantes.
+        let held = OpenOptions::new().read(true).share_mode(0).open(&target).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let error = prepared.apply_within(Duration::from_secs(3)).unwrap_err();
+        release.join().unwrap();
+        // A troca passou depois da espera; só a abertura da versão nova falhou.
+        let shown = format!("{error:#}");
+        assert!(!shown.contains("substituir o executável"), "{shown}");
+        assert!(shown.contains("abrir a versão nova"), "{shown}");
+        assert_eq!(fs::read(&target).unwrap(), b"antigo", "voltou a versão anterior");
+        drop(prepared);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
