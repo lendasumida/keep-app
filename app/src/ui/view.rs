@@ -15,7 +15,7 @@ use super::{
 
 impl KeepApp {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
-        if self.restarting {
+        if self.restarting || self.closing.is_some() {
             ui.disable();
         }
         // Antes de tudo: as teclas apertadas agora são do novo atalho.

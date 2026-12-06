@@ -82,6 +82,8 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
         start_presence: |_| Presence::inert(mpsc::channel().0),
         forget_account: || Ok(()),
         finish_account: || {},
+        // Nada de gravar no config.toml de verdade.
+        save_config: |_| Ok(()),
     };
     app
 }

@@ -6,9 +6,9 @@ use super::stream::logo_scale;
 use super::updates::{CHECK_FAILED, check_failed_text};
 use super::{
     Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
-    VOLUME_SETTLE, config_to_save, finish_login, follow_rejected_switch, hotkey_needs_request,
-    idle_source, merge_windows, missing_text, newly_shown, save_changes, screen_notice,
-    start_warning,
+    VOLUME_SETTLE, config_to_save, config_to_write, finish_login, follow_rejected_switch,
+    hotkey_needs_request, idle_source, merge_windows, missing_text, newly_shown, save_changes,
+    screen_notice, start_warning,
     test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started},
     volume_deferred, window_label,
 };
@@ -545,12 +545,14 @@ mod controls {
     use std::{
         cell::{Cell, RefCell},
         sync::{Arc, atomic::AtomicBool, mpsc},
-        time::Instant,
+        time::{Duration, Instant},
     };
 
-    use eframe::egui::{Key, Modifiers};
+    use eframe::egui::{
+        Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
+    };
     use keep::{
-        config::SavedSource,
+        config::{Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
         session::{Phase, Session},
@@ -558,7 +560,9 @@ mod controls {
         video::sources::{Source, SourceId},
     };
 
-    use crate::ui::{Event, HOTKEY_RETRY, KeepApp, Screen, Stream, test_support::*};
+    use crate::ui::{
+        CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Screen, Stream, VOLUME_SETTLE, test_support::*,
+    };
 
     const START: &str = "Iniciar transmissão";
     const STOP: &str = "Parar transmissão";
@@ -1250,6 +1254,253 @@ mod controls {
         );
     }
 
+    thread_local! {
+        /// As configurações que a janela mandou gravar neste teste.
+        static WRITES: RefCell<Vec<Config>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn recording_writes() -> KeepApp {
+        let mut app = ready();
+        app.system.save_config = |config| {
+            WRITES.with_borrow_mut(|writes| writes.push(config.clone()));
+            Ok(())
+        };
+        app
+    }
+
+    /// Aperta ou solta o botão do mouse num canto sem controles.
+    fn mouse(app: &mut KeepApp, pressed: bool) {
+        let pos = pos2(2.0, 1590.0);
+        draw(
+            app,
+            vec![
+                eframe::egui::Event::PointerMoved(pos),
+                eframe::egui::Event::PointerButton {
+                    pos,
+                    button: eframe::egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn nothing_is_written_while_the_pointer_is_held() {
+        let mut app = recording_writes();
+        mouse(&mut app, true);
+        for stretch in [true, false, true] {
+            app.config.stretch = stretch;
+            app.config.fps = 30;
+            app.persist(false);
+        }
+        assert!(WRITES.with_borrow(Vec::is_empty), "gravou com o botão apertado");
+        mouse(&mut app, false);
+        app.persist(false);
+        app.persist(false);
+        assert_eq!(WRITES.take(), [app.config.clone()]);
+    }
+
+    #[test]
+    fn a_dragged_limit_waits_to_settle_after_the_release() {
+        let mut app = recording_writes();
+        mouse(&mut app, true);
+        app.config.max_bitrate_kbps = 3_000;
+        app.persist(false);
+        mouse(&mut app, false);
+        app.persist(false);
+        assert!(WRITES.with_borrow(Vec::is_empty), "gravou logo ao soltar");
+        std::thread::sleep(VOLUME_SETTLE);
+        app.persist(false);
+        assert_eq!(WRITES.take(), [app.config.clone()]);
+    }
+
+    #[test]
+    fn a_change_without_the_pointer_is_written_at_once() {
+        let mut app = recording_writes();
+        app.config.stretch = !app.config.stretch;
+        app.persist(false);
+        assert_eq!(WRITES.take(), [app.config.clone()]);
+    }
+
+    #[test]
+    fn the_sound_follows_and_exit_writes_even_with_the_pointer_held() {
+        let mut app = recording_writes();
+        mouse(&mut app, true);
+        app.config.audio.volume = 140;
+        app.config.fps = 30;
+        app.persist(false);
+        assert_eq!(app.selection.lock().unwrap().volume, 140);
+        assert!(WRITES.with_borrow(Vec::is_empty));
+        eframe::App::on_exit(&mut app, None);
+        assert_eq!(WRITES.take(), [app.config.clone()]);
+    }
+
+    #[test]
+    fn a_button_held_when_the_window_went_away_does_not_hold_the_settings() {
+        let mut app = recording_writes();
+        mouse(&mut app, true);
+        // Minimizada ou na bandeja, a janela não recebe mais o "soltou".
+        app.away = true;
+        app.config.fps = 30;
+        app.persist(false);
+        assert_eq!(WRITES.take(), [app.config.clone()]);
+    }
+
+    /// Um quadro de `logic`, com ou sem o pedido de fechar, e o que a janela mandou fazer.
+    fn logic(app: &mut KeepApp, close: bool) -> Vec<ViewportCommand> {
+        let context = app.mailbox.context.clone();
+        let mut input = RawInput::default();
+        if close {
+            input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+        }
+        let mut output = context.run_ui(input, |ui| {
+            eframe::App::logic(app, ui.ctx(), &mut eframe::Frame::_new_kittest());
+        });
+        output.textures_delta.clear();
+        output.viewport_output.remove(&ViewportId::ROOT).unwrap().commands
+    }
+
+    fn held(commands: &[ViewportCommand]) -> bool {
+        commands.contains(&ViewportCommand::CancelClose)
+    }
+
+    fn closes(commands: &[ViewportCommand]) -> bool {
+        commands.contains(&ViewportCommand::Close)
+    }
+
+    fn session_arrives(app: &mut KeepApp, result: anyhow::Result<()>) {
+        let account = Box::new(app.account.clone().unwrap());
+        let result = result.map(|()| Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
+        app.mailbox.post(Event::Started(result, account));
+    }
+
+    fn starting() -> KeepApp {
+        let mut app = ready();
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+        app
+    }
+
+    #[test]
+    fn closing_while_stopping_waits_for_the_room_to_be_told() {
+        let mut app = ready();
+        on_air(&mut app);
+        app.stop_stream();
+        assert!(held(&logic(&mut app, true)));
+        assert!(!closes(&logic(&mut app, false)));
+        // Insistir não passa por cima da espera.
+        assert!(held(&logic(&mut app, true)));
+        app.mailbox.post(Event::Stopped);
+        assert!(closes(&logic(&mut app, false)));
+        assert!(!held(&logic(&mut app, true)));
+    }
+
+    #[test]
+    fn closing_while_starting_ends_the_session_that_arrives() {
+        let mut app = starting();
+        assert!(held(&logic(&mut app, true)));
+        started();
+        session_arrives(&mut app, Ok(()));
+        let commands = logic(&mut app, false);
+        assert!(!closes(&commands), "fechou antes de a sala ser avisada");
+        assert!(started().contains(&"stop".to_owned()));
+        assert!(matches!(app.stream, Stream::Stopping));
+        assert!(!app.link_copied, "o link de uma sala que vai fechar não serve");
+        app.mailbox.post(Event::Stopped);
+        assert!(closes(&logic(&mut app, false)));
+    }
+
+    #[test]
+    fn closing_while_starting_keeps_the_choices_from_an_older_failed_switch() {
+        let mut app = starting();
+        // Sobra de uma transmissão anterior, em que uma troca falhou.
+        app.rejected_seen = 1;
+        app.config.stretch = true;
+        logic(&mut app, true);
+        session_arrives(&mut app, Ok(()));
+        logic(&mut app, false);
+        assert!(app.config.stretch, "a sessão nova não teve troca recusada");
+    }
+
+    #[test]
+    fn closing_while_starting_discards_the_failure() {
+        let mut app = starting();
+        let tray = add_tray(&mut app);
+        assert!(held(&logic(&mut app, true)));
+        session_arrives(&mut app, Err(anyhow::anyhow!("sem placa de vídeo")));
+        assert!(closes(&logic(&mut app, false)));
+        assert!(app.error.is_none());
+        assert!(tray.borrow().notices.is_empty());
+    }
+
+    #[test]
+    fn while_closing_nothing_new_starts_and_the_screen_says_so() {
+        let mut app = starting();
+        logic(&mut app, true);
+        assert!(shows(&mut app, "Encerrando…"));
+        session_arrives(&mut app, Err(anyhow::anyhow!("falhou")));
+        logic(&mut app, false);
+        started();
+        from_the_tray(&mut app);
+        assert!(!started().contains(&"start".to_owned()));
+        assert!(matches!(app.stream, Stream::Idle));
+    }
+
+    #[test]
+    fn closing_does_not_turn_into_the_restart_of_a_ready_update() {
+        let mut app = ready();
+        on_air(&mut app);
+        app.stop_stream();
+        app.update_ready = Some(keep::update::Prepared::inert());
+        assert!(held(&logic(&mut app, true)));
+        started();
+        app.mailbox.post(Event::Stopped);
+        assert!(closes(&logic(&mut app, false)));
+        assert!(!app.restarting);
+        assert!(!started().contains(&"update-apply".to_owned()));
+    }
+
+    #[test]
+    fn the_wait_to_close_has_a_limit() {
+        let mut app = starting();
+        assert!(held(&logic(&mut app, true)));
+        app.closing = Instant::now().checked_sub(CLOSE_LIMIT);
+        assert!(closes(&logic(&mut app, false)));
+        assert!(!held(&logic(&mut app, true)));
+    }
+
+    #[test]
+    fn a_session_that_arrives_late_still_gets_time_to_stop() {
+        let mut app = starting();
+        logic(&mut app, true);
+        // Quase no limite: encerrar a sessão tem o seu próprio prazo.
+        app.closing = Instant::now().checked_sub(CLOSE_LIMIT - Duration::from_millis(1));
+        session_arrives(&mut app, Ok(()));
+        logic(&mut app, false);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(held(&logic(&mut app, true)));
+    }
+
+    #[test]
+    fn closing_is_immediate_when_nothing_is_starting_or_stopping() {
+        let mut app = ready();
+        assert!(!held(&logic(&mut app, true)));
+        // No ar, quem encerra e espera a sala é o `on_exit`.
+        on_air(&mut app);
+        assert!(!held(&logic(&mut app, true)));
+    }
+
+    #[test]
+    fn closing_is_still_refused_while_the_new_version_is_opening() {
+        let mut app = ready();
+        app.restarting = true;
+        assert!(held(&logic(&mut app, true)));
+        app.mailbox.post(Event::UpdateApplied(Ok(())));
+        let commands = logic(&mut app, false);
+        assert!(closes(&commands) && !held(&commands));
+    }
+
     #[test]
     fn nothing_starts_or_stops_while_the_new_version_is_opening() {
         let mut app = ready();
@@ -1272,11 +1523,11 @@ fn persist_step(
     now: Instant,
     writes: &mut Vec<u32>,
 ) {
-    let deferred = volume_deferred(config, saved, seen, pointer_down, now);
-    let to_save = config_to_save(config, saved, deferred);
-    if deferred && to_save == *saved {
+    // Estes testes não mexem no limite de envio.
+    let mut limit = (config.max_bitrate_kbps, now);
+    let Some(to_save) = config_to_write(config, saved, seen, &mut limit, pointer_down, now) else {
         return;
-    }
+    };
     save_changes(&to_save, saved, failed_at, now, |c| {
         writes.push(c.audio.volume);
         Ok(())
@@ -1330,6 +1581,8 @@ fn other_settings_save_while_volume_is_deferred() {
     config.audio.volume = 150;
     config.stretch = !config.stretch;
     persist_step(&config, &mut saved, &mut seen, &mut failed, true, start, &mut writes);
+    assert!(writes.is_empty(), "nada é gravado com o ponteiro apertado");
+    persist_step(&config, &mut saved, &mut seen, &mut failed, false, start, &mut writes);
     // Gravou a outra preferência com o volume antigo, e o volume segue pendente.
     assert_eq!(writes, vec![100]);
     assert_eq!(saved.stretch, config.stretch);

@@ -83,6 +83,8 @@ const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 /// O servidor também guarda a consulta por um minuto.
 const USAGE_REFRESH: Duration = Duration::from_secs(60);
 const TASK_FAILED: &str = "O Windows não conseguiu iniciar a tarefa. Tente de novo.";
+/// Quanto o fechamento da janela espera a transmissão terminar de iniciar ou de parar.
+const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Screen {
@@ -141,6 +143,7 @@ struct System {
     start_presence: fn(Server) -> Presence,
     forget_account: fn() -> Result<()>,
     finish_account: fn(),
+    save_config: fn(&Config) -> Result<()>,
 }
 
 impl System {
@@ -156,6 +159,7 @@ impl System {
         start_presence: Presence::start,
         forget_account: Account::forget,
         finish_account: Account::finish_process,
+        save_config: Config::save,
     };
 }
 
@@ -170,6 +174,8 @@ pub struct KeepApp {
     save_failed: Option<Instant>,
     /// O último volume visto e quando ele mudou: ajustes seguidos viram uma gravação só.
     volume_seen: (u32, Instant),
+    /// O mesmo para o limite de envio, que também é um controle deslizante.
+    limit_seen: (u32, Instant),
     /// O aviso dessa falha, separado para não esconder nem ser escondido por outro erro.
     save_warning: bool,
     server_input: String,
@@ -213,6 +219,8 @@ pub struct KeepApp {
     update_ready: Option<update::Prepared>,
     /// A versão nova está sendo aberta; a janela fica parada até ela confirmar.
     restarting: bool,
+    /// Pediram para fechar durante o início ou a parada: desde quando se espera.
+    closing: Option<Instant>,
     /// Presente enquanto a transmissão aparece no status do Discord.
     presence: Option<Presence>,
     /// Tamanho da pasta de dados e quando foi medido.
@@ -356,6 +364,7 @@ impl KeepApp {
             saved: config.clone(),
             save_failed: None,
             volume_seen: (config.audio.volume, Instant::now()),
+            limit_seen: (config.max_bitrate_kbps, Instant::now()),
             save_warning: false,
             server_input: config.server_url.clone(),
             selection: Arc::new(Mutex::new(config.audio.clone())),
@@ -386,6 +395,7 @@ impl KeepApp {
             update_deferred: false,
             update_ready: None,
             restarting: false,
+            closing: None,
             presence: None,
             storage: None,
             instance: None,
@@ -528,7 +538,7 @@ impl KeepApp {
 
     /// Pedido da bandeja ou do atalho para iniciar ou parar.
     fn toggle_stream(&mut self) {
-        if self.restarting || self.capturing || self.login.is_some() {
+        if self.restarting || self.closing.is_some() || self.capturing || self.login.is_some() {
             return;
         }
         match self.stream {
@@ -916,6 +926,16 @@ impl KeepApp {
                     // A sessão pode ter sido renovada mesmo que o resto tenha falhado.
                     self.account = Some(*account);
                     match result {
+                        // A janela está fechando: a sala que acabou de abrir é encerrada.
+                        Ok(session) if self.closing.is_some() => {
+                            // As trocas contadas são desta sessão, que não teve nenhuma.
+                            self.rejected_seen = 0;
+                            self.live_stretch = self.config.stretch;
+                            self.stream = Stream::Live(session);
+                            self.stop_stream();
+                            // Avisar a sala tem o seu próprio prazo.
+                            self.closing = Some(Instant::now());
+                        }
                         Ok(session) => {
                             context.copy_text(session.link.clone());
                             self.link_copied = true;
@@ -937,7 +957,10 @@ impl KeepApp {
                             if error.downcast_ref::<Unauthorized>().is_some() && !self.log_out() {
                                 continue;
                             }
-                            self.fail(capitalize(&describe(&error)));
+                            // Quem está fechando não precisa saber que não iniciou.
+                            if self.closing.is_none() {
+                                self.fail(capitalize(&describe(&error)));
+                            }
                         }
                     }
                 }
@@ -1001,6 +1024,8 @@ impl KeepApp {
         self.sync_lives(self.away);
         if matches!(self.stream, Stream::Idle)
             && self.login.is_none()
+            // Quem pediu para fechar não quer a versão nova abrindo agora.
+            && self.closing.is_none()
             && let Some(prepared) = self.update_ready.take()
         {
             self.restart_into(prepared);
@@ -1063,25 +1088,34 @@ impl KeepApp {
         if self.preview.is_some() {
             return;
         }
-        // O som já acompanha o controle (acima); só a gravação do volume espera a mão soltar.
-        let now = Instant::now();
-        let pointer_down = self.mailbox.context.input(|i| i.pointer.any_down());
-        let deferred = !flush
-            && volume_deferred(&self.config, &self.saved, &mut self.volume_seen, pointer_down, now);
-        if deferred {
+        // O som já acompanha o controle (acima); só a gravação espera a mão soltar.
+        let to_save = if flush {
+            Some(self.config.clone())
+        } else {
+            // Fora de vista o "soltou" pode nunca chegar: um botão preso não segura a gravação.
+            let pointer_down = !self.away && self.mailbox.context.input(|i| i.pointer.any_down());
+            config_to_write(
+                &self.config,
+                &self.saved,
+                &mut self.volume_seen,
+                &mut self.limit_seen,
+                pointer_down,
+                Instant::now(),
+            )
+        };
+        if to_save.as_ref() != Some(&self.config) {
             self.mailbox.context.request_repaint_after(VOLUME_SETTLE);
         }
-        let to_save = config_to_save(&self.config, &self.saved, deferred);
-        if deferred && to_save == self.saved {
+        let Some(to_save) = to_save else {
             return;
-        }
+        };
         let already_failing = self.save_failed.is_some();
         let result = save_changes(
             &to_save,
             &mut self.saved,
             &mut self.save_failed,
             Instant::now(),
-            Config::save,
+            self.system.save_config,
         );
         match result {
             // Avisa uma vez: quem fechar o aviso não o recebe de novo a cada tentativa.
@@ -1091,6 +1125,34 @@ impl KeepApp {
             }
             Some(Ok(())) => self.save_warning = false,
             _ => {}
+        }
+    }
+
+    /// Segura o pedido de fechar enquanto fechar deixaria algo pela metade.
+    fn hold_close(&mut self, context: &egui::Context) {
+        let requested = context.input(|i| i.viewport().close_requested());
+        // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
+        if self.restarting {
+            if requested {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
+        // Iniciando ou parando, a sala ainda não sabe que o Keep vai embora.
+        let busy = matches!(self.stream, Stream::Starting | Stream::Stopping);
+        if requested && busy && self.closing.is_none() {
+            self.closing = Some(Instant::now());
+        }
+        let Some(since) = self.closing else {
+            return;
+        };
+        // Passado o limite, fecha assim mesmo: a janela nunca fica presa.
+        if busy && since.elapsed() < CLOSE_LIMIT {
+            if requested {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        } else if !requested {
+            context.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 }
@@ -1132,10 +1194,7 @@ impl eframe::App for KeepApp {
         // Também aqui: com a janela escondida `ui` não roda, e uma gravação que falhou
         // precisa ser tentada de novo.
         self.persist(false);
-        // Fechar no meio da troca deixaria a recuperação sem ninguém para fazê-la.
-        if self.restarting && context.input(|i| i.viewport().close_requested()) {
-            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
+        self.hold_close(context);
         #[cfg(debug_assertions)]
         if let Some(preview) = &mut self.preview {
             preview.step(context);
@@ -1204,11 +1263,25 @@ impl SupportProbe {
     }
 }
 
-/// Quanto tempo o volume fica parado antes de ser gravado, se a mão não o está segurando.
+/// Quanto tempo um controle deslizante fica parado antes de ser gravado, se a mão não o
+/// está segurando.
 const VOLUME_SETTLE: Duration = Duration::from_millis(300);
 
-/// Se só a gravação do volume deve esperar: ele mudou e ainda está sendo ajustado, com o
+/// Se a gravação deste valor deve esperar: ele mudou e ainda está sendo ajustado, com o
 /// ponteiro apertado ou há menos de `VOLUME_SETTLE` da última mudança.
+fn still_adjusting(
+    value: u32,
+    saved: u32,
+    seen: &mut (u32, Instant),
+    pointer_down: bool,
+    now: Instant,
+) -> bool {
+    if value != seen.0 {
+        *seen = (value, now);
+    }
+    value != saved && (pointer_down || now.saturating_duration_since(seen.1) < VOLUME_SETTLE)
+}
+
 fn volume_deferred(
     config: &Config,
     saved: &Config,
@@ -1216,12 +1289,7 @@ fn volume_deferred(
     pointer_down: bool,
     now: Instant,
 ) -> bool {
-    let volume = config.audio.volume;
-    if volume != seen.0 {
-        *seen = (volume, now);
-    }
-    volume != saved.audio.volume
-        && (pointer_down || now.saturating_duration_since(seen.1) < VOLUME_SETTLE)
+    still_adjusting(config.audio.volume, saved.audio.volume, seen, pointer_down, now)
 }
 
 /// O que gravar agora: tudo o que a pessoa mudou, com o volume antigo enquanto ele espera.
@@ -1231,6 +1299,30 @@ fn config_to_save(config: &Config, saved: &Config, defer_volume: bool) -> Config
         copy.audio.volume = saved.audio.volume;
     }
     copy
+}
+
+/// O que gravar neste redesenho; `None` quando é melhor esperar. Com o ponteiro apertado
+/// nada é gravado, porque cada gravação vai até o disco e um arraste muda a cada quadro.
+/// Solto, só os controles deslizantes ainda esperam assentar.
+fn config_to_write(
+    config: &Config,
+    saved: &Config,
+    volume_seen: &mut (u32, Instant),
+    limit_seen: &mut (u32, Instant),
+    pointer_down: bool,
+    now: Instant,
+) -> Option<Config> {
+    let volume = volume_deferred(config, saved, volume_seen, pointer_down, now);
+    let (limit, saved_limit) = (config.max_bitrate_kbps, saved.max_bitrate_kbps);
+    let limit = still_adjusting(limit, saved_limit, limit_seen, pointer_down, now);
+    if pointer_down && config != saved {
+        return None;
+    }
+    let mut copy = config_to_save(config, saved, volume);
+    if limit {
+        copy.max_bitrate_kbps = saved_limit;
+    }
+    ((!volume && !limit) || copy != *saved).then_some(copy)
 }
 
 /// Grava as configurações que mudaram. `saved` só avança quando a gravação dá certo; uma

@@ -704,7 +704,7 @@ impl KeepApp {
             Stream::Starting | Stream::Stopping => {
                 ui.vertical_centered(|ui| {
                     ui.spinner();
-                    let msg = if matches!(self.stream, Stream::Starting) {
+                    let msg = if matches!(self.stream, Stream::Starting) && self.closing.is_none() {
                         "Preparando a transmissão…"
                     } else {
                         "Encerrando…"

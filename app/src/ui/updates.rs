@@ -68,7 +68,7 @@ impl KeepApp {
 
     /// Abre a versão nova. As configurações são salvas antes, porque ela vai lê-las.
     pub(super) fn restart_into(&mut self, prepared: update::Prepared) {
-        let started = self.config.save().and_then(|()| {
+        let started = (self.system.save_config)(&self.config).and_then(|()| {
             self.update_status = "Reiniciando…".into();
             let spawned = self.mailbox.spawn("update-apply", move |mailbox| {
                 mailbox.post(Event::UpdateApplied(Account::handoff(|| prepared.apply())));

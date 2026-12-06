@@ -308,6 +308,19 @@ impl Drop for Prepared {
 }
 
 impl Prepared {
+    /// Uma atualização "pronta" sem arquivos, para os testes da janela.
+    #[cfg(debug_assertions)]
+    pub fn inert() -> Self {
+        Self {
+            stage: PathBuf::new(),
+            target: PathBuf::new(),
+            hash: String::new(),
+            lock: None,
+            // Não há o que descartar ao largar.
+            preserve: true,
+        }
+    }
+
     /// Reserva a pasta antes do download, para falhar cedo se não der para gravar.
     fn reserve(target: PathBuf) -> Result<Self> {
         let stage = stage_of(&target)?;
