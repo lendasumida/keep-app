@@ -7,7 +7,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -31,6 +31,9 @@ use windows::{
 
 use super::{CHANNELS, SAMPLE_RATE, mixer::SourceBuffer};
 use crate::com::ComGuard;
+
+/// Quanto parar uma captura espera pela thread dela antes de deixá-la solta.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CaptureKind {
@@ -90,6 +93,7 @@ where
         let (buffer, stop, alive) = (buffer.clone(), stop.clone(), alive.clone());
         let log_name = name.clone();
         std::thread::Builder::new().name(format!("audio-{name}")).spawn(move || {
+            let _ended = Ended(alive);
             let mut started = false;
             if let Err(error) = work(&buffer, &stop, &ready_tx, &mut started) {
                 // Uma falha ao abrir é registrada por quem pediu a captura.
@@ -98,7 +102,6 @@ where
                 }
                 let _ = ready_tx.send(Err(error));
             }
-            alive.store(false, Ordering::Release);
         })?
     };
     let mut capture = Capture { buffer, stop, alive, device_id: None, thread: Some(thread) };
@@ -117,12 +120,32 @@ where
     }
 }
 
+/// Marca a captura como encerrada ao ser largado, mesmo que a thread entre em pânico.
+struct Ended(Arc<AtomicBool>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let limit = Instant::now() + STOP_WAIT;
+        while !thread.is_finished() {
+            if Instant::now() >= limit {
+                // Sem `join`: um driver preso não pode travar quem está parando a captura.
+                let name = thread.thread().name().unwrap_or("audio");
+                log::warn!("a thread {name} não parou a tempo e foi deixada solta");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let _ = thread.join();
     }
 }
 
@@ -302,6 +325,46 @@ mod tests {
         let started = Instant::now();
         drop(capture);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_capture_that_panics_is_no_longer_alive() {
+        let capture =
+            spawn_capture("teste".to_owned(), Duration::from_secs(5), |_, _, ready, started| {
+                *started = true;
+                let _ = ready.send(Ok(None));
+                panic!("pânico esperado pelo teste");
+            })
+            .unwrap();
+        let limit = Instant::now() + Duration::from_secs(2);
+        while capture.is_alive() {
+            assert!(Instant::now() < limit, "a captura continuou viva depois do pânico");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn dropping_a_capture_stuck_while_stopping_gives_up() {
+        let (release, released) = mpsc::channel::<()>();
+        let capture = spawn_capture(
+            "teste".to_owned(),
+            Duration::from_secs(5),
+            move |_, _, ready, started| {
+                *started = true;
+                let _ = ready.send(Ok(None));
+                // Ignora `stop`, como um driver que não volta. O limite só evita que uma
+                // regressão pendure os testes para sempre.
+                let _ = released.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let started = Instant::now();
+        drop(capture);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "esperou a thread travada: {elapsed:?}");
+        assert!(elapsed >= STOP_WAIT, "desistiu cedo demais: {elapsed:?}");
+        let _ = release.send(());
     }
 
     #[test]

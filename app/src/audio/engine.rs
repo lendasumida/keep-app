@@ -280,6 +280,10 @@ fn manage(
             let mut failures = BTreeSet::new();
             reported.retain(|kind| wanted.contains(kind));
             for kind in wanted {
+                // Com o motor parando, abrir o que falta só atrasaria o encerramento.
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if captures.contains_key(&kind) {
                     continue;
                 }
