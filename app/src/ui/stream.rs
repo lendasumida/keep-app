@@ -37,6 +37,14 @@ use super::{
 const APPS_HEIGHT: f32 = 152.0;
 const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
 
+/// Escala inteira da logo: até 2 pixels físicos por pixel da textura, reduzindo só quando
+/// a largura disponível não comporta; nunca menos que 1.
+pub(super) fn logo_scale(logo_width: f32, available_width: f32, pixels_per_point: f32) -> u32 {
+    let wanted = (2.0 * pixels_per_point).floor();
+    let fits = (available_width * pixels_per_point / logo_width).floor();
+    wanted.min(fits).max(1.0) as u32
+}
+
 impl KeepApp {
     pub(super) fn header(&mut self, ui: &mut Ui) {
         let (mascot_state, status_label) = self.mascot_state();
@@ -152,22 +160,16 @@ impl KeepApp {
         });
 
         ui.vertical_centered(|ui| {
-            // Logotipo completo em pixel art (128×72), sempre em múltiplo inteiro para que
-            // cada ponto continue sendo um bloco do mesmo tamanho.
-            let scale = if ui.available_width() >= 128.0 * 2.0 + 8.0 { 2.0 } else { 1.0 };
-            let (width, height) = (128.0 * scale, 72.0 * scale);
-            let (logo_box, _) =
-                ui.allocate_exact_size(vec2(width + 8.0, height + 8.0), Sense::hover());
-            paint_pixel_box(
-                ui,
-                logo_box,
-                SURFACE,
-                INK,
-                Some(ACCENT_GLOW),
-                Some(PIXEL_SHADOW),
-                Some(COPPER),
-            );
-            let logo_rect = Rect::from_center_size(logo_box.center(), vec2(width, height));
+            // Logotipo completo em pixel art, em escala inteira de pixels físicos: cada pixel
+            // da textura cobre n×n pixels da tela, então a imagem fica nítida em qualquer zoom.
+            let ppp = ui.ctx().pixels_per_point();
+            let texture_size = self.assets.logo.size_vec2();
+            let scale = logo_scale(texture_size.x, ui.available_width(), ppp);
+            let size = texture_size * scale as f32 / ppp;
+            let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
+            // Encaixa o canto superior esquerdo na grade de pixels físicos.
+            let snap = |value: f32| (value * ppp).round() / ppp;
+            let logo_rect = Rect::from_min_size(pos2(snap(slot.min.x), snap(slot.min.y)), size);
             paint_sprite(ui, logo_rect, &self.assets.logo, Color32::WHITE);
 
             ui.add_space(12.0);

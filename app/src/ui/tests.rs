@@ -2,6 +2,7 @@
 
 use std::io::Read;
 
+use super::stream::logo_scale;
 use super::{
     Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
     VOLUME_SETTLE, config_to_save, finish_login, follow_rejected_switch, hotkey_needs_request,
@@ -1444,4 +1445,23 @@ fn the_window_never_ends_smaller_than_the_minimum_or_bigger_than_the_screen() {
     // Tela menor que o mínimo: o mínimo cede.
     let (min, size) = fit_window(vec2(500.0, 760.0), vec2(400.0, 500.0), margin);
     assert_eq!((min, size), (vec2(384.0, 410.0), vec2(384.0, 410.0)));
+}
+
+/// Largura da logo da tela de entrada, em pixels da textura.
+const LOGO_WIDTH: f32 = 148.0;
+
+#[test]
+fn logo_scale_is_a_whole_number_of_physical_pixels() {
+    let cases = [
+        (500.0, 1.0, 2, "500 pt a 100%"),
+        (200.0, 1.0, 1, "200 pt a 100%"),
+        (500.0, 1.25, 2, "500 pt a 125%"),
+        (500.0, 1.5, 3, "500 pt a 150%"),
+        (200.0, 1.5, 2, "200 pt a 150%"),
+        (500.0, 1.75, 3, "500 pt a 175%"),
+        (10.0, 1.0, 1, "10 pt a 100% (mínimo de 1)"),
+    ];
+    for (available, ppp, expected, name) in cases {
+        assert_eq!(logo_scale(LOGO_WIDTH, available, ppp), expected, "caso: {name}");
+    }
 }
