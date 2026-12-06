@@ -15,6 +15,9 @@ use crate::hotkey::Hotkey;
 /// Endereço do Worker, fixado na hora do build (`KEEP_SERVER_URL`).
 pub const BUILD_SERVER_URL: Option<&str> = option_env!("KEEP_SERVER_URL");
 
+/// Nome, ao lado do `config.toml`, onde fica guardado o último arquivo que não pôde ser lido.
+const INVALID_NAME: &str = "config.invalid.toml";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorCapture {
@@ -171,19 +174,29 @@ impl Default for Config {
 
 impl Config {
     pub fn load() -> Self {
-        let Ok(path) = data_dir().map(|dir| dir.join("config.toml")) else {
+        match data_dir() {
+            Ok(dir) => Self::load_from(&dir.join("config.toml")),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Lê `path`. Um arquivo inválido não é apagado: vai para `config.invalid.toml` na mesma
+    /// pasta (substituindo um anterior) e o padrão é usado.
+    fn load_from(path: &Path) -> Self {
+        // Erro de leitura (ausente, pasta, sem permissão): nada a guardar.
+        let Ok(bytes) = fs::read(path) else {
             return Self::default();
         };
-        let Ok(text) = fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        match toml::from_str::<Self>(&text) {
+        let parsed = String::from_utf8(bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|text| toml::from_str::<Self>(&text).map_err(|error| error.to_string()));
+        match parsed {
             Ok(mut config) => {
                 config.sanitize();
                 config
             }
             Err(error) => {
-                log::warn!("config.toml inválido, usando o padrão: {error}");
+                keep_aside(path, &error);
                 Self::default()
             }
         }
@@ -204,6 +217,20 @@ impl Config {
         if self.server_url.trim().is_empty() {
             self.server_url = BUILD_SERVER_URL.unwrap_or_default().to_owned();
         }
+    }
+}
+
+/// Move o `config.toml` que não pôde ser lido para `config.invalid.toml`, ao lado dele.
+fn keep_aside(path: &Path, error: &str) {
+    let aside = path.with_file_name(INVALID_NAME);
+    match rename_with_retry(path, &aside) {
+        Ok(()) => log::warn!(
+            "config.toml inválido, guardado em {}; usando o padrão: {error}",
+            aside.display()
+        ),
+        Err(rename) => log::warn!(
+            "config.toml inválido e não foi possível guardá-lo ({rename}); usando o padrão: {error}"
+        ),
     }
 }
 
@@ -408,6 +435,101 @@ mod tests {
         fs::create_dir_all(blocked.join("ocupada")).unwrap();
         assert!(replace_file(&blocked, b"x").is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Pasta vazia e única por teste, apagada pelo próprio teste ao fim.
+    fn fresh_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("keep-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn an_invalid_config_is_kept_aside_not_erased() {
+        let root = fresh_dir("invalid-config");
+        let path = root.join("config.toml");
+        fs::write(&path, "fps = \"rápido\"").unwrap();
+        assert_eq!(Config::load_from(&path), Config::default());
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(root.join(INVALID_NAME)).unwrap(), "fps = \"rápido\"");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_variant_that_does_not_exist_is_kept_aside_too() {
+        let root = fresh_dir("invalid-variant");
+        let path = root.join("config.toml");
+        fs::write(&path, "resolution = \"8k\"\nfps = 30").unwrap();
+        assert_eq!(Config::load_from(&path), Config::default());
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read_to_string(root.join(INVALID_NAME)).unwrap(),
+            "resolution = \"8k\"\nfps = 30"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_broken_toml_is_kept_aside_too() {
+        let root = fresh_dir("broken-toml");
+        let path = root.join("config.toml");
+        fs::write(&path, "fps = [").unwrap();
+        assert_eq!(Config::load_from(&path), Config::default());
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(root.join(INVALID_NAME)).unwrap(), "fps = [");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_kept_aside_too() {
+        let root = fresh_dir("not-utf8");
+        let path = root.join("config.toml");
+        // "fps = 30" em UTF-16 com BOM, como o Bloco de Notas pode salvar.
+        let bytes: Vec<u8> = [0xFEFF_u16]
+            .into_iter()
+            .chain("fps = 30".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(Config::load_from(&path), Config::default());
+        assert!(!path.exists());
+        assert_eq!(fs::read(root.join(INVALID_NAME)).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_valid_config_is_left_alone() {
+        let root = fresh_dir("valid-config");
+        let path = root.join("config.toml");
+        let saved = Config { fps: 30, stretch: true, ..Default::default() };
+        fs::write(&path, toml::to_string_pretty(&saved).unwrap()).unwrap();
+        assert_eq!(Config::load_from(&path), saved);
+        assert!(path.exists());
+        assert!(!root.join(INVALID_NAME).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_config_gives_the_default_and_creates_nothing() {
+        let root = fresh_dir("missing-config");
+        assert_eq!(Config::load_from(&root.join("config.toml")), Config::default());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_invalid_file_replaces_the_first_one() {
+        let root = fresh_dir("second-invalid");
+        let path = root.join("config.toml");
+        fs::write(&path, "fps = \"primeiro\"").unwrap();
+        Config::load_from(&path);
+        fs::write(&path, "fps = \"segundo\"").unwrap();
+        assert_eq!(Config::load_from(&path), Config::default());
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(root.join(INVALID_NAME)).unwrap(), "fps = \"segundo\"");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 
