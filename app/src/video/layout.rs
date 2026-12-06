@@ -37,6 +37,35 @@ pub fn video_size(source: (u32, u32), bounds: (u32, u32), stretch: bool) -> (u32
     (even(width), even(width * 9.0 / 16.0))
 }
 
+/// Folga para sobras de arredondamento, que não valem um encoder e um keyframe novos.
+const SLACK: u32 = 4;
+
+/// Se vale abrir outro vídeo para uma fonte que agora tem o tamanho `source`. Com
+/// `stretch`, que preenche o quadro de qualquer jeito, só para ganhar pixels. Sem ele,
+/// para a imagem ganhar nitidez ou, abaixo do limite, para tirar as barras de uma
+/// proporção nova. Encolher mantendo a proporção nunca conta.
+pub fn worth_reopening(
+    source: (u32, u32),
+    current: (u32, u32),
+    bounds: (u32, u32),
+    stretch: bool,
+) -> bool {
+    let wanted = video_size(source, bounds, stretch);
+    if stretch {
+        return wanted.0 * wanted.1 > current.0 * current.1;
+    }
+    if wanted == current {
+        return false;
+    }
+    // O que a imagem ocupa hoje no quadro.
+    let area = letterbox(source, current);
+    let shown = ((area.right - area.left) as u32, (area.bottom - area.top) as u32);
+    let sharper = wanted.0 > shown.0 + SLACK || wanted.1 > shown.1 + SLACK;
+    let bars = shown.0 + SLACK < current.0 || shown.1 + SLACK < current.1;
+    let limit = if current.1 > current.0 { (bounds.1, bounds.0) } else { bounds };
+    sharper || (bars && current.0 < limit.0 && current.1 < limit.1)
+}
+
 /// Onde desenhar a imagem no quadro. Com `stretch`, uma imagem estreita ocupa a área
 /// 16:9 inteira; sem ele, a proporção é mantida.
 pub fn placement(source: (u32, u32), frame: (u32, u32), stretch: bool) -> RECT {
@@ -125,6 +154,60 @@ mod tests {
                 assert_eq!(sides(placement(source, frame, true)), (0, width, 0, height));
             }
         }
+    }
+
+    const FULL_HD: (u32, u32) = (1920, 1080);
+
+    fn grows(source: (u32, u32), current: (u32, u32), bounds: (u32, u32)) -> bool {
+        worth_reopening(source, current, bounds, false)
+    }
+
+    #[test]
+    fn a_source_that_grows_is_followed_up_to_the_limit() {
+        assert!(grows((1920, 1080), (1280, 720), FULL_HD));
+        assert!(grows((1600, 720), (1280, 720), FULL_HD), "só a largura cresceu");
+        assert!(grows((2560, 1440), (1920, 804), FULL_HD), "encostava só na largura");
+        assert!(grows((1080, 1920), (1920, 1080), FULL_HD), "a janela ficou em pé");
+        // No limite do software, nada a ganhar.
+        assert!(!grows((2560, 1440), (1280, 720), (1280, 720)));
+    }
+
+    #[test]
+    fn the_same_output_size_is_not_reopened() {
+        assert!(!grows((1280, 720), (1280, 720), FULL_HD));
+        assert!(!grows((2560, 1440), (1920, 1080), FULL_HD), "já no limite");
+        assert!(!grows((3840, 2160), (1920, 1080), FULL_HD));
+        // Abaixo do menor quadro, a saída não muda.
+        assert!(!grows((120, 60), (320, 240), FULL_HD));
+        // Sobras de arredondamento não valem um encoder novo.
+        assert!(!grows((801, 601), (800, 600), FULL_HD));
+        assert!(!grows((1282, 721), (1280, 720), FULL_HD));
+        assert!(!grows((3440, 1440), (1920, 804), FULL_HD));
+    }
+
+    #[test]
+    fn shrinking_without_changing_proportion_is_not_reopened() {
+        assert!(!grows((1280, 720), (1920, 1080), FULL_HD));
+        assert!(!grows((640, 360), (1280, 720), FULL_HD));
+        assert!(!grows((200, 100), (600, 300), FULL_HD), "mesmo com o mínimo do quadro");
+    }
+
+    #[test]
+    fn a_new_proportion_is_followed_only_below_the_limit() {
+        assert!(grows((1000, 720), (1280, 720), FULL_HD));
+        assert!(grows((800, 900), (1600, 900), FULL_HD));
+        // No limite, o quadro com barras já mostra a imagem com toda a nitidez.
+        assert!(!grows((1440, 1080), (1920, 1080), FULL_HD));
+        assert!(!grows((3440, 1440), (1920, 1080), FULL_HD));
+    }
+
+    #[test]
+    fn a_stretched_video_only_grows_in_pixels() {
+        let stretched = |source, current| worth_reopening(source, current, FULL_HD, true);
+        assert!(stretched((1920, 1080), (1478, 830)));
+        assert!(!stretched((1280, 960), (1478, 830)));
+        assert!(!stretched((800, 600), (1478, 830)));
+        assert!(!stretched((1000, 720), (1280, 720)), "só a proporção mudou");
     }
 
     #[test]

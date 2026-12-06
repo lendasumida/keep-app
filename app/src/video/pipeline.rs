@@ -23,7 +23,7 @@ use super::{
     desktop::{MonitorRecoveryExhausted, device_lost},
     encoder::{self, Encoder, Format, Packet},
     gpu::Gpu,
-    layout::video_size,
+    layout::{video_size, worth_reopening},
     sources::{Source, SourceId},
 };
 use crate::{
@@ -46,6 +46,10 @@ const SETTLE: Duration = Duration::from_millis(250);
 const KEEPALIVE: Duration = Duration::from_secs(1);
 /// Tempo sem mudar para um tamanho novo da fonte valer.
 const RESIZE_SETTLE: Duration = Duration::from_secs(1);
+/// Espera antes de tentar de novo um tamanho em que o vídeo não abriu.
+const RESIZE_RETRY: Duration = Duration::from_secs(5);
+/// Tentativas num mesmo tamanho antes de desistir dele.
+const RESIZE_ATTEMPTS: u32 = 3;
 pub const SWITCH_FAILED: &str = "Não foi possível mudar a imagem. A anterior continua no ar. Se a \
      janela estiver escondida (como em outra área de trabalho), traga-a de volta e escolha de novo.";
 const MINIMIZED: &str =
@@ -358,6 +362,9 @@ struct Stage {
     /// Tamanho do vídeo e o limite usado para chegar a ele.
     size: (u32, u32),
     bounds: (u32, u32),
+    /// Tamanho da fonte para o qual o vídeo foi feito. Se a captura reaberta informar
+    /// outro antes do primeiro quadro, isto impede de reabrir sem parar.
+    made_for: (u32, u32),
     /// Última imagem convertida, para repetir quando preciso.
     latest: Option<ID3D11Texture2D>,
     cadence: Cadence,
@@ -397,6 +404,8 @@ impl Cadence {
 struct Settled {
     size: (u32, u32),
     since: Option<Instant>,
+    /// Vezes seguidas em que o vídeo não abriu neste tamanho.
+    failures: u32,
 }
 
 impl Settled {
@@ -404,12 +413,27 @@ impl Settled {
         if size != self.size {
             self.size = size;
             self.since = Some(now);
+            self.failures = 0;
         }
         self.since.take_if(|since| now.duration_since(*since) >= RESIZE_SETTLE).is_some()
     }
 
-    /// Como `check`, para um vídeo que ainda espera a janela voltar: enquanto ela está
-    /// minimizada nada conta, e a espera recomeça quando voltar.
+    /// O vídeo não abriu no tamanho assentado: `check` volta a avisar depois de um tempo,
+    /// até esgotar as tentativas. Devolve se é a primeira falha da sequência.
+    fn retry_later(&mut self, now: Instant) -> bool {
+        self.failures += 1;
+        if self.failures < RESIZE_ATTEMPTS {
+            self.since = Some(now + (RESIZE_RETRY - RESIZE_SETTLE));
+        }
+        self.failures == 1
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+    }
+
+    /// Como `check`, para uma janela que pode estar minimizada: enquanto ela está assim
+    /// nada conta, e a espera recomeça quando voltar.
     fn check_restored(&mut self, now: Instant, size: (u32, u32), minimized: bool) -> bool {
         if minimized {
             *self = Self::default();
@@ -417,6 +441,11 @@ impl Settled {
         }
         self.check(now, size)
     }
+}
+
+/// Reabrir só para mudar de tamanho não vale perder o encoder da placa.
+fn loses_card(before: bool, after: bool) -> bool {
+    before && !after
 }
 
 /// Atende pedidos de quadro completo, sem exagerar.
@@ -529,7 +558,9 @@ impl Stage {
             None
         };
         grabber.limit_rate(format.fps);
+        let made_for = grabber.size();
         Ok(Self {
+            made_for,
             source,
             grabber,
             closed: false,
@@ -580,11 +611,11 @@ impl Stage {
         self.black.as_mut()?.check(now, image, self.size).then_some(BLACK)
     }
 
-    /// A fonte cresceu (como ao sair de um jogo em 4:3) e o vídeo esticado, que
-    /// preenche o quadro de qualquer jeito, pode ganhar nitidez. Nunca encolhe.
-    fn can_grow(&self) -> bool {
-        let (width, height) = video_size(self.grabber.size(), self.bounds, true);
-        width * height > self.size.0 * self.size.1
+    /// A fonte cresceu (como ao sair de um jogo em 4:3) ou mudou de proporção, e o vídeo
+    /// pode acompanhar.
+    fn outgrown(&self, stretch: bool) -> bool {
+        let source = self.grabber.size();
+        source != self.made_for && worth_reopening(source, self.size, self.bounds, stretch)
     }
 
     /// O encoder reparte o bitrate pelos quadros por segundo com que foi aberto. Com menos
@@ -775,23 +806,36 @@ fn run(
                 stage.report_format(control);
             }
         } else if !stage.closed
-            && (settings.stretch || stage.opened_minimized)
             && resized.check_restored(
                 Instant::now(),
                 stage.grabber.size(),
-                stage.opened_minimized && stage.source.is_minimized(),
+                stage.source.is_minimized(),
             )
-            && (stage.opened_minimized || stage.can_grow())
+            && (stage.opened_minimized || stage.outgrown(settings.stretch))
         {
-            let resized = stage.grabber.reopen(&gpu).and_then(|grabber| {
-                Stage::new(&gpu, stage.source, grabber, settings, recovery.software, bitrate)
+            let source_size = stage.grabber.size();
+            let reopened = stage.grabber.reopen(&gpu).and_then(|grabber| {
+                let new =
+                    Stage::new(&gpu, stage.source, grabber, settings, recovery.software, bitrate)?;
+                anyhow::ensure!(
+                    !loses_card(stage.encoder.is_hardware(), new.encoder.is_hardware()),
+                    "o encoder da placa não abriu no novo tamanho"
+                );
+                Ok(new)
             });
-            match resized {
+            match reopened {
                 Ok(new) => {
                     *stage = new;
+                    stage.made_for = source_size;
                     stage.report_format(control);
+                    resized.succeeded();
                 }
-                Err(error) => log::warn!("o vídeo continua no tamanho anterior: {error:#}"),
+                Err(error) => {
+                    // Uma vez por sequência de falhas, para não encher o registro.
+                    if resized.retry_later(Instant::now()) {
+                        log::warn!("o vídeo continua no tamanho anterior: {error:#}");
+                    }
+                }
             }
         }
         if checked.elapsed() > Duration::from_secs(1) {
@@ -1425,6 +1469,63 @@ mod tests {
         assert!(!settled.check(at(1400), (1920, 1080)));
         assert!(settled.check(at(1500), (1920, 1080)));
         assert!(!settled.check(at(9000), (1920, 1080)), "avisa uma vez só");
+    }
+
+    #[test]
+    fn a_size_that_could_not_be_opened_is_tried_again_later() {
+        let start = Instant::now();
+        let at = |wait: Duration| start + wait;
+        let (size, mut settled) = ((1920, 1080), Settled::default());
+        assert!(!settled.check(at(Duration::ZERO), size));
+        assert!(settled.check(at(RESIZE_SETTLE), size));
+        settled.retry_later(at(RESIZE_SETTLE));
+        let again = RESIZE_SETTLE + RESIZE_RETRY;
+        assert!(!settled.check(at(again - Duration::from_millis(1)), size));
+        assert!(settled.check(at(again), size));
+        assert!(!settled.check(at(again + RESIZE_RETRY), size), "avisa uma vez só");
+        // Um tamanho novo não herda a espera longa.
+        settled.retry_later(at(again));
+        assert!(!settled.check(at(again), (1280, 720)));
+        assert!(settled.check(at(again + RESIZE_SETTLE), (1280, 720)));
+    }
+
+    #[test]
+    fn a_size_that_keeps_failing_is_given_up_until_it_changes() {
+        let mut now = Instant::now();
+        let (size, mut settled) = ((1920, 1080), Settled::default());
+        assert!(!settled.check(now, size));
+        now += RESIZE_SETTLE;
+        assert!(settled.check(now, size));
+        assert!(settled.retry_later(now), "a primeira falha vai para o registro");
+        for _ in 1..RESIZE_ATTEMPTS {
+            now += RESIZE_RETRY;
+            assert!(settled.check(now, size));
+            assert!(!settled.retry_later(now), "as seguintes não repetem o aviso");
+        }
+        now += 10 * RESIZE_RETRY;
+        assert!(!settled.check(now, size), "desistiu deste tamanho");
+        // Um tamanho novo recomeça a conta.
+        let size = (1280, 720);
+        assert!(!settled.check(now, size));
+        now += RESIZE_SETTLE;
+        assert!(settled.check(now, size));
+        assert!(settled.retry_later(now));
+        // Um vídeo que abre também: a próxima falha é a primeira de outra sequência.
+        now += RESIZE_RETRY;
+        assert!(settled.check(now, size));
+        settled.succeeded();
+        assert!(settled.retry_later(now));
+        // A minimização zera junto.
+        assert!(!settled.check_restored(now, size, true));
+        assert!(settled.retry_later(now));
+    }
+
+    #[test]
+    fn only_leaving_the_card_for_the_processor_loses_it() {
+        assert!(loses_card(true, false));
+        assert!(!loses_card(true, true));
+        assert!(!loses_card(false, false), "quem já está em software não é afetado");
+        assert!(!loses_card(false, true));
     }
 
     #[test]
