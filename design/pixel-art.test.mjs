@@ -174,3 +174,140 @@ test('logo matches the approved sketch', () => {
   const hash = createHash('sha256').update(logoImage().rgba).digest('hex');
   assert.equal(hash, 'e321c8f61f4b457cd39a8a4b5c0fefe373903043e8b376996d98fb4d02b3e950');
 });
+// ---- Tarefa 5: script de geração ----
+import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fromHexGrid } from './pixel/image.mjs';
+import { dibPixel } from './pixel/test-support.mjs';
+import { build } from './pixel-art.mjs';
+
+function tempBuild() {
+  const root = mkdtempSync(join(tmpdir(), 'keep-pixel-'));
+  const options = { assetsDir: join(root, 'assets'), designDir: join(root, 'design') };
+  return { root, options };
+}
+
+const EXPECTED = [
+  ['assets/keep.png', 256, 256],
+  ['assets/pixel/keep_badge.png', 32, 32],
+  ['assets/pixel/logo.png', 148, 90],
+  ['design/keep-logo-pixel.png', 592, 360],
+  ['assets/pixel/icon_broadcast.png', 24, 24],
+];
+
+test('build writes the six files and creates missing folders', async () => {
+  const { root, options } = tempBuild();
+  try {
+    const written = await build(options);
+    assert.equal(written.length, 6);
+    for (const rel of ['assets/keep.ico', ...EXPECTED.map((e) => e[0])]) {
+      assert.ok(existsSync(join(root, rel)), rel);
+      assert.ok(written.some((w) => join(w) === join(root, rel)), `não listado: ${rel}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('keep.ico lists 16, 20, 24, 32, 40, 48, 64 and 256', async () => {
+  const { root, options } = tempBuild();
+  try {
+    await build(options);
+    const entries = parseIco(readFileSync(join(root, 'assets/keep.ico')));
+    assert.deepEqual(entries.map((e) => e.size), [16, 20, 24, 32, 40, 48, 64, 256]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('every written PNG uses only allowed colors and has the expected size', async () => {
+  const { root, options } = tempBuild();
+  try {
+    await build(options);
+    const allowed = new Set([...ALLOWED, '#FFFFFF']);
+    for (const [rel, w, h] of EXPECTED) {
+      const img = decodePng(readFileSync(join(root, rel)));
+      assert.equal(img.width, w, rel);
+      assert.equal(img.height, h, rel);
+      for (const c of colorsOf(img)) assert.ok(allowed.has(c), `${rel}: ${c}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('build twice produces identical bytes', async () => {
+  const a = tempBuild();
+  const b = tempBuild();
+  try {
+    const wa = await build(a.options);
+    const wb = await build(b.options);
+    assert.equal(wa.length, wb.length);
+    wa.forEach((p, i) => {
+      assert.ok(readFileSync(p).equals(readFileSync(wb[i])), p);
+    });
+  } finally {
+    rmSync(a.root, { recursive: true, force: true });
+    rmSync(b.root, { recursive: true, force: true });
+  }
+});
+
+test('keep.ico equals encodeIco of the eight icon images', async () => {
+  const { root, options } = tempBuild();
+  try {
+    await build(options);
+    const expected = encodeIco(ICO_SIZES.map(iconImage));
+    assert.ok(readFileSync(join(root, 'assets/keep.ico')).equals(expected));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('keep.ico DIB entries store BGRA pixels bottom-up', async () => {
+  const { root, options } = tempBuild();
+  try {
+    await build(options);
+    const ico = readFileSync(join(root, 'assets/keep.ico'));
+    const ref = iconImage(16);
+    const refPx = (x, y) => Array.from(ref.rgba.slice((y * 16 + x) * 4, (y * 16 + x) * 4 + 4));
+    const points = [[3, 0], [0, 15], [8, 4], [12, 9]];
+    for (const [x, y] of points) {
+      assert.deepEqual(dibPixel(ico, 0, x, y), refPx(x, y), `(${x},${y})`);
+    }
+    // Pelo menos um dos pontos tem cor com R diferente de B, para provar a ordem BGRA.
+    assert.ok(points.some(([x, y]) => refPx(x, y)[3] && refPx(x, y)[0] !== refPx(x, y)[2]));
+    // Pelo menos dois pontos de linhas diferentes têm cores diferentes (prova linhas de baixo para cima).
+    assert.notDeepEqual(refPx(3, 0), refPx(8, 4));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('icon_broadcast keeps the pixels it has today', async () => {
+  const { root, options } = tempBuild();
+  try {
+    await build(options);
+    const img = decodePng(readFileSync(join(root, 'assets/pixel/icon_broadcast.png')));
+    const rgba = Uint8Array.from(img.rgba);
+    for (let i = 0; i < rgba.length; i += 4) {
+      if (rgba[i + 3] === 0) rgba[i] = rgba[i + 1] = rgba[i + 2] = 0;
+    }
+    const hash = createHash('sha256').update(rgba).digest('hex');
+    assert.equal(hash, '7a4ea0f3074c5e38568dd302eec1757068baa78e8940922bea12b1b6c2c8b7bb');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fromHexGrid and colorsOf handle transparent cells and mixed case', () => {
+  const img = fromHexGrid([
+    [null, '#aabbcc'],
+    ['#AaBbCc', '#0f0F0f'],
+  ]);
+  assert.equal(img.width, 2);
+  assert.equal(img.height, 2);
+  assert.equal(img.rgba[3], 0);
+  assert.deepEqual(Array.from(img.rgba.slice(4, 8)), [0xaa, 0xbb, 0xcc, 255]);
+  assert.deepEqual([...colorsOf(img)].sort(), ['#0F0F0F', '#AABBCC']);
+});

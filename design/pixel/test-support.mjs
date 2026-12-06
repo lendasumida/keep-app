@@ -69,3 +69,15 @@ export function parseIco(buffer) {
   }
   return out;
 }
+
+// Lê um pixel (x, y), contado de cima, de uma entrada DIB 32 bpp do ICO.
+// As linhas ficam de baixo para cima e as cores em ordem BGRA.
+export function dibPixel(buffer, index, x, y) {
+  const p = 6 + index * 16;
+  const width = buffer[p] === 0 ? 256 : buffer[p];
+  const height = buffer[p + 1] === 0 ? 256 : buffer[p + 1];
+  const offset = buffer.readUInt32LE(p + 12);
+  const headerSize = buffer.readUInt32LE(offset);
+  const at = offset + headerSize + ((height - 1 - y) * width + x) * 4;
+  return [buffer[at + 2], buffer[at + 1], buffer[at], buffer[at + 3]];
+}
