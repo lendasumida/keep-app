@@ -630,7 +630,7 @@ mod tests {
     }
 
     const SHORT: Deadlines =
-        Deadlines { setup: Duration::from_secs(5), idle: Duration::from_millis(600) };
+        Deadlines { setup: Duration::from_secs(5), idle: Duration::from_millis(1500) };
 
     /// Servidor local que anuncia `announced` bytes e entrega um bloco a cada `pause`.
     /// Depois do último bloco a conexão fica aberta, sem mandar nada, até o cliente sair.
@@ -668,8 +668,9 @@ mod tests {
 
     #[test]
     fn a_slow_body_without_long_pauses_finishes() {
-        // 2,4 s no total: bem mais que o prazo de inatividade e que o prazo do agente.
-        let asset = slow_server(12 * 1024, 12, Duration::from_millis(200));
+        // 3 s no total: o dobro do prazo de inatividade e o triplo do prazo do agente. Cada
+        // pausa é um sexto da inatividade: uma máquina ocupada não derruba o teste.
+        let asset = slow_server(12 * 1024, 12, Duration::from_millis(250));
         let mut seen = 0;
         let body = receive(&plain_agent(), &asset, SHORT, 64 * 1024, |total| seen = total).unwrap();
         assert_eq!(body, vec![b'k'; 12 * 1024]);

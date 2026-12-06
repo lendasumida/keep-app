@@ -183,5 +183,6 @@ envia (`host`, `signal`, `name`, `stop`), o `x-peek-token` e o `x-peek-pass`, e 
 Não cobrem:
 
 - O app lendo as mensagens `serverToViewer`, que são só da página.
-- Navegadores além do Chromium, e um celular de verdade.
+- Quem transmite fora do Chromium (quem assiste é testado também no Firefox e no WebKit), e
+  um celular de verdade.
 - Uma conexão de vídeo por uma rede real.

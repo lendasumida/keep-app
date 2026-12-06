@@ -71,6 +71,41 @@ fn the_key_job_compiles_from_nothing() {
 }
 
 #[test]
+fn the_compiler_is_an_exact_version() {
+    let toolchain = include_str!("../../rust-toolchain.toml");
+    let channel = toolchain
+        .lines()
+        .find_map(|line| line.strip_prefix("channel = \"")?.strip_suffix('"'))
+        .expect("o canal");
+    let parts: Vec<&str> = channel.split('.').collect();
+    assert!(parts.len() == 3 && parts.iter().all(|p| p.parse::<u32>().is_ok()), "{channel}");
+
+    // Cada trabalho que compila instala essa versão, e nenhum troca por outra.
+    let install = format!("rustup toolchain install {channel} --profile minimal");
+    for name in ["test", "build", "sign"] {
+        let body = job(name);
+        assert!(body.contains(&install), "{name}");
+        assert!(body.contains(&format!("rustup default {channel}")), "{name}");
+    }
+    assert!(!WORKFLOW.contains("stable"));
+}
+
+#[test]
+fn a_tag_never_restores_compiled_files() {
+    // O executável publicado não pode herdar `target` de outra execução.
+    let mut restores = 0;
+    for (name, body) in jobs() {
+        for step in body.split("\n      - ") {
+            if step.contains("actions/cache") && !step.contains("actions/cache/save@") {
+                restores += 1;
+                assert!(step.contains("\n        if: github.ref_type != 'tag'\n"), "{name}");
+            }
+        }
+    }
+    assert!(restores > 0);
+}
+
+#[test]
 fn updates_are_grouped_only_when_small() {
     let config = include_str!("../../.github/dependabot.yml").replace("\r\n", "\n");
     let (cargo, actions) =

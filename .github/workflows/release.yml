@@ -2,8 +2,9 @@ name: build
 
 # Cada push testa e gera o executável portátil, em tarefas paralelas. Uma tag vX.Y.Z
 # também assina e publica a Release, só se as duas passarem e o dono aprovar. Os caches são
-# gravados pela `main`, a única de onde as tags conseguem lê-los.
-# As ferramentas são fixadas pelo código exato; a versão fica no comentário.
+# gravados pela `main`; uma tag compila do zero, sem restaurar nenhum.
+# As ferramentas são fixadas pelo código exato; a versão fica no comentário. A do Rust é a
+# do rust-toolchain.toml.
 on:
   push:
     branches: [main]
@@ -31,16 +32,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy && rustup default stable
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy && rustup default 1.100.1
 
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
+        if: github.ref_type != 'tag'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             app/target
-          key: cargo-test-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          key: cargo-test-${{ runner.os }}-${{ hashFiles('app/Cargo.lock', 'rust-toolchain.toml') }}
           # Sem cache idêntico, parte do mais recente e recompila só o que mudou.
           restore-keys: cargo-test-${{ runner.os }}-
 
@@ -86,16 +88,17 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
 
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
+        if: github.ref_type != 'tag'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             app/target
-          key: cargo-release-${{ runner.os }}-${{ hashFiles('app/Cargo.lock') }}
+          key: cargo-release-${{ runner.os }}-${{ hashFiles('app/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-release-${{ runner.os }}-
 
       - name: Licenças
@@ -146,7 +149,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
 
       # Sem cache: nada compilado em execuções anteriores chega perto da chave.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

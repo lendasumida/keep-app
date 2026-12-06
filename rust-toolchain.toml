@@ -1,0 +1,6 @@
+# Versão exata: o build publicado não muda sozinho. Ao trocar, mude também o release.yml
+# (app/tests/workflow.rs confere que os dois combinam).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
