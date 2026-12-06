@@ -17,7 +17,7 @@ use super::{
     widgets::{
         ACCENT, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, INK, PIXEL_RADIUS, RED, SIDEBAR, SURFACE,
         SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, YELLOW, focus_ring,
-        paint_pixel_box, paint_sprite, pixel_avatar, pixel_font, watching,
+        paint_pixel_box, paint_sprite, pixel_avatar, pixel_font, strong_font, watching,
     },
 };
 
@@ -314,7 +314,7 @@ impl KeepApp {
                 badge_rect.center(),
                 Align2::CENTER_CENTER,
                 count,
-                pixel_font(10.0),
+                strong_font(11.0),
                 INK,
             );
         }

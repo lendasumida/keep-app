@@ -82,6 +82,7 @@ const BODY_FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-
 const BODY_FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf");
 
 const PIXEL_FAMILY: &str = "pixel";
+const STRONG_FAMILY: &str = "strong";
 
 /// A Silkscreen é larga e alta para o corpo de letra: este fator a deixa do tamanho que o resto da interface pede.
 const PIXEL_SCALE: f32 = 1.0;
@@ -92,6 +93,11 @@ pub fn pixel_font(size: f32) -> FontId {
 
 pub fn body_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
+}
+
+/// Para números pequenos: o "4" da Silkscreen Bold fecha e vira um borrão.
+pub fn strong_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(STRONG_FAMILY.into()))
 }
 
 pub fn mono_font(size: f32) -> FontId {
@@ -185,6 +191,9 @@ pub(super) fn install_fonts(context: &egui::Context) {
         FontFamily::Name(PIXEL_FAMILY.into()),
         vec!["silkscreen".to_owned(), "ibm_plex_semibold".to_owned()],
     );
+    fonts
+        .families
+        .insert(FontFamily::Name(STRONG_FAMILY.into()), vec!["ibm_plex_semibold".to_owned()]);
     context.set_fonts(fonts);
 }
 
