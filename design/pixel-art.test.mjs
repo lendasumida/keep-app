@@ -5,7 +5,8 @@ import { fromRows, enlarge, colorsOf } from './pixel/image.mjs';
 import { encodePng, encodeIco } from './pixel/encode.mjs';
 import { decodePng, parseIco } from './pixel/test-support.mjs';
 import { GRIDS, ICO_SIZES, iconImage } from './pixel/icon.mjs';
-import { ICON_COLORS } from './pixel/palette.mjs';
+import { ICON_COLORS, ALLOWED } from './pixel/palette.mjs';
+import { logoImage } from './pixel/logo.mjs';
 
 const COLORS = { A: '#FF0000', B: '#00FF80' };
 
@@ -152,4 +153,24 @@ test('all four noses share the 16 px shape', () => {
     assert.ok(w.at(-1) > 0 && w.at(-1) <= (n === 32 ? 4 : 2), `${n}: ponta: ${w}`);
     assert.ok(w[0] / n >= 0.3 && w[0] / n <= 0.42, `${n}: proporção: ${w}`);
   }
+});
+
+test('logo is 148×90 and the plate corners are transparent', () => {
+  const img = logoImage();
+  assert.equal(img.width, 148);
+  assert.equal(img.height, 90);
+  for (const [x, y] of [[0, 0], [147, 0], [0, 89], [147, 89]]) {
+    assert.equal(img.rgba[(y * img.width + x) * 4 + 3], 0);
+  }
+});
+
+test('logo uses only allowed colors', () => {
+  for (const color of colorsOf(logoImage())) {
+    assert.ok(ALLOWED.has(color), `cor fora da paleta: ${color}`);
+  }
+});
+
+test('logo matches the approved sketch', () => {
+  const hash = createHash('sha256').update(logoImage().rgba).digest('hex');
+  assert.equal(hash, 'e321c8f61f4b457cd39a8a4b5c0fefe373903043e8b376996d98fb4d02b3e950');
 });
