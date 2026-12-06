@@ -166,9 +166,46 @@ fn check_package(package: &[u8], expected_sha256: &str) -> Result<()> {
     Ok(())
 }
 
-fn download(asset: &Asset, limit: u64, mut progress: impl FnMut(u64)) -> Result<Vec<u8>> {
-    let mut response = https_agent_with_timeout(Duration::from_secs(600))
+/// Prazos de um download. Não há teto para o total: quem tem conexão lenta termina,
+/// desde que os bytes continuem chegando.
+#[derive(Clone, Copy)]
+struct Deadlines {
+    /// Para achar o endereço e, depois, para conectar (TLS incluído).
+    setup: Duration,
+    /// Sem receber nada por este tempo, o download falhou.
+    idle: Duration,
+}
+
+const DOWNLOAD_DEADLINES: Deadlines =
+    Deadlines { setup: Duration::from_secs(15), idle: Duration::from_secs(60) };
+
+fn download(asset: &Asset, limit: u64, progress: impl FnMut(u64)) -> Result<Vec<u8>> {
+    // O prazo total do agente é descartado em `receive`; o resto (só HTTPS, TLS) vale.
+    let agent = https_agent_with_timeout(DOWNLOAD_DEADLINES.idle);
+    receive(&agent, asset, DOWNLOAD_DEADLINES, limit, progress)
+}
+
+/// Recebe o arquivo com o agente dado. Separada de `download` para o teste usar um
+/// servidor local e prazos curtos.
+fn receive(
+    agent: &ureq::Agent,
+    asset: &Asset,
+    deadlines: Deadlines,
+    limit: u64,
+    mut progress: impl FnMut(u64),
+) -> Result<Vec<u8>> {
+    let mut response = agent
         .get(&asset.browser_download_url)
+        .config()
+        .timeout_global(None)
+        .timeout_resolve(Some(deadlines.setup))
+        .timeout_connect(Some(deadlines.setup))
+        // O pedido e os cabeçalhos são curtos: aqui o prazo é para a etapa inteira.
+        .timeout_send_request(Some(deadlines.idle))
+        .timeout_recv_response(Some(deadlines.idle))
+        // No corpo o prazo recomeça a cada leitura da rede.
+        .timeout_per_read(Some(deadlines.idle))
+        .build()
         .call()?;
     ensure!(response.status().is_success(), "o servidor recusou o download");
     let mut reader = response.body_mut().as_reader().take(limit + 1);
@@ -577,6 +614,80 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"antigo", "voltou a versão anterior");
         drop(prepared);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    const SHORT: Deadlines =
+        Deadlines { setup: Duration::from_secs(5), idle: Duration::from_millis(600) };
+
+    /// Servidor local que anuncia `announced` bytes e entrega um bloco a cada `pause`.
+    /// Depois do último bloco a conexão fica aberta, sem mandar nada, até o cliente sair.
+    fn slow_server(announced: usize, blocks: usize, pause: Duration) -> Asset {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pacote", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                request.push(byte[0]);
+            }
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {announced}\r\n\r\n");
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for _ in 0..blocks {
+                std::thread::sleep(pause);
+                if stream.write_all(&[b'k'; 1024]).is_err() {
+                    return;
+                }
+            }
+            // Um teto no servidor: o teste que não tiver prazo falha em vez de travar.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+            let _ = stream.read(&mut byte);
+        });
+        Asset { name: PACKAGE.into(), browser_download_url: url }
+    }
+
+    fn plain_agent() -> ureq::Agent {
+        // O prazo total curto do agente precisa ser descartado pelo download.
+        crate::server::http_agent_with_timeout(Duration::from_secs(1))
+    }
+
+    #[test]
+    fn a_slow_body_without_long_pauses_finishes() {
+        // 2,4 s no total: bem mais que o prazo de inatividade e que o prazo do agente.
+        let asset = slow_server(12 * 1024, 12, Duration::from_millis(200));
+        let mut seen = 0;
+        let body = receive(&plain_agent(), &asset, SHORT, 64 * 1024, |total| seen = total).unwrap();
+        assert_eq!(body, vec![b'k'; 12 * 1024]);
+        assert_eq!(seen, 12 * 1024, "o progresso acompanha");
+    }
+
+    #[test]
+    fn a_body_that_stops_arriving_fails() {
+        let asset = slow_server(12 * 1024, 3, Duration::from_millis(50));
+        let started = Instant::now();
+        let error = receive(&plain_agent(), &asset, SHORT, 64 * 1024, |_| {}).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(10), "demorou {elapsed:?}");
+        assert!(format!("{error:#}").contains("timeout: per read"), "{error:#}");
+    }
+
+    #[test]
+    fn a_body_larger_than_the_limit_is_still_refused() {
+        let asset = slow_server(4 * 1024, 4, Duration::from_millis(10));
+        let error = receive(&plain_agent(), &asset, SHORT, 2 * 1024, |_| {}).unwrap_err();
+        assert!(error.to_string().contains("grande demais"), "{error:#}");
+    }
+
+    #[test]
+    fn the_real_download_still_refuses_plain_http() {
+        let asset = slow_server(1024, 1, Duration::ZERO);
+        let error = download(&asset, 64 * 1024, |_| {}).unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<ureq::Error>(), Some(ureq::Error::RequireHttpsOnly(_))),
+            "{error:#}"
+        );
     }
 
     #[test]
