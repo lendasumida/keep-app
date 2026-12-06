@@ -495,11 +495,14 @@ async fn a_room_that_drops_every_connection_is_retried_ever_slower() {
         room.send(Message::text("pong")).await.unwrap();
         drop(room);
     }
+    let first_gap = accepted[1] - accepted[0];
     let second_gap = accepted[2] - accepted[1];
+    // `signal.rs` aplica jitter de ±20%: a 1ª espera fica em 0,4–0,6 s e a 2ª em
+    // 0,8–1,2 s. Os intervalos possíveis nunca se cruzam, então a 2ª é sempre
+    // maior que a 1ª e nunca menor que 0,8 s (750 ms dá folga para a latência).
     assert!(
-        second_gap >= Duration::from_millis(900),
-        "a espera não cresceu: {:?}",
-        [accepted[1] - accepted[0], second_gap]
+        second_gap >= Duration::from_millis(750) && second_gap > first_gap,
+        "a espera não cresceu: 1ª {first_gap:?}, 2ª {second_gap:?}"
     );
     drop(send);
     let _ = tokio::time::timeout(WAIT, running).await;
