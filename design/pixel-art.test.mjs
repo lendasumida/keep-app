@@ -174,7 +174,7 @@ test('logo matches the approved sketch', () => {
   const hash = createHash('sha256').update(logoImage().rgba).digest('hex');
   assert.equal(hash, 'e321c8f61f4b457cd39a8a4b5c0fefe373903043e8b376996d98fb4d02b3e950');
 });
-// ---- Tarefa 5: script de geração ----
+// ---- Tarefa 5: script de geraÃ§Ã£o ----
 import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -203,7 +203,7 @@ test('build writes the six files and creates missing folders', async () => {
     assert.equal(written.length, 6);
     for (const rel of ['assets/keep.ico', ...EXPECTED.map((e) => e[0])]) {
       assert.ok(existsSync(join(root, rel)), rel);
-      assert.ok(written.some((w) => join(w) === join(root, rel)), `não listado: ${rel}`);
+      assert.ok(written.some((w) => join(w) === join(root, rel)), `nÃ£o listado: ${rel}`);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -277,7 +277,7 @@ test('keep.ico DIB entries store BGRA pixels bottom-up', async () => {
     }
     // Pelo menos um dos pontos tem cor com R diferente de B, para provar a ordem BGRA.
     assert.ok(points.some(([x, y]) => refPx(x, y)[3] && refPx(x, y)[0] !== refPx(x, y)[2]));
-    // Pelo menos dois pontos de linhas diferentes têm cores diferentes (prova linhas de baixo para cima).
+    // Pelo menos dois pontos de linhas diferentes tÃªm cores diferentes (prova linhas de baixo para cima).
     assert.notDeepEqual(refPx(3, 0), refPx(8, 4));
   } finally {
     rmSync(root, { recursive: true, force: true });
