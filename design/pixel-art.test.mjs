@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { fromRows, enlarge, colorsOf } from './pixel/image.mjs';
+import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fromRows, enlarge, colorsOf, fromHexGrid } from './pixel/image.mjs';
 import { encodePng, encodeIco } from './pixel/encode.mjs';
-import { decodePng, parseIco } from './pixel/test-support.mjs';
+import { decodePng, parseIco, dibPixel } from './pixel/test-support.mjs';
 import { GRIDS, ICO_SIZES, iconImage } from './pixel/icon.mjs';
 import { ICON_COLORS, ALLOWED } from './pixel/palette.mjs';
 import { logoImage } from './pixel/logo.mjs';
+import { build } from './pixel-art.mjs';
 
 const COLORS = { A: '#FF0000', B: '#00FF80' };
 
@@ -16,15 +20,11 @@ function solid(size) {
 }
 
 test('encodePng round-trips pixels exactly', () => {
-  const img = fromRows(['A.B', '.AB', 'BBA', ], COLORS);
-  const out = { width: 5, height: 3, rgba: new Uint8Array(5 * 3 * 4) };
   const src = fromRows(['A.B.A', '.AB..', 'BBA.B'], COLORS);
-  out.rgba.set(src.rgba);
-  assert.equal(img.width, 3);
-  const back = decodePng(encodePng(out));
+  const back = decodePng(encodePng(src));
   assert.equal(back.width, 5);
   assert.equal(back.height, 3);
-  assert.deepEqual(Array.from(back.rgba), Array.from(out.rgba));
+  assert.deepEqual(Array.from(back.rgba), Array.from(src.rgba));
 });
 
 test('encodePng is deterministic', () => {
@@ -174,13 +174,8 @@ test('logo matches the approved sketch', () => {
   const hash = createHash('sha256').update(logoImage().rgba).digest('hex');
   assert.equal(hash, 'e321c8f61f4b457cd39a8a4b5c0fefe373903043e8b376996d98fb4d02b3e950');
 });
+
 // ---- Tarefa 5: script de geração ----
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fromHexGrid } from './pixel/image.mjs';
-import { dibPixel } from './pixel/test-support.mjs';
-import { build } from './pixel-art.mjs';
 
 function tempBuild() {
   const root = mkdtempSync(join(tmpdir(), 'keep-pixel-'));
@@ -225,12 +220,11 @@ test('every written PNG uses only allowed colors and has the expected size', asy
   const { root, options } = tempBuild();
   try {
     await build(options);
-    const allowed = new Set([...ALLOWED, '#FFFFFF']);
     for (const [rel, w, h] of EXPECTED) {
       const img = decodePng(readFileSync(join(root, rel)));
       assert.equal(img.width, w, rel);
       assert.equal(img.height, h, rel);
-      for (const c of colorsOf(img)) assert.ok(allowed.has(c), `${rel}: ${c}`);
+      for (const c of colorsOf(img)) assert.ok(ALLOWED.has(c), `${rel}: ${c}`);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -1,5 +1,5 @@
 // Logo 148×90: placa azul em degradê com o nome "Keep" em pixel art.
-// Porte fiel da variante aprovada (p2) de logo-fundo.html; nenhum número foi alterado.
+// Porte fiel do esboço aprovado da logo; o teste do sha256 em pixel-art.test.mjs fixa o resultado.
 import { fromHexGrid } from './image.mjs';
 import { GRIDS } from './icon.mjs';
 import { ICON_COLORS as PAL } from './palette.mjs';

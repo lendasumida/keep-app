@@ -1,4 +1,5 @@
-// Grades aprovadas do ícone (cópia fiel de simbolo-v5.html) e geração por tamanho.
+// Grades do ícone e geração por tamanho. As grades abaixo são a fonte da verdade do ícone:
+// foram desenhadas à mão, e o esboço de onde saíram foi editado depois.
 import { fromRows, enlarge } from './image.mjs';
 import { ICON_COLORS } from './palette.mjs';
 
@@ -112,7 +113,7 @@ const ROUND = { 16: 2, 20: 2, 24: 2, 32: 3 };
 
 function drawn(size) {
   const rows = GRIDS[size];
-  if (!rows) throw new Error('20 px ainda sem desenho');
+  if (!rows) throw new Error(`Tamanho sem grade: ${size}`);
   return fromRows(rows, ICON_COLORS, ROUND[size]);
 }
 
