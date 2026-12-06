@@ -1465,3 +1465,105 @@ fn logo_scale_is_a_whole_number_of_physical_pixels() {
         assert_eq!(logo_scale(LOGO_WIDTH, available, ppp), expected, "caso: {name}");
     }
 }
+mod window_icons {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyIcon, DestroyWindow, GetSystemMetrics, HICON, ICON_BIG,
+                ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CYICON,
+                SendMessageW, WINDOW_EX_STYLE, WM_GETICON, WS_POPUP,
+            },
+        },
+        core::{PCWSTR, w},
+    };
+
+    use crate::ui::frame;
+
+    /// Destrói a janela de teste mesmo quando uma verificação falha.
+    struct TestWindow(HWND);
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: a janela foi criada por este teste e só é destruída aqui.
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// Uma janela oculta de classe `STATIC`, que existe só durante o teste.
+    fn hidden_window() -> TestWindow {
+        // SAFETY: `STATIC` é uma classe do sistema; sem pai, menu ou dados extras.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("keep-teste-icones"),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("a janela de teste não foi criada");
+        TestWindow(window)
+    }
+
+    /// O ícone atual da janela (`0` quando não tem) para o tamanho `kind`.
+    fn current_icon(window: &TestWindow, kind: u32) -> isize {
+        // SAFETY: a janela é válida e `WM_GETICON` não leva ponteiros.
+        unsafe {
+            SendMessageW(window.0, WM_GETICON, Some(WPARAM(kind as usize)), Some(LPARAM(0))).0
+        }
+    }
+
+    /// O executável de teste tem o recurso de ícone 1? Só o binário final o recebe do `build.rs`.
+    fn executable_has_the_icon() -> bool {
+        // SAFETY: consulta o módulo do próprio processo e o recurso 1, e libera o ícone achado.
+        unsafe {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return false;
+            };
+            LoadImageW(
+                Some(module.into()),
+                PCWSTR(std::ptr::without_provenance(1)),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_DEFAULTCOLOR,
+            )
+            .map(|icon| {
+                let _ = DestroyIcon(HICON(icon.0));
+            })
+            .is_ok()
+        }
+    }
+
+    #[test]
+    fn apply_icons_refuses_a_null_window_handle() {
+        assert!(!frame::apply_icons(0));
+    }
+
+    #[test]
+    fn apply_icons_sets_big_and_small_icons_on_a_real_window() {
+        let window = hidden_window();
+        let handle = window.0.0 as isize;
+        let before = (current_icon(&window, ICON_BIG), current_icon(&window, ICON_SMALL));
+        let applied = frame::apply_icons(handle);
+        let after = (current_icon(&window, ICON_BIG), current_icon(&window, ICON_SMALL));
+        if executable_has_the_icon() {
+            assert!(applied, "o executável tem o ícone, então ele deveria ser aplicado");
+            assert_ne!(after.0, 0, "falta o ícone grande");
+            assert_ne!(after.1, 0, "falta o ícone pequeno");
+        } else {
+            // Sem o recurso no executável de teste, a janela não pode ser tocada.
+            assert!(!applied);
+            assert_eq!(before, after, "os ícones da janela não podem mudar");
+        }
+    }
+}

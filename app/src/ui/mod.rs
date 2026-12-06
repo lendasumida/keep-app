@@ -293,6 +293,10 @@ impl KeepApp {
         // O tamanho da interface é uma opção do app: Ctrl +/- brigaria com ela.
         cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let frame_handle = frame::handle_of(cc);
+        // Os ícones do executável nos tamanhos do sistema; se falhar, vale o que o winit pôs.
+        if let Some(handle) = frame_handle {
+            frame::apply_icons(handle);
+        }
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
         let assets = Arc::new(assets::PixelAssets::load(&cc.egui_ctx));

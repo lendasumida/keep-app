@@ -10,9 +10,17 @@ use std::ffi::c_void;
 
 use eframe::egui::{self, Color32, LayerId, Order, Stroke, StrokeKind};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::{
-    Foundation::HWND,
-    Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute},
+use windows::{
+    Win32::{
+        Foundation::{HINSTANCE, HWND, LPARAM, WPARAM},
+        Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{
+            GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+            SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+        },
+    },
+    core::PCWSTR,
 };
 
 use super::theme::{ACCENT, BORDER_STEEL, INK, SURFACE_HEADER, TEXT_MUTED, TEXT_PRIMARY};
@@ -78,6 +86,69 @@ pub(super) fn paint_border(ui: &egui::Ui, focused: bool) {
     let (_, _, color) = colors(focused);
     painter.rect_stroke(rect, 0.0, Stroke::new(3.0, INK), StrokeKind::Inside);
     painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(1.5, color), StrokeKind::Inside);
+}
+
+/// Dá à janela os ícones do executável (recurso 1) nos tamanhos do sistema: o grande para
+/// a barra de tarefas e o Alt+Tab, o pequeno para a barra de título. Sem isso o Windows
+/// reduz o ícone único de 256 px que o winit define, e a barra de tarefas fica borrada.
+/// Se algum ícone falhar, a janela fica como está (nunca vira o ícone genérico) e devolve `false`.
+pub(super) fn apply_icons(handle: isize) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    let window = HWND(handle as *mut c_void);
+    // SAFETY: só consulta o módulo do próprio processo e as medidas do sistema.
+    let (big, small) = unsafe {
+        let Ok(module) = GetModuleHandleW(None) else {
+            log::debug!("ícones da janela: módulo do executável não encontrado");
+            return false;
+        };
+        (
+            load_icon(module.into(), GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)),
+            load_icon(module.into(), GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)),
+        )
+    };
+    let (Some(big), Some(small)) = (big, small) else {
+        log::debug!("ícones da janela: o recurso de ícone não carregou; mantendo o atual");
+        return false;
+    };
+    for (kind, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+        // SAFETY: `window` é a janela do app e o ícone carregado vale até o fim do processo.
+        unsafe {
+            SendMessageW(
+                window,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+    true
+}
+
+/// O ícone de recurso 1 do executável no tamanho pedido.
+///
+/// # Safety
+/// `module` precisa ser um módulo carregado.
+unsafe fn load_icon(module: HINSTANCE, width: i32, height: i32) -> Option<HICON> {
+    // SAFETY: o recurso 1 é um número, não um ponteiro, como em `tray.rs`.
+    let loaded = unsafe {
+        LoadImageW(
+            Some(module),
+            PCWSTR(std::ptr::without_provenance(1)),
+            IMAGE_ICON,
+            width,
+            height,
+            LR_DEFAULTCOLOR,
+        )
+    };
+    match loaded {
+        Ok(icon) => Some(HICON(icon.0)),
+        Err(error) => {
+            log::debug!("ícones da janela: {width}x{height} não carregou: {error}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
