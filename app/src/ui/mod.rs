@@ -25,7 +25,7 @@ use choice::{StartWarning, screen_notice, window_label};
 #[cfg(test)]
 use tasks::Task;
 use tasks::{Event, Mailbox, start_thread};
-use updates::{CHECK_FAILED, PREPARE_FAILED};
+use updates::{PREPARE_FAILED, check_failed_text};
 
 use std::{
     collections::HashMap,
@@ -956,7 +956,7 @@ impl KeepApp {
                         }
                         Err(error) => {
                             log::warn!("consulta de atualização: {error:#}");
-                            self.update_status = CHECK_FAILED.into();
+                            self.update_status = check_failed_text(&error);
                         }
                     }
                 }

@@ -7,6 +7,20 @@ use super::{Event, KeepApp, Stream, TASK_FAILED, capitalize};
 
 pub(super) const CHECK_FAILED: &str = "Não foi possível consultar atualizações.";
 
+/// O texto da consulta que falhou: explica o limite do GitHub, e só ele.
+pub(super) fn check_failed_text(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<update::RateLimited>() {
+        Some(update::RateLimited { wait: Some(wait) }) => {
+            let minutes = wait.as_secs().div_ceil(60).max(1);
+            format!("O GitHub limitou as consultas. Tente de novo em {minutes} min.")
+        }
+        Some(update::RateLimited { wait: None }) => {
+            "O GitHub limitou as consultas. Tente de novo mais tarde.".into()
+        }
+        None => CHECK_FAILED.into(),
+    }
+}
+
 pub(super) const PREPARE_FAILED: &str = "Não foi possível preparar a atualização.";
 
 impl KeepApp {

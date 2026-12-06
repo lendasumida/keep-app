@@ -3,6 +3,7 @@
 use std::io::Read;
 
 use super::stream::logo_scale;
+use super::updates::{CHECK_FAILED, check_failed_text};
 use super::{
     Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
     VOLUME_SETTLE, config_to_save, finish_login, follow_rejected_switch, hotkey_needs_request,
@@ -134,6 +135,25 @@ fn an_update_check_that_cannot_start_frees_the_button() {
     assert_eq!(app.update_status, "Não foi possível consultar atualizações.");
     // A consulta também é feita sozinha: não abre um erro na tela.
     assert!(app.error.is_none());
+}
+
+#[test]
+fn the_check_failure_text_explains_the_github_limit() {
+    let limited = |wait| anyhow::Error::new(keep::update::RateLimited { wait });
+    let secs = |s| Some(Duration::from_secs(s));
+    for (case, wait, expected) in [
+        ("549 s", secs(549), "O GitHub limitou as consultas. Tente de novo em 10 min."),
+        ("90 s", secs(90), "O GitHub limitou as consultas. Tente de novo em 2 min."),
+        ("0 s", secs(0), "O GitHub limitou as consultas. Tente de novo em 1 min."),
+        ("sem espera", None, "O GitHub limitou as consultas. Tente de novo mais tarde."),
+    ] {
+        assert_eq!(check_failed_text(&limited(wait)), expected, "caso {case}");
+    }
+    assert_eq!(
+        check_failed_text(&anyhow::anyhow!("qualquer")),
+        CHECK_FAILED,
+        "erro que não é limitação"
+    );
 }
 
 #[test]
