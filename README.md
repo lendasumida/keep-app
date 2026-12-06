@@ -83,6 +83,12 @@ cargo test
 cargo build --release      # target\release\keep.exe
 ```
 
+No Windows, `cargo test` usa o Windows PowerShell para rodar os testes em
+`%LOCALAPPDATA%\Keep\cargo-tests\keep-tests.exe`. Isso também vale para `cargo bench`.
+Se aparecer um aviso do Firewall para esse arquivo, pode cancelar: o Windows guarda a
+escolha para o mesmo caminho, mesmo depois de recompilar os testes.
+Em ambientes com assinatura obrigatória, a política do Windows precisa autorizar o script de testes.
+
 ### Publicar uma versão
 
 1. Uma única vez: crie no GitHub a variável `KEEP_SERVER_URL` e configure as chaves de [atualização](design/UPDATES.md)
