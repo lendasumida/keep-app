@@ -306,35 +306,43 @@ impl KeepApp {
             let mut refresh = false;
             let mut chose_monitor = false;
             ui.horizontal(|ui| {
-                let width = (ui.available_width() - 42.0).max(120.0);
-                let combo = ComboBox::from_id_salt("source")
-                    .width(width)
-                    .height(340.0)
-                    .truncate()
-                    .selected_text(title)
-                    .show_ui(ui, |ui| {
-                        ui.label(pixel_text("MONITORES", 11.5, TEXT_MUTED));
-                        for monitor in &self.monitors {
-                            chose_monitor |= ui
-                                .selectable_value(
-                                    &mut self.source,
-                                    Some(monitor.id),
-                                    &monitor.title,
-                                )
-                                .clicked();
-                        }
-                        if !self.windows.is_empty() {
-                            ui.separator();
-                            ui.label(pixel_text("JANELAS", 11.5, TEXT_MUTED));
-                        }
-                        for window in &self.windows {
-                            ui.selectable_value(
-                                &mut self.source,
-                                Some(window.id),
-                                window_label(&window.title, is_minimized(window.id)),
-                            );
-                        }
-                    });
+                // Reserva o botão de atualizar; o seletor nunca passa do que sobra.
+                let width = (ui.available_width() - 42.0).max(60.0);
+                let full_title = title.clone();
+                let combo = ui
+                    .scope(|ui| {
+                        ui.set_max_width(width);
+                        ComboBox::from_id_salt("source")
+                            .width(width)
+                            .height(340.0)
+                            .truncate()
+                            .selected_text(title)
+                            .show_ui(ui, |ui| {
+                                ui.label(pixel_text("MONITORES", 11.5, TEXT_MUTED));
+                                for monitor in &self.monitors {
+                                    chose_monitor |= ui
+                                        .selectable_value(
+                                            &mut self.source,
+                                            Some(monitor.id),
+                                            &monitor.title,
+                                        )
+                                        .clicked();
+                                }
+                                if !self.windows.is_empty() {
+                                    ui.separator();
+                                    ui.label(pixel_text("JANELAS", 11.5, TEXT_MUTED));
+                                }
+                                for window in &self.windows {
+                                    ui.selectable_value(
+                                        &mut self.source,
+                                        Some(window.id),
+                                        window_label(&window.title, is_minimized(window.id)),
+                                    );
+                                }
+                            })
+                    })
+                    .inner;
+                let combo = combo.response.on_hover_text(full_title);
                 let button = pixel_icon_button(
                     ui,
                     &self.assets,
@@ -342,7 +350,7 @@ impl KeepApp {
                     "Atualizar a lista",
                     false,
                 );
-                refresh = combo.response.clicked() || button.clicked();
+                refresh = combo.clicked() || button.clicked();
             });
             let changed = self.source != previous;
             if (changed || chose_monitor)
@@ -530,23 +538,28 @@ impl KeepApp {
 
         pixel_panel(ui, &self.assets, Some(mode_icon), "MESA DE ÁUDIO", Some(badge), |ui| {
             ui.horizontal(|ui| {
-                ComboBox::from_id_salt("audio-mode")
-                    .width((ui.available_width() - 30.0).max(120.0))
-                    .selected_text(mode_label(audio.mode))
-                    .show_ui(ui, |ui| {
-                        for mode in [
-                            AudioMode::Apps,
-                            AudioMode::SystemExcept,
-                            AudioMode::System,
-                            AudioMode::Off,
-                        ] {
-                            let separate =
-                                matches!(mode, AudioMode::Apps | AudioMode::SystemExcept);
-                            ui.add_enabled_ui(per_app || !separate, |ui| {
-                                ui.selectable_value(&mut audio.mode, mode, mode_label(mode));
-                            });
-                        }
-                    });
+                let width = (ui.available_width() - 30.0).max(60.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    ComboBox::from_id_salt("audio-mode")
+                        .width(width)
+                        .truncate()
+                        .selected_text(mode_label(audio.mode))
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                AudioMode::Apps,
+                                AudioMode::SystemExcept,
+                                AudioMode::System,
+                                AudioMode::Off,
+                            ] {
+                                let separate =
+                                    matches!(mode, AudioMode::Apps | AudioMode::SystemExcept);
+                                ui.add_enabled_ui(per_app || !separate, |ui| {
+                                    ui.selectable_value(&mut audio.mode, mode, mode_label(mode));
+                                });
+                            }
+                        });
+                });
                 help(ui, mode_help(audio.mode));
             });
             if !per_app {
@@ -566,18 +579,23 @@ impl KeepApp {
                             .except
                             .as_deref()
                             .map_or_else(|| "Escolha o app".to_owned(), AudioApp::display_name);
-                        ComboBox::from_id_salt("except").selected_text(selected).show_ui(
-                            ui,
-                            |ui| {
-                                for app in apps {
-                                    ui.selectable_value(
-                                        &mut audio.except,
-                                        Some(app.exe.clone()),
-                                        AudioApp::display_name(&app.exe),
-                                    );
-                                }
-                            },
-                        );
+                        ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width().max(60.0));
+                            ComboBox::from_id_salt("except")
+                                .truncate()
+                                .selected_text(&selected)
+                                .show_ui(ui, |ui| {
+                                    for app in apps {
+                                        ui.selectable_value(
+                                            &mut audio.except,
+                                            Some(app.exe.clone()),
+                                            AudioApp::display_name(&app.exe),
+                                        );
+                                    }
+                                })
+                                .response
+                                .on_hover_text(selected);
+                        });
                     });
                 }
                 AudioMode::System => {
@@ -1097,6 +1115,79 @@ mod tests {
                 "slider sem o rótulo {name}"
             );
         }
+    }
+
+    #[test]
+    fn a_very_long_window_name_keeps_the_refresh_button_visible() {
+        use crate::ui::widgets::tests::frame;
+        use keep::video::sources::{Source, SourceId};
+
+        let mut app = crate::ui::test_support::app_without_tasks();
+        let long = "ano『ハッピーラッキーチャッピー - Spotify BLUE? It's Okay Very Long Name \
+                    That Goes On And On And On Forever』";
+        let window = Source {
+            id: SourceId::Window(1),
+            title: long.to_owned(),
+            app: "spotify.exe".into(),
+            monitor_device: None,
+        };
+        app.source = Some(window.id);
+        app.windows = vec![window];
+
+        let context = egui::Context::default();
+        let (mut left, mut right) = (0.0, 0.0);
+        let output = frame(&context, &[], |ui| {
+            ui.scope(|ui| {
+                ui.set_max_width(360.0);
+                left = ui.max_rect().left();
+                right = ui.max_rect().right();
+                app.source_section(ui);
+            });
+        });
+        let update = output.platform_output.accesskit_update.unwrap();
+        let bounds = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Atualizar a lista"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("o botão de atualizar precisa estar na árvore");
+        assert!(
+            bounds.x1 as f32 <= right + 1.0 && bounds.x0 as f32 >= left,
+            "o botão saiu do painel: {bounds:?} (painel {left}..{right})"
+        );
+    }
+
+    #[test]
+    fn the_audio_pickers_stay_inside_the_panel_with_a_long_app_name() {
+        use crate::ui::widgets::tests::frame;
+        use eframe::egui::accesskit::Role;
+
+        let mut app = crate::ui::test_support::app_without_tasks();
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except =
+            Some("um-aplicativo-com-um-nome-extremamente-longo-mesmo.exe".into());
+
+        let context = egui::Context::default();
+        let (mut left, mut right) = (0.0, 0.0);
+        let output = frame(&context, &[], |ui| {
+            ui.scope(|ui| {
+                ui.set_max_width(360.0);
+                left = ui.max_rect().left();
+                right = ui.max_rect().right();
+                app.audio_section(ui);
+            });
+        });
+        let update = output.platform_output.accesskit_update.unwrap();
+        let mut combos = 0;
+        for (_, node) in update.nodes.iter().filter(|(_, node)| node.role() == Role::ComboBox) {
+            combos += 1;
+            let bounds = node.bounds().expect("o seletor precisa ter posição");
+            assert!(
+                bounds.x1 as f32 <= right + 1.0 && bounds.x0 as f32 >= left,
+                "seletor fora do painel: {bounds:?} (painel {left}..{right})"
+            );
+        }
+        assert_eq!(combos, 2, "esperava o seletor de modo e o de app");
     }
 
     #[test]
