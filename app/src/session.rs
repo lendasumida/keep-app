@@ -281,8 +281,12 @@ impl Driver {
         };
 
         let started = Instant::now();
+        // Depois de uma pausa longa (suspensão, travada) os marcadores perdidos não
+        // disparam em rajada.
         let mut second = tokio::time::interval(Duration::from_secs(1));
+        second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut meter = tokio::time::interval(Duration::from_millis(100));
+        meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let ended = loop {
             tokio::select! {
                 _ = stopping.changed() => break None,
@@ -345,7 +349,12 @@ impl Driver {
         // Fecha a sala primeiro: o aviso no Discord muda e ninguém recebe imagem congelada.
         forward.abort();
         let _ = forward.await;
-        let _ = socket.await;
+        // A despedida da sinalização leva até 3 s; passado isso a tarefa é abortada, para
+        // encerrar a transmissão nunca depender de uma conexão travada.
+        let socket_abort = socket.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(4), socket).await.is_err() {
+            socket_abort.abort();
+        }
         video_task.abort();
         audio_task.abort();
         self.host.close().await;

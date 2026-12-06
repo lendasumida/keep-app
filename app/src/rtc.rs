@@ -27,9 +27,10 @@ use webrtc::{
     interceptor::registry::Registry,
     media::Sample,
     peer_connection::{
-        RTCPeerConnection, configuration::RTCConfiguration,
+        RTCPeerConnection,
+        configuration::RTCConfiguration,
         peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription,
+        sdp::{sdp_type::RTCSdpType, session_description::RTCSessionDescription},
     },
     rtcp::{
         payload_feedbacks::{
@@ -113,12 +114,39 @@ struct Peer {
     /// Identifica esta tentativa, para ignorar trabalhos substituídos.
     generation: u64,
     pc: Option<Arc<RTCPeerConnection>>,
+    /// Tarefas `read_feedback` desta tentativa; param quando o peer é descartado.
+    feedback: Vec<tokio::task::JoinHandle<()>>,
     /// Candidatos que chegaram antes da resposta.
     pending: Vec<RTCIceCandidateInit>,
     answered: bool,
     reports: Arc<Mutex<Reports>>,
     /// Relays que este espectador anunciou nesta tentativa.
     relays: HashSet<SocketAddr>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        for task in self.feedback.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// Garante que tarefas ainda sem dono parem se a conexão falhar antes de elas serem
+/// entregues ao `Peer`.
+struct FeedbackTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for FeedbackTasks {
+    fn drop(&mut self) {
+        for task in self.0.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// A resposta do espectador precisa ser, de fato, uma resposta.
+fn is_answer(description: &RTCSessionDescription) -> bool {
+    description.sdp_type == RTCSdpType::Answer
 }
 
 impl Peer {
@@ -268,13 +296,14 @@ impl Host {
             Peer {
                 generation,
                 pc: None,
+                feedback: Vec::new(),
                 pending: Vec::new(),
                 answered: false,
                 reports: Arc::default(),
                 relays: HashSet::new(),
             },
         );
-        close_later(previous.and_then(|p| p.pc));
+        close_later(previous.and_then(|mut p| p.pc.take()));
         let host = self.clone();
         tokio::spawn(async move {
             if let Err(error) = host.connect(&viewer, generation).await {
@@ -322,6 +351,7 @@ impl Host {
             return Ok(());
         };
 
+        let mut feedback = FeedbackTasks(Vec::with_capacity(2));
         for track in [&self.video, &self.audio] {
             let transceiver = pc
                 .add_transceiver_from_track(
@@ -333,7 +363,19 @@ impl Host {
                 )
                 .await?;
             let sender = transceiver.sender().await;
-            tokio::spawn(read_feedback(sender, reports.clone(), self.keyframe_wanted.clone()));
+            feedback.0.push(tokio::spawn(read_feedback(
+                sender,
+                reports.clone(),
+                self.keyframe_wanted.clone(),
+            )));
+        }
+        // Daqui em diante o `Peer` é o dono das tarefas: descartá-lo (falha, troca ou saída
+        // do espectador) as encerra. Se esta tentativa já foi substituída, elas param aqui.
+        {
+            let mut peers = self.lock();
+            if let Some(peer) = peers.get_mut(viewer).filter(|p| p.generation == generation) {
+                peer.feedback = std::mem::take(&mut feedback.0);
+            }
         }
 
         // Fracos: a conexão guarda estes callbacks e não pode manter o host (nem a si mesma) viva.
@@ -379,24 +421,33 @@ impl Host {
                 log::warn!("resposta SDP inválida");
                 return;
             };
-            let pc = self.lock().get_mut(viewer).and_then(|peer| {
+            if !is_answer(&answer) {
+                log::warn!("SDP inesperado ignorado: {:?}", answer.sdp_type);
+                return;
+            }
+            let target = self.lock().get_mut(viewer).and_then(|peer| {
+                // Uma segunda resposta para a mesma tentativa não vale.
+                if peer.answered {
+                    return None;
+                }
                 // Sem trickle, os candidatos vêm na própria resposta.
                 answer.sdp.lines().for_each(|line| peer.note_candidate(line));
-                peer.pc.clone()
+                peer.pc.clone().map(|pc| (pc, peer.generation))
             });
-            let Some(pc) = pc else {
+            let Some((pc, generation)) = target else {
                 return;
             };
             if let Err(error) = pc.set_remote_description(answer).await {
                 log::warn!("resposta recusada: {error}");
                 return;
             }
+            // Só vale para a tentativa a que a resposta se destinava.
             let pending = match self.lock().get_mut(viewer) {
-                Some(peer) => {
+                Some(peer) if peer.generation == generation => {
                     peer.answered = true;
                     std::mem::take(&mut peer.pending)
                 }
-                None => return,
+                _ => return,
             };
             for candidate in pending {
                 add_candidate(&pc, candidate).await;
@@ -429,7 +480,7 @@ impl Host {
 
     pub fn remove(&self, viewer: &str) {
         let removed = self.lock().remove(viewer);
-        close_later(removed.and_then(|p| p.pc));
+        close_later(removed.and_then(|mut p| p.pc.take()));
     }
 
     /// Remove o espectador só se a tentativa `generation` ainda for a atual. Conferir e
@@ -443,16 +494,26 @@ impl Host {
                 None
             }
         };
-        close_later(removed.and_then(|peer| peer.pc));
+        close_later(removed.and_then(|mut peer| peer.pc.take()));
     }
 
+    /// Fecha todas as conexões ao mesmo tempo, com 2 s no total: um espectador travado não
+    /// pode atrasar o encerramento de quem sobra.
     pub async fn close(&self) {
         let peers: Vec<Peer> = self.lock().drain().map(|(_, peer)| peer).collect();
-        for peer in peers {
-            if let Some(pc) = peer.pc {
-                let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
+        let closes = peers.into_iter().map(|mut peer| {
+            let pc = peer.pc.take();
+            async move {
+                if let Some(pc) = pc {
+                    let _ = pc.close().await;
+                }
+                // O peer só é largado aqui, depois do fechamento.
+                drop(peer);
             }
-        }
+        });
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), futures_util::future::join_all(closes))
+                .await;
     }
 
     pub fn connected(&self) -> u32 {
@@ -529,13 +590,10 @@ impl Host {
         let token = self.room_token.clone();
         let fetched = tokio::task::spawn_blocking(move || server.ice_servers(&room, &token)).await;
         let servers = match fetched {
-            Ok(Ok(list)) => usable_ice_servers(list),
+            Ok(Ok(list)) => ice_or_default(list),
             other => {
                 log::warn!("sem lista de servidores ICE: {other:?}");
-                vec![RTCIceServer {
-                    urls: vec!["stun:stun.cloudflare.com:3478".to_owned()],
-                    ..Default::default()
-                }]
+                default_stun()
             }
         };
         cache.put(Instant::now(), servers.clone());
@@ -556,6 +614,19 @@ async fn send(track: &TrackLocalStaticSample, data: Vec<u8>, duration: Duration)
     }
 }
 
+fn default_stun() -> Vec<RTCIceServer> {
+    vec![RTCIceServer {
+        urls: vec!["stun:stun.cloudflare.com:3478".to_owned()],
+        ..Default::default()
+    }]
+}
+
+/// A lista do servidor, ou o STUN padrão quando nada nela serve.
+fn ice_or_default(list: Vec<IceServer>) -> Vec<RTCIceServer> {
+    let usable = usable_ice_servers(list);
+    if usable.is_empty() { default_stun() } else { usable }
+}
+
 /// A pilha ICE usada aqui fala STUN e TURN sobre UDP. Espectadores em redes fechadas
 /// ainda usam TURN por TCP do lado deles.
 fn usable_ice_servers(list: Vec<IceServer>) -> Vec<RTCIceServer> {
@@ -568,7 +639,7 @@ fn usable_ice_servers(list: Vec<IceServer>) -> Vec<RTCIceServer> {
                 .urls
                 .into_iter()
                 .filter(|url| {
-                    if url.starts_with("stun:") {
+                    let allowed = if url.starts_with("stun:") {
                         true
                     } else {
                         has_login
@@ -576,7 +647,9 @@ fn usable_ice_servers(list: Vec<IceServer>) -> Vec<RTCIceServer> {
                             && !url.contains("transport=tcp")
                             && !url.contains(":53?")
                             && !url.ends_with(":53")
-                    }
+                    };
+                    // Um endereço que a pilha ICE não entende faria a conexão toda falhar.
+                    allowed && webrtc::ice::url::Url::parse_url(url).is_ok()
                 })
                 .collect();
             (!urls.is_empty()).then_some(RTCIceServer { urls, username, credential })
@@ -602,7 +675,7 @@ async fn add_candidate(pc: &RTCPeerConnection, candidate: RTCIceCandidateInit) {
 fn close_later(pc: Option<Arc<RTCPeerConnection>>) {
     if let Some(pc) = pc {
         tokio::spawn(async move {
-            let _ = pc.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc.close()).await;
         });
     }
 }
@@ -728,6 +801,7 @@ mod tests {
         let peer = |generation| Peer {
             generation,
             pc: None,
+            feedback: Vec::new(),
             pending: Vec::new(),
             answered: false,
             reports: Arc::default(),
@@ -854,6 +928,58 @@ mod tests {
         reports.estimate(300);
         reports.estimate(320);
         assert_eq!(reports.backoff_kbps, Some(300));
+    }
+
+    #[test]
+    fn ice_urls_the_stack_cannot_parse_are_dropped_and_an_empty_list_falls_back() {
+        let servers = usable_ice_servers(vec![IceServer {
+            urls: vec!["stun:".into(), "stun:a:porta".into(), "stun:b:3478".into()],
+            username: None,
+            credential: None,
+        }]);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].urls, ["stun:b:3478"]);
+
+        // Nada que sirva: o padrão, em vez de uma configuração sem servidores.
+        let useless = vec![IceServer {
+            urls: vec!["turn:a:3478?transport=tcp".into()],
+            username: Some("u".into()),
+            credential: Some("c".into()),
+        }];
+        assert_eq!(ice_or_default(useless)[0].urls, default_stun()[0].urls);
+        assert_eq!(ice_or_default(Vec::new())[0].urls, default_stun()[0].urls);
+    }
+
+    #[test]
+    fn only_an_answer_is_accepted_as_the_reply() {
+        let mut description = RTCSessionDescription::default();
+        description.sdp_type = RTCSdpType::Answer;
+        assert!(is_answer(&description));
+        for other in [RTCSdpType::Offer, RTCSdpType::Pranswer, RTCSdpType::Rollback] {
+            description.sdp_type = other;
+            assert!(!is_answer(&description), "{other:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_peer_stops_its_feedback_tasks() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let probe = task.abort_handle();
+        let peer = Peer {
+            generation: 1,
+            pc: None,
+            feedback: vec![task],
+            pending: Vec::new(),
+            answered: false,
+            reports: Arc::default(),
+            relays: HashSet::new(),
+        };
+        assert!(!probe.is_finished());
+        drop(peer);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(probe.is_finished(), "a tarefa continuou depois de largar o peer");
     }
 
     #[test]
