@@ -1,4 +1,4 @@
-<p align="center"><img src="design/keep-logo-pixel.png" width="512" alt="Keep"></p>
+<p align="center"><img src="design/keep-logo-pixel.png" width="592" alt="Keep"></p>
 
 <p align="center">
   Transmita a sua tela escolhendo <strong>quais programas são ouvidos</strong>.<br>
@@ -136,7 +136,7 @@ cargo run --release --example host_test -- http://localhost:5173 test 60   # tra
 cargo run --release --example video_bench -- still --audio --threads       # custo do vídeo
 ```
 
-Outros arquivos: `scripts\third-party-licenses.ps1` (rode ao mudar dependências), `design\build.mjs` e `scripts\make-pixel-art.ps1` (logotipo e ícones em pixel art).
+Outros arquivos: `scripts\third-party-licenses.ps1` (rode ao mudar dependências), `design\pixel-art.mjs` (gera o logotipo e os ícones em pixel art: rode `node design/pixel-art.mjs`; teste com `node --test design/pixel-art.test.mjs`). Se o Windows continuar mostrando o ícone antigo num atalho fixado, recrie o atalho ou rode `ie4uinit.exe -show` para atualizar o cache de ícones.
 
 ## Licença
 
