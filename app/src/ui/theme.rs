@@ -74,18 +74,20 @@ pub const GAP_SM: f32 = 8.0;
 pub const PIXEL_RADIUS: u8 = 2;
 
 // ---------------------------------------------------------------------------
-// Tipografia: Pixelify Sans (display/HUD) + IBM Plex Sans (interface/leitura)
+// Tipografia: Silkscreen (display/HUD) + IBM Plex Sans (interface/leitura)
 // ---------------------------------------------------------------------------
 
-const PIXEL_FONT_BOLD: &[u8] = include_bytes!("../../assets/fonts/PixelifySans-Bold.ttf");
-const PIXEL_FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/PixelifySans-Regular.ttf");
+const PIXEL_FONT: &[u8] = include_bytes!("../../assets/fonts/Silkscreen-Bold.ttf");
 const BODY_FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf");
 const BODY_FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf");
 
 const PIXEL_FAMILY: &str = "pixel";
 
+/// A Silkscreen é larga e alta para o corpo de letra: este fator a deixa do tamanho que o resto da interface pede.
+const PIXEL_SCALE: f32 = 1.0;
+
 pub fn pixel_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name(PIXEL_FAMILY.into()))
+    FontId::new((size * PIXEL_SCALE).round(), FontFamily::Name(PIXEL_FAMILY.into()))
 }
 
 pub fn body_font(size: f32) -> FontId {
@@ -101,7 +103,7 @@ pub fn pixel_text(text: impl Into<String>, size: f32, color: Color32) -> RichTex
 }
 
 pub fn pixel_heading(title: &str) -> RichText {
-    pixel_text(title, 15.0, TEXT_PRIMARY)
+    pixel_text(title, 13.0, TEXT_PRIMARY)
 }
 
 pub fn body_text(text: impl Into<String>, size: f32, color: Color32) -> RichText {
@@ -166,12 +168,7 @@ pub fn theme(context: &egui::Context) {
 
 pub(super) fn install_fonts(context: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("pixelify_bold".to_owned(), FontData::from_static(PIXEL_FONT_BOLD).into());
-    fonts
-        .font_data
-        .insert("pixelify_regular".to_owned(), FontData::from_static(PIXEL_FONT_REGULAR).into());
+    fonts.font_data.insert("silkscreen".to_owned(), FontData::from_static(PIXEL_FONT).into());
     fonts
         .font_data
         .insert("ibm_plex_regular".to_owned(), FontData::from_static(BODY_FONT_REGULAR).into());
@@ -186,11 +183,7 @@ pub(super) fn install_fonts(context: &egui::Context) {
 
     fonts.families.insert(
         FontFamily::Name(PIXEL_FAMILY.into()),
-        vec![
-            "pixelify_bold".to_owned(),
-            "pixelify_regular".to_owned(),
-            "ibm_plex_semibold".to_owned(),
-        ],
+        vec!["silkscreen".to_owned(), "ibm_plex_semibold".to_owned()],
     );
     context.set_fonts(fonts);
 }
