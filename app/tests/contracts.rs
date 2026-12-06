@@ -404,6 +404,55 @@ fn a_code_without_the_english_message_still_explains_the_refusal() {
 }
 
 #[test]
+fn the_keep_api_does_not_follow_redirects() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Um segundo endereço que não pode receber o pedido (nem os cabeçalhos dele).
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = other.local_addr().unwrap();
+    let reached = Arc::new(AtomicBool::new(false));
+    let flag = reached.clone();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = other.accept() {
+            flag.store(true, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\
+                  Connection: close\r\n\r\n{}",
+            );
+        }
+    });
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Server::new(&format!("http://{}", first.local_addr().unwrap())).unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = first.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim_end().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/outro\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let error = server.create_room("acesso-de-exemplo", true, true).unwrap_err();
+    thread::sleep(Duration::from_millis(300));
+    assert!(!reached.load(Ordering::SeqCst), "o pedido foi repetido em outro endereço");
+    assert_eq!(error.to_string(), "o servidor Keep respondeu 307");
+}
+
+#[test]
 fn a_body_that_is_not_the_expected_json_is_reported_by_status() {
     let bodies = [
         "<html>Bad gateway</html>",

@@ -171,9 +171,32 @@ pub struct Server {
     agent: Agent,
 }
 
+/// Agente da API do Keep. Não segue redirecionamentos: o pedido leva credenciais (o
+/// token de acesso e o `x-peek-token`) que não podem ir para outro endereço, e o
+/// servidor do Keep não precisa redirecionar chamadas de API.
+fn api_agent(https_only: bool) -> Agent {
+    Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .https_only(https_only)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .user_agent(USER_AGENT)
+        .build()
+        .into()
+}
+
 impl Server {
     pub fn new(url: &str) -> Result<Self> {
-        Ok(Self { base: normalize_url(url)?, agent: http_agent() })
+        let base = normalize_url(url)?;
+        let https_only = base.starts_with("https://");
+        Ok(Self { base, agent: api_agent(https_only) })
     }
 
     pub fn url(&self) -> &str {
@@ -329,25 +352,38 @@ fn translate(status: u16, message: &str) -> String {
 
 /// Aceita `https`, ou `http` só para o próprio computador (desenvolvimento).
 pub fn normalize_url(url: &str) -> Result<String> {
-    let url = url.trim().trim_end_matches('/');
-    if url.is_empty() {
+    let raw = url.trim().trim_end_matches('/');
+    if raw.is_empty() {
         bail!("informe o endereço do servidor Keep");
     }
-    let url = if url.contains("://") { url.to_owned() } else { format!("https://{url}") };
-    let (scheme, rest) = url.split_once("://").context("endereço inválido")?;
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') || url.contains(char::is_whitespace) {
+    let normalized = match raw.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => format!("https://{raw}"),
+    };
+    if normalized.contains(|c: char| c.is_whitespace() || c.is_control())
+        || normalized.contains(['?', '#', '\\'])
+    {
         bail!("endereço inválido");
     }
-    let host = if authority.starts_with('[') {
-        authority.split_inclusive(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
+    let uri: ureq::http::Uri = normalized.parse().context("endereço inválido")?;
+    let authority = uri.authority().context("endereço inválido")?;
+    if authority.as_str().contains('@') {
+        bail!("endereço inválido");
+    }
+    let host = uri.host().filter(|host| !host.is_empty()).context("endereço inválido")?;
+    // A autoridade é só `host` ou `host:porta`: nada de texto colado depois do colchete ou
+    // da porta, que um leitor enxerga como o host de confiança e outro como o de verdade.
+    let exact = match authority.port_u16() {
+        Some(port) => authority.as_str() == format!("{host}:{port}"),
+        None => authority.as_str() == host,
     };
-    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    match scheme {
-        "https" => Ok(url),
-        "http" if local => Ok(url),
+    if !exact {
+        bail!("endereço inválido");
+    }
+    let local = matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]");
+    match uri.scheme_str() {
+        Some("https") => Ok(normalized),
+        Some("http") if local => Ok(normalized),
         _ => bail!("o servidor precisa usar https"),
     }
 }
@@ -365,6 +401,31 @@ mod tests {
         assert!(normalize_url("http://localhost.evil.example").is_err());
         assert!(normalize_url("ftp://keep.example").is_err());
         assert!(normalize_url("").is_err());
+    }
+
+    #[test]
+    fn the_address_must_be_exactly_a_host_and_an_optional_port() {
+        assert_eq!(normalize_url("HTTPS://keep.example.dev").unwrap(), "https://keep.example.dev");
+        assert_eq!(
+            normalize_url("https://keep.example.dev/base/").unwrap(),
+            "https://keep.example.dev/base"
+        );
+        assert_eq!(normalize_url("http://[::1]:3000").unwrap(), "http://[::1]:3000");
+        assert_eq!(normalize_url("http://127.0.0.1:8787").unwrap(), "http://127.0.0.1:8787");
+        for invalid in [
+            "http://[::1]evil.example",
+            "http://localhost:80?foo",
+            "https://keep.example?x=1",
+            "https://keep.example#frag",
+            "https://user@keep.example",
+            "https://keep.example:",
+            "https://keep.example:abc",
+            "https://keep example",
+            "https://keep.example\\evil",
+            "https://",
+        ] {
+            assert!(normalize_url(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
