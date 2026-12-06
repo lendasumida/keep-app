@@ -32,6 +32,16 @@ const MIN_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Recusas que só mudam com uma ação da pessoa ou do dono do servidor.
 const REFUSED_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// Espera quando o servidor pede calma (429) sem dizer por quanto tempo.
+const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Segundos do `Retry-After`, limitados a entre 1 s e 10 min; sem valor legível, 60 s.
+fn rate_limit_wait(retry_after: Option<&str>) -> Duration {
+    retry_after
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(RATE_LIMIT_BACKOFF, |seconds| Duration::from_secs(seconds.clamp(1, 10 * 60)))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +124,9 @@ async fn watch(
                         ("A conexão caiu.".to_owned(), backoff)
                     }
                     Err(Refusal::Refused(message)) => (message.to_owned(), REFUSED_BACKOFF),
+                    Err(Refusal::RateLimited(wait)) => {
+                        ("Muitas tentativas; aguardando para reconectar.".to_owned(), wait)
+                    }
                     Err(Refusal::Failed(message)) => (message, backoff),
                 }
             }
@@ -132,6 +145,8 @@ async fn watch(
 
 enum Refusal {
     Refused(&'static str),
+    /// O servidor pediu calma (429); quanto esperar.
+    RateLimited(Duration),
     Failed(String),
 }
 
@@ -150,6 +165,11 @@ fn refusal(error: Error) -> Refusal {
         401 => Refusal::Refused("Entre com o Discord novamente."),
         403 => Refusal::Refused("Sua conta não está em um servidor autorizado."),
         404 => Refusal::Refused("O servidor Keep ainda não tem a lista de lives."),
+        429 => {
+            let retry_after =
+                response.headers().get("retry-after").and_then(|value| value.to_str().ok());
+            Refusal::RateLimited(rate_limit_wait(retry_after))
+        }
         status => Refusal::Failed(format!("O servidor Keep respondeu {status}.")),
     }
 }
@@ -185,9 +205,13 @@ async fn connection(url: &str, token: &str, report: &impl Fn(Update)) -> Result<
                 Some(Ok(_)) => heard = Instant::now(),
             },
             () = sleep_until(ping) => {
-                ping += PING_EVERY;
+                // A partir de agora: depois de uma suspensão não há rajada de pings.
+                ping = Instant::now() + PING_EVERY;
                 if heard.elapsed() > SILENCE_LIMIT
-                    || sink.send(Message::text("ping")).await.is_err()
+                    || !matches!(
+                        timeout(SEND_TIMEOUT, sink.send(Message::text("ping"))).await,
+                        Ok(Ok(()))
+                    )
                 {
                     return Ok(received);
                 }
@@ -226,6 +250,16 @@ mod tests {
     };
 
     const LIST: &str = r#"{"type":"lives","lives":[{"roomId":"abc","hostId":"42","name":"Ana","url":"https://keep.example/s/abc","viewers":2,"startedAt":1}]}"#;
+
+    #[test]
+    fn a_429_waits_as_long_as_the_server_asks_within_sane_limits() {
+        assert_eq!(rate_limit_wait(Some("30")), Duration::from_secs(30));
+        assert_eq!(rate_limit_wait(Some(" 120 ")), Duration::from_secs(120));
+        assert_eq!(rate_limit_wait(None), RATE_LIMIT_BACKOFF);
+        assert_eq!(rate_limit_wait(Some("amanhã")), RATE_LIMIT_BACKOFF);
+        assert_eq!(rate_limit_wait(Some("0")), Duration::from_secs(1));
+        assert_eq!(rate_limit_wait(Some("999999")), Duration::from_secs(10 * 60));
+    }
 
     #[test]
     fn reads_only_the_list() {

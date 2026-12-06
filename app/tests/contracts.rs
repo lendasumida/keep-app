@@ -474,6 +474,35 @@ fn a_body_that_is_not_the_expected_json_is_reported_by_status() {
 }
 
 #[tokio::test]
+async fn a_room_that_drops_every_connection_is_retried_ever_slower() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws?room=sala00exemplo&role=host", listener.local_addr().unwrap());
+    let hello = Hello { token: "t".into(), name: "n".into(), session: "s".into() };
+    let (send, outgoing) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(signal::run(url, hello, outgoing, events));
+
+    let mut accepted = Vec::new();
+    for _ in 0..3 {
+        let (stream, _) = listener.accept().await.unwrap();
+        accepted.push(std::time::Instant::now());
+        let mut room = tokio_tungstenite::accept_async(stream).await.unwrap();
+        room.next().await.unwrap().unwrap();
+        // Um "pong" sem o `hosted` não prova que a sala aceitou a transmissão.
+        room.send(Message::text("pong")).await.unwrap();
+        drop(room);
+    }
+    let second_gap = accepted[2] - accepted[1];
+    assert!(
+        second_gap >= Duration::from_millis(900),
+        "a espera não cresceu: {:?}",
+        [accepted[1] - accepted[0], second_gap]
+    );
+    drop(send);
+    let _ = tokio::time::timeout(WAIT, running).await;
+}
+
+#[tokio::test]
 async fn the_room_connection_speaks_the_documented_frames() {
     let socket = corpus(SOCKET);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
