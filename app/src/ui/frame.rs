@@ -92,6 +92,7 @@ pub(super) fn paint_border(ui: &egui::Ui, focused: bool) {
 /// a barra de tarefas e o Alt+Tab, o pequeno para a barra de título. Sem isso o Windows
 /// reduz o ícone único de 256 px que o winit define, e a barra de tarefas fica borrada.
 /// Se algum ícone falhar, a janela fica como está (nunca vira o ícone genérico) e devolve `false`.
+/// Quem cria a janela precisa manter o `with_icon` do eframe vazio: ele reaplicaria o seu por cima.
 pub(super) fn apply_icons(handle: isize) -> bool {
     if handle == 0 {
         return false;
@@ -113,7 +114,7 @@ pub(super) fn apply_icons(handle: isize) -> bool {
         return false;
     };
     for (kind, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
-        // SAFETY: `window` é a janela do app e o ícone carregado vale até o fim do processo.
+        // SAFETY: `window` é a janela do app e o ícone carregado nunca é destruído de propósito, pois a janela o usa até o fim.
         unsafe {
             SendMessageW(
                 window,

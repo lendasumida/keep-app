@@ -35,14 +35,7 @@ fn main() -> eframe::Result {
         }
     };
     logging::init();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Keep")
-            .with_icon(window_icon())
-            .with_inner_size([500.0, 760.0])
-            .with_min_inner_size([440.0, 560.0]),
-        ..Default::default()
-    };
+    let options = eframe::NativeOptions { viewport: viewport(), ..Default::default() };
     eframe::run_native(
         "Keep",
         options,
@@ -50,10 +43,25 @@ fn main() -> eframe::Result {
     )
 }
 
-fn window_icon() -> egui::IconData {
-    let image = image::load_from_memory(include_bytes!("../assets/keep.png"))
-        .expect("ícone embutido")
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-    egui::IconData { rgba: image.into_raw(), width, height }
+/// A janela principal: título, ícone e tamanhos.
+fn viewport() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_title("Keep")
+        // Vazio de propósito: o eframe reaplica o ícone de `with_icon` a cada quadro até a janela
+        // ficar ativa, por cima dos ícones do executável que `KeepApp::new` aplica.
+        .with_icon(egui::IconData::default())
+        .with_inner_size([500.0, 760.0])
+        .with_min_inner_size([440.0, 560.0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::viewport;
+
+    /// Só fixa a configuração; o efeito (ícones do executável na janela) se prova numa janela real.
+    #[test]
+    fn the_window_icon_is_left_empty_so_eframe_keeps_the_executable_icons() {
+        let icon = viewport().icon.expect("o ícone vazio precisa estar definido");
+        assert!(icon.rgba.is_empty(), "um ícone com pixels é reaplicado pelo eframe a cada quadro");
+    }
 }
