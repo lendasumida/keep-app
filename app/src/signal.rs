@@ -26,14 +26,51 @@ const MAX_BACKOFF: Duration = Duration::from_secs(8);
 /// Uma mensagem que não sai neste prazo significa conexão travada, não lenta.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A espera antes de reconectar: volta ao mínimo só quando a sala chegou a aceitar o host
-/// (`hosted`). Uma conexão que abre e cai logo não pode virar um laço de tentativas.
-fn wait_before_retry(backoff: Duration, hosted: bool) -> Duration {
-    if hosted { MIN_BACKOFF } else { backoff }
+/// Uma conexão aceita pela sala que dura isso é considerada estável.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// Variação aleatória da espera (±20%), para hosts não reconectarem todos juntos.
+const JITTER: f64 = 0.2;
+
+/// A espera antes de reconectar: só volta ao mínimo quando a conexão aceita pela sala durou
+/// o bastante (`STABLE_AFTER`). Uma conexão que recebe `hosted` e cai logo não pode virar
+/// um laço de tentativas.
+struct Backoff {
+    next: Duration,
 }
 
-fn next_backoff(waited: Duration) -> Duration {
-    (waited * 2).min(MAX_BACKOFF)
+impl Backoff {
+    fn new() -> Self {
+        Self { next: MIN_BACKOFF }
+    }
+
+    /// Registra uma queda e devolve quanto esperar antes de tentar de novo.
+    /// `hosted_for` é quanto tempo a sala manteve o host aceito, se chegou a aceitar.
+    fn failed(&mut self, hosted_for: Option<Duration>) -> Duration {
+        if hosted_for >= Some(STABLE_AFTER) {
+            self.next = MIN_BACKOFF;
+        }
+        let wait = self.next;
+        self.next = (wait * 2).min(MAX_BACKOFF);
+        wait
+    }
+}
+
+/// Quanto esperar quando a sala recusou a conexão com 429 (`Retry-After`, ou o padrão
+/// de `lives` quando o cabeçalho falta ou é ilegível). `None` para qualquer outro erro.
+fn rate_limited_for(error: &tokio_tungstenite::tungstenite::Error) -> Option<Duration> {
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        return None;
+    };
+    if response.status().as_u16() != 429 {
+        return None;
+    }
+    let retry_after = response.headers().get("retry-after").and_then(|value| value.to_str().ok());
+    Some(crate::lives::rate_limit_wait(retry_after))
+}
+
+/// Aplica a variação à espera; `unit` fica em `[-1.0, 1.0]`.
+fn jittered(wait: Duration, unit: f64) -> Duration {
+    wait.mul_f64(1.0 + JITTER * unit)
 }
 
 async fn send_text<S>(sink: &mut S, text: String) -> Result<(), String>
@@ -116,9 +153,10 @@ pub async fn run(
     mut outgoing: mpsc::UnboundedReceiver<Value>,
     events: mpsc::UnboundedSender<Event>,
 ) {
-    let mut backoff = MIN_BACKOFF;
+    let mut backoff = Backoff::new();
     loop {
-        let mut hosted = false;
+        let mut hosted_at: Option<Instant> = None;
+        let mut rate_limit: Option<Duration> = None;
         let connected = tokio::select! {
             result = timeout(CONNECT_TIMEOUT, connect_async(&url)) => result,
             () = closed(&mut outgoing) => return,
@@ -162,7 +200,7 @@ pub async fn run(
                                         match serde_json::from_str(text.as_str()) {
                                             Ok(frame) => {
                                                 if matches!(frame, Frame::Hosted { .. }) {
-                                                    hosted = true;
+                                                    hosted_at.get_or_insert_with(Instant::now);
                                                 }
                                                 let _ = events.send(Event::Frame(frame));
                                             }
@@ -192,19 +230,28 @@ pub async fn run(
                     }
                 }
             }
-            Ok(Err(error)) => error.to_string(),
+            Ok(Err(error)) => match rate_limited_for(&error) {
+                Some(wait) => {
+                    rate_limit = Some(wait);
+                    "Muitas tentativas; aguardando para reconectar.".to_owned()
+                }
+                None => error.to_string(),
+            },
             Err(_) => "tempo esgotado ao conectar".to_owned(),
         };
         log::warn!("sinalização desconectada: {failure}");
         if events.send(Event::Disconnected(failure)).is_err() {
             return;
         }
-        let wait = wait_before_retry(backoff, hosted);
+        // O 429 manda esperar o que o servidor pediu: sem variação e sem crescer a espera.
+        let wait = rate_limit.unwrap_or_else(|| {
+            let hosted_for = hosted_at.map(|at| at.elapsed());
+            jittered(backoff.failed(hosted_for), rand::random::<f64>() * 2.0 - 1.0)
+        });
         tokio::select! {
             () = sleep(wait) => {}
             () = closed(&mut outgoing) => return,
         }
-        backoff = next_backoff(wait);
     }
 }
 
@@ -236,12 +283,113 @@ mod tests {
     }
 
     #[test]
-    fn the_wait_restarts_only_after_the_room_accepted_the_host() {
-        let grown = Duration::from_secs(4);
-        assert_eq!(wait_before_retry(grown, true), MIN_BACKOFF);
-        assert_eq!(wait_before_retry(grown, false), grown);
-        assert_eq!(next_backoff(Duration::from_secs(8)), MAX_BACKOFF);
-        assert_eq!(next_backoff(MIN_BACKOFF), MIN_BACKOFF * 2);
+    fn a_connection_that_drops_right_after_hosted_keeps_growing_the_wait() {
+        let mut backoff = Backoff::new();
+        let one = Some(Duration::from_secs(1));
+        assert_eq!(backoff.failed(one), MIN_BACKOFF);
+        assert_eq!(backoff.failed(one), Duration::from_secs(1));
+        assert_eq!(backoff.failed(one), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_stable_hosted_connection_restarts_the_wait() {
+        let mut backoff = Backoff::new();
+        for _ in 0..4 {
+            backoff.failed(None);
+        }
+        // A próxima espera seria de 4 s; uma conexão estável a reinicia.
+        assert_eq!(backoff.failed(Some(STABLE_AFTER)), MIN_BACKOFF);
+        assert_eq!(backoff.failed(None), MIN_BACKOFF * 2);
+    }
+
+    #[test]
+    fn the_wait_never_passes_the_maximum() {
+        let mut backoff = Backoff::new();
+        let mut last = Duration::ZERO;
+        for _ in 0..10 {
+            last = backoff.failed(None);
+        }
+        assert_eq!(last, MAX_BACKOFF);
+    }
+
+    #[test]
+    fn jitter_stays_within_twenty_percent() {
+        let wait = Duration::from_secs(10);
+        assert_eq!(jittered(wait, -1.0), Duration::from_secs(8));
+        assert_eq!(jittered(wait, 0.0), Duration::from_secs(10));
+        assert_eq!(jittered(wait, 1.0), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn a_429_is_recognised_with_its_retry_after() {
+        use tokio_tungstenite::tungstenite::{Error, http};
+        let refuse = |status: u16| {
+            let response = http::Response::builder()
+                .status(status)
+                .header("retry-after", "30")
+                .body(None)
+                .unwrap();
+            Error::Http(Box::new(response))
+        };
+        assert_eq!(rate_limited_for(&refuse(429)), Some(Duration::from_secs(30)));
+        assert_eq!(rate_limited_for(&refuse(502)), None);
+        assert_eq!(rate_limited_for(&Error::ConnectionClosed), None);
+    }
+
+    #[tokio::test]
+    // O tipo do erro é imposto pela biblioteca.
+    #[allow(clippy::result_large_err)]
+    async fn the_host_waits_for_the_retry_after_before_trying_again() {
+        use tokio_tungstenite::tungstenite::{
+            accept_hdr,
+            handshake::server::{ErrorResponse, Request, Response},
+            http,
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let (seen, connections) = mpsc::unbounded_channel();
+        let server = std::thread::spawn(move || {
+            // 1ª conexão: recusada com 429.
+            let (stream, _) = listener.accept().unwrap();
+            seen.send(std::time::Instant::now()).unwrap();
+            let refuse = |_: &Request, _: Response| {
+                let response = http::Response::builder()
+                    .status(429)
+                    .header("retry-after", "1")
+                    .body(None)
+                    .unwrap();
+                Err::<Response, ErrorResponse>(response)
+            };
+            assert!(accept_hdr(stream, refuse).is_err());
+            // 2ª conexão: aceita; segura até o host encerrar.
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket =
+                accept_hdr(stream, |_: &Request, response: Response| Ok(response)).unwrap();
+            // Só depois do handshake, para o host não ser encerrado no meio dele.
+            seen.send(std::time::Instant::now()).unwrap();
+            loop {
+                match socket.read() {
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let hello = Hello { token: "x".into(), name: "n".into(), session: "s".into() };
+        let host = tokio::spawn(run(url, hello, outgoing_rx, events));
+
+        let limit = Duration::from_secs(15);
+        let mut connections = connections;
+        let first = timeout(limit, connections.recv()).await.unwrap().unwrap();
+        let second = timeout(limit, connections.recv()).await.unwrap().unwrap();
+        let gap = second.duration_since(first);
+        assert!(gap >= Duration::from_secs(1), "reconectou cedo demais: {gap:?}");
+        assert!(gap < Duration::from_secs(10), "esperou demais: {gap:?}");
+
+        drop(outgoing);
+        timeout(limit, host).await.unwrap().unwrap();
+        server.join().unwrap();
     }
 
     #[test]

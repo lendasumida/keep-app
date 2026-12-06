@@ -37,7 +37,7 @@ const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Segundos do `Retry-After`, limitados a entre 1 s e 10 min; sem valor legível, 60 s.
-fn rate_limit_wait(retry_after: Option<&str>) -> Duration {
+pub(crate) fn rate_limit_wait(retry_after: Option<&str>) -> Duration {
     retry_after
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map_or(RATE_LIMIT_BACKOFF, |seconds| Duration::from_secs(seconds.clamp(1, 10 * 60)))
