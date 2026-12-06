@@ -177,27 +177,37 @@ impl Inner {
     }
 
     fn show_menu(&self, window: HWND) -> Result<()> {
+        /// Destrói o menu em qualquer saída, inclusive quando um `AppendMenuW` falha.
+        struct MenuGuard(HMENU);
+        impl Drop for MenuGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyMenu(self.0);
+                }
+            }
+        }
+
         let state = self.state.get();
         let enabled = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
         unsafe {
-            let menu = CreatePopupMenu()?;
+            let menu = MenuGuard(CreatePopupMenu()?);
             let toggle = if state == State::Live {
                 w!("Parar transmissão")
             } else {
                 w!("Iniciar transmissão")
             };
             let can_toggle = matches!(state, State::Idle | State::Live);
-            AppendMenuW(menu, enabled(can_toggle), MENU_TOGGLE, toggle)?;
-            AppendMenuW(menu, enabled(state == State::Live), MENU_COPY, w!("Copiar link"))?;
-            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-            AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Abrir Keep"))?;
-            AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Sair"))?;
+            AppendMenuW(menu.0, enabled(can_toggle), MENU_TOGGLE, toggle)?;
+            AppendMenuW(menu.0, enabled(state == State::Live), MENU_COPY, w!("Copiar link"))?;
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+            AppendMenuW(menu.0, MF_STRING, MENU_SHOW, w!("Abrir Keep"))?;
+            AppendMenuW(menu.0, MF_STRING, MENU_QUIT, w!("Sair"))?;
             let mut point = POINT::default();
             GetCursorPos(&mut point)?;
             // Sem isto o menu não fecha ao clicar fora dele.
             let _ = SetForegroundWindow(window);
             let chosen = TrackPopupMenu(
-                menu,
+                menu.0,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                 point.x,
                 point.y,
@@ -205,7 +215,10 @@ impl Inner {
                 window,
                 None,
             );
-            DestroyMenu(menu)?;
+            // Recomendação do Windows (KB135788): sem isto o menu pode não reabrir no
+            // próximo clique.
+            let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+            drop(menu);
             let command = match chosen.0 as usize {
                 MENU_TOGGLE => Command::Toggle,
                 MENU_COPY => Command::CopyLink,
@@ -260,11 +273,16 @@ impl Inner {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &self.data(window));
                 PostQuitMessage(0);
             },
-            other if other == self.taskbar_created => self.show_icon(window),
+            other if is_taskbar_created(other, self.taskbar_created) => self.show_icon(window),
             _ => return None,
         }
         Some(0)
     }
+}
+
+/// `registered` é 0 quando o Windows não registrou a mensagem; nesse caso nada vale.
+fn is_taskbar_created(message: u32, registered: u32) -> bool {
+    registered != 0 && message == registered
 }
 
 /// A combinação num só número, para atravessar a mensagem entre as threads. Nunca é
@@ -305,12 +323,24 @@ unsafe extern "system" fn procedure(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        // Último aviso que a janela recebe: o estado dela deixa de ser acessível antes
+        // de ser liberado.
+        if message == WM_NCDESTROY {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
         let inner = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Inner;
-        // Vazio durante a criação da janela.
-        if let Some(inner) = inner.as_ref()
-            && let Some(result) = inner.handle(window, message, wparam, lparam)
-        {
-            return LRESULT(result);
+        // Vazio durante a criação da janela e depois do encerramento dela.
+        if let Some(inner) = inner.as_ref() {
+            // Um pânico não pode atravessar a função da janela: o Windows não o trata.
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inner.handle(window, message, wparam, lparam)
+            }));
+            match handled {
+                Ok(Some(result)) => return LRESULT(result),
+                Ok(None) => {}
+                Err(_) => log::error!("falha interna na janela da bandeja"),
+            }
         }
         DefWindowProcW(window, message, wparam, lparam)
     }
@@ -343,18 +373,25 @@ fn create_window() -> Result<(HWND, HICON)> {
             None,
         )
         .context("a janela da bandeja não foi criada")?;
-        // O ícone do executável é o recurso 1.
+        // O ícone do executável é o recurso 1. `LR_SHARED`: o Windows é o dono do ícone e
+        // o libera ao fechar o programa; nada precisa chamar `DestroyIcon`.
         let icon = LoadImageW(
             Some(instance),
             PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
             GetSystemMetrics(SM_CYSMICON),
-            LR_DEFAULTCOLOR,
+            LR_DEFAULTCOLOR | LR_SHARED,
         )
         .map(|handle| HICON(handle.0))
-        .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
-        Ok((window, icon))
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION));
+        match icon {
+            Ok(icon) => Ok((window, icon)),
+            Err(error) => {
+                let _ = DestroyWindow(window);
+                Err(error.into())
+            }
+        }
     }
 }
 
@@ -374,6 +411,11 @@ fn run(on_command: Box<dyn Fn(Command)>, message: Message, ready: mpsc::Sender<R
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
     });
     unsafe {
+        // Um programa com mais privilégio que o Explorer só recebe `TaskbarCreated` se
+        // a mensagem for liberada; sem ela o ícone não volta depois que o Explorer reinicia.
+        if inner.taskbar_created != 0 {
+            let _ = ChangeWindowMessageFilterEx(window, inner.taskbar_created, MSGFLT_ALLOW, None);
+        }
         SetWindowLongPtrW(window, GWLP_USERDATA, &raw const *inner as isize);
     }
     inner.show_icon(window);
@@ -384,6 +426,15 @@ fn run(on_command: Box<dyn Fn(Command)>, message: Message, ready: mpsc::Sender<R
         unsafe {
             let _ = TranslateMessage(&next);
             DispatchMessageW(&next);
+        }
+    }
+    unsafe {
+        // `inner` é liberado ao sair: a janela não pode mais apontar para ele, mesmo que o
+        // laço tenha terminado sem ela ser destruída (WM_QUIT vindo de fora, ou erro).
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        if IsWindow(Some(window)).as_bool() {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &inner.data(window));
+            let _ = DestroyWindow(window);
         }
     }
 }
@@ -408,6 +459,16 @@ mod tests {
         assert_eq!((modifiers, key), (MOD_CONTROL | MOD_SHIFT, 0x78));
         let alt = Hotkey::new(false, true, false, "Home").unwrap();
         assert_eq!(unpack(pack(alt)), (MOD_ALT, 0x24));
+    }
+
+    #[test]
+    fn an_unregistered_taskbar_message_matches_nothing() {
+        // Sem registro, o Windows devolve 0, que é `WM_NULL`: mensagem comum, enviada
+        // por exemplo depois de fechar o menu.
+        assert!(!is_taskbar_created(WM_NULL, 0));
+        assert!(!is_taskbar_created(0xC123, 0));
+        assert!(!is_taskbar_created(0xC123, 0xC124));
+        assert!(is_taskbar_created(0xC123, 0xC123));
     }
 
     #[test]

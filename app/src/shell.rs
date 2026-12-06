@@ -2,11 +2,16 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use windows::{
     Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
-        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            },
+            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        },
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     },
     core::{HSTRING, w},
@@ -27,11 +32,47 @@ pub fn local_time(unix_ms: u64) -> Option<String> {
     Some(format!("{:02}/{:02} {:02}:{:02}", local.wDay, local.wMonth, local.wHour, local.wMinute))
 }
 
-/// Abre um endereço no navegador padrão. Só `http(s)`: nada de executar arquivos.
-pub fn open_url(url: &str) -> Result<()> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+/// COM na thread que chama o Shell. Se a thread já tem outro modelo de apartamento
+/// (`RPC_E_CHANGED_MODE`), nada é iniciado e, portanto, nada é desfeito.
+struct ComScope(bool);
+
+impl ComScope {
+    fn enter() -> Self {
+        let result =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        // `S_FALSE` também conta: já estava iniciado e pede o mesmo `CoUninitialize`.
+        Self(result.is_ok())
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Só endereços `http(s)` simples chegam ao Shell: sem caracteres de controle, espaços,
+/// aspas nem barras invertidas, que ele poderia ler como outra coisa.
+fn validate_url(url: &str) -> Result<()> {
+    if url.is_empty()
+        || url.contains(|c: char| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+    {
         bail!("endereço não permitido");
     }
+    let uri: ureq::http::Uri = url.parse().map_err(|_| anyhow!("endereço não permitido"))?;
+    let web = matches!(uri.scheme_str(), Some("https" | "http"));
+    if !web || uri.host().is_none_or(str::is_empty) {
+        bail!("endereço não permitido");
+    }
+    Ok(())
+}
+
+/// Abre um endereço no navegador padrão. Só `http(s)`: nada de executar arquivos.
+pub fn open_url(url: &str) -> Result<()> {
+    validate_url(url)?;
+    let _com = ComScope::enter();
     let result =
         unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
     if result.0 as usize <= 32 {
@@ -45,6 +86,7 @@ pub fn open_folder(path: &Path) -> Result<()> {
     if !path.is_dir() {
         bail!("a pasta não existe");
     }
+    let _com = ComScope::enter();
     let result = unsafe {
         ShellExecuteW(None, w!("explore"), &HSTRING::from(path), None, None, SW_SHOWNORMAL)
     };
@@ -59,6 +101,7 @@ pub fn open_text_file(path: &Path) -> Result<()> {
     if path.extension().and_then(|e| e.to_str()) != Some("txt") {
         bail!("arquivo não permitido");
     }
+    let _com = ComScope::enter();
     let result =
         unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(path), None, None, SW_SHOWNORMAL) };
     if result.0 as usize <= 32 {
@@ -70,6 +113,32 @@ pub fn open_text_file(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_web_addresses_reach_the_shell() {
+        for valid in [
+            "https://keep.example.dev/privacidade",
+            "http://localhost:3000/",
+            "https://discord.com/oauth2/authorize?response_type=code&scope=identify&state=a1",
+        ] {
+            assert!(validate_url(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            "ftp://keep.example",
+            "javascript:alert(1)",
+            "https://",
+            "https:// keep.example",
+            "https://keep.example/\"&calc",
+            "https://keep.example/a\\b",
+            "https://keep.example/\n",
+            "https://keep.example/\u{7f}",
+            "HTTPS-not-a-scheme://keep.example",
+        ] {
+            assert!(validate_url(invalid).is_err(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn local_time_shows_day_and_hour() {

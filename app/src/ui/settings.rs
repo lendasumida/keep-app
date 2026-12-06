@@ -489,7 +489,7 @@ fn take_keys(events: &mut Vec<egui::Event>) -> Option<(&'static str, egui::Modif
     let mut pressed = None;
     events.retain(|event| match event {
         egui::Event::Key { key, physical_key, pressed: down, repeat, modifiers } => {
-            if *down && !*repeat && pressed.is_none() {
+            if *down && !*repeat && !is_modifier(*key) && pressed.is_none() {
                 pressed = Some((key_name(*key, *physical_key), *modifiers));
             }
             false
@@ -498,6 +498,22 @@ fn take_keys(events: &mut Vec<egui::Event>) -> Option<(&'static str, egui::Modif
         _ => true,
     });
     pressed
+}
+
+/// Ctrl, Alt, Shift e Super sozinhos não são atalho: apertados antes da tecla principal,
+/// não podem encerrar a captura.
+fn is_modifier(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::ShiftLeft
+            | egui::Key::ShiftRight
+            | egui::Key::ControlLeft
+            | egui::Key::ControlRight
+            | egui::Key::AltLeft
+            | egui::Key::AltRight
+            | egui::Key::SuperLeft
+            | egui::Key::SuperRight
+    )
 }
 
 /// Com Shift, as teclas de número viram símbolos; por isso números e teclas F valem
@@ -706,6 +722,21 @@ mod tests {
         assert_eq!(events, [egui::Event::PointerGone]);
         assert_eq!(take_keys(&mut events), None);
         assert_eq!(key_name(egui::Key::A, Some(egui::Key::Q)), "A");
+
+        // Modificadores sozinhos são consumidos, mas não valem como atalho: a tecla
+        // principal ainda vai chegar.
+        let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+        let mut only_modifier = vec![
+            key(egui::Key::ControlLeft, egui::Key::ControlLeft, ctrl),
+            egui::Event::PointerGone,
+        ];
+        assert_eq!(take_keys(&mut only_modifier), None);
+        assert_eq!(only_modifier, [egui::Event::PointerGone]);
+        let mut modifier_then_key = vec![
+            key(egui::Key::ControlLeft, egui::Key::ControlLeft, ctrl),
+            key(egui::Key::F8, egui::Key::F8, ctrl),
+        ];
+        assert_eq!(take_keys(&mut modifier_then_key), Some(("F8", ctrl)));
     }
 
     #[test]
