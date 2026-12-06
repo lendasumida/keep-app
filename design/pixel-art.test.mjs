@@ -80,3 +80,57 @@ test('encodeIco uses size byte 0 for 256', () => {
   assert.equal(buf[6], 0);
   assert.equal(buf[7], 0);
 });
+
+// ---- Tarefa 2: grades do ícone ----
+import { createHash } from 'node:crypto';
+import { GRIDS, ICO_SIZES, iconImage } from './pixel/icon.mjs';
+import { ICON_COLORS } from './pixel/palette.mjs';
+import { colorsOf } from './pixel/image.mjs';
+
+// Tamanhos que já têm grade desenhada (a Tarefa 3 acrescenta o 20).
+const DRAWN_SIZES = [16, 24, 32];
+const alphaAt = (img, x, y) => img.rgba[(y * img.width + x) * 4 + 3];
+
+test('icon grids are square and use only icon colors', () => {
+  const allowed = new Set(Object.values(ICON_COLORS));
+  for (const n of DRAWN_SIZES) {
+    assert.equal(GRIDS[n].length, n, `${n}: número de linhas`);
+    GRIDS[n].forEach((row, y) => assert.equal(row.length, n, `${n}: largura da linha ${y}`));
+    const img = iconImage(n);
+    assert.equal(img.width, n);
+    assert.equal(img.height, n);
+    for (const c of colorsOf(img)) assert.ok(allowed.has(c), `${n}: cor ${c}`);
+  }
+});
+
+test('the bottom corners are transparent and the top is not cut', () => {
+  for (const n of DRAWN_SIZES) {
+    const img = iconImage(n);
+    assert.equal(alphaAt(img, 0, n - 1), 0, `${n}: canto inferior esquerdo`);
+    assert.equal(alphaAt(img, n - 1, n - 1), 0, `${n}: canto inferior direito`);
+  }
+});
+
+test('the 16 px grid is the approved reference', () => {
+  const hash = createHash('sha256').update(GRIDS[16].join('\n')).digest('hex');
+  assert.equal(hash, '0d9e18b66b32075a9666f2cd4e323a4f47013bae79185620e346bd2a1713da4e');
+});
+
+test('48, 64 and 256 are whole-number enlargements', () => {
+  const same = (a, b) => a.width === b.width && a.height === b.height && Buffer.from(a.rgba).equals(Buffer.from(b.rgba));
+  assert.ok(same(iconImage(48), enlarge(iconImage(24), 2)));
+  assert.ok(same(iconImage(64), enlarge(iconImage(32), 2)));
+  assert.ok(same(iconImage(256), enlarge(iconImage(32), 8)));
+  assert.deepEqual(ICO_SIZES, [16, 20, 24, 32, 40, 48, 64, 256]);
+});
+
+test('sizes without a drawing throw', () => {
+  assert.throws(() => iconImage(20), { message: '20 px ainda sem desenho' });
+  assert.throws(() => iconImage(40), { message: '20 px ainda sem desenho' });
+});
+
+test('the eye highlight sits at the same relative height in every size', () => {
+  const rel = DRAWN_SIZES.map((n) => GRIDS[n].findIndex((r) => r.includes('W')) / n);
+  assert.ok(rel.every((v) => v >= 0));
+  assert.ok(Math.max(...rel) - Math.min(...rel) <= 0.05, `alturas: ${rel}`);
+});
