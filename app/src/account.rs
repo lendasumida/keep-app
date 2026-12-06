@@ -87,10 +87,20 @@ pub struct Account {
     access_token: String,
     refresh_token: Option<String>,
     expires_at: u64,
+    /// A partir de quando renovar, quando a validade é conhecida. Sessões salvas antes
+    /// deste campo, ou sem validade informada, usam a margem fixa de uma hora.
+    #[serde(default)]
+    refresh_at: Option<u64>,
     /// Só vale dentro deste processo, inclusive nas cópias entregues às tarefas.
     #[serde(skip)]
     session_generation: u64,
     pub user: User,
+}
+
+/// Quanto antes do fim renovar: uma hora, mas nunca mais que metade da validade, para um
+/// token curto não ser renovado a cada uso.
+fn refresh_margin(lifetime: u64) -> u64 {
+    REFRESH_MARGIN.min(lifetime / 2)
 }
 
 impl Account {
@@ -100,11 +110,16 @@ impl Account {
         previous_refresh: Option<String>,
         session_generation: u64,
     ) -> Self {
+        let expires_at = now().saturating_add(tokens.expires_in);
+        // Sem validade informada (0), nada se presume: vale o comportamento de sempre.
+        let refresh_at = (tokens.expires_in > 0)
+            .then(|| expires_at.saturating_sub(refresh_margin(tokens.expires_in)));
         Self {
             server: server.url().to_owned(),
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token.or(previous_refresh),
-            expires_at: now().saturating_add(tokens.expires_in),
+            expires_at,
+            refresh_at,
             session_generation,
             user: tokens.user,
         }
@@ -118,6 +133,7 @@ impl Account {
             access_token: String::new(),
             refresh_token: None,
             expires_at: 0,
+            refresh_at: None,
             session_generation: 0,
             user: User { id: "0".into(), name: "Prévia".into(), avatar_url: None },
         }
@@ -131,6 +147,7 @@ impl Account {
             access_token: token.to_owned(),
             refresh_token: None,
             expires_at: now() + 24 * 60 * 60,
+            refresh_at: None,
             session_generation: 0,
             user: User { id: "42".into(), name: "Ana".into(), avatar_url: None },
         }
@@ -328,7 +345,12 @@ impl Account {
     }
 
     fn expiring(&self) -> bool {
-        self.expires_at <= now() + REFRESH_MARGIN
+        let current = now();
+        match self.refresh_at {
+            // Vencido vale sempre, mesmo que o horário de renovação ainda esteja adiante.
+            Some(at) => current >= at || self.expires_at <= current,
+            None => self.expires_at <= current.saturating_add(REFRESH_MARGIN),
+        }
     }
 
     /// Adota uma sessão renovada em outra tarefa, se for da mesma pessoa e mais nova.
@@ -638,6 +660,65 @@ mod tests {
         new_login.save_new_in(&file, &session).unwrap();
         assert_eq!(Account::load_from(&server, &file, 0).unwrap().access_token, "novo");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn tokens_valid_for(expires_in: u64) -> Tokens {
+        Tokens {
+            access_token: "a".into(),
+            refresh_token: Some("r".into()),
+            expires_in,
+            user: User { id: "1".into(), name: "Ana".into(), avatar_url: None },
+        }
+    }
+
+    #[test]
+    fn the_refresh_margin_is_at_most_half_of_the_token_life() {
+        assert_eq!(refresh_margin(600), 300);
+        assert_eq!(refresh_margin(7_200), 3_600);
+        assert_eq!(refresh_margin(7 * 24 * 3_600), 3_600);
+        assert_eq!(refresh_margin(1), 0);
+    }
+
+    #[test]
+    fn a_short_lived_token_is_not_refreshed_on_every_use() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let account = Account::from_tokens(&server, tokens_valid_for(600), None, 0);
+        assert!(!account.expiring(), "um token de 10 minutos acabou de ser emitido");
+        assert_eq!(account.refresh_at, Some(account.expires_at - 300));
+        let long = Account::from_tokens(&server, tokens_valid_for(86_400), None, 0);
+        assert_eq!(long.refresh_at, Some(long.expires_at - 3_600));
+        assert!(!long.expiring());
+    }
+
+    #[test]
+    fn a_token_past_its_refresh_time_or_its_end_is_expiring() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let mut account = Account::from_tokens(&server, tokens_valid_for(600), None, 0);
+        account.refresh_at = Some(now().saturating_sub(1));
+        assert!(account.expiring());
+        account.refresh_at = Some(u64::MAX);
+        account.expires_at = now();
+        assert!(account.expiring(), "vencido vale mesmo com o horário de renovação adiante");
+    }
+
+    #[test]
+    fn an_answer_without_a_lifetime_keeps_the_previous_behaviour() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let account = Account::from_tokens(&server, tokens_valid_for(0), None, 0);
+        assert_eq!(account.refresh_at, None);
+        assert!(account.expiring());
+    }
+
+    #[test]
+    fn sessions_saved_before_the_refresh_time_existed_still_load() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let account = Account::signed_in_for_test(&server, "t");
+        let mut saved = serde_json::to_value(&account).unwrap();
+        assert!(saved.as_object_mut().unwrap().remove("refresh_at").is_some());
+        let loaded: Account = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.refresh_at, None);
+        assert_eq!(loaded.expires_at, account.expires_at);
+        assert!(!loaded.expiring());
     }
 
     #[test]
