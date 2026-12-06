@@ -22,6 +22,9 @@ use crate::config::{AudioMode, AudioSelection};
 
 /// Intervalo para notar apps abertos, fechados ou troca de dispositivo.
 const RESCAN: Duration = Duration::from_millis(1500);
+/// Em "tudo, menos um app", intervalo para notar o app abrindo: até lá, o som dele é
+/// transmitido junto com o do computador.
+const WATCH: Duration = Duration::from_millis(200);
 /// Limite de instâncias independentes do mesmo programa.
 const MAX_ROOTS: usize = 8;
 
@@ -210,6 +213,19 @@ fn needs_processes(selection: &AudioSelection) -> bool {
     }
 }
 
+/// Se os programas abertos precisam ser conferidos a cada `WATCH`: só quando um app deve
+/// ficar de fora, porque aí a demora para notá-lo vaza o som dele.
+fn watches(selection: &AudioSelection) -> bool {
+    selection.mode == AudioMode::SystemExcept && selection.except.is_some()
+}
+
+/// Se esta falha de listagem é nova e merece ir para o log: enquanto ela persiste, a
+/// conferência se repete várias vezes por segundo.
+fn newly_failing(failing: &mut bool, failed: bool) -> bool {
+    let was = std::mem::replace(failing, failed);
+    failed && !was
+}
+
 /// Se as capturas precisam ser refeitas por causa de uma mudança na escolha. O volume é
 /// aplicado direto na mistura: arrastá-lo não pode listar os programas de novo.
 fn captures_changed(applied: Option<&AudioSelection>, current: &AudioSelection) -> bool {
@@ -242,25 +258,42 @@ fn manage(
     let mut captures = HashMap::<CaptureKind, Capture>::new();
     let mut applied = None;
     let mut scanned = Instant::now();
+    // O plano da última passada completa e a hora da última listagem de programas.
+    let mut planned = Plan::default();
+    let mut listed = Instant::now();
+    let mut listing_failing = false;
     // Falhas já registradas: cada uma é tentada de novo a cada verificação.
     let mut reported = HashSet::new();
     while !stop.load(Ordering::Acquire) {
-        // A escolha só é copiada quando há o que refazer; a trava é solta antes disso.
-        let changed = {
+        // A escolha só é copiada quando há o que conferir; a trava é solta antes disso.
+        let due = {
             let current = selection.lock().unwrap_or_else(|e| e.into_inner());
             volume.store(current.volume, Ordering::Relaxed);
-            (captures_changed(applied.as_ref(), &current) || scanned.elapsed() >= RESCAN)
-                .then(|| current.clone())
+            let full = captures_changed(applied.as_ref(), &current) || scanned.elapsed() >= RESCAN;
+            (full || (watches(&current) && listed.elapsed() >= WATCH))
+                .then(|| (current.clone(), full))
         };
-        if let Some(current) = changed {
+        if let Some((current, full)) = due {
             let processes = if needs_processes(&current) {
-                sessions::processes()
-                    .inspect_err(|error| log::warn!("não foi possível listar processos: {error:#}"))
-                    .ok()
+                let result = sessions::processes();
+                listed = Instant::now();
+                if newly_failing(&mut listing_failing, result.is_err())
+                    && let Err(error) = &result
+                {
+                    log::warn!("não foi possível listar processos: {error:#}");
+                }
+                result.ok()
             } else {
                 Some(Vec::new())
             };
-            let Plan { captures: wanted, blocked } = plan(&current, processes.as_deref());
+            let next = plan(&current, processes.as_deref());
+            // Fora de hora, só um plano diferente justifica mexer nas capturas: o
+            // dispositivo e o que falhou ao abrir esperam a próxima `RESCAN`.
+            if !full && next == planned {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let wanted = &next.captures;
             let revoked = revoke(&mut captures, |kind, capture| {
                 wanted.contains(kind)
                     && capture.is_alive()
@@ -279,7 +312,7 @@ fn manage(
             drop(revoked);
             let mut failures = BTreeSet::new();
             reported.retain(|kind| wanted.contains(kind));
-            for kind in wanted {
+            for &kind in wanted {
                 // Com o motor parando, abrir o que falta só atrasaria o encerramento.
                 if stop.load(Ordering::Acquire) {
                     break;
@@ -300,9 +333,11 @@ fn manage(
                     }
                 }
             }
-            *problem.lock().unwrap_or_else(|e| e.into_inner()) = problem_text(blocked, failures);
+            *problem.lock().unwrap_or_else(|e| e.into_inner()) =
+                problem_text(next.blocked.clone(), failures);
             *sources.lock().unwrap_or_else(|e| e.into_inner()) =
                 captures.values().map(|c| c.buffer.clone()).collect();
+            planned = next;
             applied = Some(current);
             scanned = Instant::now();
         }
@@ -452,6 +487,51 @@ mod tests {
         assert!(needs_processes(&selection));
         selection.mode = AudioMode::System;
         assert!(!needs_processes(&selection));
+    }
+
+    #[test]
+    fn only_leaving_an_app_out_is_watched_closely() {
+        let mut selection = AudioSelection {
+            mode: AudioMode::SystemExcept,
+            except: Some("discord.exe".into()),
+            apps: ["game.exe".to_owned()].into(),
+            ..Default::default()
+        };
+        assert!(watches(&selection));
+        for mode in [AudioMode::Apps, AudioMode::System, AudioMode::Off] {
+            selection.mode = mode;
+            assert!(!watches(&selection), "{:?}", selection.mode);
+        }
+        selection.mode = AudioMode::SystemExcept;
+        selection.except = None;
+        assert!(!watches(&selection));
+    }
+
+    #[test]
+    fn opening_the_excluded_app_changes_the_plan() {
+        let selection = AudioSelection {
+            mode: AudioMode::SystemExcept,
+            except: Some("discord.exe".into()),
+            ..Default::default()
+        };
+        let mut list = vec![Process { pid: 10, parent: 1, exe: "game.exe".into() }];
+        let closed = plan(&selection, Some(&list));
+        // Um programa sem relação não refaz as capturas.
+        list.push(Process { pid: 40, parent: 1, exe: "editor.exe".into() });
+        assert_eq!(plan(&selection, Some(&list)), closed);
+        list.push(Process { pid: 20, parent: 1, exe: "discord.exe".into() });
+        assert_ne!(plan(&selection, Some(&list)), closed);
+    }
+
+    #[test]
+    fn a_listing_that_keeps_failing_is_logged_once() {
+        let mut failing = false;
+        assert!(!newly_failing(&mut failing, false));
+        assert!(newly_failing(&mut failing, true));
+        assert!(!newly_failing(&mut failing, true));
+        // Depois de voltar a funcionar, uma falha nova é avisada de novo.
+        assert!(!newly_failing(&mut failing, false));
+        assert!(newly_failing(&mut failing, true));
     }
 
     #[test]
