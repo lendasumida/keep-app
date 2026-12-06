@@ -1,7 +1,7 @@
 //! Atualizações oficiais: manifesto assinado, download limitado e troca do executável
 //! pelo próprio app, voltando à versão anterior se a nova não abrir.
 
-use crate::server::http_agent;
+use crate::{config::retry_transient, server::https_agent_with_timeout};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -57,7 +57,7 @@ pub fn check() -> Result<Option<Release>> {
     let repository = REPOSITORY
         .filter(|r| !r.is_empty())
         .context("este build local não consulta atualizações")?;
-    let mut response = http_agent()
+    let mut response = https_agent_with_timeout(Duration::from_secs(15))
         .get(format!("https://api.github.com/repos/{repository}/releases/latest"))
         .header("Accept", "application/vnd.github+json")
         .call()?;
@@ -110,7 +110,9 @@ fn read_check_response(
         return serde_json::from_str(body).context("resposta inesperada do GitHub");
     }
     let exhausted = remaining.is_some_and(|value| value.trim() == "0");
-    if matches!(status, 403 | 429) && (exhausted || retry_after.is_some()) {
+    // Um 429 é sempre pedido de espera; o 403 também serve para outras recusas, então só
+    // vale como limite com a prova (limite zerado ou espera informada).
+    if status == 429 || (status == 403 && (exhausted || retry_after.is_some())) {
         let seconds = |value: Option<&str>| value.and_then(|v| v.trim().parse::<u64>().ok());
         let wait = seconds(retry_after)
             .or_else(|| seconds(reset).map(|at| at.saturating_sub(now_unix)))
@@ -129,6 +131,16 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     matches!((parse(candidate), parse(current)), (Some(a), Some(b)) if a > b)
 }
 
+/// O endereço do arquivo `name` na Release `version`, e nenhum outro: nada de texto a mais
+/// (consulta, caminho) depois do nome.
+fn valid_asset_url(repository: &str, version: &str, name: &str, url: &str) -> bool {
+    let plain = |text: &str| !text.is_empty() && !text.contains(['/', '\\', '?', '#']);
+    !repository.is_empty()
+        && plain(version)
+        && plain(name)
+        && url == format!("https://github.com/{repository}/releases/download/{version}/{name}")
+}
+
 fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a Asset> {
     let mut matches = release.assets.iter().filter(|a| a.name == name);
     let result =
@@ -136,17 +148,26 @@ fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a Asset> {
     ensure!(matches.next().is_none(), "arquivo duplicado na Release");
     let repository = REPOSITORY.context("repositório não configurado")?;
     ensure!(
-        result.browser_download_url.starts_with(&format!(
-            "https://github.com/{repository}/releases/download/{}/",
-            release.version
-        )),
+        valid_asset_url(repository, &release.version, name, &result.browser_download_url),
         "endereço de atualização não autorizado"
     );
     Ok(result)
 }
 
+/// Só se instala uma versão mais nova que a que está aberta.
+fn ensure_upgrade(candidate: &str, current: &str) -> Result<()> {
+    ensure!(is_newer(candidate, current), "esta versão já está instalada");
+    Ok(())
+}
+
+/// O pacote baixado precisa ter o SHA-256 do manifesto assinado antes de ir para o disco.
+fn check_package(package: &[u8], expected_sha256: &str) -> Result<()> {
+    ensure!(sha256_hex(package) == expected_sha256, "o pacote está corrompido");
+    Ok(())
+}
+
 fn download(asset: &Asset, limit: u64, mut progress: impl FnMut(u64)) -> Result<Vec<u8>> {
-    let mut response = crate::server::http_agent_with_timeout(Duration::from_secs(600))
+    let mut response = https_agent_with_timeout(Duration::from_secs(600))
         .get(&asset.browser_download_url)
         .call()?;
     ensure!(response.status().is_success(), "o servidor recusou o download");
@@ -189,13 +210,14 @@ pub fn prepare(release: &Release, progress: impl FnMut(u64)) -> Result<Prepared>
     let manifest = verify_manifest(&bytes, &signature, key)?;
     let version = release.version.trim_start_matches('v');
     ensure!(manifest.version == version, "versão do manifesto incorreta");
+    ensure_upgrade(&manifest.version, env!("CARGO_PKG_VERSION"))?;
     let entry =
         manifest.files.iter().find(|f| f.name == PACKAGE).context("pacote ausente no manifesto")?;
     // O próprio arquivo em execução é substituído, mesmo que tenha sido renomeado.
     let mut prepared = Prepared::reserve(std::env::current_exe()?)?;
     let package = download(asset(release, PACKAGE)?, LIMIT, progress)?;
+    check_package(&package, &entry.sha256)?;
     prepared.store(&package)?;
-    ensure!(prepared.hash == entry.sha256, "o pacote está corrompido");
     Ok(prepared)
 }
 
@@ -275,10 +297,11 @@ impl Prepared {
             sha256_hex(&fs::read(&payload)?) == self.hash,
             "o pacote foi alterado após o download"
         );
-        // O Windows deixa renomear um executável aberto.
-        fs::rename(&self.target, self.stage.join("previous.exe"))
+        // O Windows deixa renomear um executável aberto, mas o antivírus pode segurá-lo
+        // por instantes.
+        rename_with_retry(&self.target, &self.stage.join("previous.exe"))
             .context("não foi possível substituir o executável")?;
-        fs::rename(&payload, &self.target)
+        rename_with_retry(&payload, &self.target)
             .context("não foi possível instalar a versão nova")
             .and_then(|()| start_and_confirm(&self.target, &self.stage.join("ready"), timeout))
             .map_err(|error| self.restore(error))
@@ -286,9 +309,9 @@ impl Prepared {
 
     fn restore(&mut self, cause: anyhow::Error) -> anyhow::Error {
         // A versão nova pode nem existir mais, por exemplo se o antivírus a removeu.
-        let _ = fs::rename(&self.target, self.stage.join("failed.exe"));
+        let _ = rename_with_retry(&self.target, &self.stage.join("failed.exe"));
         let previous = self.stage.join("previous.exe");
-        match fs::rename(&previous, &self.target) {
+        match rename_with_retry(&previous, &self.target) {
             Ok(()) => cause,
             Err(error) => {
                 self.preserve = true;
@@ -297,6 +320,11 @@ impl Prepared {
             }
         }
     }
+}
+
+/// Cerca de dois segundos de tentativas: o suficiente para uma verificação do antivírus.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_transient(25, Duration::from_millis(80), || fs::rename(from, to))
 }
 
 fn start_and_confirm(target: &Path, ready: &Path, timeout: Duration) -> Result<()> {
@@ -436,6 +464,52 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("resposta inesperada do GitHub"), "mensagem: {error}");
         assert!(format!("{error:#}").contains("tag_name"), "o detalhe do serde fica na cadeia");
+    }
+
+    #[test]
+    fn asset_addresses_are_exactly_the_release_download_of_that_name() {
+        let ok = "https://github.com/dono/keep/releases/download/v1.2.3/update.json";
+        assert!(valid_asset_url("dono/keep", "v1.2.3", "update.json", ok));
+        for bad in [
+            "https://github.com/dono/keep/releases/download/v1.2.3/update.json?x=1",
+            "https://github.com/dono/keep/releases/download/v1.2.3/update.json/../x",
+            "https://github.com/dono/keep/releases/download/v1.2.3/other.json",
+            "https://github.com/dono/keep/releases/download/v1.2.4/update.json",
+            "https://github.com/outro/keep/releases/download/v1.2.3/update.json",
+            "http://github.com/dono/keep/releases/download/v1.2.3/update.json",
+            "https://github.com.evil.example/dono/keep/releases/download/v1.2.3/update.json",
+        ] {
+            assert!(!valid_asset_url("dono/keep", "v1.2.3", "update.json", bad), "{bad}");
+        }
+        assert!(!valid_asset_url("", "v1.2.3", "update.json", ok));
+        assert!(!valid_asset_url("dono/keep", "v1/../2", "update.json", ok));
+        assert!(!valid_asset_url("dono/keep", "v1.2.3", "a/b", ok));
+    }
+
+    #[test]
+    fn a_429_is_a_rate_limit_even_without_headers() {
+        let error = read_check_response(429, None, None, None, "", NOW).unwrap_err();
+        assert_eq!(wait_of(&error), Some(None));
+        // O 403 continua precisando de prova: limite zerado ou espera informada.
+        let error = read_check_response(403, None, None, None, LIMIT_BODY, NOW).unwrap_err();
+        assert!(wait_of(&error).is_none());
+    }
+
+    #[test]
+    fn only_a_newer_version_than_the_running_one_is_installed() {
+        assert!(ensure_upgrade("9.9.9", "0.3.6").is_ok());
+        assert!(ensure_upgrade("0.3.6", "0.3.6").is_err());
+        assert!(ensure_upgrade("0.3.5", "0.3.6").is_err());
+        assert!(ensure_upgrade("not-a-version", "0.3.6").is_err());
+    }
+
+    #[test]
+    fn a_package_must_match_the_signed_hash_before_it_touches_the_disk() {
+        let hash = sha256_hex(b"abc");
+        assert!(check_package(b"abc", &hash).is_ok());
+        assert!(check_package(b"abd", &hash).is_err());
+        assert!(check_package(b"abc", &hash.to_uppercase()).is_err(), "o manifesto usa minúsculas");
+        assert!(check_package(b"", &hash).is_err());
     }
 
     #[test]

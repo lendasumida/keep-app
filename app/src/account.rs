@@ -371,11 +371,16 @@ fn remove_session(path: &Path) -> Result<()> {
         return Ok(());
     };
     for entry in entries.flatten() {
-        // Os temporários de `config::replace_file`: `session.<processo>.tmp`.
+        // Os temporários de `config::replace_file`: `session.<processo>-<sequência>.tmp`,
+        // e `session.<processo>.tmp` de versões anteriores.
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
         let leftover = entry.file_name().to_str().is_some_and(|name| {
-            name.strip_prefix("session.")
-                .and_then(|rest| rest.strip_suffix(".tmp"))
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+            name.strip_prefix("session.").and_then(|rest| rest.strip_suffix(".tmp")).is_some_and(
+                |id| match id.split_once('-') {
+                    Some((process, sequence)) => digits(process) && digits(sequence),
+                    None => digits(id),
+                },
+            )
         });
         if leftover {
             let _ = fs::remove_file(entry.path());
@@ -638,7 +643,16 @@ mod tests {
     #[test]
     fn signing_out_removes_leftovers() {
         let dir = test_dir("session-remove");
-        for name in ["session.bin", "session.123.tmp", "session.abc.tmp", "config.123.tmp"] {
+        for name in [
+            "session.bin",
+            "session.123.tmp",
+            "session.123-7.tmp",
+            "session.123-.tmp",
+            "session.-7.tmp",
+            "session.1-2-3.tmp",
+            "session.abc.tmp",
+            "config.123-7.tmp",
+        ] {
             fs::write(dir.join(name), b"x").unwrap();
         }
         remove_session(&dir.join("session.bin")).unwrap();
@@ -647,7 +661,16 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(left, ["config.123.tmp", "session.abc.tmp"]);
+        assert_eq!(
+            left,
+            [
+                "config.123-7.tmp",
+                "session.-7.tmp",
+                "session.1-2-3.tmp",
+                "session.123-.tmp",
+                "session.abc.tmp"
+            ]
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

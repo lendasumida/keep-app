@@ -210,18 +210,59 @@ impl Config {
 /// Troca o conteúdo de um arquivo de uma vez: grava ao lado e renomeia por cima. Uma
 /// interrupção no meio deixa o conteúdo antigo inteiro.
 pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // O número do processo evita que duas cópias abertas usem o mesmo arquivo.
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let temp = temp_path(path);
     let written = fs::File::create(&temp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
             file.sync_all()
         })
-        .and_then(|()| fs::rename(&temp, path));
+        .and_then(|()| rename_with_retry(&temp, path));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
     written
+}
+
+/// Arquivo ao lado do destino, de nome único: `<nome>.<processo>-<sequência>.tmp`. O número
+/// do processo separa duas cópias abertas do Keep; a sequência, duas gravações do mesmo
+/// processo (ou destinos que só diferem na extensão). `account::remove_session` conhece
+/// este formato.
+fn temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("{}-{sequence}.tmp", std::process::id()))
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_transient(8, std::time::Duration::from_millis(30), || fs::rename(from, to))
+}
+
+/// Repete `operation` até `attempts` vezes quando o Windows nega acesso ou acusa
+/// compartilhamento (antivírus e o Explorer seguram arquivos por instantes). Qualquer
+/// outro erro, e o último desses, é devolvido sem esperar mais.
+pub(crate) fn retry_transient(
+    attempts: u32,
+    pause: std::time::Duration,
+    mut operation: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match operation() {
+            Err(error) if attempt < attempts && is_transient(&error) => {
+                attempt += 1;
+                std::thread::sleep(pause);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// `ERROR_ACCESS_DENIED` (5) e `ERROR_SHARING_VIOLATION` (32).
+fn is_transient(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5 | 32))
 }
 
 /// Onde ficam configuração, sessão e registro (`%APPDATA%\Keep`), criada se não existir.
@@ -264,6 +305,73 @@ mod tests {
         fs::write(root.join("a"), [0; 10]).unwrap();
         fs::write(root.join("sub").join("b"), [0; 5]).unwrap();
         assert_eq!(dir_size(&root), 15);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn temporary_names_are_never_reused_inside_one_process() {
+        let path = Path::new(r"C:\Keep\session.bin");
+        let (first, second) = (temp_path(path), temp_path(path));
+        assert_ne!(first, second);
+        // Destinos diferentes que só mudam a extensão não podem dividir o temporário.
+        assert_ne!(temp_path(Path::new("a.one")), temp_path(Path::new("a.two")));
+        let name = first.file_name().unwrap().to_str().unwrap();
+        let middle = name.strip_prefix("session.").and_then(|rest| rest.strip_suffix(".tmp"));
+        let (process, sequence) = middle.and_then(|part| part.split_once('-')).unwrap();
+        assert_eq!(process, std::process::id().to_string());
+        assert!(!sequence.is_empty() && sequence.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn only_sharing_violations_are_retried() {
+        use std::io::{Error, ErrorKind};
+        let pause = std::time::Duration::ZERO;
+        let mut calls = 0;
+        let result = retry_transient(5, pause, || {
+            calls += 1;
+            if calls < 3 { Err(Error::from(ErrorKind::PermissionDenied)) } else { Ok(()) }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let result = retry_transient(5, pause, || {
+            calls += 1;
+            Err(Error::from_raw_os_error(32))
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(calls, 5, "tenta o número combinado de vezes e devolve o erro");
+
+        let mut calls = 0;
+        let result = retry_transient(5, pause, || {
+            calls += 1;
+            Err(Error::from(ErrorKind::NotFound))
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(calls, 1, "outros erros não se resolvem esperando");
+    }
+
+    #[test]
+    fn simultaneous_writers_leave_one_complete_file_and_no_temporaries() {
+        let root = std::env::temp_dir().join(format!("keep-writers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        let contents = [vec![b'a'; 64 * 1024], vec![b'b'; 64 * 1024]];
+        std::thread::scope(|scope| {
+            for content in &contents {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        // Perder a disputa é aceitável; deixar o arquivo pela metade, não.
+                        let _ = replace_file(path, content);
+                    }
+                });
+            }
+        });
+        let written = fs::read(&path).unwrap();
+        assert!(contents.contains(&written));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "sobrou arquivo temporário");
         let _ = fs::remove_dir_all(&root);
     }
 

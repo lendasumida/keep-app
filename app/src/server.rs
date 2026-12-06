@@ -33,6 +33,25 @@ pub fn http_agent_with_timeout(timeout: Duration) -> Agent {
         .into()
 }
 
+/// Para o GitHub e os arquivos de atualização: só HTTPS, inclusive nos redirecionamentos
+/// (o download passa por outro endereço do GitHub, mas nunca pode cair para HTTP).
+pub(crate) fn https_agent_with_timeout(timeout: Duration) -> Agent {
+    Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .http_status_as_error(false)
+        .https_only(true)
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .user_agent(USER_AGENT)
+        .build()
+        .into()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthSettings {
