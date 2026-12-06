@@ -484,7 +484,10 @@ async fn a_room_that_drops_every_connection_is_retried_ever_slower() {
 
     let mut accepted = Vec::new();
     for _ in 0..3 {
-        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+            .await
+            .expect("sem nova tentativa")
+            .unwrap();
         accepted.push(std::time::Instant::now());
         let mut room = tokio_tungstenite::accept_async(stream).await.unwrap();
         room.next().await.unwrap().unwrap();
