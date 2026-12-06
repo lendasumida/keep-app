@@ -376,7 +376,12 @@ impl KeepApp {
                             (MonitorCapture::Standard, "Padrão"),
                             (MonitorCapture::Compatibility, "Compatibilidade"),
                         ];
-                        pixel_segmented(ui, &mut self.config.monitor_capture, &methods);
+                        pixel_segmented(
+                            ui,
+                            "Captura do monitor",
+                            &mut self.config.monitor_capture,
+                            &methods,
+                        );
                     });
                     help(
                         ui,
@@ -469,14 +474,14 @@ impl KeepApp {
                     (Resolution::P1080, "1080p"),
                     (Resolution::Source, "Original"),
                 ];
-                pixel_segmented(ui, &mut self.config.resolution, &res_opts);
+                pixel_segmented(ui, "Resolução", &mut self.config.resolution, &res_opts);
             });
             ui.end_row();
 
             ui.label(body_text("Fluidez", 13.0, TEXT_SECONDARY));
             ui.add_enabled_ui(idle, |ui| {
                 let fps_opts = [(30u32, "30 fps"), (60u32, "60 fps")];
-                pixel_segmented(ui, &mut self.config.fps, &fps_opts);
+                pixel_segmented(ui, "Fluidez", &mut self.config.fps, &fps_opts);
             });
             ui.end_row();
 
@@ -484,7 +489,7 @@ impl KeepApp {
             ui.label(body_text("Imagem", 13.0, TEXT_SECONDARY));
             ui.horizontal(|ui| {
                 let img_opts = [(false, "Original"), (true, "Esticada (16:9)")];
-                pixel_segmented(ui, &mut self.config.stretch, &img_opts);
+                pixel_segmented(ui, "Imagem", &mut self.config.stretch, &img_opts);
                 help(
                     ui,
                     "Esticada: jogos em 4:3 ou 5:4 preenchem a tela de quem assiste. \

@@ -218,6 +218,28 @@ pub(super) fn shows(app: &mut KeepApp, text: &str) -> bool {
     texts(app).iter().any(|found| found == text)
 }
 
+/// Cada grupo de opções à vista, com o nome do grupo e os das opções.
+pub(super) fn radio_groups(app: &mut KeepApp) -> Vec<(String, Vec<String>)> {
+    for _ in 0..3 {
+        draw(app, Vec::new());
+    }
+    let output = draw(app, Vec::new());
+    let update = output.platform_output.accesskit_update.expect("árvore para leitores de tela");
+    let option = |id: &accesskit::NodeId| {
+        let (_, node) = update.nodes.iter().find(|(found, _)| found == id)?;
+        (node.role() == accesskit::Role::RadioButton).then(|| name(node).map(str::to_owned))?
+    };
+    update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == accesskit::Role::RadioGroup)
+        .map(|(_, node)| {
+            let label = name(node).unwrap_or_default().to_owned();
+            (label, node.children().iter().filter_map(option).collect())
+        })
+        .collect()
+}
+
 /// Onde está o único controle chamado `label`.
 pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| name(node) == Some(label))

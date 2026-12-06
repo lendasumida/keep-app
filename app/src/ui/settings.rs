@@ -154,7 +154,7 @@ impl KeepApp {
             let sizes = UI_SCALES.map(|scale| (scale, format!("{scale}%")));
             let options: Vec<(u32, &str)> =
                 sizes.iter().map(|(scale, label)| (*scale, label.as_str())).collect();
-            pixel_segmented(ui, &mut self.config.ui_scale, &options);
+            pixel_segmented(ui, "Tamanho da interface", &mut self.config.ui_scale, &options);
         });
     }
 
@@ -295,6 +295,7 @@ impl KeepApp {
                 ui.add_enabled_ui(self.usage_request.is_none(), |ui| {
                     changed |= pixel_segmented(
                         ui,
+                        "Período do consumo",
                         &mut self.report_days,
                         &[(1, "24 horas"), (7, "7 dias"), (31, "31 dias")],
                     );

@@ -980,6 +980,35 @@ mod controls {
     }
 
     #[test]
+    fn each_set_of_options_is_a_named_group() {
+        let group = |name: &str, options: &[&str]| {
+            (name.to_owned(), options.iter().map(|&option| option.to_owned()).collect::<Vec<_>>())
+        };
+        let mut app = ready();
+        let summary = texts(&mut app)
+            .into_iter()
+            .find(|text| text.starts_with("Qualidade: "))
+            .expect("a linha de qualidade");
+        click(&mut app, &summary);
+        let groups = radio_groups(&mut app);
+        // As duas opções "Original" se distinguem pelo grupo.
+        for expected in [
+            group("Captura do monitor", &["Padrão", "Compatibilidade"]),
+            group("Resolução", &["720p", "1080p", "Original"]),
+            group("Fluidez", &["30 fps", "60 fps"]),
+            group("Imagem", &["Original", "Esticada (16:9)"]),
+        ] {
+            assert!(groups.contains(&expected), "{expected:?} em {groups:?}");
+        }
+
+        click(&mut app, "Configurações");
+        let groups = radio_groups(&mut app);
+        let sizes = keep::config::UI_SCALES.map(|scale| format!("{scale}%"));
+        let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
+        assert_eq!(groups, [group("Tamanho da interface", &sizes)]);
+    }
+
+    #[test]
     fn a_stream_that_dropped_does_not_make_the_mascot_celebrate() {
         use crate::ui::assets::MascotState;
 

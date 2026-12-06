@@ -475,21 +475,53 @@ pub fn pixel_switch(
 }
 
 /// Banco de teclas segmentado em pixel art (ex.: `720p | 1080p | Original`).
+///
+/// `label` é o nome do grupo para leitores de tela. O Tab para uma vez por grupo, na opção
+/// escolhida, e as setas trocam a escolha enquanto o grupo tem o foco.
 pub fn pixel_segmented<T: PartialEq + Copy>(
     ui: &mut Ui,
+    label: &str,
     current: &mut T,
     options: &[(T, &str)],
 ) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let group = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let enabled = ui.is_enabled();
-        for (value, label) in options {
+        // O lugar de todas vem antes: as setas valem já para o desenho deste quadro.
+        let slots: Vec<(egui::Id, Rect)> = options
+            .iter()
+            .map(|(_, label)| {
+                let text_galley =
+                    ui.painter().layout_no_wrap((*label).to_owned(), body_font(12.5), TEXT_PRIMARY);
+                let width = (text_galley.size().x + 16.0).max(52.0);
+                ui.allocate_space(vec2(width, 26.0))
+            })
+            .collect();
+        let mut focused = slots.iter().position(|&(id, _)| ui.memory(|m| m.has_focus(id)));
+        if enabled
+            && let Some(from) = focused
+            && let Some(steps) = take_arrows(ui)
+        {
+            let to = (from as isize + steps).rem_euclid(options.len() as isize) as usize;
+            ui.memory_mut(|memory| {
+                // Sem isto, o egui também levaria o foco para o controle ao lado da seta.
+                memory.move_focus(egui::FocusDirection::None);
+                memory.request_focus(slots[to].0);
+            });
+            focused = Some(to);
+            if *current != options[to].0 {
+                *current = options[to].0;
+                changed = true;
+            }
+        }
+        let tab_stop = focused
+            .or_else(|| options.iter().position(|(value, _)| *value == *current))
+            .unwrap_or(0);
+        for (index, ((value, label), (id, rect))) in options.iter().zip(slots).enumerate() {
             let selected = *current == *value;
-            let text_galley =
-                ui.painter().layout_no_wrap((*label).to_owned(), body_font(12.5), TEXT_PRIMARY);
-            let width = (text_galley.size().x + 16.0).max(52.0);
-            let (rect, response) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+            let sense = if index == tab_stop { Sense::click() } else { Sense::CLICK };
+            let response = ui.interact(rect, id, sense);
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, *label)
             });
@@ -533,7 +565,29 @@ pub fn pixel_segmented<T: PartialEq + Copy>(
             }
         }
     });
+    ui.ctx().accesskit_node_builder(group.response.id, |node| {
+        node.set_role(egui::accesskit::Role::RadioGroup);
+        node.set_label(label);
+    });
     changed
+}
+
+/// Tira da entrada as setas apertadas e diz quantas posições elas andam, se houve alguma.
+fn take_arrows(ui: &Ui) -> Option<isize> {
+    ui.input_mut(|input| {
+        let mut steps = None;
+        for (key, step) in [
+            (egui::Key::ArrowRight, 1),
+            (egui::Key::ArrowDown, 1),
+            (egui::Key::ArrowLeft, -1),
+            (egui::Key::ArrowUp, -1),
+        ] {
+            while input.consume_key(egui::Modifiers::NONE, key) {
+                *steps.get_or_insert(0) += step;
+            }
+        }
+        steps
+    })
 }
 
 /// Fader estilo mesa de mixagem retrô com trilha rebaixada, marca de 100% e botão chanfrado.
@@ -966,12 +1020,12 @@ pub(in crate::ui) mod tests {
         for current in [1_u8, 2] {
             let mut value = current;
             let output = frame(&context, &[], |ui| {
-                pixel_segmented(ui, &mut value, &options);
+                pixel_segmented(ui, "Grupo", &mut value, &options);
             });
             // O primeiro quadro só mede; confere o seguinte, já assentado.
             let output = if drawn.is_empty() {
                 frame(&context, &[], |ui| {
-                    pixel_segmented(ui, &mut value, &options);
+                    pixel_segmented(ui, "Grupo", &mut value, &options);
                 })
             } else {
                 output
@@ -988,7 +1042,7 @@ pub(in crate::ui) mod tests {
         let options = [(1_u8, "Um"), (2, "Dois")];
         let mut value = 1_u8;
         let mut changed = false;
-        let mut draw = |ui: &mut Ui| changed |= pixel_segmented(ui, &mut value, &options);
+        let mut draw = |ui: &mut Ui| changed |= pixel_segmented(ui, "Grupo", &mut value, &options);
         frame(&context, &[], &mut draw);
         // Enter no controle que já tem o foco equivale ao clique.
         frame(&context, &[egui::Key::Tab], &mut draw);
@@ -996,6 +1050,148 @@ pub(in crate::ui) mod tests {
         frame(&context, &[egui::Key::Enter], &mut draw);
         frame(&context, &[], &mut draw);
         assert!(!changed);
+    }
+
+    /// O nome do grupo e o da opção que têm o foco, como um leitor de tela os encontra.
+    fn focused_option(output: &egui::FullOutput) -> Option<(String, String)> {
+        use egui::accesskit::Role;
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        let (_, node) = update.nodes.iter().find(|(id, _)| *id == update.focus)?;
+        let (_, group) = update.nodes.iter().find(|(_, group)| {
+            group.role() == Role::RadioGroup && group.children().contains(&update.focus)
+        })?;
+        Some((group.label()?.to_owned(), node.label()?.to_owned()))
+    }
+
+    fn option(group: &str, label: &str) -> Option<(String, String)> {
+        Some((group.to_owned(), label.to_owned()))
+    }
+
+    const LETTERS: [(u8, &str); 3] = [(1, "A"), (2, "B"), (3, "C")];
+
+    #[test]
+    fn tab_stops_once_in_each_group_on_the_chosen_option() {
+        use egui::Key::Tab;
+
+        let context = egui::Context::default();
+        let (mut first, mut second) = (2_u8, 3_u8);
+        let mut draw = |ui: &mut Ui| {
+            pixel_segmented(ui, "Primeiro", &mut first, &LETTERS);
+            pixel_segmented(ui, "Segundo", &mut second, &LETTERS);
+        };
+        frame(&context, &[], &mut draw);
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            frame(&context, &[Tab], &mut draw);
+            visited.push(focused_option(&frame(&context, &[], &mut draw)));
+        }
+        let (one, two) = (option("Primeiro", "B"), option("Segundo", "C"));
+        assert_eq!(visited, [one.clone(), two, one]);
+    }
+
+    #[test]
+    fn a_value_outside_the_options_still_lets_tab_reach_the_group() {
+        let context = egui::Context::default();
+        let mut value = 9_u8;
+        let mut draw = |ui: &mut Ui| {
+            pixel_segmented(ui, "Grupo", &mut value, &LETTERS);
+        };
+        frame(&context, &[], &mut draw);
+        frame(&context, &[egui::Key::Tab], &mut draw);
+        assert_eq!(focused_option(&frame(&context, &[], &mut draw)), option("Grupo", "A"));
+    }
+
+    #[test]
+    fn arrows_move_the_choice_and_the_focus_inside_the_group() {
+        use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Tab};
+
+        let context = egui::Context::default();
+        let (mut value, mut other) = (1_u8, 1_u8);
+        let changed = std::cell::Cell::new(false);
+        let chosen = std::cell::Cell::new(0_u8);
+        // Há outro grupo logo abaixo: a navegação por setas do egui iria para ele.
+        let mut draw = |ui: &mut Ui| {
+            changed.set(pixel_segmented(ui, "Grupo", &mut value, &LETTERS));
+            chosen.set(value);
+            pixel_segmented(ui, "Outro", &mut other, &LETTERS);
+        };
+        frame(&context, &[], &mut draw);
+        frame(&context, &[Tab], &mut draw);
+        // Sem quadro vazio entre as teclas, como numa tecla repetida.
+        for (key, expected, label) in [
+            (ArrowRight, 2, "B"),
+            (ArrowDown, 3, "C"),
+            (ArrowRight, 1, "A"),
+            (ArrowLeft, 3, "C"),
+            (ArrowUp, 2, "B"),
+        ] {
+            let output = frame(&context, &[key], &mut draw);
+            assert!(changed.get(), "{key:?}");
+            assert_eq!(chosen.get(), expected, "{key:?}");
+            assert_eq!(focused_option(&output), option("Grupo", label), "{key:?}");
+            assert!(has_ring(&output), "{key:?}");
+        }
+        let output = frame(&context, &[], &mut draw);
+        assert_eq!(focused_option(&output), option("Grupo", "B"));
+        assert!(!changed.get());
+        assert_eq!(other, 1);
+    }
+
+    #[test]
+    fn arrows_are_left_alone_while_the_group_has_no_focus() {
+        let context = egui::Context::default();
+        let mut value = 2_u8;
+        let left_over = std::cell::Cell::new(false);
+        let mut draw = |ui: &mut Ui| {
+            pixel_segmented(ui, "Grupo", &mut value, &LETTERS);
+            left_over.set(ui.input(|i| i.key_pressed(egui::Key::ArrowRight)));
+        };
+        frame(&context, &[], &mut draw);
+        frame(&context, &[egui::Key::ArrowRight], &mut draw);
+        assert!(left_over.get(), "a seta foi tomada de quem não pediu");
+        assert_eq!(value, 2);
+    }
+
+    #[test]
+    fn a_disabled_group_is_out_of_reach_of_the_keyboard() {
+        use egui::Key::{ArrowRight, Tab};
+
+        let context = egui::Context::default();
+        let (mut off, mut on) = (1_u8, 1_u8);
+        let mut draw = |ui: &mut Ui| {
+            ui.add_enabled_ui(false, |ui| pixel_segmented(ui, "Parado", &mut off, &LETTERS));
+            pixel_segmented(ui, "Livre", &mut on, &LETTERS);
+        };
+        frame(&context, &[], &mut draw);
+        frame(&context, &[Tab], &mut draw);
+        assert_eq!(focused_option(&frame(&context, &[], &mut draw)), option("Livre", "A"));
+        frame(&context, &[ArrowRight], &mut draw);
+        assert_eq!((off, on), (1, 2));
+    }
+
+    #[test]
+    fn a_screen_reader_can_choose_an_option_that_tab_skips() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let context = egui::Context::default();
+        let mut value = 1_u8;
+        let mut draw = |ui: &mut Ui| {
+            pixel_segmented(ui, "Grupo", &mut value, &LETTERS);
+        };
+        let output = frame(&context, &[], &mut draw);
+        let update = output.platform_output.accesskit_update.expect("árvore");
+        let (target, _) =
+            update.nodes.iter().find(|(_, node)| node.label() == Some("C")).expect("a opção C");
+        let click = egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *target,
+            data: None,
+        });
+        let input = egui::RawInput { events: vec![click], ..Default::default() };
+        let mut output = context.run_ui(input, &mut draw);
+        output.textures_delta.clear();
+        assert_eq!(value, 3);
     }
 
     #[test]
