@@ -1,14 +1,17 @@
 //! A janela do Keep: estado e tarefas em segundo plano. O desenho fica em `view` (a
-//! estrutura), `stream` e `settings` (as telas), `sidebar` e `widgets`.
+//! estrutura), `stream` e `settings` (as telas), `sidebar`, `widgets`, `theme` e `assets`.
 
+mod assets;
 mod auth;
 mod choice;
+mod frame;
 #[cfg(debug_assertions)]
 mod preview;
 mod settings;
 mod sidebar;
 mod stream;
 mod tasks;
+mod theme;
 mod updates;
 mod view;
 mod widgets;
@@ -172,8 +175,8 @@ pub struct KeepApp {
     server_input: String,
     account: Option<Account>,
     avatar: Option<egui::TextureHandle>,
-    /// Logotipo da tela de entrada.
-    logo: egui::TextureHandle,
+    /// Cache de texturas pixel art e logotipo oficial.
+    assets: Arc<assets::PixelAssets>,
     /// Presente enquanto o login está em andamento; ligar cancela.
     login: Option<Arc<AtomicBool>>,
     monitors: Vec<Source>,
@@ -199,6 +202,8 @@ pub struct KeepApp {
     /// Janela minimizada ou só na bandeja.
     away: bool,
     stream: Stream,
+    /// Instante do encerramento recente para o mascote exibir a reação correspondente.
+    last_stream_ended: Option<Instant>,
     error: Option<String>,
     link_copied: bool,
     release: Option<Release>,
@@ -229,6 +234,12 @@ pub struct KeepApp {
     was_minimized: bool,
     /// A pessoa está olhando para o Keep: dispensa os avisos do Windows.
     attentive: bool,
+    /// A janela do Windows, para pintar a barra de título e a borda.
+    frame_handle: Option<isize>,
+    /// Com ou sem foco na última vez em que a moldura foi pintada.
+    frame_focus: Option<bool>,
+    /// Quadros que faltam para ajustar a janela ao tamanho da interface e à tela.
+    fit_window: Option<u8>,
     /// Último aviso sobre a imagem já mostrado.
     notice: Option<&'static str>,
     /// Último problema de som já mostrado.
@@ -244,6 +255,8 @@ pub struct KeepApp {
     photos: HashMap<String, Photo>,
     #[cfg(debug_assertions)]
     preview: Option<preview::Preview>,
+    #[cfg(debug_assertions)]
+    preview_live: bool,
 }
 
 impl KeepApp {
@@ -277,10 +290,14 @@ impl KeepApp {
 
     pub fn new(cc: &eframe::CreationContext<'_>, instance: Option<Instance>) -> Self {
         widgets::theme(&cc.egui_ctx);
+        // O tamanho da interface é uma opção do app: Ctrl +/- brigaria com ela.
+        cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        let frame_handle = frame::handle_of(cc);
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
-        let logo = cc.egui_ctx.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR);
-        let mut app = Self::blank(mailbox, events, Config::load(), logo);
+        let assets = Arc::new(assets::PixelAssets::load(&cc.egui_ctx));
+        let mut app = Self::blank(mailbox, events, Config::load(), assets);
+        app.frame_handle = frame_handle;
         #[cfg(debug_assertions)]
         {
             app.preview = preview::Preview::from_env();
@@ -305,6 +322,17 @@ impl KeepApp {
             if std::env::var_os("KEEP_UI_PREVIEW_SETTINGS").is_some() {
                 app.screen = Screen::Settings;
             }
+            // `KEEP_UI_PREVIEW_SCALE=150` testa o tamanho da interface.
+            if let Some(scale) = std::env::var("KEEP_UI_PREVIEW_SCALE")
+                .ok()
+                .and_then(|text| text.parse::<u32>().ok())
+            {
+                app.config.ui_scale = scale.clamp(90, 150);
+            }
+            // `KEEP_UI_PREVIEW_LIVE` mostra o HUD de transmissão ativa em desenvolvimento.
+            if std::env::var_os("KEEP_UI_PREVIEW_LIVE").is_some() && !signed_out {
+                app.preview_live = true;
+            }
         }
         app
     }
@@ -314,7 +342,7 @@ impl KeepApp {
         mailbox: Mailbox,
         events: mpsc::Receiver<Event>,
         config: Config,
-        logo: egui::TextureHandle,
+        assets: Arc<assets::PixelAssets>,
     ) -> Self {
         Self {
             mailbox,
@@ -330,7 +358,7 @@ impl KeepApp {
             config,
             account: None,
             avatar: None,
-            logo,
+            assets,
             login: None,
             monitors: Vec::new(),
             windows: Vec::new(),
@@ -345,6 +373,7 @@ impl KeepApp {
             apps_wanted: Arc::default(),
             away: false,
             stream: Stream::Idle,
+            last_stream_ended: None,
             error: None,
             link_copied: false,
             release: None,
@@ -365,6 +394,9 @@ impl KeepApp {
             hidden: false,
             was_minimized: false,
             attentive: true,
+            frame_handle: None,
+            frame_focus: None,
+            fit_window: Some(FIT_FRAMES),
             notice: None,
             audio_notice: None,
             usage: None,
@@ -375,6 +407,8 @@ impl KeepApp {
             photos: HashMap::new(),
             #[cfg(debug_assertions)]
             preview: None,
+            #[cfg(debug_assertions)]
+            preview_live: false,
         }
     }
 
@@ -627,6 +661,7 @@ impl KeepApp {
             }
         };
         self.error = None;
+        self.last_stream_ended = None;
         self.link_copied = false;
         self.source_choices.clear();
         self.stream = Stream::Starting;
@@ -686,10 +721,111 @@ impl KeepApp {
         self.stream = Stream::Idle;
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
-        // Se parou sozinha, o motivo já foi avisado.
+        // Se parou sozinha, o motivo já foi avisado; e uma queda não é "encerrada com
+        // sucesso" para o mascote.
         if self.error.is_none() {
+            self.last_stream_ended = Some(Instant::now());
             self.notify("Transmissão encerrada.");
         }
+    }
+
+    /// Aplica o tamanho da interface e mantém a janela dentro da tela e do tamanho mínimo.
+    ///
+    /// O tamanho escolhido soma-se à escala do Windows. Como o egui mede a janela em pontos,
+    /// aumentar a interface faz a janela caber menos pontos: sem este ajuste, ela ficaria
+    /// menor que o mínimo e o conteúdo seria cortado.
+    fn sync_scale(&mut self, context: &egui::Context, minimized: bool) {
+        let zoom = self.config.ui_scale as f32 / 100.0;
+        if (context.zoom_factor() - zoom).abs() > 0.001 {
+            context.set_zoom_factor(zoom);
+            self.fit_window = Some(FIT_FRAMES);
+        }
+        let Some(left) = self.fit_window else {
+            return;
+        };
+        if minimized {
+            return;
+        }
+        // O tamanho da janela em pontos só reflete o novo zoom alguns quadros depois.
+        if left > FIT_FRAMES - FIT_WAIT {
+            self.fit_window = Some(left - 1);
+            context.request_repaint();
+            return;
+        }
+        let (inner, monitor, maximized) = context.input(|i| {
+            let viewport = i.viewport();
+            (viewport.inner_rect, viewport.monitor_size, viewport.maximized == Some(true))
+        });
+        let (Some(inner), Some(monitor)) = (inner, monitor) else {
+            // Desiste depois de algumas tentativas, em vez de redesenhar para sempre.
+            self.fit_window = left.checked_sub(1).filter(|left| *left > 0);
+            context.request_repaint();
+            return;
+        };
+        let margin = SCREEN_MARGIN / context.pixels_per_point();
+        let (min, size) = fit_window(inner.size(), monitor, margin);
+        context.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+        // Maximizada ou encaixada, a janela já ocupa o que o Windows lhe deu: pedir outro
+        // tamanho a tiraria desse estado.
+        if !maximized && (size - inner.size()).abs().max_elem() > 1.0 {
+            context.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        self.fit_window = None;
+    }
+    pub(super) fn mascot_state(&self) -> (assets::MascotState, &'static str) {
+        use assets::MascotState;
+        #[cfg(debug_assertions)]
+        if self.preview_live {
+            return (MascotState::Live, "NO AR");
+        }
+        match &self.stream {
+            Stream::Live(session) => {
+                let status = session.status();
+                let problem = matches!(status.phase, Phase::Reconnecting)
+                    || status.video.problem.is_some()
+                    || status.video.notice.is_some()
+                    || status.video.switch_problem.is_some()
+                    || status.video.rate_problem.is_some()
+                    || status.audio_problem.is_some();
+                if problem {
+                    (MascotState::Warn, "ATENÇÃO")
+                } else if matches!(status.phase, Phase::Connecting) {
+                    (MascotState::Prep, "CONECTANDO")
+                } else {
+                    (MascotState::Live, "NO AR")
+                }
+            }
+            Stream::Starting | Stream::Stopping => (MascotState::Prep, "PREPARANDO"),
+            Stream::Idle => {
+                if self.login.is_some() {
+                    (MascotState::Prep, "CONECTANDO")
+                } else if self.error.is_some()
+                    || self.selected_window_warning().is_some()
+                    || self.missing_source().is_some()
+                {
+                    (MascotState::Warn, "VERIFIQUE")
+                } else if self.release.is_some() && !self.update_deferred {
+                    (MascotState::Update, "NOVA VERSÃO")
+                } else if self
+                    .last_stream_ended
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
+                {
+                    (MascotState::Ended, "ENCERRADA")
+                } else if self.account.is_some() && self.live_list.is_confirmed_empty() {
+                    (MascotState::Empty, "SEM LIVES")
+                } else {
+                    (MascotState::Idle, "EM ESPERA")
+                }
+            }
+        }
+    }
+
+    pub(super) fn mascot_frame(&self, ui: &egui::Ui) -> u8 {
+        if self.attentive {
+            ui.ctx().request_repaint_after(Duration::from_millis(650));
+        }
+        let ticks = (ui.ctx().input(|i| i.time) * 1.5) as u64;
+        (ticks % 2) as u8
     }
 
     fn receive(&mut self, context: &egui::Context) {
@@ -973,6 +1109,14 @@ impl eframe::App for KeepApp {
         self.was_minimized = minimized;
         let away = minimized || self.hidden;
         self.attentive = focused && !away;
+        self.sync_scale(context, minimized);
+        // Só quando o foco muda: a barra de título e a borda acompanham a janela em uso.
+        if let Some(handle) = self.frame_handle
+            && self.frame_focus != Some(focused)
+        {
+            frame::apply(handle, focused);
+            self.frame_focus = Some(focused);
+        }
         self.away = away;
         // Quem saiu da janela desistiu de escolher o atalho.
         self.capturing &= focused && !away;
@@ -1151,12 +1295,25 @@ fn show_licenses() -> Result<()> {
     keep::shell::open_text_file(&path)
 }
 
-fn logo_image() -> egui::ColorImage {
-    let image = image::load_from_memory(include_bytes!("../../assets/logo.png"))
-        .expect("logotipo embutido")
-        .to_rgba8();
-    let size = [image.width() as usize, image.height() as usize];
-    egui::ColorImage::from_rgba_unmultiplied(size, &image)
+/// Quadros de espera depois de mudar o zoom, até o egui informar o tamanho certo da janela.
+const FIT_WAIT: u8 = 3;
+/// Quadros em que a janela tenta se ajustar, contando a espera, antes de desistir.
+const FIT_FRAMES: u8 = 30;
+/// O menor tamanho em que a interface cabe, em pontos.
+const MIN_WINDOW: egui::Vec2 = egui::vec2(440.0, 560.0);
+/// O que a barra de título, as bordas e a barra de tarefas tomam da tela.
+const SCREEN_MARGIN: egui::Vec2 = egui::vec2(16.0, 90.0);
+
+/// O tamanho mínimo e o tamanho da janela, em pontos, para a tela e o tamanho de interface
+/// de agora: nunca menor que o mínimo, nunca maior que a tela, e o mínimo cede à tela.
+fn fit_window(
+    current: egui::Vec2,
+    monitor: egui::Vec2,
+    margin: egui::Vec2,
+) -> (egui::Vec2, egui::Vec2) {
+    let room = (monitor - margin).max(egui::vec2(320.0, 320.0));
+    let min = MIN_WINDOW.min(room);
+    (min, current.max(min).min(room))
 }
 
 fn describe(error: &anyhow::Error) -> String {

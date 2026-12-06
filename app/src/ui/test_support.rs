@@ -4,7 +4,12 @@
 //! O que fica de fora, e só se confere à mão: o ícone e o menu da bandeja, o registro do
 //! atalho no Windows, a captura e o navegador do login.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::mpsc};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, mpsc},
+};
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, accesskit};
@@ -19,7 +24,7 @@ use keep::{
     video::sources::{Source, SourceId},
 };
 
-use super::{KeepApp, Mailbox, System, Task, TrayControl, logo_image};
+use super::{KeepApp, Mailbox, System, Task, TrayControl, assets::PixelAssets};
 
 thread_local! {
     /// Nomes das tarefas pedidas neste teste.
@@ -52,10 +57,12 @@ pub(super) fn app_with_recorded_tasks() -> KeepApp {
 fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> KeepApp {
     let (sender, events) = mpsc::channel();
     let context = egui::Context::default();
-    let logo = context.load_texture("logo", logo_image(), egui::TextureOptions::LINEAR);
+    // As fontes do tema precisam estar no contexto antes do primeiro desenho.
+    super::theme::install_fonts(&context);
+    let assets = Arc::new(PixelAssets::load(&context));
     let config = Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() };
     let mailbox = Mailbox { sender, context, start };
-    let mut app = KeepApp::blank(mailbox, events, config, logo);
+    let mut app = KeepApp::blank(mailbox, events, config, assets);
     app.system = System {
         monitors: || {
             MONITORS.with_borrow(|monitors| monitors.clone().unwrap_or_else(|| vec![monitor()]))

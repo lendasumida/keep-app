@@ -610,7 +610,7 @@ mod controls {
     fn esc_leaves_the_server_field_before_leaving_settings() {
         let mut app = ready();
         click(&mut app, "Configurações");
-        click(&mut app, "Avançado");
+        click(&mut app, "AVANÇADO");
         let field = text_field_position(&mut app, "https://keep.invalid");
         click_at(&mut app, field);
         assert!(app.mailbox.context.egui_wants_keyboard_input());
@@ -952,6 +952,32 @@ mod controls {
 
         let mut app = with_the_game(false, false);
         assert!(!shows(&mut app, "Compatibilidade"));
+    }
+
+    #[test]
+    fn a_stream_that_dropped_does_not_make_the_mascot_celebrate() {
+        use crate::ui::assets::MascotState;
+
+        let mut app = ready();
+        app.error = Some("A transmissão caiu.".to_owned());
+        app.stopped();
+        app.error = None;
+        assert!(!matches!(app.mascot_state().0, MascotState::Ended));
+        app.stopped();
+        assert!(matches!(app.mascot_state().0, MascotState::Ended));
+    }
+
+    #[test]
+    fn the_monitor_capture_preference_cannot_change_while_on_air() {
+        use keep::config::MonitorCapture;
+
+        let mut app = ready();
+        app.config.monitor_capture = MonitorCapture::Compatibility;
+        on_air(&mut app);
+        click(&mut app, "Padrão");
+        assert_eq!(app.config.monitor_capture, MonitorCapture::Compatibility);
+        // O botão de parar continua à mão, e escolher o método não o tira da tela.
+        assert!(shows(&mut app, STOP));
     }
 
     #[test]
@@ -1395,4 +1421,27 @@ fn a_dropped_photo_stays_dropped_when_its_late_answer_arrives() {
     app.receive(&context);
     assert_eq!(started_url(&app, &left), "ausente");
     assert_eq!(started_url(&app, &loading), "depois");
+}
+
+#[test]
+fn the_window_never_ends_smaller_than_the_minimum_or_bigger_than_the_screen() {
+    use eframe::egui::vec2;
+
+    use crate::ui::fit_window;
+
+    let margin = vec2(16.0, 90.0);
+
+    // Janela normal numa tela grande: não muda.
+    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(1920.0, 1080.0), margin);
+    assert_eq!((min, size), (vec2(440.0, 560.0), vec2(500.0, 760.0)));
+    // Interface a 150%: a mesma janela passa a ter 333×507 pontos e cresce até o mínimo.
+    let (_, size) =
+        fit_window(vec2(500.0 / 1.5, 760.0 / 1.5), vec2(1920.0 / 1.5, 1080.0 / 1.5), margin / 1.5);
+    assert_eq!(size, vec2(440.0, 560.0));
+    // Tela baixa: a janela cabe nela, mesmo que o padrão seja mais alto.
+    let (_, size) = fit_window(vec2(500.0, 760.0), vec2(1280.0, 720.0), margin);
+    assert_eq!(size, vec2(500.0, 630.0));
+    // Tela menor que o mínimo: o mínimo cede.
+    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(400.0, 500.0), margin);
+    assert_eq!((min, size), (vec2(384.0, 410.0), vec2(384.0, 410.0)));
 }
