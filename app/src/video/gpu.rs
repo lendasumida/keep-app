@@ -5,7 +5,7 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, LUID},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+            Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::*,
             Dxgi::{Common::*, IDXGIDevice},
         },
@@ -25,8 +25,18 @@ pub struct Gpu {
 impl Gpu {
     /// Usa a placa de vídeo; sem uma, cai no renderizador por software do Windows.
     pub fn new() -> Result<Self> {
+        Self::create(&[D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP])
+    }
+
+    /// Só a placa de vídeo, sem cair no software: usado ao recriar o dispositivo depois de
+    /// uma perda, quando o encoder da placa tem de continuar valendo.
+    pub fn new_hardware() -> Result<Self> {
+        Self::create(&[D3D_DRIVER_TYPE_HARDWARE])
+    }
+
+    fn create(drivers: &[D3D_DRIVER_TYPE]) -> Result<Self> {
         let mut last = None;
-        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+        for &driver in drivers {
             let mut device = None;
             let mut context = None;
             let result = unsafe {

@@ -653,19 +653,20 @@ fn run(
 ) -> Result<()> {
     let _com = ComGuard::new()?;
     encoder::startup()?;
-    let gpu = Gpu::new()?;
+    let mut gpu = Gpu::new()?;
     gpu.yield_to_games();
     yield_processor_to_games();
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
     let mut on_air = lock(&control.choice).clone();
     let mut recovery = Recovery::default();
+    let mut device_recovery = DeviceRecovery::default();
     let grabber = Grabber::open_verified(
         &gpu,
         on_air.source,
         on_air.expected.as_ref(),
         settings.monitor_capture,
     )?;
-    let mut stage = Stage::new(&gpu, on_air.source, grabber, settings, recovery.software, bitrate)?;
+    let stage = Stage::new(&gpu, on_air.source, grabber, settings, recovery.software, bitrate)?;
     lock(&control.active).closed_signal = stage.grabber.closed_signal();
     stage.report_format(control);
     if ready.send(Ok(())).is_err() {
@@ -678,8 +679,51 @@ fn run(
     let mut keyframes = KeyframeGate::default();
     let mut checked = started;
     let mut resized = Settled::default();
+    // `None` só enquanto o dispositivo perdido é recriado.
+    let mut slot = Some(stage);
+    let mut lost = String::new();
 
     while !stop.load(Ordering::Acquire) {
+        if slot.is_none() {
+            // A primeira tentativa é imediata; as seguintes esperam o driver reiniciar.
+            if device_recovery.attempted() {
+                pause(stop, DEVICE_RETRY_PAUSE);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            // Só placa de vídeo: o WARP faria o vídeo cair no encoder por software.
+            let rebuilt = device_recovery.rebuild(anyhow!("{lost}"), || {
+                let fresh = Gpu::new_hardware()?;
+                fresh.yield_to_games();
+                let grabber = Grabber::open_verified(
+                    &fresh,
+                    on_air.source,
+                    on_air.expected.as_ref(),
+                    settings.monitor_capture,
+                )?;
+                let new_stage = Stage::new(
+                    &fresh,
+                    on_air.source,
+                    grabber,
+                    settings,
+                    recovery.software,
+                    bitrate,
+                )?;
+                Ok((fresh, new_stage))
+            })?;
+            if let Some((fresh, new_stage)) = rebuilt {
+                lock(&control.active).closed_signal = new_stage.grabber.closed_signal();
+                new_stage.report_format(control);
+                control.keyframe_wanted.store(true, Ordering::Release);
+                resized = Settled::default();
+                slot = Some(new_stage);
+                // O dispositivo antigo só sai depois de o novo estar em uso.
+                gpu = fresh;
+            }
+            continue;
+        }
+        let Some(stage) = slot.as_mut() else { continue };
         let limit = control.fps_limit.load(Ordering::Relaxed);
         let fps = if limit == 0 { stage.fps } else { stage.fps.min(limit) };
         next += Duration::from_secs(1) / fps;
@@ -698,7 +742,7 @@ fn run(
         if wanted != on_air {
             let changing_source =
                 wanted.source != on_air.source || wanted.expected != on_air.expected;
-            if switch(control, &mut stage, &wanted, |stage, wanted| {
+            if switch(control, stage, &wanted, |stage, wanted| {
                 // Não se sabe quando uma janela escondida voltará a ter imagem. A recusa é
                 // só aqui, para a recuperação do encoder poder reabri-la; minimizada passa,
                 // com a tela preta.
@@ -744,7 +788,7 @@ fn run(
             });
             match resized {
                 Ok(new) => {
-                    stage = new;
+                    *stage = new;
                     stage.report_format(control);
                 }
                 Err(error) => log::warn!("o vídeo continua no tamanho anterior: {error:#}"),
@@ -772,6 +816,7 @@ fn run(
             Ok(packets) => {
                 for packet in packets {
                     recovery.succeeded();
+                    device_recovery.succeeded();
                     lock(&control.status).frames += 1;
                     let frame = VideoFrame {
                         data: packet.data,
@@ -787,18 +832,18 @@ fn run(
                 if error.is::<MonitorRecoveryExhausted>() {
                     return Err(error);
                 }
-                if stage.grabber.is_desktop()
-                    && (device_lost(&error)
-                        || unsafe { gpu.device.GetDeviceRemovedReason().is_err() })
-                {
-                    return Err(error.context(
-                        "a placa de vídeo deixou de responder; inicie a transmissão novamente",
-                    ));
+                if device_lost(&error) || unsafe { gpu.device.GetDeviceRemovedReason().is_err() } {
+                    // Vale para qualquer fonte. A etapa antiga é solta já, antes de qualquer
+                    // reabertura: ela segura a duplicação DXGI, e o DXGI não admite duas da
+                    // mesma saída. O laço recria no começo da próxima volta.
+                    lost = format!("{error:#}");
+                    slot = None;
+                    continue;
                 }
                 if stage.closed || stage.grabber.is_closed() {
                     continue;
                 }
-                if recovery.retry(&mut stage, error, |stage, software| {
+                if recovery.retry(stage, error, |stage, software| {
                     let grabber = stage.grabber.reopen(&gpu)?;
                     Stage::new(&gpu, stage.source, grabber, settings, software, bitrate)
                 })? {
@@ -858,6 +903,68 @@ impl Recovery {
             Err(error) => {
                 log::warn!("o vídeo não reabriu: {error:#}");
                 Ok(false)
+            }
+        }
+    }
+}
+
+/// Quantas vezes seguidas o dispositivo de vídeo é recriado antes de desistir.
+const DEVICE_REBUILDS: u32 = 3;
+const DEVICE_LOST: &str = "a placa de vídeo deixou de responder; inicie a transmissão novamente";
+
+/// Um reset de driver leva de 1 a 5 s: cada tentativa depois da primeira espera isto.
+const DEVICE_RETRY_PAUSE: Duration = Duration::from_secs(2);
+
+/// Dorme em pedaços curtos, para a transmissão poder ser parada durante a espera.
+fn pause(stop: &AtomicBool, total: Duration) {
+    let end = Instant::now() + total;
+    while !stop.load(Ordering::Acquire) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// As perdas seguidas do dispositivo de vídeo (reset de driver). Um quadro que sai zera a
+/// conta: perdas espaçadas nunca esgotam o limite.
+#[derive(Default)]
+struct DeviceRecovery {
+    attempts: u32,
+}
+
+impl DeviceRecovery {
+    fn succeeded(&mut self) {
+        self.attempts = 0;
+    }
+
+    /// Já houve uma tentativa desde o último quadro que saiu: a próxima espera o driver.
+    fn attempted(&self) -> bool {
+        self.attempts > 0
+    }
+
+    /// Recria o que dependia do dispositivo perdido. Se não abrir (`None`), a tentativa
+    /// conta e a próxima passagem do laço tenta de novo; esgotadas, encerra com o erro
+    /// original na cadeia.
+    fn rebuild<T>(
+        &mut self,
+        error: anyhow::Error,
+        open: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        if self.attempts >= DEVICE_REBUILDS {
+            return Err(error.context(DEVICE_LOST));
+        }
+        self.attempts += 1;
+        log::warn!(
+            "dispositivo de vídeo perdido, recriando ({}/{DEVICE_REBUILDS}): {error:#}",
+            self.attempts
+        );
+        match open() {
+            Ok(new) => Ok(Some(new)),
+            Err(error) => {
+                log::warn!("o dispositivo de vídeo não foi recriado: {error:#}");
+                Ok(None)
             }
         }
     }
@@ -1190,6 +1297,76 @@ mod tests {
             recovery.succeeded();
         }
         assert_eq!(stage, 0, "falhas espaçadas não trocam de encoder");
+    }
+
+    #[test]
+    fn a_lost_device_is_rebuilt_and_the_video_goes_on() {
+        let mut device = DeviceRecovery::default();
+        let rebuilt = device.rebuild(anyhow!("removido"), || Ok(7)).unwrap();
+        assert_eq!(rebuilt, Some(7));
+    }
+
+    #[test]
+    fn a_rebuild_that_does_not_open_counts_as_an_attempt() {
+        let mut device = DeviceRecovery::default();
+        for _ in 0..DEVICE_REBUILDS {
+            let rebuilt = device.rebuild(anyhow!("removido"), || Err::<i32, _>(anyhow!("driver")));
+            assert_eq!(rebuilt.unwrap(), None);
+        }
+        let error = device.rebuild(anyhow!("removido"), || Ok(1)).unwrap_err();
+        assert_eq!(error.to_string(), DEVICE_LOST);
+        assert_eq!(
+            DEVICE_LOST,
+            "a placa de vídeo deixou de responder; inicie a transmissão novamente"
+        );
+        assert!(format!("{error:#}").contains("removido"));
+    }
+
+    #[test]
+    fn rebuilds_that_open_use_up_the_attempts_too() {
+        let mut device = DeviceRecovery::default();
+        for _ in 0..DEVICE_REBUILDS {
+            assert_eq!(device.rebuild(anyhow!("removido"), || Ok(1)).unwrap(), Some(1));
+        }
+        let error = device.rebuild(anyhow!("removido"), || Ok(1)).unwrap_err();
+        assert_eq!(error.to_string(), DEVICE_LOST);
+    }
+
+    #[test]
+    fn a_picture_that_goes_through_resets_the_device_attempts() {
+        let mut device = DeviceRecovery::default();
+        for _ in 0..2 {
+            device.rebuild(anyhow!("removido"), || Ok(1)).unwrap();
+        }
+        device.succeeded();
+        for _ in 0..DEVICE_REBUILDS {
+            assert_eq!(device.rebuild(anyhow!("removido"), || Ok(1)).unwrap(), Some(1));
+        }
+        assert!(device.rebuild(anyhow!("removido"), || Ok(1)).is_err());
+    }
+
+    #[test]
+    fn only_the_attempts_after_the_first_wait_for_the_driver() {
+        let mut device = DeviceRecovery::default();
+        assert!(!device.attempted());
+        device.rebuild(anyhow!("removido"), || Err::<i32, _>(anyhow!("driver"))).unwrap();
+        assert!(device.attempted());
+        device.rebuild(anyhow!("removido"), || Ok(1)).unwrap();
+        assert!(device.attempted(), "recriar sem quadro saindo ainda espera");
+        device.succeeded();
+        assert!(!device.attempted());
+    }
+
+    #[test]
+    fn the_wait_between_attempts_ends_early_when_the_video_is_stopped() {
+        let stop = AtomicBool::new(true);
+        let start = Instant::now();
+        pause(&stop, Duration::from_secs(30));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        pause(&stop, Duration::from_millis(120));
+        assert!(start.elapsed() >= Duration::from_millis(120));
     }
 
     #[test]
