@@ -77,6 +77,12 @@ Os desenhos aprovados estão nos esboços em `Keep/.superpowers/brainstorm/1722-
   *(Decisão de quem escreveu: o desenho aprovado manda; a paleta do teste é exatamente a de
   cores usadas nos esboços aprovados.)*
 
+Ajuste na execução, pedido pelo usuário: os narizes do 20, 24 e 32 px passaram a seguir o
+formato do 16 px (topo reto, laterais retas, afunilamento até a ponta tocar a bandana); no
+32 px o sorrisinho saiu e os pontinhos da bandana viraram dois pontos de 2×2, o desenho do
+16 px ampliado 2×. As grades de 24 e 32 deixam de ser cópia literal do esboço
+`simbolo-v5.html`.
+
 ## Como será feito
 
 **Fonte única em pixels.** Um script Node sem dependências, `design/pixel-art.mjs`, guarda as

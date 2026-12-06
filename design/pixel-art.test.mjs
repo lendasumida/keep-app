@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fromRows, enlarge } from './pixel/image.mjs';
+import { createHash } from 'node:crypto';
+import { fromRows, enlarge, colorsOf } from './pixel/image.mjs';
 import { encodePng, encodeIco } from './pixel/encode.mjs';
 import { decodePng, parseIco } from './pixel/test-support.mjs';
+import { GRIDS, ICO_SIZES, iconImage } from './pixel/icon.mjs';
+import { ICON_COLORS } from './pixel/palette.mjs';
 
 const COLORS = { A: '#FF0000', B: '#00FF80' };
 
@@ -82,13 +85,8 @@ test('encodeIco uses size byte 0 for 256', () => {
 });
 
 // ---- Tarefa 2: grades do ícone ----
-import { createHash } from 'node:crypto';
-import { GRIDS, ICO_SIZES, iconImage } from './pixel/icon.mjs';
-import { ICON_COLORS } from './pixel/palette.mjs';
-import { colorsOf } from './pixel/image.mjs';
-
-// Tamanhos que já têm grade desenhada (a Tarefa 3 acrescenta o 20).
-const DRAWN_SIZES = [16, 24, 32];
+// Tamanhos que têm grade desenhada à mão.
+const DRAWN_SIZES = [16, 20, 24, 32];
 const alphaAt = (img, x, y) => img.rgba[(y * img.width + x) * 4 + 3];
 
 test('icon grids are square and use only icon colors', () => {
@@ -116,21 +114,42 @@ test('the 16 px grid is the approved reference', () => {
   assert.equal(hash, '0d9e18b66b32075a9666f2cd4e323a4f47013bae79185620e346bd2a1713da4e');
 });
 
-test('48, 64 and 256 are whole-number enlargements', () => {
+test('40, 48, 64 and 256 are whole-number enlargements', () => {
   const same = (a, b) => a.width === b.width && a.height === b.height && Buffer.from(a.rgba).equals(Buffer.from(b.rgba));
+  assert.ok(same(iconImage(40), enlarge(iconImage(20), 2)));
   assert.ok(same(iconImage(48), enlarge(iconImage(24), 2)));
   assert.ok(same(iconImage(64), enlarge(iconImage(32), 2)));
   assert.ok(same(iconImage(256), enlarge(iconImage(32), 8)));
   assert.deepEqual(ICO_SIZES, [16, 20, 24, 32, 40, 48, 64, 256]);
 });
 
-test('sizes without a drawing throw', () => {
-  assert.throws(() => iconImage(20), { message: '20 px ainda sem desenho' });
-  assert.throws(() => iconImage(40), { message: '20 px ainda sem desenho' });
-});
-
 test('the eye highlight sits at the same relative height in every size', () => {
   const rel = DRAWN_SIZES.map((n) => GRIDS[n].findIndex((r) => r.includes('W')) / n);
   assert.ok(rel.every((v) => v >= 0));
   assert.ok(Math.max(...rel) - Math.min(...rel) <= 0.05, `alturas: ${rel}`);
+});
+
+test('all four noses share the 16 px shape', () => {
+  const noseWidths = (n) => {
+    const rows = GRIDS[n];
+    const first = rows.findIndex((r) => r.includes('n')) - 1;
+    const last = rows.findIndex((r) => r.includes('R')) - 1;
+    const widths = [];
+    for (let y = first; y <= last; y++) {
+      let a = n / 2 - 1;
+      let b = n / 2;
+      const isNose = (c) => 'KNnhk'.includes(c);
+      while (a > 0 && isNose(rows[y][a - 1])) a--;
+      while (b < n - 1 && isNose(rows[y][b + 1])) b++;
+      widths.push(isNose(rows[y][n / 2 - 1]) ? b - a + 1 : 0);
+    }
+    return widths;
+  };
+  for (const n of [16, 20, 24, 32]) {
+    const w = noseWidths(n);
+    assert.equal(w[0], Math.max(...w), `${n}: topo é a linha mais larga: ${w}`);
+    w.forEach((v, i) => i > 0 && assert.ok(v <= w[i - 1], `${n}: larguras não crescem: ${w}`));
+    assert.ok(w.at(-1) > 0 && w.at(-1) <= (n === 32 ? 4 : 2), `${n}: ponta: ${w}`);
+    assert.ok(w[0] / n >= 0.3 && w[0] / n <= 0.42, `${n}: proporção: ${w}`);
+  }
 });
