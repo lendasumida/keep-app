@@ -109,6 +109,41 @@ pub fn root_pids(processes: &[Process], exe: &str) -> Vec<u32> {
     roots
 }
 
+/// Se `child` descende de `ancestor` pela cadeia de pais. Um ciclo (PIDs reaproveitados)
+/// termina a busca.
+fn descends_from(by_pid: &HashMap<u32, &Process>, child: u32, ancestor: u32) -> bool {
+    let mut seen = HashSet::from([child]);
+    let mut current = by_pid.get(&child);
+    while let Some(parent) = current.and_then(|process| by_pid.get(&process.parent)) {
+        if !seen.insert(parent.pid) {
+            break;
+        }
+        if parent.pid == ancestor {
+            return true;
+        }
+        current = Some(parent);
+    }
+    false
+}
+
+/// Tira das raízes as que já estão dentro da árvore de outra raiz, para o mesmo som não
+/// ser capturado duas vezes (o que dobraria o volume). Duas raízes que parecem descender
+/// uma da outra (ciclo) ficam as duas. A lista sai ordenada e sem repetidos.
+pub fn prune_descendants(processes: &[Process], mut roots: Vec<u32>) -> Vec<u32> {
+    roots.sort_unstable();
+    roots.dedup();
+    let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
+    let all = roots.clone();
+    roots.retain(|&pid| {
+        !all.iter().any(|&other| {
+            other != pid
+                && descends_from(&by_pid, pid, other)
+                && !descends_from(&by_pid, other, pid)
+        })
+    });
+    roots
+}
+
 /// Das raízes de um programa, aquela cuja árvore contém todas as outras. Um programa pode
 /// se abrir de novo por meio de outro, e a árvore de cima já inclui a de baixo. `None` se
 /// não há raízes ou se há árvores separadas.
@@ -194,6 +229,29 @@ mod tests {
 
     fn p(pid: u32, parent: u32, exe: &str) -> Process {
         Process { pid, parent, exe: exe.into() }
+    }
+
+    #[test]
+    fn a_program_started_by_another_marked_program_is_not_captured_twice() {
+        let list = [
+            p(1, 0, "explorer.exe"),
+            p(10, 1, "launcher.exe"),
+            p(20, 10, "jogo.exe"),
+            p(21, 20, "jogo.exe"),
+            p(30, 1, "musica.exe"),
+        ];
+        // O jogo é filho do launcher: a árvore do launcher já inclui o som dele.
+        assert_eq!(prune_descendants(&list, vec![10, 20, 30]), vec![10, 30]);
+        assert_eq!(prune_descendants(&list, vec![20, 10]), vec![10]);
+        assert_eq!(prune_descendants(&list, vec![30, 30, 20]), vec![20, 30], "sem repetidos");
+        assert!(prune_descendants(&list, Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn pruning_survives_cycles_from_reused_pids() {
+        // Numa listagem com ciclo, nenhuma raiz pode eliminar a outra: ficam as duas.
+        let list = [p(10, 20, "a.exe"), p(20, 10, "b.exe")];
+        assert_eq!(prune_descendants(&list, vec![10, 20]), vec![10, 20]);
     }
 
     #[test]

@@ -127,14 +127,16 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
                         .to_owned(),
                 );
             }
+            let list = processes.unwrap_or_default();
+            let mut roots = Vec::new();
             for exe in &selection.apps {
-                plan.captures.extend(
-                    sessions::root_pids(processes.unwrap_or_default(), exe)
-                        .into_iter()
-                        .take(MAX_ROOTS)
-                        .map(CaptureKind::Process),
-                );
+                roots.extend(sessions::root_pids(list, exe).into_iter().take(MAX_ROOTS));
             }
+            // Um app marcado pode ter sido aberto por outro marcado: sua árvore já está na
+            // captura do primeiro.
+            plan.captures.extend(
+                sessions::prune_descendants(list, roots).into_iter().map(CaptureKind::Process),
+            );
         }
         AudioMode::SystemExcept => match except(selection.except.as_deref(), processes) {
             Ok(kind) => {
@@ -219,6 +221,17 @@ fn captures_changed(applied: Option<&AudioSelection>, current: &AudioSelection) 
     })
 }
 
+/// Tira do mapa o que não deve mais valer e o devolve, sem soltar nada ainda: quem chama
+/// decide o que fazer antes de largar (e esperar) cada valor.
+fn revoke<K: Eq + std::hash::Hash + Copy, C>(
+    captures: &mut HashMap<K, C>,
+    keep: impl Fn(&K, &C) -> bool,
+) -> Vec<C> {
+    let revoked: Vec<K> =
+        captures.iter().filter(|(kind, capture)| !keep(kind, capture)).map(|(k, _)| *k).collect();
+    revoked.into_iter().filter_map(|kind| captures.remove(&kind)).collect()
+}
+
 fn manage(
     selection: &SharedSelection,
     sources: &Sources,
@@ -248,12 +261,22 @@ fn manage(
                 Some(Vec::new())
             };
             let Plan { captures: wanted, blocked } = plan(&current, processes.as_deref());
-            captures.retain(|kind, capture| {
+            let revoked = revoke(&mut captures, |kind, capture| {
                 wanted.contains(kind)
                     && capture.is_alive()
                     && (capture.device_id.is_none()
                         || capture.device_id == default_device_id(*kind))
             });
+            if !revoked.is_empty() {
+                // O mixer deixa de ler as fontes revogadas antes de esperar pelas threads
+                // delas: parar uma captura pode demorar, e o som antigo não pode continuar.
+                for capture in &revoked {
+                    capture.buffer.clear();
+                }
+                *sources.lock().unwrap_or_else(|e| e.into_inner()) =
+                    captures.values().map(|c| c.buffer.clone()).collect();
+            }
+            drop(revoked);
             let mut failures = BTreeSet::new();
             reported.retain(|kind| wanted.contains(kind));
             for kind in wanted {
@@ -282,6 +305,21 @@ fn manage(
         std::thread::sleep(Duration::from_millis(100));
     }
     sources.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+mod revocation_tests {
+    use super::*;
+
+    #[test]
+    fn revoked_captures_leave_the_map_before_anything_waits_on_them() {
+        let mut captures: HashMap<u32, &str> = HashMap::from([(1, "fica"), (2, "sai"), (3, "sai")]);
+        let mut revoked = revoke(&mut captures, |_, name| *name == "fica");
+        revoked.sort_unstable();
+        assert_eq!(revoked, ["sai", "sai"]);
+        assert_eq!(captures.len(), 1);
+        assert!(revoke(&mut captures, |_, _| true).is_empty());
+    }
 }
 
 #[cfg(test)]

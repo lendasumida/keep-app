@@ -39,6 +39,13 @@ impl SourceBuffer {
         trim(&mut state.queue);
     }
 
+    /// Descarta o áudio pendente: a fonte deixou de valer e nada dela pode sair depois.
+    pub fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.clear();
+        state.primed = false;
+    }
+
     /// Soma o que houver desta fonte em `out`. Fontes sem dados contribuem com silêncio.
     pub fn mix_into(&self, out: &mut [f32]) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,6 +150,22 @@ mod tests {
         a.mix_into(&mut out);
         b.mix_into(&mut out);
         assert!(out.iter().all(|&s| s == 0.75));
+    }
+
+    #[test]
+    fn a_cleared_source_contributes_nothing_until_it_is_primed_again() {
+        let source = SourceBuffer::default();
+        source.push(&vec![0.25; millis(40)]);
+        let mut out = vec![0.0; millis(20)];
+        source.mix_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0.25));
+        source.clear();
+        out.fill(0.0);
+        source.mix_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0), "áudio antigo saiu depois de revogar a fonte");
+        source.push(&vec![0.5; millis(10)]);
+        source.mix_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0), "sem folga a fonte espera");
     }
 
     #[test]

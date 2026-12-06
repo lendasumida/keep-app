@@ -291,14 +291,16 @@ impl ScreenCapture {
 
     fn picture(&mut self) -> Result<Option<Picture>> {
         if self.resized {
-            // Só agora o quadro anterior já foi devolvido.
-            self.resized = false;
+            // Só agora o quadro anterior já foi devolvido. O sinal só é limpo se a recriação
+            // deu certo: se falhar, a próxima leitura tenta de novo em vez de ficar para
+            // sempre no tamanho antigo.
             self.pool.Recreate(
                 &self.device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 self.size,
             )?;
+            self.resized = false;
         }
         let mut newest = None;
         // Só o quadro mais novo interessa. Sem quadro, a chamada devolve erro.

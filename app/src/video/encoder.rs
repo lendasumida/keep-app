@@ -393,7 +393,12 @@ impl Encoder {
             let mut start = std::ptr::null_mut();
             let mut length = 0;
             buffer.Lock(&mut start, None, Some(&mut length))?;
-            let mut data = std::slice::from_raw_parts(start, length as usize).to_vec();
+            // Ponteiro nulo ou tamanho zero não formam uma fatia válida.
+            let mut data = if start.is_null() || length == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(start, length as usize).to_vec()
+            };
             buffer.Unlock()?;
             if data.is_empty() {
                 return Ok(false);

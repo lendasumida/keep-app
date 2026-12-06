@@ -56,34 +56,64 @@ pub struct Capture {
 
 impl Capture {
     pub fn start(kind: CaptureKind) -> Result<Self> {
-        let buffer = Arc::new(SourceBuffer::default());
-        let stop = Arc::new(AtomicBool::new(false));
-        let alive = Arc::new(AtomicBool::new(true));
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let thread = {
-            let (buffer, stop, alive) = (buffer.clone(), stop.clone(), alive.clone());
-            std::thread::Builder::new().name(format!("audio-{kind:?}")).spawn(move || {
-                let mut started = false;
-                if let Err(error) = run(kind, &buffer, &stop, &ready_tx, &mut started) {
-                    // Uma falha ao abrir é registrada por quem pediu a captura.
-                    if started {
-                        log::warn!("captura {kind:?} encerrada: {error:#}");
-                    }
-                    let _ = ready_tx.send(Err(error));
-                }
-                alive.store(false, Ordering::Release);
-            })?
-        };
-        // Criado antes da espera: se ela falhar, largar o valor encerra a thread.
-        let mut capture = Self { buffer, stop, alive, device_id: None, thread: Some(thread) };
-        capture.device_id = ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| anyhow!("a captura de áudio não respondeu"))??;
-        Ok(capture)
+        spawn_capture(
+            format!("{kind:?}"),
+            Duration::from_secs(5),
+            move |buffer, stop, ready, started| run(kind, buffer, stop, ready, started),
+        )
     }
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+}
+
+/// Inicia `work` numa thread própria e espera até `wait` por ela dizer que abriu. Se a
+/// thread não responde (um driver preso numa chamada do WASAPI), ela é deixada solta,
+/// já sinalizada para parar: esperar por ela travaria quem chamou, e depois o `Drop`.
+fn spawn_capture<F>(name: String, wait: Duration, work: F) -> Result<Capture>
+where
+    F: FnOnce(
+            &SourceBuffer,
+            &AtomicBool,
+            &mpsc::Sender<Result<Option<String>>>,
+            &mut bool,
+        ) -> Result<()>
+        + Send
+        + 'static,
+{
+    let buffer = Arc::new(SourceBuffer::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let alive = Arc::new(AtomicBool::new(true));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let thread = {
+        let (buffer, stop, alive) = (buffer.clone(), stop.clone(), alive.clone());
+        let log_name = name.clone();
+        std::thread::Builder::new().name(format!("audio-{name}")).spawn(move || {
+            let mut started = false;
+            if let Err(error) = work(&buffer, &stop, &ready_tx, &mut started) {
+                // Uma falha ao abrir é registrada por quem pediu a captura.
+                if started {
+                    log::warn!("captura {log_name} encerrada: {error:#}");
+                }
+                let _ = ready_tx.send(Err(error));
+            }
+            alive.store(false, Ordering::Release);
+        })?
+    };
+    let mut capture = Capture { buffer, stop, alive, device_id: None, thread: Some(thread) };
+    match ready_rx.recv_timeout(wait) {
+        Ok(Ok(id)) => {
+            capture.device_id = id;
+            Ok(capture)
+        }
+        // A thread já terminou ou está terminando: esperar por ela é seguro.
+        Ok(Err(error)) => Err(error),
+        Err(_) => {
+            // `Drop` sinaliza a parada; sem a thread guardada, não há `join`.
+            drop(capture.thread.take());
+            Err(anyhow!("a captura de áudio não respondeu"))
+        }
     }
 }
 
@@ -190,6 +220,9 @@ fn run(
         client.SetEventHandle(event.0)?;
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
+        // Para o cliente em qualquer saída, inclusive por erro, antes de `event` ser fechado
+        // (as variáveis são largadas na ordem inversa da criação).
+        let _running = StartedClient(&client);
         *started = true;
         let _ = ready.send(Ok(id));
 
@@ -213,9 +246,71 @@ fn run(
                 capture.ReleaseBuffer(frames)?;
             }
         }
-        let _ = client.Stop();
     }
     Ok(())
+}
+
+/// Chama `Stop` ao ser largado.
+struct StartedClient<'a>(&'a IAudioClient);
+
+impl Drop for StartedClient<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_capture_that_never_answers_does_not_block_the_caller_or_its_drop() {
+        let (release, released) = mpsc::channel::<()>();
+        let started = Instant::now();
+        let result =
+            spawn_capture("teste".to_owned(), Duration::from_millis(100), move |_, _, _, _| {
+                // Como um driver preso numa chamada do WASAPI.
+                let _ = released.recv();
+                Ok(())
+            });
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "esperou a thread travada: {:?}",
+            started.elapsed()
+        );
+        let _ = release.send(());
+    }
+
+    #[test]
+    fn a_capture_that_starts_reports_its_device_and_stops_when_dropped() {
+        let capture =
+            spawn_capture("teste".to_owned(), Duration::from_secs(5), |_, stop, ready, started| {
+                *started = true;
+                let _ = ready.send(Ok(Some("fone".to_owned())));
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(capture.device_id.as_deref(), Some("fone"));
+        assert!(capture.is_alive());
+        let started = Instant::now();
+        drop(capture);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_capture_that_fails_to_open_returns_the_reason() {
+        let result = spawn_capture("teste".to_owned(), Duration::from_secs(5), |_, _, _, _| {
+            Err(anyhow!("sem dispositivo"))
+        });
+        assert!(result.err().is_some_and(|error| error.to_string().contains("sem dispositivo")));
+    }
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler)]
