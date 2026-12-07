@@ -24,7 +24,7 @@ use super::{
     capitalize,
     widgets::{
         INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        pixel_button, pixel_button_truncated, pixel_panel,
+        cancel_button, pixel_button, pixel_button_truncated, pixel_panel,
     },
 };
 
@@ -527,24 +527,31 @@ impl KeepApp {
         match &self.adding {
             Some(Adding::Choosing) => {
                 let mut any = false;
-                for guild in list.iter().filter(|guild| guild.is_admin) {
+                // Só os que desenham algo: um bloco vazio ainda ocupa o espaçamento.
+                let listed = list.iter().filter(|guild| {
+                    guild.is_admin
+                        && match guild.keep {
+                            KeepState::Pending => true,
+                            KeepState::None | KeepState::Rejected => guild.install_url.is_some(),
+                            _ => false,
+                        }
+                });
+                for guild in listed {
+                    any = true;
                     // Dois servidores podem ter o mesmo nome.
                     ui.push_id(&guild.id, |ui| match guild.keep {
                         KeepState::Pending => {
-                            any = true;
                             ui.label(body_text(&guild.name, 13.0, TEXT_PRIMARY));
                             ui.label(body_text("Aguardando aprovação", 12.0, TEXT_MUTED));
                             if small_button(ui, &assets, Some(PixelIcon::Gear), OPTIONS) {
                                 options = Some(guild.id.clone());
                             }
                         }
-                        KeepState::None | KeepState::Rejected if guild.install_url.is_some() => {
-                            any = true;
+                        _ => {
                             if name_button(ui, &assets, &guild.name) {
                                 add = Some(guild.id.clone());
                             }
                         }
-                        _ => {}
                     });
                 }
                 if !any {
@@ -572,7 +579,7 @@ impl KeepApp {
             }
             None => {}
         }
-        if small_button(ui, &assets, None, "Cancelar") {
+        if cancel_button(ui, &assets, vec2(150.0, 28.0)).clicked() {
             self.stop_adding();
         } else if let Some(id) = add {
             self.add_guild(id);

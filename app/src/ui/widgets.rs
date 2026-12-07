@@ -220,6 +220,11 @@ pub fn pixel_button(
     button(ui, assets, icon, text, fill, shadow_ledge, min_size, f32::INFINITY)
 }
 
+/// O botão "Cancelar", vermelho em todas as telas.
+pub fn cancel_button(ui: &mut Ui, assets: &PixelAssets, min_size: Vec2) -> Response {
+    pixel_button(ui, assets, None, "Cancelar", RED, RED_DARK, min_size)
+}
+
 /// Como [`pixel_button`], para textos de fora, como nomes: o que não cabe na largura
 /// disponível é cortado, e o texto inteiro aparece na dica.
 pub fn pixel_button_truncated(

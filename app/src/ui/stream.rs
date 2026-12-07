@@ -25,10 +25,10 @@ use super::{
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, GREEN_DARK, INK,
         PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
-        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button, focus_ring,
-        heading, help, mono_font, paint_pixel_box, paint_sprite, pixel_avatar, pixel_button,
-        pixel_fader, pixel_icon_button, pixel_panel, pixel_segmented, pixel_switch, pixel_text,
-        segmented_vu_meter, watching,
+        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
+        cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite,
+        pixel_avatar, pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_segmented,
+        pixel_switch, pixel_text, segmented_vu_meter, watching,
     },
     window_label,
 };
@@ -210,17 +210,7 @@ impl KeepApp {
                 ui.spinner();
                 ui.label(body_text("Conclua o login no navegador.", 13.5, TEXT_PRIMARY));
                 ui.add_space(6.0);
-                if pixel_button(
-                    ui,
-                    &self.assets,
-                    None,
-                    "Cancelar",
-                    SURFACE_ELEVATED,
-                    INK,
-                    vec2(140.0, 32.0),
-                )
-                .clicked()
-                {
+                if cancel_button(ui, &self.assets, vec2(140.0, 32.0)).clicked() {
                     self.cancel_login();
                 }
             } else {

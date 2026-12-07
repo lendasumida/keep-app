@@ -26,7 +26,7 @@ use super::{
     settings::{relay_report, relay_usage},
     widgets::{
         GREEN, INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        help, pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_text,
+        cancel_button, help, pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_text,
     },
 };
 
@@ -727,7 +727,7 @@ fn connect_form(
             }
         });
         ui.add_enabled_ui(free, |ui| {
-            if button(ui, assets, "Cancelar") {
+            if cancel_button(ui, assets, vec2(150.0, 28.0)).clicked() {
                 *click = Some(Click::CancelAccount);
             }
         });
