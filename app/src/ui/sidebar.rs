@@ -22,7 +22,7 @@ use super::{
 };
 
 const WIDTH: f32 = 68.0;
-const PHOTO: f32 = 42.0;
+pub(super) const PHOTO: f32 = 42.0;
 /// Janela fora de vista por esse tempo fecha a conexão: ninguém está olhando a lista.
 const HIDDEN_LIMIT: Duration = Duration::from_secs(300);
 
@@ -210,7 +210,7 @@ impl KeepApp {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Keep · Central de Transmissão");
         if resp.clicked() {
-            self.screen = Screen::Stream;
+            self.go_to(Screen::Stream, ui.input(|i| i.time));
         }
     }
 
@@ -245,7 +245,7 @@ impl KeepApp {
         let resp =
             response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Configurações");
         if resp.clicked() {
-            self.screen = Screen::Settings;
+            self.go_to(Screen::Settings, ui.input(|i| i.time));
         }
     }
 

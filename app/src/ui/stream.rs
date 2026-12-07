@@ -1,14 +1,15 @@
-//! A central de transmissão: cabeçalho com mascote, fonte de vídeo, qualidade,
-//! mesa de áudio WASAPI e HUD durante a transmissão.
+//! A central de transmissão: servidor, tela, qualidade, áudio e o HUD durante a
+//! transmissão.
 
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui::{
-    self, Align, Color32, ComboBox, CornerRadius, Layout, Rect, RichText, ScrollArea, Sense,
-    Stroke, Ui,
+    self, Align, Align2, Color32, ComboBox, CornerRadius, Layout, Rect, RichText, ScrollArea,
+    Sense, Shape, Ui,
     collapsing_header::{CollapsingState, paint_default_icon},
     pos2, vec2,
 };
@@ -20,21 +21,28 @@ use keep::{
 
 use super::{
     KeepApp, Screen, StartWarning, Stream,
-    assets::PixelIcon,
+    assets::{PixelAssets, PixelIcon},
     screen_notice,
+    sidebar::PHOTO,
+    status_color,
+    view::FOOTER_MARGIN,
     widgets::{
-        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, GREEN_DARK, INK,
-        PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
+        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, GREEN, GREEN_DARK, INK, LIVE_LED,
+        LIVE_STRIP, PIXEL_RADIUS, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
         TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
         cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite,
-        pixel_avatar, pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_segmented,
-        pixel_switch, pixel_text, segmented_vu_meter, watching,
+        pixel_avatar, pixel_button, pixel_fader, pixel_font, pixel_icon_button, pixel_segmented,
+        pixel_text, pixel_toggle, section, segmented_vu_meter, toggle_chip, watching,
     },
     window_label,
 };
 
-/// Altura da lista de programas antes de ganhar rolagem própria.
-const APPS_HEIGHT: f32 = 152.0;
+/// Altura mínima da lista de programas; abaixo disso, é a tela que rola.
+const APPS_MIN_HEIGHT: f32 = 120.0;
+/// Altura das linhas de volume e microfone.
+const AUDIO_ROW: f32 = 26.0;
+/// O que sobra abaixo delas: a folga do recorte da rolagem.
+const AUDIO_BOTTOM: f32 = 4.0;
 const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
 
 /// Escala inteira da logo: até 2 pixels físicos por pixel da textura, reduzindo só quando
@@ -46,116 +54,14 @@ pub(super) fn logo_scale(logo_width: f32, available_width: f32, pixels_per_point
 }
 
 impl KeepApp {
-    pub(super) fn header(&mut self, ui: &mut Ui) {
-        let (mascot_state, status_label) = self.mascot_state();
-        let frame = self.mascot_frame(ui);
-        let status_color = match mascot_state {
-            super::assets::MascotState::Live | super::assets::MascotState::Update => GREEN,
-            super::assets::MascotState::Warn => YELLOW,
-            super::assets::MascotState::Prep => ACCENT_GLOW,
-            super::assets::MascotState::Ended => COPPER,
-            super::assets::MascotState::Idle | super::assets::MascotState::Empty => TEXT_SECONDARY,
-        };
-        let avatar_ring = if self.is_live_or_preview() { GREEN } else { ACCENT };
-
-        ui.horizontal(|ui| {
-            // Coluna esquerda: identidade do usuário, estado e botão de saída.
-            let booth_reserve = 140.0;
-            let info_w = (ui.available_width() - booth_reserve).max(160.0);
-            ui.allocate_ui_with_layout(vec2(info_w, 96.0), Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    let (av_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
-                    let initial: String = self
-                        .account
-                        .as_ref()
-                        .and_then(|a| a.user.name.chars().next())
-                        .map_or_else(|| "K".to_owned(), |c| c.to_uppercase().collect());
-                    pixel_avatar(ui, av_rect, self.avatar.as_ref(), &initial, avatar_ring, ACCENT);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if let Some(account) = &self.account {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&account.user.name)
-                                        .font(body_font(16.0))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            let (led, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                            ui.painter().rect_filled(led, CornerRadius::ZERO, status_color);
-                            ui.label(pixel_text(status_label, 12.0, status_color));
-                        });
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    let idle = matches!(self.stream, Stream::Idle);
-                    let clicked = ui
-                        .add_enabled_ui(idle, |ui| {
-                            pixel_button(
-                                ui,
-                                &self.assets,
-                                None,
-                                "Sair da conta",
-                                SURFACE_SUNKEN,
-                                INK,
-                                vec2(106.0, 28.0),
-                            )
-                            .clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        self.log_out();
-                        return;
-                    }
-                    if let Some((Some(keys), true)) = self.hotkey {
-                        ui.label(
-                            RichText::new(keys.to_string()).font(mono_font(11.5)).color(TEXT_MUTED),
-                        );
-                    }
-                });
-            });
-
-            // Coluna direita: cabine animada do mascote em escala inteira exata 2× (128×96).
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (booth_rect, response) =
-                    ui.allocate_exact_size(vec2(132.0, 100.0), Sense::hover());
-                paint_pixel_box(
-                    ui,
-                    booth_rect,
-                    SURFACE_SUNKEN,
-                    INK,
-                    Some(BORDER_STEEL),
-                    Some(PIXEL_SHADOW),
-                    Some(COPPER),
-                );
-                let sprite_rect = Rect::from_center_size(booth_rect.center(), vec2(128.0, 96.0));
-                paint_sprite(
-                    ui,
-                    sprite_rect,
-                    self.assets.mascot(mascot_state, frame),
-                    Color32::WHITE,
-                );
-                response.on_hover_text(mascot_tooltip(mascot_state));
-            });
-        });
-    }
-
     pub(super) fn welcome(&mut self, ui: &mut Ui) {
-        let (mascot_state, status_label) = self.mascot_state();
-        let frame = self.mascot_frame(ui);
+        let (_, status_label) = self.status();
 
         ui.with_layout(Layout::top_down(Align::Max), |ui| {
             if pixel_icon_button(ui, &self.assets, PixelIcon::Gear, "Configurações", false)
                 .clicked()
             {
-                self.screen = Screen::Settings;
+                self.go_to(Screen::Settings, ui.input(|i| i.time));
             }
         });
 
@@ -174,25 +80,6 @@ impl KeepApp {
 
             ui.add_space(12.0);
 
-            // Cabine de apresentação do mascote Keepinho em 2× (128×96).
-            let (booth, _) = ui.allocate_exact_size(vec2(132.0, 100.0), Sense::hover());
-            paint_pixel_box(
-                ui,
-                booth,
-                SURFACE_SUNKEN,
-                INK,
-                Some(BORDER_STEEL),
-                Some(PIXEL_SHADOW),
-                Some(COPPER),
-            );
-            paint_sprite(
-                ui,
-                Rect::from_center_size(booth.center(), vec2(128.0, 96.0)),
-                self.assets.mascot(mascot_state, frame),
-                Color32::WHITE,
-            );
-
-            ui.add_space(8.0);
             ui.label(pixel_text(format!("ESTAÇÃO KEEP · {status_label}"), 14.0, ACCENT_GLOW));
             ui.label(body_text(
                 "Transmita a sua tela escolhendo quais programas são ouvidos.",
@@ -283,7 +170,7 @@ impl KeepApp {
             (PixelIcon::Monitor, ("SELECIONE", TEXT_MUTED))
         };
 
-        pixel_panel(ui, &assets, Some(icon), "FONTE DE VÍDEO", Some(badge), |ui| {
+        section(ui, &assets, Some(icon), "TELA", Some(badge), |ui| {
             self.shown_source = self.selected_source().cloned();
             let previous = self.source;
             let mut refresh = false;
@@ -399,22 +286,44 @@ impl KeepApp {
     pub(super) fn quality_section(&mut self, ui: &mut Ui) {
         let id = ui.make_persistent_id("quality");
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        ui.separator();
+        // No ar, o resumo dá lugar ao que está sendo enviado.
+        let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
+        ui.add_space(2.0);
         ui.scope(|ui| {
             let row = ui
                 .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal(|ui| {
                         let (area, icon) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
                         let icon = icon.with_new_rect(area.shrink2(vec2(1.0, 4.0)));
                         paint_default_icon(ui, state.openness(ui.ctx()), &icon);
                         ui.add(egui::Label::new(heading("QUALIDADE")).selectable(false));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let sum = RichText::new(summary(&self.config))
-                                .font(mono_font(12.0))
-                                .color(TEXT_SECONDARY);
-                            ui.add(egui::Label::new(sum).truncate().selectable(false));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0 + ui.spacing().item_spacing.x);
+                        let text =
+                            sent.as_ref().map_or_else(|| summary(&self.config), live_summary);
+                        let text = RichText::new(text).font(mono_font(12.0)).color(TEXT_SECONDARY);
+                        // O selo vem depois dos números; eles é que cortam.
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - 40.0).max(0.0));
+                            let line = ui.add(egui::Label::new(text).truncate().selectable(false));
+                            if let Some(status) = &sent
+                                && !status.video.encoder.is_empty()
+                            {
+                                line.on_hover_text(&status.video.encoder);
+                            }
                         });
+                        if let Some(status) = &sent {
+                            let (tag, color) = if status.video.hardware {
+                                ("GPU", GREEN)
+                            } else {
+                                ("CPU", YELLOW)
+                            };
+                            let tag = pixel_text(tag, 9.0, color).background_color(INK);
+                            ui.add(egui::Label::new(tag).selectable(false));
+                        }
                     });
                 })
                 .response
@@ -499,6 +408,9 @@ impl KeepApp {
     }
 
     fn audio_section(&mut self, ui: &mut Ui) {
+        // Medido como se a tela não estivesse rolada: senão a lista cresceria ao rolar.
+        let clip = ui.clip_rect();
+        let visible_bottom = clip.bottom().min(ui.min_rect().top() + clip.height());
         let per_app = self.per_app;
         let apps = &self.apps;
         let audio = &mut self.config.audio;
@@ -510,7 +422,10 @@ impl KeepApp {
         };
         let badge = if per_app { ("WASAPI", GREEN) } else { ("SISTEMA", YELLOW) };
 
-        pixel_panel(ui, &self.assets, Some(mode_icon), "MESA DE ÁUDIO", Some(badge), |ui| {
+        // O som fica um pouco mais afastado do que se vê.
+        ui.add_space(8.0);
+
+        section(ui, &self.assets, Some(mode_icon), "ÁUDIO", Some(badge), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 30.0).max(60.0);
                 ui.scope(|ui| {
@@ -544,10 +459,20 @@ impl KeepApp {
                 );
             }
 
+            // Os modos dividem a mesma área elástica: o que vem depois dela não muda de
+            // lugar ao trocar o modo.
+            let spacing = ui.spacing().item_spacing.y;
+            let below = 2.0 * (AUDIO_ROW + spacing) + AUDIO_BOTTOM;
+            let height = (visible_bottom - ui.cursor().top() - below).max(APPS_MIN_HEIGHT);
+            let (area, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+            let mut content = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            content.shrink_clip_rect(area.expand(2.0));
+            let ui_area = &mut content;
             match audio.mode {
-                AudioMode::Apps => app_mixer_list(ui, apps, audio),
+                AudioMode::Apps => app_mixer_list(ui_area, apps, audio),
                 AudioMode::SystemExcept => {
-                    ui.horizontal(|ui| {
+                    ui_area.horizontal(|ui| {
                         ui.label(body_text("Deixar de fora", 13.0, TEXT_SECONDARY));
                         let selected = audio
                             .except
@@ -573,7 +498,7 @@ impl KeepApp {
                     });
                 }
                 AudioMode::System => {
-                    ui.label(body_text(
+                    ui_area.label(body_text(
                         "Inclui a chamada do Discord: quem assiste na call se ouve de volta.",
                         12.5,
                         YELLOW,
@@ -581,101 +506,80 @@ impl KeepApp {
                 }
                 AudioMode::Off => {}
             }
-
-            ui.separator();
-            // Canal master da mesa de áudio: fader retrô + microfone. Vale para tudo o que
-            // sai na transmissão, programas e microfone juntos.
-            let volume = ui
-                .horizontal(|ui| {
-                    let (spk_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    paint_sprite(
-                        ui,
-                        spk_rect,
-                        self.assets.icon(PixelIcon::Speaker),
-                        Color32::WHITE,
-                    );
-                    let label = ui.label(body_text("Volume da transmissão", 13.0, TEXT_SECONDARY));
-                    help(
-                        ui,
-                        "Ajusta tudo o que quem assiste ouve, inclusive o microfone se ele estiver \
-                         ligado. O som no seu computador não muda.",
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let vol_color = if audio.volume > 100 { YELLOW } else { TEXT_PRIMARY };
-                        ui.label(
-                            RichText::new(format!("{}%", audio.volume))
-                                .font(mono_font(13.0))
-                                .strong()
-                                .color(vol_color),
-                        );
-                    });
-                    label
-                })
-                .inner;
-            pixel_fader(ui, &mut audio.volume, 0..=MAX_VOLUME, Some(100), "Volume da transmissão")
-                .labelled_by(volume.id);
-
-            ui.add_space(2.0);
             if audio.mode == AudioMode::Off && !audio.microphone {
-                ui.colored_label(
+                ui_area.colored_label(
                     YELLOW,
                     "Sem som de apps e sem microfone: a transmissão fica sem som.",
                 );
             }
-            ui.horizontal(|ui| {
-                let mic_icon = if audio.microphone { PixelIcon::MicOn } else { PixelIcon::MicOff };
-                let mic_color = if audio.microphone { GREEN } else { ACCENT };
-                let (m_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                paint_sprite(ui, m_rect, self.assets.icon(mic_icon), Color32::WHITE);
-                pixel_switch(ui, &mut audio.microphone, "Incluir meu microfone", mic_color);
+
+            // Vale para tudo o que sai na transmissão, programas e microfone juntos.
+            audio_row(ui, &self.assets, PixelIcon::Speaker, "Transmissão", |ui| {
+                let width = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(40.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    pixel_fader(
+                        ui,
+                        &mut audio.volume,
+                        0..=MAX_VOLUME,
+                        Some(100),
+                        "Volume da transmissão",
+                    )
+                    .on_hover_text(
+                        "Ajusta tudo o que quem assiste ouve, inclusive o microfone se ele \
+                         estiver ligado. O som no seu computador não muda.",
+                    );
+                });
+                let vol_color = if audio.volume > 100 { YELLOW } else { TEXT_PRIMARY };
+                ui.label(
+                    RichText::new(format!("{}%", audio.volume))
+                        .font(mono_font(13.0))
+                        .strong()
+                        .color(vol_color),
+                );
+            });
+            let mic_icon = if audio.microphone { PixelIcon::MicOn } else { PixelIcon::MicOff };
+            audio_row(ui, &self.assets, mic_icon, "Microfone", |ui| {
+                pixel_toggle(ui, &mut audio.microphone, "Incluir meu microfone", GREEN);
+                let (state, color) =
+                    if audio.microphone { ("ligado", GREEN) } else { ("desligado", TEXT_MUTED) };
+                ui.label(body_text(state, 12.5, color));
             });
         });
     }
 
     pub(super) fn controls(&mut self, ui: &mut Ui) {
-        let status = match &self.stream {
-            Stream::Live(session) => {
-                Some((session.status(), session.link.clone(), session.started))
-            }
-            _ => None,
-        };
-        #[cfg(debug_assertions)]
-        let preview_status = self.preview_live.then(|| {
-            (
-                preview_live_status(),
-                "https://keep.gg/s/preview".to_owned(),
-                now_secs().saturating_sub(254),
-            )
-        });
-        #[cfg(not(debug_assertions))]
-        let preview_status: Option<(Status, String, u64)> = None;
-
-        if let Some((status, link, started)) = status.or(preview_status) {
+        if let Some((status, link, started)) = self.live_view() {
             self.live_status(ui, &status, &link, started);
-            ui.add_space(6.0);
-            if broadcast_button(
-                ui,
-                &self.assets,
-                PixelIcon::Stop,
-                "Parar transmissão",
-                None,
-                RED,
-                RED_DARK,
-                RED,
-                self.attentive,
-            )
-            .clicked()
-            {
-                #[cfg(debug_assertions)]
+            let row = vec2(ui.available_width(), 54.0);
+            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                self.account_photo(ui, true);
+                let hotkey_text = self.hotkey_text();
+                if broadcast_button(
+                    ui,
+                    &self.assets,
+                    PixelIcon::Stop,
+                    "Parar transmissão",
+                    hotkey_text.as_deref(),
+                    RED,
+                    RED_DARK,
+                    RED,
+                    self.attentive,
+                )
+                .clicked()
                 {
-                    self.preview_live = false;
+                    #[cfg(debug_assertions)]
+                    {
+                        self.preview_live = false;
+                    }
+                    self.stop_stream();
                 }
-                self.stop_stream();
-            }
+            });
             return;
         }
         match self.stream {
             Stream::Starting | Stream::Stopping => {
+                self.account_row(ui);
                 ui.vertical_centered(|ui| {
                     ui.spinner();
                     let msg = if matches!(self.stream, Stream::Starting) && self.closing.is_none() {
@@ -687,6 +591,7 @@ impl KeepApp {
                 });
             }
             _ => {
+                self.account_row(ui);
                 let warning = self.selected_window_warning();
                 let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
                 let ready = self.source.is_some() && !blocked && self.start_guild().is_some();
@@ -695,21 +600,8 @@ impl KeepApp {
                 {
                     ui.colored_label(YELLOW, text);
                 }
-                ui.horizontal(|ui| {
-                    let (d_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    paint_sprite(ui, d_rect, self.assets.icon(PixelIcon::Discord), Color32::WHITE);
-                    pixel_switch(
-                        ui,
-                        &mut self.config.announce,
-                        "Avisar no chat do Discord",
-                        ACCENT_GLOW,
-                    );
-                });
-                ui.add_space(4.0);
-                let hotkey_text = match self.hotkey {
-                    Some((Some(keys), true)) => Some(keys.to_string()),
-                    _ => None,
-                };
+                ui.add_space(2.0);
+                let hotkey_text = self.hotkey_text();
                 let clicked = ui
                     .add_enabled_ui(ready, |ui| {
                         broadcast_button(
@@ -737,6 +629,67 @@ impl KeepApp {
         }
     }
 
+    /// O atalho em uso, para as teclinhas do botão grande.
+    fn hotkey_text(&self) -> Option<String> {
+        match self.hotkey {
+            Some((Some(keys), true)) => Some(keys.to_string()),
+            _ => None,
+        }
+    }
+
+    /// A foto da conta, com o LED do estado; clicar abre a conta nas Configurações.
+    fn account_photo(&mut self, ui: &mut Ui, live: bool) {
+        let Some(account) = &self.account else {
+            return;
+        };
+        let initial: String =
+            account.user.name.chars().take(1).flat_map(char::to_uppercase).collect();
+        let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, PHOTO), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Conta")
+        });
+        let ring = if live { GREEN } else { ACCENT_GLOW };
+        pixel_avatar(ui, rect, self.avatar.as_ref(), &initial, ring, ACCENT);
+        let led = Rect::from_min_size(rect.max - vec2(9.0, 9.0), vec2(12.0, 12.0));
+        ui.painter().rect_filled(led, CornerRadius::ZERO, INK);
+        let light = if live { RED } else { TEXT_MUTED };
+        ui.painter().rect_filled(led.shrink(2.0), CornerRadius::ZERO, light);
+        focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.on_hover_text("Conta").clicked() {
+            self.go_to(Screen::Settings, ui.input(|i| i.time));
+            self.show_account = true;
+        }
+    }
+
+    /// Quem está conectado, o aviso no chat e o estado do Keep.
+    fn account_row(&mut self, ui: &mut Ui) {
+        let Some(name) = self.account.as_ref().map(|account| account.user.name.clone()) else {
+            return;
+        };
+        let (mood, state) = self.status();
+        let color = status_color(mood);
+        ui.horizontal_top(|ui| {
+            self.account_photo(ui, false);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                let line = vec2(ui.available_width(), 22.0);
+                ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+                    toggle_chip(ui, &mut self.config.announce, "Avisar no chat");
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let name = body_text(&name, 16.0, TEXT_PRIMARY);
+                        ui.add(egui::Label::new(name).truncate().selectable(false));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
+                    ui.add(egui::Label::new(pixel_text(state, 10.0, color)).selectable(false));
+                });
+            });
+        });
+    }
+
     fn live_status(&mut self, ui: &mut Ui, status: &Status, link: &str, started: u64) {
         let (phase_color, phase_text) = match status.phase {
             Phase::Live => (RED, "AO VIVO"),
@@ -744,62 +697,42 @@ impl KeepApp {
             _ => (YELLOW, "Conectando…"),
         };
 
-        // HUD superior: LED pulsante, estado em texto, tempo no ar e espectadores.
+        // A faixa encosta nas bordas do rodapé; o fundo é pintado depois de medir.
+        let sides = ui.max_rect().x_range().expand(FOOTER_MARGIN.leftf());
+        let top = ui.cursor().top() - FOOTER_MARGIN.topf();
+        let background = ui.painter().add(Shape::Noop);
+
+        // LED, estado, tempo no ar e quem assiste.
         ui.horizontal(|ui| {
             let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            // Pisca só nos quadros que já acontecem.
             let pulse = (ui.ctx().input(|i| i.time) * 2.5).sin() > 0.0;
             ui.painter().rect_filled(led_rect, CornerRadius::ZERO, INK);
-            let led_inner = if pulse && status.phase == Phase::Live {
-                Color32::from_rgb(255, 148, 164)
-            } else {
-                phase_color
-            };
-            ui.painter().rect_filled(led_rect.shrink(1.5), CornerRadius::ZERO, led_inner);
+            let led_inner =
+                if pulse && status.phase == Phase::Live { LIVE_LED } else { phase_color };
+            ui.painter().rect_filled(led_rect.shrink(2.0), CornerRadius::ZERO, led_inner);
 
-            ui.label(pixel_text(phase_text, 14.0, phase_color));
-            ui.label(
-                RichText::new(format_elapsed(started, now_secs()))
-                    .font(mono_font(12.5))
-                    .color(TEXT_PRIMARY),
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
-                if status.phase == Phase::Live {
-                    let people = ui.label(body_text(
-                        audience(status.viewers.len(), status.connected),
-                        12.5,
-                        TEXT_SECONDARY,
-                    ));
-                    if !status.viewers.is_empty() {
-                        people.on_hover_text(status.viewers.join("\n"));
-                    }
+            let phase = pixel_text(phase_text, 14.0, phase_color);
+            ui.add(egui::Label::new(phase).selectable(false));
+            let elapsed = RichText::new(format_elapsed(started, now_secs()))
+                .font(mono_font(14.0))
+                .color(TEXT_PRIMARY);
+            ui.add(egui::Label::new(elapsed).selectable(false));
+            // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
+            if status.phase == Phase::Live {
+                // O espaço desta fonte é estreito demais ao lado dos algarismos: vão dois.
+                let text = format!("· {}", audience(status.viewers.len(), status.connected))
+                    .replace(' ', "  ");
+                let text = body_text(text, 13.0, TEXT_SECONDARY);
+                let people = ui.add(egui::Label::new(text).truncate().selectable(false));
+                if !status.viewers.is_empty() {
+                    people.on_hover_text(status.viewers.join("\n"));
                 }
-            });
-        });
-
-        // Medidor de áudio segmentado em LEDs pixelados
-        let level = status.audio_level.clamp(0.0, 1.0).sqrt();
-        let active_audio = self.config.audio.volume > 0
-            && (self.config.audio.microphone || self.config.audio.mode != AudioMode::Off);
-        segmented_vu_meter(ui, level, active_audio);
-
-        // Linha técnica (resolução · fps · bitrate · GPU/CPU · copiar link)
-        ui.horizontal(|ui| {
-            let details = ui.label(
-                RichText::new(quality_line(status)).font(mono_font(12.0)).color(TEXT_SECONDARY),
-            );
-            if !status.video.encoder.is_empty() {
-                details.on_hover_text(&status.video.encoder);
-            }
-            if status.video.width > 0 {
-                let hw_tag = if status.video.hardware { "GPU" } else { "CPU" };
-                let hw_color = if status.video.hardware { GREEN } else { YELLOW };
-                ui.label(pixel_text(hw_tag, 11.5, hw_color));
             }
         });
-        // Em outra linha: na janela mais estreita, os dados e o botão não cabem juntos.
-        ui.horizontal(|ui| {
+
+        let row = vec2(ui.available_width(), 24.0);
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
             // O botão mantém nome e posição; o aviso de cópia aparece ao lado.
             let fill = if self.link_copied { GREEN_DARK } else { SURFACE_ELEVATED };
             if pixel_button(
@@ -809,7 +742,7 @@ impl KeepApp {
                 "Copiar link",
                 fill,
                 INK,
-                vec2(106.0, 26.0),
+                vec2(106.0, 24.0),
             )
             .clicked()
             {
@@ -819,8 +752,16 @@ impl KeepApp {
             if self.link_copied {
                 ui.label(body_text("Link copiado", 12.0, GREEN));
             }
+            let level = status.audio_level.clamp(0.0, 1.0).sqrt();
+            let active_audio = self.config.audio.volume > 0
+                && (self.config.audio.microphone || self.config.audio.mode != AudioMode::Off);
+            segmented_vu_meter(ui, level, active_audio);
         });
+        ui.add_space(4.0);
 
+        let strip = Rect::from_x_y_ranges(sides, top..=ui.cursor().top());
+        ui.painter().set(background, live_strip(strip));
+        ui.add_space(4.0);
         let warnings = live_warnings(status);
         if let Some((worst, others)) = warnings.split_first() {
             ui.colored_label(YELLOW, *worst);
@@ -836,6 +777,21 @@ impl KeepApp {
         }
     }
 
+    /// A transmissão no ar (ou a prévia dela): estado, link e início.
+    fn live_view(&self) -> Option<(Status, String, u64)> {
+        #[cfg(debug_assertions)]
+        if self.preview_live {
+            let started = now_secs().saturating_sub(254);
+            return Some((preview_live_status(), "https://keep.gg/s/preview".to_owned(), started));
+        }
+        match &self.stream {
+            Stream::Live(session) => {
+                Some((session.status(), session.link.clone(), session.started))
+            }
+            _ => None,
+        }
+    }
+
     fn is_live_or_preview(&self) -> bool {
         #[cfg(debug_assertions)]
         if self.preview_live {
@@ -845,77 +801,219 @@ impl KeepApp {
     }
 }
 
-/// Lista estilo mesa de mixagem para programas WASAPI.
-fn app_mixer_list(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
-    let closed: Vec<String> =
-        audio.apps.iter().filter(|exe| !apps.iter().any(|a| &a.exe == *exe)).cloned().collect();
-    if apps.is_empty() && closed.is_empty() {
-        ui.label(body_text("Os programas aparecem aqui quando usam o som.", 12.5, TEXT_MUTED));
-    } else {
-        let rows: Vec<(&str, &str)> = apps
-            .iter()
-            .map(|a| (a.exe.as_str(), if a.playing { "tocando" } else { "" }))
-            .chain(closed.iter().map(|exe| (exe.as_str(), "fechado")))
-            .collect();
-
-        let available = ui.available_width();
-        egui::Frame::new()
-            .fill(SURFACE_SUNKEN)
-            .stroke(Stroke::new(1.0, INK))
-            .corner_radius(CornerRadius::same(PIXEL_RADIUS))
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_width(available - 16.0);
-                ScrollArea::vertical().id_salt("apps").max_height(APPS_HEIGHT).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for (exe, state) in rows {
-                        let marked = audio.apps.contains(exe);
-                        let mut toggled = marked;
-                        ui.horizontal(|ui| {
-                            let row_bg = if marked {
-                                Color32::from_rgba_unmultiplied(71, 82, 196, 36)
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let row_rect = Rect::from_min_size(
-                                ui.cursor().min,
-                                vec2(ui.available_width(), 22.0),
-                            );
-                            if marked {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::same(PIXEL_RADIUS),
-                                    row_bg,
-                                );
-                            }
-                            if ui.checkbox(&mut toggled, AudioApp::display_name(exe)).changed() {
-                                if toggled {
-                                    audio.apps.insert(exe.to_owned());
-                                } else {
-                                    audio.apps.remove(exe);
-                                }
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if state == "tocando" {
-                                    paint_mini_eq(ui);
-                                    ui.label(pixel_text("TOCANDO", 11.0, GREEN));
-                                } else if state == "fechado" {
-                                    ui.label(pixel_text("FECHADO", 11.0, TEXT_MUTED));
-                                }
-                            });
-                        });
-                    }
-                });
-            });
+/// O fundo da faixa ao vivo: vermelho-escuro pontilhado, com um filete em cima.
+fn live_strip(rect: Rect) -> Shape {
+    let mut mesh = egui::Mesh::default();
+    mesh.add_colored_rect(rect, LIVE_STRIP);
+    let dot = RED.gamma_multiply(0.18);
+    let mut y = rect.top() + 2.0;
+    while y < rect.bottom() - 2.0 {
+        let mut x = rect.left() + 2.0;
+        while x < rect.right() {
+            mesh.add_colored_rect(Rect::from_min_size(pos2(x, y), vec2(1.0, 1.0)), dot);
+            x += 4.0;
+        }
+        y += 4.0;
     }
-    if audio.apps.is_empty() {
-        ui.colored_label(YELLOW, "Nenhum app marcado: a transmissão fica sem som.");
+    let line = Rect::from_min_size(rect.min, vec2(rect.width(), 2.0));
+    mesh.add_colored_rect(line, RED);
+    let base = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max);
+    mesh.add_colored_rect(base, INK);
+    Shape::mesh(mesh)
+}
+
+/// Em que parte da lista de apps um programa aparece.
+#[derive(Debug, PartialEq)]
+pub(super) enum AppGroup {
+    Playing,
+    Marked,
+    Others,
+}
+
+impl AppGroup {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Playing => "TOCANDO AGORA",
+            Self::Marked => "MARCADOS",
+            Self::Others => "OUTROS",
+        }
     }
 }
 
-/// Pequeno indicador pixelado de atividade sonora ao lado de apps tocando.
-fn paint_mini_eq(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+pub(super) struct AppRow<'a> {
+    pub exe: &'a str,
+    pub group: AppGroup,
+    /// Marcado, mas fora da lista do Windows.
+    pub closed: bool,
+}
+
+/// Quem está tocando, depois os marcados (abertos ou não) e o resto, cada grupo em ordem
+/// alfabética do nome à vista.
+pub(super) fn app_rows<'a>(apps: &'a [AudioApp], marked: &'a BTreeSet<String>) -> Vec<AppRow<'a>> {
+    let open = apps.iter().map(|app| {
+        let group = if app.playing {
+            AppGroup::Playing
+        } else if marked.contains(&app.exe) {
+            AppGroup::Marked
+        } else {
+            AppGroup::Others
+        };
+        AppRow { exe: &app.exe, group, closed: false }
+    });
+    let closed = marked
+        .iter()
+        .filter(|exe| !apps.iter().any(|app| &app.exe == *exe))
+        .map(|exe| AppRow { exe, group: AppGroup::Marked, closed: true });
+    let mut rows: Vec<_> = open.chain(closed).collect();
+    rows.sort_by_cached_key(|row| {
+        let order = match row.group {
+            AppGroup::Playing => 0,
+            AppGroup::Marked => 1,
+            AppGroup::Others => 2,
+        };
+        (order, AudioApp::display_name(row.exe).to_lowercase())
+    });
+    rows
+}
+
+/// A lista de programas, ocupando toda a altura que a seção lhe dá.
+fn app_mixer_list(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
+    // O aviso reserva o pé da área; a lista fica com o resto.
+    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        if audio.apps.is_empty() {
+            ui.colored_label(YELLOW, "Nenhum app marcado: a transmissão fica sem som.");
+        }
+        ui.with_layout(Layout::top_down(Align::Min), |ui| app_box(ui, apps, audio));
+    });
+}
+
+fn app_box(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
+    let size = ui.available_size();
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    paint_pixel_box(ui, rect, SURFACE_SUNKEN, INK, None, None, None);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(2.0, 4.0))));
+    ui.shrink_clip_rect(rect.shrink(2.0));
+    let mut toggled = None;
+    let focus_id = ui.make_persistent_id("app-focus");
+    let previous: Option<(egui::Id, f32)> = ui.data(|data| data.get_temp(focus_id)).flatten();
+    let mut focused = None;
+    ScrollArea::vertical().id_salt("apps").auto_shrink(false).show(&mut ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let rows = app_rows(apps, &audio.apps);
+        if rows.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(8.0);
+                ui.label(body_text(
+                    "Os programas aparecem aqui quando usam o som.",
+                    12.5,
+                    TEXT_MUTED,
+                ));
+            });
+        }
+        let mut group = None;
+        for row in &rows {
+            if group != Some(&row.group) {
+                group = Some(&row.group);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(pixel_text(row.group.title(), 9.0, TEXT_MUTED));
+                });
+            }
+            if app_line(ui, row, audio.apps.contains(row.exe), previous, &mut focused) {
+                toggled = Some(row.exe.to_owned());
+            }
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(focus_id, focused));
+    if let Some(exe) = toggled
+        && !audio.apps.remove(&exe)
+    {
+        audio.apps.insert(exe);
+    }
+}
+
+/// Uma linha clicável por inteiro: caixa de marcar, nome e, à direita, o estado.
+///
+/// `previous` é a linha que tinha o foco no quadro anterior e onde ela estava.
+fn app_line(
+    ui: &mut Ui,
+    row: &AppRow<'_>,
+    marked: bool,
+    previous: Option<(egui::Id, f32)>,
+    focused: &mut Option<(egui::Id, f32)>,
+) -> bool {
+    let name = AudioApp::display_name(row.exe);
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 24.0));
+    // O id vem do programa, não do lugar: o foco o acompanha quando a lista se reordena.
+    let id = ui.make_persistent_id(("app", row.exe));
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), marked, &name)
+    });
+    // Rola só quando o foco chega ou a linha muda de lugar, para a roda do mouse valer.
+    if response.has_focus() {
+        let at = (id, rect.top() - ui.min_rect().top());
+        if previous != Some(at) || response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        *focused = Some(at);
+    }
+    let painter = ui.painter();
+    if marked {
+        let fill = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), 56);
+        painter.rect_filled(rect, CornerRadius::ZERO, fill);
+        let edge = Rect::from_min_size(rect.min, vec2(2.0, rect.height()));
+        painter.rect_filled(edge, CornerRadius::ZERO, ACCENT_GLOW);
+    } else if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::ZERO, SURFACE_ELEVATED);
+    }
+
+    let check = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), vec2(14.0, 14.0));
+    let frame = if marked { ACCENT_GLOW } else { BORDER_STEEL };
+    painter.rect_filled(check, CornerRadius::ZERO, frame);
+    let inside = if marked { ACCENT } else { SURFACE_SUNKEN };
+    painter.rect_filled(check.shrink(2.0), CornerRadius::ZERO, inside);
+    if marked {
+        painter.rect_filled(check.shrink(4.0), CornerRadius::ZERO, TEXT_PRIMARY);
+    }
+
+    let mut right = rect.right() - 8.0;
+    if row.closed {
+        let tag = painter.text(
+            pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            "FECHADO",
+            pixel_font(9.0),
+            TEXT_MUTED,
+        );
+        right = tag.left() - 8.0;
+        // Desenhado à mão; sem isto, leitores de tela não o veem.
+        ui.interact(tag, response.id.with("closed"), Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "FECHADO"));
+    } else if row.group == AppGroup::Playing {
+        let bars = Rect::from_center_size(pos2(right - 6.0, rect.center().y), vec2(12.0, 12.0));
+        paint_mini_eq(ui, bars);
+        right = bars.left() - 8.0;
+    }
+
+    let left = check.right() + 9.0;
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(name.clone(), body_font(13.0), TEXT_PRIMARY);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(0.0));
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    ui.painter().galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, TEXT_PRIMARY);
+    focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let clicked = response.clicked();
+    if elided {
+        response.on_hover_text(name);
+    }
+    clicked
+}
+
+/// Pequeno indicador pixelado de atividade sonora; só se mexe nos quadros que já acontecem.
+fn paint_mini_eq(ui: &Ui, rect: Rect) {
     let t = ui.ctx().input(|i| i.time) as f32;
     for idx in 0..3 {
         let wave = ((t * 5.0 + idx as f32 * 1.7).sin() * 0.5 + 0.5) * 7.0 + 3.0;
@@ -925,17 +1023,29 @@ fn paint_mini_eq(ui: &mut Ui) {
     }
 }
 
-fn mascot_tooltip(state: super::assets::MascotState) -> &'static str {
-    use super::assets::MascotState;
-    match state {
-        MascotState::Idle => "Keepinho · Estação pronta para transmitir",
-        MascotState::Prep => "Keepinho · Preparando equipamentos de sinal",
-        MascotState::Live => "Keepinho · Ao vivo na central de transmissão",
-        MascotState::Empty => "Keepinho · Ninguém ao vivo nos seus servidores",
-        MascotState::Warn => "Keepinho · Atenção necessária no sinal ou janela",
-        MascotState::Update => "Keepinho · Nova versão do Keep disponível",
-        MascotState::Ended => "Keepinho · Transmissão encerrada com sucesso",
-    }
+/// Linha fixa da seção de áudio: ícone, nome numa coluna e o controle.
+fn audio_row(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    icon: PixelIcon,
+    label: &str,
+    control: impl FnOnce(&mut Ui),
+) {
+    let size = vec2(ui.available_width(), AUDIO_ROW);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(size);
+        let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+        paint_sprite(ui, rect, assets.icon(icon), Color32::WHITE);
+        ui.allocate_ui_with_layout(
+            vec2(86.0, AUDIO_ROW),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(86.0);
+                ui.label(body_text(label, 13.0, TEXT_SECONDARY));
+            },
+        );
+        control(ui);
+    });
 }
 
 fn now_secs() -> u64 {
@@ -993,7 +1103,8 @@ fn mode_help(mode: AudioMode) -> &'static str {
 /// Quantos assistem e, se alguém ainda não recebe o vídeo, quantos.
 fn audience(viewers: usize, connected: u32) -> String {
     match viewers.saturating_sub(connected as usize) {
-        0 => watching(viewers),
+        0 if viewers == 0 => watching(viewers),
+        0 => format!("{viewers} assistindo"),
         waiting => format!("{viewers} na sala · {waiting} ainda sem vídeo"),
     }
 }
@@ -1024,8 +1135,8 @@ fn more_warnings(extra: usize) -> Option<String> {
     }
 }
 
-/// Tamanho, fluidez e limite do vídeo.
-fn quality_line(status: &Status) -> String {
+/// Tamanho, fluidez e limite do vídeo que está sendo enviado.
+fn live_summary(status: &Status) -> String {
     let video = &status.video;
     let sent = format!("{:.1}", status.bitrate_kbps as f32 / 1000.0).replace('.', ",");
     format!("{}×{} · {} fps · {sent} Mbps", video.width, video.height, video.fps)
@@ -1045,7 +1156,7 @@ fn parse_megabits(text: &str) -> Option<f64> {
 /// O que a linha "Qualidade" mostra fechada.
 fn summary(config: &Config) -> String {
     let mut text = format!(
-        "{} · {} fps · {}",
+        "{} · {} fps · até {}",
         config.resolution.label(),
         config.fps,
         megabits(config.max_bitrate_kbps as f32 / 1000.0)
@@ -1072,7 +1183,12 @@ mod tests {
             app.audio_section(ui);
         });
         let update = output.platform_output.accesskit_update.unwrap();
-        for name in ["Limite", "Volume da transmissão"] {
+        // O volume se chama pelo próprio controle: o texto à vista é só “Transmissão”.
+        assert!(update.nodes.iter().any(|(_, node)| {
+            node.role() == Role::Slider && node.label() == Some("Volume da transmissão")
+        }));
+        {
+            let name = "Limite";
             let id = update
                 .nodes
                 .iter()
@@ -1165,6 +1281,30 @@ mod tests {
     }
 
     #[test]
+    fn playing_apps_come_first_then_marked_then_the_rest_each_alphabetical() {
+        let app = |exe: &str, playing| AudioApp { exe: exe.to_owned(), playing };
+        let apps = [
+            app("zoom.exe", false),
+            app("spotify.exe", true),
+            app("discord.exe", false),
+            app("jogo.exe", true),
+        ];
+        let marked = BTreeSet::from(["jogo.exe".into(), "emulador.exe".into(), "zoom.exe".into()]);
+        let rows = app_rows(&apps, &marked);
+        let rows: Vec<_> = rows.iter().map(|r| (r.exe, &r.group, r.closed)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("jogo.exe", &AppGroup::Playing, false),
+                ("spotify.exe", &AppGroup::Playing, false),
+                ("emulador.exe", &AppGroup::Marked, true),
+                ("zoom.exe", &AppGroup::Marked, false),
+                ("discord.exe", &AppGroup::Others, false),
+            ]
+        );
+    }
+
+    #[test]
     fn reconnecting_does_not_show_the_previous_audience() {
         use crate::ui::widgets::tests::{frame, labels};
         let mut app = crate::ui::test_support::app_without_tasks();
@@ -1203,7 +1343,7 @@ mod tests {
         let focused = frame(&context, &[], |ui| app.quality_section(ui));
         assert!(has_ring(&focused));
         let names = labels(&focused);
-        let name = "Qualidade: 1080p · 60 fps · 8 Mbps".to_owned();
+        let name = "Qualidade: 1080p · 60 fps · até 8 Mbps".to_owned();
         assert!(names.contains(&name), "{names:?}");
         assert!(!names.contains(&"Resolução".to_owned()), "já estava aberta");
 
@@ -1218,10 +1358,10 @@ mod tests {
     #[test]
     fn says_who_is_still_without_video() {
         assert_eq!(audience(0, 0), "ninguém assistindo");
-        assert_eq!(audience(2, 2), "2 pessoas assistindo");
+        assert_eq!(audience(2, 2), "2 assistindo");
         assert_eq!(audience(2, 1), "2 na sala · 1 ainda sem vídeo");
         assert_eq!(audience(3, 0), "3 na sala · 3 ainda sem vídeo");
-        assert_eq!(audience(1, 2), "1 pessoa assistindo");
+        assert_eq!(audience(1, 2), "1 assistindo");
     }
 
     #[test]
@@ -1259,17 +1399,17 @@ mod tests {
         status.video.height = 1080;
         status.video.fps = 60;
         status.video.encoder = "NVIDIA H.264 Encoder MFT".to_owned();
-        assert_eq!(quality_line(&status), "1920×1080 · 60 fps · 7,9 Mbps");
+        assert_eq!(live_summary(&status), "1920×1080 · 60 fps · 7,9 Mbps");
     }
 
     #[test]
     fn summarizes_the_quality() {
         let mut config = Config { max_bitrate_kbps: 8_000, fps: 60, ..Config::default() };
-        assert_eq!(summary(&config), "1080p · 60 fps · 8 Mbps");
+        assert_eq!(summary(&config), "1080p · 60 fps · até 8 Mbps");
         config.resolution = Resolution::Source;
         config.fps = 30;
         config.max_bitrate_kbps = 7_500;
         config.stretch = true;
-        assert_eq!(summary(&config), "Original · 30 fps · 7,5 Mbps · esticada");
+        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps · esticada");
     }
 }

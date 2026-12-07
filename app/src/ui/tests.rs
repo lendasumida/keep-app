@@ -6,11 +6,11 @@ use super::stream::logo_scale;
 use super::updates::{CHECK_FAILED, check_failed_text};
 use super::{
     Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
-    VOLUME_SETTLE, config_to_save, config_to_write, finish_login, follow_rejected_switch,
-    hotkey_needs_request, idle_source, merge_windows, missing_text, newly_shown, save_changes,
-    screen_notice, start_warning,
+    VOLUME_SETTLE, config_to_save, config_to_write, finish_login, fit_window,
+    follow_rejected_switch, hotkey_needs_request, idle_source, logical_size, merge_windows,
+    missing_text, newly_shown, save_changes, screen_notice, start_warning,
     test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started},
-    volume_deferred, window_label,
+    volume_deferred, window_label, window_size_to_keep,
 };
 use eframe::egui;
 use keep::{
@@ -604,12 +604,13 @@ mod controls {
     };
 
     use eframe::egui::{
-        Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
+        self, Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
         text_edit::TextEditState,
     };
     use keep::{
         account::{Account, Restored},
-        config::{Config, SavedSource},
+        audio::sessions::AudioApp,
+        config::{AudioMode, Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
         server::{
@@ -624,11 +625,15 @@ mod controls {
 
     use crate::ui::{
         Adding, AdminResult, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Op, Screen, Stream,
-        VOLUME_SETTLE, test_support::*,
+        VOLUME_SETTLE,
+        test_support::*,
+        titlebar::TITLE_BAR,
+        widgets::{BACKGROUND, broadcast_content_width, shortcut_keys, theme},
     };
 
     const START: &str = "Iniciar transmissão";
     const STOP: &str = "Parar transmissão";
+    const LIVE_BADGE: &str = "AO VIVO: voltar para a transmissão";
     const TAKEN: &str = "Outro programa já usa essa combinação. Escolha outra.";
 
     fn ready() -> KeepApp {
@@ -652,15 +657,514 @@ mod controls {
         app.receive(&context);
     }
 
+    fn commands(output: &egui::FullOutput) -> Vec<String> {
+        let root = &output.viewport_output[&egui::ViewportId::ROOT];
+        root.commands.iter().map(|command| format!("{command:?}")).collect()
+    }
+
     #[test]
-    fn the_quality_row_sits_inside_the_video_source() {
+    fn the_title_bar_buttons_minimize_maximize_and_close() {
         let mut app = ready();
-        let video = position(&mut app, "FONTE DE VÍDEO, MONITOR").y;
-        let capture = position(&mut app, "Padrão").y;
-        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · 8 Mbps").y;
-        let audio = position(&mut app, "MESA DE ÁUDIO, WASAPI").y;
-        assert!(video < capture && capture < quality && quality < audio);
+        for (label, expected) in [
+            ("Minimizar", "Minimized(true)"),
+            ("Maximizar", "Maximized(true)"),
+            ("Fechar", "Close"),
+        ] {
+            let output = click_and_output(&mut app, label);
+            assert!(commands(&output).iter().any(|c| c == expected), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_title_bar_shows_on_every_screen() {
+        let mut signed_out = app_with_recorded_tasks();
+        assert!(has_button(&mut signed_out, "Fechar"));
+        assert!(shows(&mut signed_out, "KEEP"));
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        assert!(has_button(&mut app, "Fechar"));
+        assert!(shows(&mut app, "KEEP"));
+    }
+
+    #[test]
+    fn pressing_an_edge_asks_windows_to_resize() {
+        let mut app = ready();
+        draw(&mut app, Vec::new());
+        let pos = egui::pos2(1.0, 300.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+        };
+        let output = draw(&mut app, vec![press]);
+        assert!(commands(&output).iter().any(|c| c == "BeginResize(West)"));
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeWest);
+    }
+
+    /// Os pedidos feitos ao Windows ao clicar, ou clicar duas vezes, num ponto.
+    fn commands_of_clicks(
+        app: &mut KeepApp,
+        pos: egui::Pos2,
+        times: usize,
+        maximized: bool,
+    ) -> Vec<String> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for _ in 0..times {
+            events.extend([button(true), button(false)]);
+        }
+        let context = app.mailbox.context.clone();
+        let mut sent = Vec::new();
+        for event in [None].into_iter().chain(events.into_iter().map(Some)) {
+            let mut input = egui::RawInput {
+                events: event.into_iter().collect(),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                focused: true,
+                ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(maximized);
+            let mut output = context.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+            sent.extend(commands(&output));
+        }
+        sent
+    }
+
+    #[test]
+    fn a_press_on_the_resize_edge_does_not_reach_the_title_bar() {
+        let corner = egui::pos2(SIZE.x - 2.0, 2.0);
+        let sent = commands_of_clicks(&mut ready(), corner, 1, false);
+        assert!(sent.iter().any(|c| c == "BeginResize(NorthEast)"), "{sent:?}");
+        assert!(!sent.iter().any(|c| c == "Close"), "{sent:?}");
+        let top = egui::pos2(100.0, 2.0);
+        let sent = commands_of_clicks(&mut ready(), top, 2, false);
+        assert!(!sent.iter().any(|c| c.starts_with("Maximized")), "{sent:?}");
+        // Maximizada n\u{e3}o redimensiona: o canto continua sendo do Fechar.
+        let sent = commands_of_clicks(&mut ready(), corner, 1, true);
+        assert!(sent.iter().any(|c| c == "Close"), "{sent:?}");
+    }
+    #[test]
+    fn the_transition_leaves_the_title_bar_alone() {
+        let mut app = ready();
+        app.animations = true;
+        draw(&mut app, Vec::new());
+        app.go_to(Screen::Settings, 0.0);
+        app.transition.as_mut().expect("transi\u{e7}\u{e3}o").started =
+            app.mailbox.context.input(|i| i.time) - 0.1;
+        let output = draw(&mut app, Vec::new());
+        let blocks: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.fill == BACKGROUND && shape.rect.size().max_elem() <= 16.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().all(|rect| rect.top() >= TITLE_BAR), "{blocks:?}");
+    }
+
+    /// Cada tela, com nomes compridos e o que costuma aparecer nela.
+    fn crowded_screens() -> Vec<(&'static str, KeepApp)> {
+        let long = "Um nome comprido demais para caber numa linha da janela estreita do Keep";
+        let mut stream = ready();
+        set_guilds(&mut stream, vec![guild("1", long, KeepState::Approved, true)]);
+        stream.apps = vec![app_entry(&format!("{}.exe", "aplicativo".repeat(8)), true)];
+
+        let mut except = ready();
+        except.config.audio.mode = AudioMode::SystemExcept;
+
+        let mut live = ready();
+        on_air(&mut live);
+
+        let mut owner = owner_area(vec![
+            asked_by_someone("5", long),
+            seen_as("6", long, KeepState::Approved),
+            seen_as("7", long, KeepState::Rejected),
+        ]);
+        open_fold(&mut owner, "Cloudflare TURN");
+        open_fold(&mut owner, "Consumo por live");
+
+        let mut server = mine(TurnSource::Own);
+        server.name = long.to_owned();
+
+        vec![
+            ("transmiss\u{e3}o", stream),
+            ("tudo menos um", except),
+            ("ao vivo", live),
+            ("entrada", app_with_recorded_tasks()),
+            ("dono", owner),
+            ("servidor", options_of(server)),
+            ("servidor sem retransmiss\u{e3}o", options_of(mine(TurnSource::None))),
+        ]
+    }
+
+    #[test]
+    fn at_the_minimum_width_no_label_or_button_wraps_or_leaves_the_window() {
+        use egui::accesskit::Role;
+
+        let single_line =
+            [Role::Button, Role::CheckBox, Role::Heading, Role::ComboBox, Role::RadioButton];
+        let mut problems = Vec::new();
+        for (screen, mut app) in crowded_screens() {
+            let wide = nodes_at_width(&mut app, 1200.0);
+            let narrow = nodes_at_width(&mut app, 440.0);
+            // Texto pintado \u{e0} m\u{e3}o pode vazar do bot\u{e3}o sem que o controle cres\u{e7}a.
+            let buttons: Vec<_> = narrow
+                .iter()
+                .filter(|node| node.role() == Role::Button)
+                .filter_map(|node| node.bounds())
+                .collect();
+            for clipped in draw_at_width(&mut app, 440.0).shapes {
+                let egui::Shape::Text(text) = &clipped.shape else { continue };
+                let rect = text.visual_bounding_rect();
+                let said = &text.galley.job.text;
+                if rect.right() > 440.5 {
+                    problems.push(format!("{screen}: texto {said:?} sai {rect:?}"));
+                }
+                let (x, y) = (f64::from(rect.center().x), f64::from(rect.center().y));
+                for b in &buttons {
+                    let inside = b.x0 < x && x < b.x1 && b.y0 < y && y < b.y1;
+                    let leaks =
+                        f64::from(rect.left()) < b.x0 - 1.0 || f64::from(rect.right()) > b.x1 + 1.0;
+                    if inside && leaks {
+                        problems.push(format!(
+                            "{screen}: texto {said:?} vaza do bot\u{e3}o {b:?} {rect:?}"
+                        ));
+                    }
+                }
+            }
+            for node in narrow {
+                let Some(b) = node.bounds() else { continue };
+                let name = node.label().or_else(|| node.value());
+                let height = b.y1 - b.y0;
+                if b.x1 > 440.5 || b.x0 < -0.5 {
+                    problems.push(format!(
+                        "{screen}: {:?} {name:?} sai {}..{}",
+                        node.role(),
+                        b.x0,
+                        b.x1
+                    ));
+                }
+                let usual = wide
+                    .iter()
+                    .filter(|other| other.role() == node.role())
+                    .filter(|other| other.label().or_else(|| other.value()) == name)
+                    .filter_map(|other| other.bounds())
+                    .map(|other| other.y1 - other.y0)
+                    .fold(None, |most: Option<f64>, h| Some(most.map_or(h, |most| most.max(h))));
+                if single_line.contains(&node.role())
+                    && (height >= 60.0 || usual.is_some_and(|usual| height > usual + 1.0))
+                {
+                    problems.push(format!(
+                        "{screen}: {:?} {name:?} quebra {usual:?} {height}",
+                        node.role()
+                    ));
+                }
+                if node.role() == Role::Label && usual.is_some_and(|usual| height > usual + 1.0) {
+                    eprintln!("quebra (r\u{f3}tulo) {screen}: {name:?}");
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    #[test]
+    fn the_shortcut_is_split_into_keys() {
+        assert_eq!(shortcut_keys("Ctrl+Shift+F9"), ["Ctrl", "Shift", "F9"]);
+        assert_eq!(shortcut_keys("F9"), ["F9"]);
+    }
+
+    #[test]
+    fn the_start_button_fits_a_long_shortcut_at_the_minimum_width() {
+        // Janela de 440: o botão tem a largura menos a barra lateral (68) e as margens (28).
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let button = 440.0 - 68.0 - 28.0;
+            for keys in [Some("Ctrl+Alt+Shift+F12"), None] {
+                let width = broadcast_content_width(ui, "Iniciar transmissão", keys);
+                assert!(width <= button - 24.0, "{keys:?}: {width}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_footer_shows_who_is_signed_in_with_the_chat_toggle_on_the_same_line() {
+        let mut app = ready();
+        app.hotkey = Some((Some(Hotkey::default()), true));
+        let name = position(&mut app, "Prévia");
+        let chip = position(&mut app, "Avisar no chat");
+        assert!((name.y - chip.y).abs() < 2.0, "{name:?} {chip:?}");
+        assert!(position(&mut app, "EM ESPERA").y > name.y);
+        assert!(position(&mut app, "Iniciar transmissão (Ctrl+Shift+F9)").y > chip.y);
+    }
+
+    #[test]
+    fn the_chat_toggle_turns_the_announcement_on_and_off() {
+        let mut app = ready();
+        let before = app.config.announce;
+        click(&mut app, "Avisar no chat");
+        assert_eq!(app.config.announce, !before);
+    }
+
+    #[test]
+    fn clicking_the_photo_opens_the_account_settings() {
+        let mut app = ready();
+        click(&mut app, "Conta");
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(shows(&mut app, "CONTA"));
+    }
+
+    #[test]
+    fn a_long_name_is_shortened_and_the_toggle_stays_inside_at_440() {
+        let mut app = ready();
+        app.account.as_mut().unwrap().user.name = "Um nome de usuário muito comprido demais".into();
+        let (_, right) = spans_at_width(&mut app, "Avisar no chat", 440.0)[0];
+        assert!(right <= 440.0 - 14.0, "{right}");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_air_the_live_strip_sits_right_above_the_stop_button() {
+        let mut app = ready();
+        app.preview_live = true;
+        let audio = position(&mut app, "ÁUDIO, WASAPI").y;
+        let live = position(&mut app, "AO VIVO").y;
+        let copy = position(&mut app, "Copiar link").y;
+        let stop = position(&mut app, STOP).y;
+        assert!(audio < live && live < copy && copy < stop, "{audio} {live} {copy} {stop}");
+        assert!(shows(&mut app, "·  3  assistindo"));
+        assert!(shows(&mut app, "Conta"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_air_the_numbers_move_under_quality() {
+        let mut app = ready();
+        app.preview_live = true;
+        let quality = position(&mut app, "QUALIDADE").y;
+        let numbers = position(&mut app, "1920×1080 · 60 fps · 7,9 Mbps").y;
+        let audio = position(&mut app, "ÁUDIO, WASAPI").y;
+        assert!(numbers > quality && numbers < audio);
+        assert!(shows(&mut app, "GPU"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_air_the_footer_stays_inside_the_smallest_window() {
+        let mut app = ready();
+        app.preview_live = true;
+        app.link_copied = true;
+        app.hotkey = Some((Some(Hotkey::default()), true));
+        for label in ["Copiar link", "Parar transmissão (Ctrl+Shift+F9)", "·  3  assistindo"] {
+            let (left, right) = spans_at_width(&mut app, label, 440.0)[0];
+            assert!(left >= 68.0 && right <= 440.0 - 14.0, "{label}: {left}..{right}");
+        }
+    }
+
+    #[test]
+    fn the_screen_reads_server_then_screen_then_audio() {
+        let mut app = ready();
+        let server = position(&mut app, "SERVIDOR").y;
+        let screen = position(&mut app, "TELA, MONITOR").y;
+        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps").y;
+        let audio = position(&mut app, "ÁUDIO, WASAPI").y;
+        assert!(server < screen && screen < quality && quality < audio);
+        assert!(!shows(&mut app, "MESA DE ÁUDIO, WASAPI"));
         assert!(!texts(&mut app).iter().any(|text| text.starts_with("Proporção")));
+    }
+    fn app_entry(exe: &str, playing: bool) -> AudioApp {
+        AudioApp { exe: exe.to_owned(), playing }
+    }
+
+    #[test]
+    fn the_volume_and_microphone_rows_stay_put_in_every_audio_mode() {
+        let mut app = ready();
+        let in_apps = position(&mut app, "Volume da transmissão").y;
+        let mic_apps = position(&mut app, "Incluir meu microfone").y;
+        for mode in [AudioMode::System, AudioMode::SystemExcept, AudioMode::Off] {
+            app.config.audio.mode = mode;
+            assert_eq!(position(&mut app, "Volume da transmissão").y, in_apps, "{mode:?}");
+            assert_eq!(position(&mut app, "Incluir meu microfone").y, mic_apps, "{mode:?}");
+        }
+        assert!(mic_apps > in_apps, "o microfone fica na linha de baixo");
+    }
+
+    #[test]
+    fn with_no_apps_the_list_explains_and_the_volume_is_still_there() {
+        let mut app = ready();
+        app.apps.clear();
+        app.config.audio.apps.clear();
+        assert!(shows(&mut app, "Os programas aparecem aqui quando usam o som."));
+        assert!(shows(&mut app, "Volume da transmissão"));
+    }
+
+    #[test]
+    fn a_long_app_name_is_shortened_and_stays_inside_the_window() {
+        let long = format!("{}.exe", "programa-com-nome-enorme-".repeat(4));
+        let mut app = ready();
+        app.apps = vec![app_entry(&long, true)];
+        let name = AudioApp::display_name(&long);
+        let (left, right) = spans_at_width(&mut app, &name, 440.0)[0];
+        assert!(left >= 0.0 && right <= 440.0 - 14.0, "{left}..{right}");
+    }
+
+    #[test]
+    fn the_volume_and_microphone_rows_are_in_sight_without_scrolling() {
+        let size = egui::vec2(500.0, 760.0);
+        let mut app = ready();
+        app.apps = (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect();
+        for marked in [false, true] {
+            if marked {
+                app.config.audio.apps.insert("app00.exe".into());
+            }
+            for mode in [AudioMode::Apps, AudioMode::System, AudioMode::SystemExcept] {
+                app.config.audio.mode = mode;
+                let mic = rects_at(&mut app, "Incluir meu microfone", size)[0];
+                let footer = rects_at(&mut app, "Conta", size)[0];
+                assert!(mic.bottom() <= footer.top(), "{mode:?}: {mic:?} sob {footer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn in_the_smallest_window_the_app_list_keeps_a_usable_height() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = ready();
+        app.apps = (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect();
+        let first = rects_at(&mut app, "App00", size)[0];
+        let volume = rects_at(&mut app, "Volume da transmissão", size)[0];
+        assert!(volume.top() - first.top() >= 100.0, "{first:?} {volume:?}");
+    }
+
+    #[test]
+    fn scrolling_the_smallest_window_does_not_stretch_the_app_list() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = ready();
+        let height = |app: &mut KeepApp| {
+            let heading = rects_at(app, "\u{c1}UDIO, WASAPI", size)[0];
+            rects_at(app, "Volume da transmiss\u{e3}o", size)[0].top() - heading.top()
+        };
+        let before = height(&mut app);
+        let over_the_page = egui::pos2(250.0, 200.0);
+        draw_sized(&mut app, vec![egui::Event::PointerMoved(over_the_page)], size);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::default(),
+        };
+        draw_sized(&mut app, vec![wheel], size);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        assert_eq!(height(&mut app), before);
+    }
+
+    /// Leva o foco do teclado à linha do app, como um leitor de tela faria.
+    fn focus_app(app: &mut KeepApp, name: &str, size: egui::Vec2) {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        for _ in 0..3 {
+            draw_sized(app, Vec::new(), size);
+        }
+        let output = draw_sized(app, Vec::new(), size);
+        let update = output.platform_output.accesskit_update.expect("árvore");
+        let (target, _) =
+            update.nodes.iter().find(|(_, node)| node.label() == Some(name)).expect("o app");
+        let focus = egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: *target,
+            data: None,
+        });
+        draw_sized(app, vec![focus], size);
+    }
+
+    fn many_apps() -> Vec<AudioApp> {
+        (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect()
+    }
+
+    #[test]
+    fn the_keyboard_stays_on_the_same_app_when_the_list_reorders() {
+        let mut app = ready();
+        app.apps = vec![app_entry("alfa.exe", false), app_entry("beta.exe", false)];
+        focus_app(&mut app, "Beta", SIZE);
+        press(&mut app, Key::Space, Modifiers::NONE);
+        assert_eq!(Vec::from_iter(&app.config.audio.apps), ["beta.exe"]);
+        // Marcado, o Beta subiu para cima do Alfa; o foco vai junto.
+        press(&mut app, Key::Space, Modifiers::NONE);
+        assert!(app.config.audio.apps.is_empty(), "{:?}", app.config.audio.apps);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_away_from_the_focused_app() {
+        let size = egui::vec2(500.0, 760.0);
+        let mut app = ready();
+        app.apps = many_apps();
+        focus_app(&mut app, "App00", size);
+        let before = rects_at(&mut app, "App00", size)[0];
+        draw_sized(&mut app, vec![egui::Event::PointerMoved(before.center())], size);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::default(),
+        };
+        draw_sized(&mut app, vec![wheel], size);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        let after = rects_at(&mut app, "App00", size);
+        assert!(
+            after.first().is_none_or(|after| after.top() < before.top() - 100.0),
+            "a lista voltou para o app focado: {before:?} {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_focused_app_that_moves_is_scrolled_back_into_sight() {
+        let size = egui::vec2(500.0, 760.0);
+        let mut app = ready();
+        app.apps = many_apps();
+        focus_app(&mut app, "App29", size);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        let bottom = rects_at(&mut app, "App29", size)[0];
+        press(&mut app, Key::Space, Modifiers::NONE);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        // Foi para o topo, em MARCADOS: precisa continuar à vista, abaixo do seletor.
+        let moved = rects_at(&mut app, "App29", size)[0];
+        let heading = rects_at(&mut app, "ÁUDIO, WASAPI", size)[0];
+        assert!(moved.top() > heading.bottom() && moved.top() < bottom.top(), "{moved:?}");
+    }
+
+    #[test]
+    fn marking_an_app_in_the_list_keeps_it_in_the_selection() {
+        let mut app = ready();
+        app.apps = vec![app_entry("jogo.exe", true)];
+        click(&mut app, "Jogo");
+        assert!(app.config.audio.apps.contains("jogo.exe"));
+        click(&mut app, "Jogo");
+        assert!(app.config.audio.apps.is_empty());
     }
 
     #[test]
@@ -674,6 +1178,164 @@ mod controls {
         assert!(!shows(&mut app, START));
         // Outro clique no mesmo lugar não pede uma segunda.
         click_at(&mut app, button);
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn the_settings_cover_the_window_without_the_rail_or_the_footer() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        assert!(!has_button(&mut app, "Central de Transmissão"));
+        assert!(!shows(&mut app, START));
+        let about = concat!("SOBRE, v", env!("CARGO_PKG_VERSION"));
+        let order = ["CONTA", "DISCORD", "ATALHO", "JANELA E SONS", about]
+            .map(|title| position(&mut app, title).y);
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+    }
+
+    #[test]
+    fn on_air_the_settings_show_a_live_badge_that_goes_back() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        assert!(!has_button(&mut app, LIVE_BADGE));
+        on_air(&mut app);
+        assert!(!shows(&mut app, STOP));
+        click(&mut app, LIVE_BADGE);
+        assert_eq!(app.screen, Screen::Stream);
+    }
+
+    #[test]
+    fn the_shortcut_keys_are_shown_as_keys_and_still_wait_for_a_new_one() {
+        let mut app = ready();
+        add_tray(&mut app);
+        app.config.hotkey = true;
+        click(&mut app, "Configurações");
+        click(&mut app, "Teclas do atalho: Ctrl+Shift+F9");
+        assert!(app.capturing);
+        assert!(shows(&mut app, "Esc cancela"));
+    }
+
+    #[test]
+    fn the_owner_sections_start_closed_with_a_summary() {
+        let mut app = settings_of(true);
+        app.usage = Some((
+            Instant::now(),
+            Ok(RelayUsage {
+                state: RelayState::Ok,
+                used_bytes: Some(20_000_000_000),
+                limit_bytes: 1_000_000_000_000,
+                window_days: 31,
+                owner: true,
+            }),
+        ));
+        app.report = Some(Ok(RelayReport {
+            state: RelayState::Ok,
+            days: 31,
+            total_bytes: 41_000_000_000,
+            unattributed_bytes: 0,
+            hosts: Vec::new(),
+        }));
+        shows(&mut app, OWNER_PANEL);
+        owner_answers(&mut app, Ok(vec![asked_by_someone("5", "Servidor E")]));
+        assert!(shows(&mut app, OWNER_PANEL));
+        assert!(has_button(&mut app, "Cloudflare TURN: 980 GB disponíveis"));
+        assert!(has_button(&mut app, "Consumo por live: 31 dias · 41,0 GB"));
+        assert!(has_button(&mut app, "Servidores do Keep: 1 pedido"));
+        assert!(!shows(&mut app, "Franquia de retransmissão"));
+        assert!(!has_button(&mut app, APPROVE));
+        click(&mut app, "Cloudflare TURN: 980 GB disponíveis");
+        assert!(shows(&mut app, "Franquia de retransmissão"));
+        click(&mut app, "Cloudflare TURN: 980 GB disponíveis");
+        assert!(!shows(&mut app, "Franquia de retransmissão"));
+    }
+
+    #[test]
+    fn the_server_options_cover_the_window_too() {
+        let mut app = options_of(mine(TurnSource::None));
+        assert!(!has_button(&mut app, "Central de Transmissão"));
+        assert!(!has_button(&mut app, "Configurações"));
+        assert!(!shows(&mut app, START));
+        on_air(&mut app);
+        click(&mut app, LIVE_BADGE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+    }
+
+    #[test]
+    fn opening_the_settings_dissolves_and_lands_on_them() {
+        let mut app = ready();
+        app.animations = true;
+        click(&mut app, "Configurações");
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(app.transition.is_some());
+        wait(&mut app, 0.5);
+        assert!(app.transition.is_none());
+        assert!(shows(&mut app, "CONTA"));
+    }
+
+    #[test]
+    fn esc_goes_back_with_the_same_transition() {
+        let mut app = ready();
+        app.animations = true;
+        click(&mut app, "Configurações");
+        wait(&mut app, 0.5);
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.transition.is_some());
+    }
+
+    #[test]
+    fn a_click_in_the_first_half_does_not_reach_the_screen_that_is_leaving() {
+        let mut app = ready();
+        let chip = position(&mut app, "Avisar no chat");
+        let before = app.config.announce;
+        app.animations = true;
+        click(&mut app, "Configurações");
+        click_at(&mut app, chip);
+        assert_eq!(app.config.announce, before);
+        wait(&mut app, 0.5);
+        assert!(app.transition.is_none());
+        assert_eq!(app.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn the_screen_that_is_leaving_is_not_greyed_out() {
+        let mut app = ready();
+        app.animations = true;
+        click(&mut app, "Configurações");
+        assert!(is_enabled(&mut app, "Conta"));
+        assert!(app.transition.is_some());
+    }
+
+    #[test]
+    fn a_key_in_the_first_half_does_not_reach_the_screen_that_is_leaving() {
+        let mut app = ready();
+        focus(&mut app, "Avisar no chat");
+        let before = app.config.announce;
+        app.animations = true;
+        let now = app.mailbox.context.input(|input| input.time);
+        app.go_to(Screen::Settings, now);
+        press(&mut app, Key::Space, Modifiers::NONE);
+        assert_eq!(app.config.announce, before);
+    }
+
+    #[test]
+    fn leaving_the_server_options_never_shows_them_empty() {
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, "segredo");
+        app.animations = true;
+        click(&mut app, "Voltar (Esc)");
+        assert!(app.guild_admin.is_none() && !field_remembers(&app));
+        assert!(app.transition.is_some());
+        assert!(!has_button(&mut app, "Voltar (Esc)"), "já é a tela de destino");
+    }
+
+    #[test]
+    fn leaving_with_the_transition_does_not_ask_the_owner_list_again() {
+        let mut app = owner_area(Vec::new());
+        app.animations = true;
+        click(&mut app, "Voltar (Esc)");
+        wait(&mut app, 0.5);
         assert!(started().is_empty());
     }
 
@@ -712,13 +1374,14 @@ mod controls {
         let before = app.config.hotkey_keys;
         app.config.hotkey = true;
         click(&mut app, "Configurações");
-        click(&mut app, &before.to_string());
+        let field = format!("Teclas do atalho: {before}");
+        click(&mut app, &field);
         assert!(shows(&mut app, "Esc cancela"));
         // O Esc desiste da escolha e fica nas Configurações.
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert!(!app.capturing);
         assert_eq!((app.screen, app.config.hotkey_keys), (Screen::Settings, before));
-        click(&mut app, &before.to_string());
+        click(&mut app, &field);
         press(&mut app, Key::F8, Modifiers::CTRL);
         assert!(!app.capturing);
         assert_eq!(app.config.hotkey_keys, Hotkey::new(true, false, false, "F8").unwrap());
@@ -741,15 +1404,15 @@ mod controls {
     }
 
     #[test]
-    fn a_stream_can_be_stopped_from_the_settings() {
+    fn a_stream_is_stopped_from_the_settings_through_the_live_badge() {
         let mut app = ready();
         on_air(&mut app);
         click(&mut app, "Configurações");
+        click(&mut app, LIVE_BADGE);
         click(&mut app, STOP);
         assert_eq!(started(), ["stop"]);
         assert!(matches!(app.stream, Stream::Stopping));
         assert!(shows(&mut app, "Encerrando…"));
-        assert_eq!(app.screen, Screen::Settings);
     }
 
     #[test]
@@ -819,7 +1482,7 @@ mod controls {
         assert!(!shows(&mut app, TAKEN));
 
         // Enquanto se escolhe outra, o atalho é solto: apertá-lo não pode transmitir.
-        let current = app.config.hotkey_keys.to_string();
+        let current = format!("Teclas do atalho: {}", app.config.hotkey_keys);
         click(&mut app, &current);
         app.sync_tray();
         assert_eq!(tray.borrow().hotkeys.last(), Some(&None));
@@ -864,6 +1527,24 @@ mod controls {
     }
 
     #[test]
+    fn signing_out_lives_in_the_account_section_of_the_settings() {
+        let mut app = ready();
+        assert!(!has_button(&mut app, "Sair da conta"));
+        click(&mut app, "Configurações");
+        assert!(shows(&mut app, "CONTA"));
+        click(&mut app, "Sair da conta");
+        assert!(app.account.is_none());
+    }
+
+    #[test]
+    fn signing_out_waits_for_the_stream_to_stop() {
+        let mut app = ready();
+        on_air(&mut app);
+        click(&mut app, "Configurações");
+        assert!(!is_enabled(&mut app, "Sair da conta"));
+    }
+
+    #[test]
     fn signing_out_forgets_the_session_through_the_window_system() {
         thread_local! { static FORGOTTEN: Cell<bool> = const { Cell::new(false) }; }
         let mut app = ready();
@@ -871,12 +1552,12 @@ mod controls {
             FORGOTTEN.set(true);
             Ok(())
         };
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(FORGOTTEN.get());
         assert!(app.account.is_none());
         assert!(shows(&mut app, "Entrar com Discord"));
     }
-
     #[test]
     fn an_outdated_session_asks_to_sign_in_again() {
         const NOTICE: &str = "Entre de novo para ver seus servidores.";
@@ -919,6 +1600,7 @@ mod controls {
     fn signing_out_reports_if_the_session_cannot_be_removed_from_disk() {
         let mut app = ready();
         app.system.forget_account = || anyhow::bail!("arquivo inacessível");
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(app.account.is_none());
         assert!(shows(
@@ -951,6 +1633,7 @@ mod controls {
         app.refresh_usage(true);
         let request = app.usage_request.clone().unwrap();
         let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(app.usage_request.is_none());
         assert!(request.load(std::sync::atomic::Ordering::Acquire));
@@ -1033,6 +1716,7 @@ mod controls {
         let context = app.mailbox.context.clone();
         app.mailbox.post(Event::Usage(request.clone(), Ok(owner_usage()), account.clone()));
         app.receive(&context);
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         app.mailbox.post(Event::Report(request, Ok(empty_report()), account));
         app.receive(&context);
@@ -1433,6 +2117,7 @@ mod controls {
         app.refresh_guilds(true);
         let request = app.guilds_request.clone().unwrap();
         let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(app.guilds_request.is_none() && app.guilds.is_none());
         assert!(request.load(std::sync::atomic::Ordering::Acquire));
@@ -1978,16 +2663,16 @@ mod controls {
     }
 
     #[test]
-    fn a_stream_that_dropped_does_not_make_the_mascot_celebrate() {
-        use crate::ui::assets::MascotState;
+    fn a_stream_that_dropped_is_not_shown_as_ended() {
+        use crate::ui::Mood;
 
         let mut app = ready();
         app.error = Some("A transmissão caiu.".to_owned());
         app.stopped();
         app.error = None;
-        assert!(!matches!(app.mascot_state().0, MascotState::Ended));
+        assert!(!matches!(app.status().0, Mood::Ended));
         app.stopped();
-        assert!(matches!(app.mascot_state().0, MascotState::Ended));
+        assert!(matches!(app.status().0, Mood::Ended));
     }
 
     #[test]
@@ -2794,11 +3479,11 @@ mod controls {
     #[test]
     fn the_relay_panel_is_the_owners_and_the_privacy_notice_is_everyones() {
         let mut app = settings_of(true);
-        assert!(shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(has_button(&mut app, "Cloudflare TURN"));
         assert!(shows(&mut app, "Aviso de privacidade"));
 
         let mut app = settings_of(false);
-        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(!has_button(&mut app, "Cloudflare TURN"));
         assert!(shows(&mut app, "Aviso de privacidade"));
     }
 
@@ -2807,7 +3492,7 @@ mod controls {
         let mut app = ready();
         app.screen = Screen::Settings;
         // Quem diz se a pessoa é o dono é essa consulta.
-        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(!has_button(&mut app, "Cloudflare TURN"));
         assert!(app.usage_request.is_some());
     }
 
@@ -3003,6 +3688,8 @@ mod controls {
                 "Sair da conta" => {
                     app.log_out();
                 }
+                // A tela do servidor cobre a barra lateral: aqui a troca vem por fora.
+                "Configurações" => app.screen = Screen::Settings,
                 "Esc" => {
                     // Com o campo em edição, o primeiro Esc é dele.
                     press(&mut app, Key::Escape, Modifiers::NONE);
@@ -3233,12 +3920,12 @@ mod controls {
     fn an_expired_session_on_the_server_screen_keeps_the_stop_button() {
         let mut app = options_of(mine(TurnSource::None));
         on_air(&mut app);
-        assert!(shows(&mut app, STOP));
+        assert!(has_button(&mut app, LIVE_BADGE));
         paste_token(&mut app, "segredo");
         click(&mut app, CONNECT);
         admin_answers(&mut app, AdminResult::Saved(Err(Unauthorized.into())));
         assert!(app.account.is_some());
-        assert!(shows(&mut app, STOP));
+        assert!(has_button(&mut app, LIVE_BADGE), "o caminho até o botão de parar");
         assert!(shows(&mut app, "Entre com o Discord novamente."));
         assert_eq!(typed_token(&app), ("", ""));
 
@@ -3423,7 +4110,7 @@ mod controls {
         assert!(spans(&mut app, REMOVE).iter().all(|(_, right)| *right <= SIZE.x));
     }
 
-    const OWNER_PANEL: &str = "SERVIDORES DO KEEP";
+    const OWNER_PANEL: &str = "DONO DO KEEP, SÓ VOCÊ VÊ";
     const APPROVE: &str = "Aprovar";
     const REJECT: &str = "Recusar";
     const BLOCK: &str = "Bloquear";
@@ -3441,6 +4128,16 @@ mod controls {
 
     fn seen_as(id: &str, name: &str, keep: KeepState) -> Guild {
         guild(id, name, keep, false)
+    }
+
+    /// Abre uma das linhas do dono, qualquer que seja o resumo dela.
+    fn open_fold(app: &mut KeepApp, title: &str) {
+        let summary = format!("{title}: ");
+        let name = texts(app)
+            .into_iter()
+            .find(|text| text == title || text.starts_with(&summary))
+            .unwrap_or_else(|| panic!("sem a linha {title}"));
+        click(app, &name);
     }
 
     /// As Configurações abertas por quem é, ou não, o dono do Keep.
@@ -3486,6 +4183,7 @@ mod controls {
         let mut app = settings_of(true);
         shows(&mut app, OWNER_PANEL);
         owner_answers(&mut app, Ok(guilds));
+        open_fold(&mut app, "Servidores do Keep");
         started();
         app
     }
@@ -3527,6 +4225,7 @@ mod controls {
     #[test]
     fn the_owner_list_is_asked_once_each_time_the_settings_open() {
         let mut app = settings_of(true);
+        open_fold(&mut app, "Servidores do Keep");
         assert!(shows(&mut app, "Consultando os servidores…"));
         shows(&mut app, OWNER_PANEL);
         assert_eq!(started(), ["owner-guilds"]);
@@ -3751,7 +4450,7 @@ mod controls {
     #[test]
     fn a_failed_owner_list_can_be_asked_again() {
         let mut app = settings_of(true);
-        shows(&mut app, OWNER_PANEL);
+        open_fold(&mut app, "Servidores do Keep");
         owner_answers(&mut app, Err(anyhow::anyhow!("sem rede")));
         assert!(shows(&mut app, "Sem rede"));
         started();
@@ -3789,7 +4488,7 @@ mod controls {
         click(&mut app, APPROVE);
         decided(&mut app, Err(Unauthorized.into()));
         assert!(app.account.is_some());
-        assert!(shows(&mut app, STOP));
+        assert!(has_button(&mut app, LIVE_BADGE), "o caminho até o botão de parar");
         assert!(shows(&mut app, "Entre com o Discord novamente."));
 
         let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
@@ -3998,22 +4697,25 @@ fn a_dropped_photo_stays_dropped_when_its_late_answer_arrives() {
 fn the_window_never_ends_smaller_than_the_minimum_or_bigger_than_the_screen() {
     use eframe::egui::vec2;
 
-    use crate::ui::fit_window;
+    use crate::ui::fit_to_screen;
 
     let margin = vec2(16.0, 90.0);
 
     // Janela normal numa tela grande: não muda.
-    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(1920.0, 1080.0), margin);
+    let (min, size) = fit_to_screen(vec2(500.0, 760.0), vec2(1920.0, 1080.0), margin);
     assert_eq!((min, size), (vec2(440.0, 560.0), vec2(500.0, 760.0)));
     // Interface a 150%: a mesma janela passa a ter 333×507 pontos e cresce até o mínimo.
-    let (_, size) =
-        fit_window(vec2(500.0 / 1.5, 760.0 / 1.5), vec2(1920.0 / 1.5, 1080.0 / 1.5), margin / 1.5);
+    let (_, size) = fit_to_screen(
+        vec2(500.0 / 1.5, 760.0 / 1.5),
+        vec2(1920.0 / 1.5, 1080.0 / 1.5),
+        margin / 1.5,
+    );
     assert_eq!(size, vec2(440.0, 560.0));
     // Tela baixa: a janela cabe nela, mesmo que o padrão seja mais alto.
-    let (_, size) = fit_window(vec2(500.0, 760.0), vec2(1280.0, 720.0), margin);
+    let (_, size) = fit_to_screen(vec2(500.0, 760.0), vec2(1280.0, 720.0), margin);
     assert_eq!(size, vec2(500.0, 630.0));
     // Tela menor que o mínimo: o mínimo cede.
-    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(400.0, 500.0), margin);
+    let (min, size) = fit_to_screen(vec2(500.0, 760.0), vec2(400.0, 500.0), margin);
     assert_eq!((min, size), (vec2(384.0, 410.0), vec2(384.0, 410.0)));
 }
 
@@ -4136,4 +4838,27 @@ mod window_icons {
             assert_eq!(before, after, "os ícones da janela não podem mudar");
         }
     }
+}
+
+#[test]
+fn the_window_size_is_kept_only_after_it_settles() {
+    let t0 = Instant::now();
+    let mut seen = None;
+    let ms = |ms| t0 + Duration::from_millis(ms);
+    assert_eq!(window_size_to_keep(&mut seen, Some([600, 800]), t0), None);
+    assert_eq!(window_size_to_keep(&mut seen, Some([620, 800]), ms(500)), None);
+    assert_eq!(window_size_to_keep(&mut seen, Some([620, 800]), ms(1600)), Some([620, 800]));
+    // Maximizada, minimizada ou escondida chega como None e nunca grava.
+    assert_eq!(window_size_to_keep(&mut seen, None, ms(5000)), None);
+}
+
+#[test]
+fn the_kept_size_ignores_the_interface_zoom() {
+    assert_eq!(logical_size(egui::vec2(400.0, 560.0), 1.5), [600, 840]);
+}
+
+#[test]
+fn a_window_never_opens_larger_than_the_monitor() {
+    assert_eq!(fit_window([3000, 2000], Some(egui::vec2(1920.0, 1040.0))), [1920, 1040]);
+    assert_eq!(fit_window([600, 800], None), [600, 800]);
 }

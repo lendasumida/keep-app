@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use anyhow::Result;
-use eframe::egui::{self, Align, ComboBox, Layout, TextEdit, Ui, text_edit::TextEditState, vec2};
+use eframe::egui::{self, ComboBox, TextEdit, Ui, text_edit::TextEditState, vec2};
 use keep::{
     account::Account,
     server::{
@@ -26,7 +26,7 @@ use super::{
     settings::{relay_report, relay_usage},
     widgets::{
         GREEN, INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        cancel_button, help, pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_text,
+        cancel_button, help, pixel_button, pixel_fader, section,
     },
 };
 
@@ -165,7 +165,7 @@ impl KeepApp {
         self.close_guild_admin();
         self.leave_for_stream();
         self.guild_admin = Some(GuildAdmin { guild_id, ..GuildAdmin::default() });
-        self.screen = Screen::Guild;
+        self.go_to(Screen::Guild, self.mailbox.context.input(|i| i.time));
         // A situação mostrada é a de agora, não a de minutos atrás.
         self.reload_guilds();
     }
@@ -182,7 +182,7 @@ impl KeepApp {
             self.forget_token_field();
         }
         if self.screen == Screen::Guild {
-            self.screen = Screen::Stream;
+            self.go_to(Screen::Stream, self.mailbox.context.input(|i| i.time));
         }
     }
 
@@ -555,21 +555,11 @@ impl KeepApp {
     }
 
     pub(super) fn guild_header(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.set_min_height(38.0);
-            if pixel_icon_button(ui, &self.assets, PixelIcon::Back, "Voltar (Esc)", false).clicked()
-            {
-                self.close_guild_admin();
-            }
-            ui.label(pixel_text("OPÇÕES DO SERVIDOR", 17.0, TEXT_PRIMARY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.guild_admin.as_ref().is_some_and(|admin| admin.running.is_some()) {
-                    ui.spinner();
-                }
-            });
-        });
+        let busy = self.guild_admin.as_ref().is_some_and(|admin| admin.running.is_some());
+        if self.screen_header(ui, "OPÇÕES DO SERVIDOR", busy) {
+            self.close_guild_admin();
+        }
     }
-
     pub(super) fn guild_screen(&mut self, ui: &mut Ui) {
         self.refresh_guilds(false);
         let Some(guild) = self.admin_guild().cloned() else {
@@ -651,7 +641,7 @@ impl KeepApp {
 }
 
 fn status_panel(ui: &mut Ui, assets: &PixelAssets, guild: &Guild, click: &mut Option<Click>) {
-    pixel_panel(ui, assets, Some(PixelIcon::Discord), "STATUS", None, |ui| {
+    section(ui, assets, Some(PixelIcon::Discord), "STATUS", None, |ui| {
         ui.add(egui::Label::new(body_text(&guild.name, 14.0, TEXT_PRIMARY)).truncate());
         let (text, color) = match guild.keep {
             _ if guild.bot_missing => ("O bot saiu", YELLOW),
@@ -680,7 +670,7 @@ fn channel_panel(
     guild: &Guild,
     click: &mut Option<Click>,
 ) {
-    pixel_panel(ui, assets, Some(PixelIcon::Broadcast), "CANAL DE AVISO", None, |ui| {
+    section(ui, assets, Some(PixelIcon::Broadcast), "CANAL DE AVISO", None, |ui| {
         match &admin.channels {
             None => {
                 ui.label(body_text("Consultando os canais…", 12.5, TEXT_MUTED));
@@ -732,7 +722,7 @@ fn cloudflare_panel(
     token_url: &str,
     click: &mut Option<Click>,
 ) {
-    pixel_panel(ui, assets, Some(PixelIcon::Cloud), "CLOUDFLARE", None, |ui| {
+    section(ui, assets, Some(PixelIcon::Cloud), "CLOUDFLARE", None, |ui| {
         match guild.turn {
             TurnSource::Own => connected(ui, assets, admin, click),
             TurnSource::Legacy => {
@@ -893,7 +883,7 @@ fn remove_panel(
     guild: &Guild,
     click: &mut Option<Click>,
 ) {
-    pixel_panel(ui, assets, None, "REMOVER", None, |ui| {
+    section(ui, assets, None, "REMOVER", None, |ui| {
         let gone = "A configuração é apagada e o bot sai do servidor.";
         ui.label(body_text(gone, 12.5, TEXT_SECONDARY));
         let text = if admin.confirm_remove.is_some() {

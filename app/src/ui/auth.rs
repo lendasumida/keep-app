@@ -128,7 +128,7 @@ impl KeepApp {
         self.report = None;
         self.account = None;
         self.avatar = None;
-        self.screen = Screen::Stream;
+        self.go_to(Screen::Stream, self.mailbox.context.input(|i| i.time));
         if let Err(error) = forgotten {
             log::warn!("a saída da conta não foi gravada: {error:#}");
             self.fail(

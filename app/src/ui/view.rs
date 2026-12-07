@@ -7,88 +7,91 @@ use super::{
     assets::PixelIcon,
     widgets::{
         BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, SURFACE,
-        SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text,
-        paint_dither_rect, paint_sprite, pixel_button, pixel_font, pixel_text,
+        SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text, paint_sprite,
+        pixel_button, pixel_font, pixel_text,
     },
 };
 
+/// A faixa ao vivo avança sobre estas margens para encostar nas bordas do rodapé.
+pub(super) const FOOTER_MARGIN: egui::Margin = egui::Margin::symmetric(14, 12);
+
 impl KeepApp {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
+        let now = ui.input(|i| i.time);
+        let maximized = ui.input(|i| i.viewport().maximized == Some(true));
+        // Primeiro, por cima de todas as telas; como a do Windows, atende mesmo fechando.
+        super::titlebar::title_bar(ui, maximized);
         if self.restarting || self.closing.is_some() {
             ui.disable();
         }
+        // Abaixo da barra de título: onde os blocos da transição são pintados.
+        let area = ui.available_rect_before_wrap();
         // Antes de tudo: as teclas apertadas agora são do novo atalho.
         self.capture_hotkey(ui);
         if self.screen != Screen::Stream && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Com uma lista aberta ou um campo em edição, o Esc é deles.
             let busy = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
             if !busy {
-                self.screen = Screen::Stream;
+                self.go_to(Screen::Stream, now);
             }
         }
-        let header_frame = egui::Frame::new()
-            .fill(SURFACE_HEADER)
-            .stroke(Stroke::new(1.5, INK))
-            .inner_margin(egui::Margin::symmetric(14, 10));
+        let header_frame =
+            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(14, 10));
         let footer_frame = egui::Frame::new()
             .fill(SURFACE)
             .stroke(Stroke::new(1.5, INK))
-            .inner_margin(egui::Margin::symmetric(14, 10));
+            .inner_margin(FOOTER_MARGIN);
         let signed_in = self.account.is_some();
         // O Esc acima só marca a saída; quem apaga o que a tela guardava é isto.
         self.close_guild_admin_if_away();
 
-        // Antes das outras áreas, para ocupar a altura toda.
-        self.sidebar(ui);
-        match self.screen {
-            Screen::Stream if signed_in => {
-                egui::Panel::top("header").frame(header_frame).show_separator_line(false).show(
-                    ui,
-                    |ui| {
-                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
-                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
-                        self.header(ui);
-                    },
-                );
-            }
-            Screen::Stream => {}
-            Screen::Settings => {
-                egui::Panel::top("settings-header")
-                    .frame(header_frame)
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
-                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
-                        self.settings_header(ui);
-                    });
-            }
-            Screen::Guild => {
-                egui::Panel::top("guild-header")
-                    .frame(header_frame)
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
-                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
-                        self.guild_header(ui);
-                    });
+        // Até a metade da transição, a tela à vista ainda é a anterior, e não aceita
+        // cliques nem teclas. Ela não é desabilitada, para não ficar cinza.
+        let mut shown = self.screen;
+        if let Some(transition) = &self.transition {
+            match super::transition::progress(transition, now) {
+                Some(progress) if !super::transition::shows_destination(progress) => {
+                    shown = transition.from;
+                    ui.input_mut(|input| input.events.retain(|event| !from_keyboard(event)));
+                }
+                Some(_) => {}
+                None => self.transition = None,
             }
         }
-        let streaming = !matches!(self.stream, Stream::Idle);
-        #[cfg(debug_assertions)]
-        let streaming = streaming || self.preview_live;
-        if signed_in && (self.screen == Screen::Stream || streaming) {
-            egui::Panel::bottom("controls")
-                .frame(footer_frame)
-                .show_separator_line(false)
-                .show(ui, |ui| self.controls(ui));
+        // As outras telas cobrem a janela: sem a barra lateral e sem o rodapé.
+        match shown {
+            Screen::Stream => {
+                // Antes das outras áreas, para ocupar a altura toda.
+                self.sidebar(ui);
+                if signed_in {
+                    egui::Panel::bottom("controls")
+                        .frame(footer_frame)
+                        .show_separator_line(false)
+                        .show(ui, |ui| self.controls(ui));
+                }
+            }
+            Screen::Settings => {
+                let header = egui::Panel::top("settings-header")
+                    .frame(header_frame)
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.settings_header(ui));
+                underline(ui, header.response.rect);
+            }
+            Screen::Guild => {
+                let header = egui::Panel::top("guild-header")
+                    .frame(header_frame)
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.guild_header(ui));
+                underline(ui, header.response.rect);
+            }
         }
         let body =
             egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(14, 12));
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
-            ScrollArea::vertical().id_salt(self.screen).auto_shrink(false).show(ui, |ui| {
+            ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 self.messages(ui);
-                match self.screen {
+                match shown {
                     Screen::Stream if signed_in => self.stream_screen(ui),
                     Screen::Stream => self.welcome(ui),
                     Screen::Settings => self.settings_screen(ui),
@@ -99,6 +102,18 @@ impl KeepApp {
         // A barra lateral e o rodapé podem ter trocado de tela neste quadro.
         self.close_guild_admin_if_away();
         self.leave_owner_area_if_away();
+        if let Some(transition) = &self.transition
+            && let Some(progress) = super::transition::progress(transition, now)
+        {
+            let seed = transition.started.to_bits();
+            super::transition::paint(&super::frame::overlay(ui), area, progress, seed);
+            // Já no quadro da troca, para valer no clique seguinte.
+            if !super::transition::shows_destination(progress) {
+                block_pointer(ui, area);
+            }
+            ui.ctx().request_repaint();
+        }
+        super::titlebar::resize_edges(ui, maximized);
         // Por último, para ficar por cima de tudo: a borda da janela.
         let focused = ui.input(|i| i.viewport().focused != Some(false));
         super::frame::paint_border(ui, focused);
@@ -180,6 +195,33 @@ impl KeepApp {
             self.error = None;
         }
     }
+}
+
+/// Uma área transparente por cima de tudo em `area`: o mouse não alcança o que está embaixo.
+fn block_pointer(ui: &Ui, area: egui::Rect) {
+    egui::Area::new(egui::Id::unique("keep-transition-blocker"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(area.min)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| ui.allocate_rect(area, egui::Sense::click_and_drag()));
+}
+
+fn from_keyboard(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut
+            | egui::Event::Ime(_)
+    )
+}
+
+/// O filete que separa o cabeçalho do conteúdo.
+fn underline(ui: &Ui, header: egui::Rect) {
+    let line = egui::Rect::from_min_max(header.left_bottom() - vec2(0.0, 2.0), header.max);
+    ui.painter().rect_filled(line, CornerRadius::ZERO, INK);
 }
 
 fn alert_frame(ui: &mut Ui, accent: Color32, content: impl FnOnce(&mut Ui)) {

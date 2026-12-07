@@ -22,7 +22,7 @@ use super::{
     guild_admin::CONFIRM_AFTER,
     widgets::{
         INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        pixel_button, pixel_icon_button, pixel_panel, pixel_text,
+        fold_row, pixel_button, pixel_icon_button, pixel_text,
     },
 };
 
@@ -257,15 +257,28 @@ impl KeepApp {
         }
     }
 
-    /// Só aparece para o dono do Keep.
+    /// A linha dos servidores, dentro da parte do dono. A lista é pedida com ela fechada,
+    /// para o resumo contar os pedidos.
     pub(super) fn owner_settings(&mut self, ui: &mut Ui) {
-        if !matches!(&self.usage, Some((_, Ok(usage))) if usage.owner) {
-            return;
+        // De saída, as Configurações ainda são desenhadas por um instante: nada é pedido.
+        if self.screen == Screen::Settings {
+            self.refresh_owner_guilds();
         }
-        self.refresh_owner_guilds();
+        let pending = match &self.owner_guilds {
+            Some(Ok(guilds)) => {
+                guilds.iter().filter(|guild| guild.keep == KeepState::Pending).count()
+            }
+            _ => 0,
+        };
+        let summary = match pending {
+            0 => None,
+            1 => Some("1 pedido".to_owned()),
+            n => Some(format!("{n} pedidos")),
+        };
+        let summary = summary.as_deref().map(|text| (text, YELLOW));
         let assets = Arc::clone(&self.assets);
         let (mut refresh, mut click, mut warned) = (false, None, None);
-        pixel_panel(ui, &assets, Some(PixelIcon::Discord), "SERVIDORES DO KEEP", None, |ui| {
+        fold_row(ui, "owner-guilds", "Servidores do Keep", summary, |ui| {
             ui.horizontal(|ui| {
                 ui.label(body_text("Quem pode usar o seu Keep", 13.0, TEXT_SECONDARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

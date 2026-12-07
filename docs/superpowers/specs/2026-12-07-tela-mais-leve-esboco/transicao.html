@@ -1,0 +1,100 @@
+<style>
+  .demo-row { display:flex; gap:24px; flex-wrap:wrap; justify-content:center; }
+  .demo { display:flex; flex-direction:column; align-items:center; gap:10px; }
+  .stage-wrap { position:relative; width:440px; height:752px; background:#0b0c12; }
+  .stage-wrap > .k { position:absolute; inset:0; }
+  .overlay { position:absolute; left:2px; right:2px; top:36px; bottom:2px; overflow:hidden; background:#12131d; display:none; }
+  .overlay .main { width:100%; height:100%; overflow:hidden; }
+  .cells { position:absolute; left:2px; right:2px; top:36px; bottom:2px; pointer-events:none; display:grid; }
+  .cells i { background:#12131d; opacity:0; }
+  .bands { position:absolute; left:2px; right:2px; top:36px; bottom:2px; pointer-events:none; display:flex; flex-direction:column; }
+  .bands i { flex:1; background:#4752c4; transform:scaleX(0); transform-origin:left; box-shadow: inset 0 -2px 0 #161317; }
+  .demo button { font-family:monospace; font-weight:700; padding:8px 14px; background:#4752c4; color:#fff; border:2px solid #161317; box-shadow:2px 2px 0 #0a0b12; cursor:pointer; }
+  .live-pill { display:none; }
+</style>
+
+<h2>Configurações cobrindo a janela inteira, com transição</h2>
+<p class="subtitle">As Configurações agora tomam a janela toda, abaixo da barra de título: somem a barra lateral e o rodapé. Clique em <b>Abrir / fechar</b> em cada exemplo para ver a transição (ou na engrenagem e na seta de voltar, dentro da tela). Todas duram menos de 1/4 de segundo e só redesenham enquanto acontecem.</p>
+
+<div class="demo-row">
+  <div class="demo" data-kind="slide">
+    <div class="stage-wrap"></div>
+    <button>Abrir / fechar</button>
+    <div class="options"><div class="option" data-choice="slide" onclick="toggleSelect(this)"><div class="letter">A</div><div class="content"><h3>Deslizar em degraus</h3><p>A tela entra pela direita em 6 saltos, sem movimento liso, como em jogo antigo. Na volta, sai pela direita do mesmo jeito.</p></div></div></div>
+  </div>
+  <div class="demo" data-kind="dissolve">
+    <div class="stage-wrap"></div>
+    <button>Abrir / fechar</button>
+    <div class="options"><div class="option" data-choice="dissolve" onclick="toggleSelect(this)"><div class="letter">B</div><div class="content"><h3>Dissolver em pixels</h3><p>Blocos de 16 px cobrem a tela em ordem embaralhada e depois se desfazem já mostrando a outra.</p></div></div></div>
+  </div>
+  <div class="demo" data-kind="bands">
+    <div class="stage-wrap"></div>
+    <button>Abrir / fechar</button>
+    <div class="options"><div class="option" data-choice="bands" onclick="toggleSelect(this)"><div class="letter">C</div><div class="content"><h3>Persiana</h3><p>Faixas azuis atravessam a tela da esquerda para a direita, uma atrás da outra, e se recolhem revelando a outra tela.</p></div></div></div>
+  </div>
+</div>
+
+<script>
+(async () => {
+  const get = async (f) => new DOMParser().parseFromString(await (await fetch('/files/' + f)).text(), 'text/html');
+  const v7 = await get('layout-pixel-v7.html');
+  const cfg = await get('layout-config-v2.html');
+  // estilos das duas páginas
+  for (const doc of [v7, cfg]) doc.querySelectorAll('style').forEach(s => document.head.appendChild(s.cloneNode(true)));
+  const mainK = v7.querySelector('.k');
+  const cfgMain = cfg.querySelector('.k .main');
+  const wait = (ms) => new Promise(r => setTimeout(r, ms));
+
+  document.querySelectorAll('.demo').forEach(demo => {
+    const kind = demo.dataset.kind;
+    const wrap = demo.querySelector('.stage-wrap');
+    const k = mainK.cloneNode(true);
+    wrap.appendChild(k);
+    const overlay = document.createElement('div'); overlay.className = 'overlay';
+    overlay.appendChild(cfgMain.cloneNode(true));
+    wrap.appendChild(overlay);
+    let open = false, busy = false;
+
+    async function slide(show) {
+      const steps = 6, ms = 180;
+      overlay.style.display = 'block';
+      for (let i = 0; i <= steps; i++) {
+        const t = show ? 1 - i / steps : i / steps;
+        overlay.style.transform = `translateX(${Math.round(t * 436 / 4) * 4}px)`;
+        await wait(ms / steps);
+      }
+      if (!show) overlay.style.display = 'none';
+      overlay.style.transform = '';
+    }
+    async function dissolve(show) {
+      const cols = 28, rows = 45;
+      const g = document.createElement('div'); g.className = 'cells';
+      g.style.gridTemplateColumns = `repeat(${cols},1fr)`; g.style.gridTemplateRows = `repeat(${rows},1fr)`;
+      const cells = []; for (let i = 0; i < cols * rows; i++) { const c = document.createElement('i'); g.appendChild(c); cells.push(c); }
+      wrap.appendChild(g);
+      const order = cells.map((c, i) => [Math.random(), c]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+      const frames = 5, per = Math.ceil(order.length / frames);
+      for (let f = 0; f < frames; f++) { order.slice(f * per, (f + 1) * per).forEach(c => c.style.opacity = 1); await wait(20); }
+      overlay.style.display = show ? 'block' : 'none';
+      for (let f = 0; f < frames; f++) { order.slice(f * per, (f + 1) * per).forEach(c => c.style.opacity = 0); await wait(20); }
+      g.remove();
+    }
+    async function bands(show) {
+      const n = 10; const b = document.createElement('div'); b.className = 'bands';
+      const items = []; for (let i = 0; i < n; i++) { const e = document.createElement('i'); b.appendChild(e); items.push(e); }
+      wrap.appendChild(b);
+      const steps = 4;
+      for (let f = 0; f < steps + n / 2; f++) { items.forEach((e, i) => { const p = Math.min(Math.max(f - i / 2, 0), steps) / steps; e.style.transform = `scaleX(${p})`; }); await wait(14); }
+      overlay.style.display = show ? 'block' : 'none';
+      items.forEach(e => e.style.transformOrigin = 'right');
+      for (let f = 0; f < steps + n / 2; f++) { items.forEach((e, i) => { const p = 1 - Math.min(Math.max(f - i / 2, 0), steps) / steps; e.style.transform = `scaleX(${p})`; }); await wait(14); }
+      b.remove();
+    }
+    const run = { slide, dissolve, bands }[kind];
+    async function toggle() { if (busy) return; busy = true; open = !open; await run(open); busy = false; }
+    demo.querySelector('button').onclick = toggle;
+    k.querySelectorAll('.rail .b').forEach(el => { if (el.querySelector('img[src*="gear"]')) { el.style.cursor = 'pointer'; el.onclick = () => { if (!open) toggle(); }; } });
+    overlay.querySelectorAll('.shead .ib').forEach(el => { el.style.cursor = 'pointer'; el.onclick = () => { if (open) toggle(); }; });
+  });
+})();
+</script>
