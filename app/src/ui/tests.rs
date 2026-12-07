@@ -1606,6 +1606,122 @@ mod controls {
         assert!(shows(&mut app, "O Windows não conseguiu iniciar a tarefa. Tente de novo."));
     }
 
+    fn fits_the_window(app: &mut KeepApp, label: &str) {
+        let found = spans(app, label);
+        assert!(!found.is_empty(), "{label} não está na tela");
+        for (left, right) in found {
+            assert!(left >= 0.0 && right <= SIZE.x, "{label}: de {left} a {right}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_server_name_stays_inside_the_window() {
+        // O Discord aceita 100 caracteres; sem espaços é o pior caso.
+        let long = "W".repeat(100);
+        let mut app = choosing(vec![addable("3", &long)]);
+        fits_the_window(&mut app, &long);
+        fits_the_window(&mut app, "Cancelar");
+        let pos = position(&mut app, &long);
+        draw(&mut app, vec![eframe::egui::Event::PointerMoved(pos)]);
+        // A dica espera o ponteiro parar; sem relógio de verdade, o tempo passa nos quadros.
+        for _ in 0..90 {
+            draw(&mut app, Vec::new());
+        }
+        assert_eq!(spans(&mut app, &long).len(), 2, "o botão e a dica com o nome inteiro");
+        fits_the_window(&mut app, &long);
+
+        // Com a dica aberta o nome está duas vezes na tela: clica no botão.
+        click_at(&mut app, pos);
+        draw(&mut app, vec![eframe::egui::Event::PointerGone]);
+        fits_the_window(&mut app, &long);
+        after(&mut app, 120);
+        fits_the_window(&mut app, &long);
+
+        set_guilds(&mut app, vec![guild("3", &long, KeepState::Pending, true)]);
+        app.adding = Some(Adding::Choosing);
+        fits_the_window(&mut app, &long);
+
+        app.adding = None;
+        set_guilds(&mut app, vec![Guild { is_admin: true, ..approved("1", &long) }]);
+        click(&mut app, &long);
+        fits_the_window(&mut app, &long);
+        fits_the_window(&mut app, ADD_ITEM);
+    }
+
+    fn sent_request() -> KeepApp {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Ok(guild("3", "Servidor C", KeepState::Pending, true)));
+        app
+    }
+
+    #[test]
+    fn the_sent_notice_lasts_while_the_server_is_pending() {
+        let mut app = sent_request();
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        guilds_arrive(&mut app, Ok(guild_list(vec![pending])));
+        assert!(shows(&mut app, SENT));
+        guilds_arrive(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, SENT), "uma falha não diz nada sobre o pedido");
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("3", "Servidor C")])));
+        assert!(!shows(&mut app, SENT));
+
+        let mut app = sent_request();
+        guilds_arrive(&mut app, Ok(guild_list(Vec::new())));
+        assert!(!shows(&mut app, SENT), "recusado, o servidor pode nem vir na lista");
+    }
+
+    #[test]
+    fn the_already_approved_notice_leaves_when_a_stream_starts() {
+        const APPROVED: &str = "O Keep já está liberado neste servidor.";
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Ok(approved("3", "Servidor C")));
+        let both = vec![approved("1", "Servidor A"), approved("3", "Servidor C")];
+        guilds_arrive(&mut app, Ok(guild_list(both)));
+        assert!(shows(&mut app, APPROVED));
+        started();
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+        assert!(!shows(&mut app, APPROVED));
+    }
+
+    #[test]
+    fn starting_a_stream_closes_the_choice_and_the_failure_but_not_the_wait() {
+        for failed in [false, true] {
+            let mut app = ready();
+            set_guilds(&mut app, vec![approved("1", "Servidor A"), addable("3", "Servidor C")]);
+            app.adding = Some(if failed {
+                Adding::Failed { guild_id: "3".to_owned(), message: NOT_THERE.to_owned() }
+            } else {
+                Adding::Choosing
+            });
+            click(&mut app, START);
+            assert_eq!(started(), ["start"]);
+            assert!(app.adding.is_none());
+            assert!(shows(&mut app, "SERVIDOR"));
+        }
+
+        let mut app = ready();
+        set_guilds(&mut app, vec![approved("1", "Servidor A"), addable("3", "Servidor C")]);
+        app.adding = Some(Adding::Choosing);
+        click(&mut app, "Servidor C");
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+        assert!(matches!(app.adding, Some(Adding::Waiting { .. })));
+    }
+
+    #[test]
+    fn the_wait_goes_on_without_drawing_the_window() {
+        let mut app = waiting();
+        app.hidden = true;
+        let Some(Adding::Waiting { since, .. }) = &mut app.adding else { panic!("esperando") };
+        *since = since.checked_sub(Duration::from_secs(5)).unwrap();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(started(), ["request-guild"]);
+    }
+
     #[test]
     fn settings_no_longer_show_the_server_field() {
         let mut app = ready();

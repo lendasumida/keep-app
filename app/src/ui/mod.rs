@@ -23,7 +23,7 @@ use choice::missing_text;
 #[cfg(test)]
 use choice::{Choice, follow_rejected_switch, idle_source, merge_windows, start_warning};
 use choice::{StartWarning, screen_notice, window_label};
-use guilds::Adding;
+use guilds::{Adding, GuildNotice};
 #[cfg(test)]
 use tasks::Task;
 use tasks::{Event, Mailbox, start_thread};
@@ -266,7 +266,7 @@ pub struct KeepApp {
     guilds: Option<(Instant, Result<GuildList, String>)>,
     guilds_request: Option<Arc<AtomicBool>>,
     /// O que o painel do servidor tem a contar: a escolha trocada ou o pedido enviado.
-    guild_notice: Option<String>,
+    guild_notice: Option<GuildNotice>,
     /// Presente enquanto o Keep está sendo adicionado a um servidor.
     adding: Option<Adding>,
     /// Só para o dono: o consumo por live no período escolhido, em dias.
@@ -688,6 +688,7 @@ impl KeepApp {
                 return;
             }
         };
+        self.leave_for_stream();
         self.error = None;
         self.last_stream_ended = None;
         self.link_copied = false;

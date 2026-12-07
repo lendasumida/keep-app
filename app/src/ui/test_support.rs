@@ -221,7 +221,7 @@ pub(super) fn add_tray(app: &mut KeepApp) -> Rc<RefCell<TrayLog>> {
 }
 
 /// A largura da janela do Keep; alta o bastante para as Configurações caberem sem rolar.
-const SIZE: egui::Vec2 = egui::vec2(480.0, 1600.0);
+pub(super) const SIZE: egui::Vec2 = egui::vec2(480.0, 1600.0);
 
 /// Desenha um quadro inteiro da janela, entregando `events`.
 pub(super) fn draw(app: &mut KeepApp, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -262,6 +262,16 @@ pub(super) fn has_button(app: &mut KeepApp, label: &str) -> bool {
     nodes(app)
         .iter()
         .any(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
+}
+
+/// As bordas esquerda e direita de tudo o que se chama `label`.
+pub(super) fn spans(app: &mut KeepApp, label: &str) -> Vec<(f32, f32)> {
+    nodes(app)
+        .iter()
+        .filter(|node| name(node) == Some(label))
+        .filter_map(accesskit::Node::bounds)
+        .map(|bounds| (bounds.x0 as f32, bounds.x1 as f32))
+        .collect()
 }
 
 /// Cada grupo de opções à vista, com o nome do grupo e os das opções.

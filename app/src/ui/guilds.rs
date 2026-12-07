@@ -23,7 +23,7 @@ use super::{
     capitalize,
     widgets::{
         INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        pixel_button, pixel_panel,
+        pixel_button, pixel_button_truncated, pixel_panel,
     },
 };
 
@@ -39,6 +39,26 @@ const ALREADY_APPROVED: &str = "O Keep já está liberado neste servidor.";
 /// De quanto em quanto tempo perguntar se o bot já entrou, e por quanto tempo.
 const ADD_RETRY: Duration = Duration::from_secs(5);
 const ADD_GIVE_UP: Duration = Duration::from_secs(120);
+
+/// O que o painel do servidor tem a contar, e até quando.
+pub(super) enum GuildNotice {
+    /// A escolha salva deixou de servir e outra entrou no lugar.
+    Replaced(String),
+    /// Vale enquanto o pedido desse servidor está pendente.
+    Sent { guild_id: String },
+    /// Vale até a próxima transmissão.
+    Approved,
+}
+
+impl GuildNotice {
+    fn text(&self) -> &str {
+        match self {
+            Self::Replaced(text) => text,
+            Self::Sent { .. } => REQUEST_SENT,
+            Self::Approved => ALREADY_APPROVED,
+        }
+    }
+}
 
 /// Em que ponto está o pedido do Keep para um servidor.
 pub(super) enum Adding {
@@ -117,6 +137,14 @@ impl KeepApp {
         current.adopt(account);
         let error = match result {
             Ok(list) => {
+                if let Some(GuildNotice::Sent { guild_id }) = &self.guild_notice
+                    && !list
+                        .guilds
+                        .iter()
+                        .any(|guild| guild.id == *guild_id && guild.keep == KeepState::Pending)
+                {
+                    self.guild_notice = None;
+                }
                 self.guilds = Some((Instant::now(), Ok(list)));
                 return;
             }
@@ -154,6 +182,16 @@ impl KeepApp {
     fn start_adding(&mut self) {
         self.guild_notice = None;
         self.adding = Some(Adding::Choosing);
+    }
+
+    /// O painel volta a mostrar onde a transmissão vai acontecer. A espera pelo bot segue.
+    pub(super) fn leave_for_stream(&mut self) {
+        if !matches!(self.adding, Some(Adding::Waiting { .. })) {
+            self.adding = None;
+        }
+        if matches!(self.guild_notice, Some(GuildNotice::Approved)) {
+            self.guild_notice = None;
+        }
     }
 
     /// Abre a autorização do bot no navegador e passa a esperar por ele. Sem endereço de
@@ -253,11 +291,14 @@ impl KeepApp {
         current.adopt(account);
         let error = match result {
             Ok(guild) => {
-                let text =
-                    if guild.keep == KeepState::Approved { ALREADY_APPROVED } else { REQUEST_SENT };
+                let notice = if guild.keep == KeepState::Approved {
+                    GuildNotice::Approved
+                } else {
+                    GuildNotice::Sent { guild_id }
+                };
                 self.adding = None;
-                self.notify(text);
-                self.guild_notice = Some(text.to_owned());
+                self.notify(notice.text());
+                self.guild_notice = Some(notice);
                 // Uma consulta começada antes do pedido traria a situação antiga.
                 if let Some(older) = self.guilds_request.take() {
                     older.store(true, Ordering::Release);
@@ -323,7 +364,7 @@ impl KeepApp {
         if self.config.guild_id.replace(id).is_some() {
             let notice = format!("O servidor escolhido não está mais disponível; usando {name}.");
             self.notify(&notice);
-            self.guild_notice = Some(notice);
+            self.guild_notice = Some(GuildNotice::Replaced(notice));
         }
     }
 
@@ -402,7 +443,7 @@ impl KeepApp {
                 self.start_adding();
             }
             if let Some(notice) = &self.guild_notice {
-                ui.colored_label(YELLOW, notice);
+                ui.colored_label(YELLOW, notice.text());
             }
         });
     }
@@ -432,7 +473,7 @@ impl KeepApp {
                         }
                         KeepState::None | KeepState::Rejected if guild.install_url.is_some() => {
                             any = true;
-                            if small_button(ui, &assets, None, &guild.name) {
+                            if name_button(ui, &assets, &guild.name) {
                                 add = Some(guild.id.clone());
                             }
                         }
@@ -472,6 +513,7 @@ impl KeepApp {
             self.send_guild_request(Instant::now());
         }
     }
+
     fn guild_picker(&mut self, ui: &mut Ui) {
         let idle = matches!(self.stream, Stream::Idle);
         let current = self.current_guild().map(|guild| guild.id.clone());
@@ -496,11 +538,14 @@ impl KeepApp {
                         ui.close();
                         return;
                     }
+                    // Sem limite, um nome comprido alargaria a lista para fora da janela.
+                    ui.set_max_width(width);
                     for guild in self.streamable_guilds() {
                         let selected = current.as_ref() == Some(&guild.id);
                         // Dois servidores podem ter o mesmo nome.
                         ui.push_id(&guild.id, |ui| {
-                            if ui.add(egui::Button::selectable(selected, &guild.name)).clicked() {
+                            let item = egui::Button::selectable(selected, &guild.name).truncate();
+                            if ui.add(item).on_hover_ui(|ui| full_name(ui, &guild.name)).clicked() {
                                 chosen = Some(guild.id.clone());
                             }
                         });
@@ -529,4 +574,16 @@ impl KeepApp {
 fn small_button(ui: &mut Ui, assets: &PixelAssets, icon: Option<PixelIcon>, text: &str) -> bool {
     let size = vec2(150.0, 28.0);
     pixel_button(ui, assets, icon, text, SURFACE_ELEVATED, INK, size).clicked()
+}
+
+/// A dica de um item da lista, estreita o bastante para a janela.
+fn full_name(ui: &mut Ui, name: &str) {
+    ui.set_max_width(280.0);
+    ui.label(name);
+}
+
+/// O botão de um servidor, cujo nome pode ter até 100 caracteres.
+fn name_button(ui: &mut Ui, assets: &PixelAssets, name: &str) -> bool {
+    let size = vec2(150.0, 28.0);
+    pixel_button_truncated(ui, assets, name, SURFACE_ELEVATED, INK, size).clicked()
 }
