@@ -36,6 +36,7 @@ use tasks::{Event, Mailbox, start_thread};
 use updates::{PREPARE_FAILED, check_failed_text};
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::PathBuf,
     sync::{
@@ -184,6 +185,8 @@ pub struct KeepApp {
     screen: Screen,
     config: Config,
     saved: Config,
+    /// O último servidor usado e o endereço dele: as chamadas reaproveitam as conexões.
+    server_cache: RefCell<Option<(String, Server)>>,
     /// Quando a gravação das configurações falhou pela última vez.
     save_failed: Option<Instant>,
     /// O último volume visto e quando ele mudou: ajustes seguidos viram uma gravação só.
@@ -390,6 +393,7 @@ impl KeepApp {
             events,
             screen: Screen::Stream,
             saved: config.clone(),
+            server_cache: RefCell::new(None),
             save_failed: None,
             volume_seen: (config.audio.volume, Instant::now()),
             limit_seen: (config.max_bitrate_kbps, Instant::now()),
@@ -531,14 +535,22 @@ impl KeepApp {
                 if pending.load(Ordering::Acquire) {
                     return Err(Unauthorized.into());
                 }
-                let usage = server.relay_usage(&token)?;
-                let report = (usage.owner && !pending.load(Ordering::Acquire)).then(|| {
-                    account.ensure_current()?;
-                    server.relay_report(&token, days)
-                });
-                Ok((usage, report))
+                Ok((server.relay_usage(&token)?, token))
             });
-            mailbox.post(Event::Usage(pending, result, Box::new(account)));
+            let owner_token = match &result {
+                Ok((usage, token)) if usage.owner => Some(token.clone()),
+                _ => None,
+            };
+            // O limite vai para a tela já: o relatório do dono demora mais.
+            let usage = result.map(|(usage, _)| usage);
+            mailbox.post(Event::Usage(pending.clone(), usage, Box::new(account.clone())));
+            if let Some(token) = owner_token
+                && !pending.load(Ordering::Acquire)
+            {
+                let report =
+                    account.ensure_current().and_then(|()| server.relay_report(&token, days));
+                mailbox.post(Event::Report(pending, report, Box::new(account)));
+            }
         }) {
             self.usage_request = Some(request);
         }
@@ -649,8 +661,16 @@ impl KeepApp {
         }
     }
 
+    /// O servidor do endereço configurado, o mesmo enquanto o endereço não mudar.
     fn server(&self) -> Result<Server> {
-        Server::new(&self.config.server_url)
+        let url = &self.config.server_url;
+        let mut cache = self.server_cache.borrow_mut();
+        if let Some((_, server)) = cache.as_ref().filter(|(used, _)| used == url) {
+            return Ok(server.clone());
+        }
+        let server = Server::new(url)?;
+        *cache = Some((url.clone(), server.clone()));
+        Ok(server)
     }
 
     /// Mantém a foto pronta ou em andamento; tentativas recusadas podem ser repetidas.
@@ -923,17 +943,36 @@ impl KeepApp {
                     {
                         continue;
                     }
+                    // Para o dono, o pedido só termina quando o relatório chegar.
+                    if !matches!(&result, Ok(usage) if usage.owner) {
+                        self.usage_request = None;
+                    }
+                    if let Some(current) = &mut self.account
+                        && current.same_session(&account)
+                    {
+                        current.adopt(*account);
+                        if matches!(&result, Ok(usage) if !usage.owner) {
+                            self.report = None;
+                        }
+                        let result = result.map_err(|error| capitalize(&format!("{error:#}")));
+                        self.usage = Some((Instant::now(), result));
+                    }
+                }
+                Event::Report(request, result, account) => {
+                    if !self
+                        .usage_request
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &request))
+                    {
+                        continue;
+                    }
                     self.usage_request = None;
                     if let Some(current) = &mut self.account
                         && current.same_session(&account)
                     {
                         current.adopt(*account);
-                        let describe = |error: anyhow::Error| capitalize(&format!("{error:#}"));
-                        let result = result.map(|(usage, report)| {
-                            self.report = report.map(|report| report.map_err(describe));
-                            usage
-                        });
-                        self.usage = Some((Instant::now(), result.map_err(describe)));
+                        self.report =
+                            Some(result.map_err(|error| capitalize(&format!("{error:#}"))));
                     }
                 }
                 Event::Guilds(request, result, account) => {

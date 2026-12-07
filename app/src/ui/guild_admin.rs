@@ -96,7 +96,9 @@ impl Op {
 pub(super) enum AdminResult {
     Channels(Result<Vec<Channel>>),
     Saved(Result<Guild>),
-    Usage(Result<(GuildUsage, RelayReport)>),
+    Usage(Result<GuildUsage>),
+    /// O consumo por live, que chega depois do uso, no mesmo pedido.
+    Report(Result<RelayReport>),
     Removed(Result<()>),
 }
 
@@ -127,13 +129,27 @@ pub(super) struct GuildAdmin {
     /// `(id, nome)`, quando falta escolher a conta; vazia se a Cloudflare não as listou.
     accounts: Option<Vec<(String, String)>>,
     pub(super) account_id: String,
-    usage: Option<Result<(GuildUsage, RelayReport), String>>,
+    usage: Option<Result<GuildUsage, String>>,
+    pub(super) report: Option<Result<RelayReport, String>>,
+    /// A marca do pedido de uso já respondido, enquanto o relatório dele não chega.
+    pub(super) report_wait: Option<Arc<AtomicBool>>,
     /// O limite mexido no controle e ainda não salvo.
     pub(super) limit_gb: Option<u32>,
     pub(super) running: Option<(Arc<AtomicBool>, Op)>,
     message: Option<Message>,
     /// Quando a remoção foi pedida e passou a esperar a confirmação.
     confirm_remove: Option<f64>,
+}
+
+impl GuildAdmin {
+    /// Apaga o uso e o relatório, e larga o relatório que ainda estiver a caminho.
+    fn forget_usage(&mut self) {
+        if let Some(request) = self.report_wait.take() {
+            request.store(true, Ordering::Release);
+        }
+        self.usage = None;
+        self.report = None;
+    }
 }
 
 /// O que a pessoa pediu neste quadro.
@@ -160,6 +176,7 @@ impl KeepApp {
             if let Some((request, _)) = admin.running.take() {
                 request.store(true, Ordering::Release);
             }
+            admin.forget_usage();
             admin.token.clear();
             admin.held.clear();
             self.forget_token_field();
@@ -234,13 +251,25 @@ impl KeepApp {
                 Err(error) => task.failed(error),
                 Ok(token) => match &task {
                     Op::Channels => AdminResult::Channels(server.channels(&token, &guild_id)),
-                    Op::Usage => AdminResult::Usage(
-                        server.guild_usage(&token, &guild_id).and_then(|usage| {
-                            account.ensure_current()?;
-                            let report = server.guild_report(&token, &guild_id, REPORT_DAYS)?;
-                            Ok((usage, report))
-                        }),
-                    ),
+                    Op::Usage => {
+                        match server.guild_usage(&token, &guild_id) {
+                            Err(error) => AdminResult::Usage(Err(error)),
+                            Ok(usage) => {
+                                // O limite vai para a tela já: o relatório demora mais.
+                                mailbox.post(Event::GuildAdmin(
+                                    pending.clone(),
+                                    AdminResult::Usage(Ok(usage)),
+                                    Box::new(account.clone()),
+                                ));
+                                if pending.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                AdminResult::Report(account.ensure_current().and_then(|()| {
+                                    server.guild_report(&token, &guild_id, REPORT_DAYS)
+                                }))
+                            }
+                        }
+                    }
                     Op::Announce(channel) => {
                         AdminResult::Saved(server.set_announce(&token, &guild_id, channel))
                     }
@@ -294,6 +323,14 @@ impl KeepApp {
         result: AdminResult,
         account: Account,
     ) {
+        // O relatório não é mais uma operação em andamento: tem a própria marca.
+        let result = match result {
+            AdminResult::Report(report) => {
+                self.receive_guild_report(&request, report, account);
+                return;
+            }
+            other => other,
+        };
         let waited = self.guild_admin.as_ref().and_then(|admin| admin.running.as_ref());
         if !waited.is_some_and(|(current, _)| Arc::ptr_eq(current, &request)) {
             self.discarded_admin_answer(&result, account);
@@ -302,7 +339,7 @@ impl KeepApp {
         let Some(admin) = &mut self.guild_admin else {
             return;
         };
-        let Some((_, op)) = admin.running.take() else {
+        let Some((request, op)) = admin.running.take() else {
             return;
         };
         let Some(current) = &mut self.account else {
@@ -324,6 +361,7 @@ impl KeepApp {
             }
             AdminResult::Usage(Ok(found)) => {
                 admin.usage = Some(Ok(found));
+                admin.report_wait = Some(request);
                 return;
             }
             AdminResult::Saved(Ok(guild)) => {
@@ -338,6 +376,8 @@ impl KeepApp {
             | AdminResult::Usage(Err(error))
             | AdminResult::Saved(Err(error))
             | AdminResult::Removed(Err(error)) => error,
+            // Já tratado no começo.
+            AdminResult::Report(_) => return,
         };
         if let Some(refusal) = error.downcast_ref::<CloudflareRefused>()
             && refusal.code == "choose-account"
@@ -361,15 +401,12 @@ impl KeepApp {
             admin.accounts = None;
             admin.account_id.clear();
         }
-        let expired = error.downcast_ref::<Unauthorized>().is_some();
-        let message = capitalize(&format!("{error:#}"));
-        // No ar a conta fica: sair tiraria da tela o botão de parar.
-        if expired && matches!(self.stream, Stream::Idle) {
-            if self.log_out() {
-                self.fail(message);
-            }
+        let Some((expired, message)) = self.admin_failure(&error) else {
             return;
-        }
+        };
+        let Some(admin) = &mut self.guild_admin else {
+            return;
+        };
         match op {
             Op::Channels => admin.channels = Some(Err(message)),
             Op::Usage => admin.usage = Some(Err(message)),
@@ -379,6 +416,58 @@ impl KeepApp {
         if !expired {
             self.reload_guilds();
         }
+    }
+
+    fn receive_guild_report(
+        &mut self,
+        request: &Arc<AtomicBool>,
+        result: Result<RelayReport>,
+        account: Account,
+    ) {
+        let Some(admin) = &mut self.guild_admin else {
+            return;
+        };
+        if !admin.report_wait.as_ref().is_some_and(|current| Arc::ptr_eq(current, request)) {
+            return;
+        }
+        admin.report_wait = None;
+        let Some(current) = &mut self.account else {
+            return;
+        };
+        if !current.same_session(&account) {
+            return;
+        }
+        current.adopt(account);
+        let error = match result {
+            Ok(report) => {
+                admin.report = Some(Ok(report));
+                return;
+            }
+            Err(error) => error,
+        };
+        let Some((expired, message)) = self.admin_failure(&error) else {
+            return;
+        };
+        if let Some(admin) = &mut self.guild_admin {
+            admin.report = Some(Err(message));
+        }
+        if !expired {
+            self.reload_guilds();
+        }
+    }
+
+    /// Se a sessão venceu e a mensagem a mostrar; `None` quando a falha já tirou da conta.
+    fn admin_failure(&mut self, error: &anyhow::Error) -> Option<(bool, String)> {
+        let expired = error.downcast_ref::<Unauthorized>().is_some();
+        let message = capitalize(&format!("{error:#}"));
+        // No ar a conta fica: sair tiraria da tela o botão de parar.
+        if expired && matches!(self.stream, Stream::Idle) {
+            if self.log_out() {
+                self.fail(message);
+            }
+            return None;
+        }
+        Some((expired, message))
     }
 
     /// A pessoa saiu da tela antes da resposta. Nada dela é mostrado, mas o pedido pode
@@ -439,7 +528,7 @@ impl KeepApp {
             _ => Some("Cloudflare desconectada."),
         };
         if op.part() == Part::Cloudflare {
-            admin.usage = None;
+            admin.forget_usage();
             admin.limit_gb = None;
         }
         admin.message =
@@ -500,7 +589,7 @@ impl KeepApp {
         if guild.turn != TurnSource::Own
             && let Some(admin) = &mut self.guild_admin
         {
-            admin.usage = None;
+            admin.forget_usage();
             admin.limit_gb = None;
         }
         self.fetch_admin(&guild);
@@ -737,17 +826,16 @@ fn connect_form(
 /// Com a conta do servidor ligada: consumo, limite e a saída dela.
 fn connected(ui: &mut Ui, assets: &PixelAssets, admin: &mut GuildAdmin, click: &mut Option<Click>) {
     let free = admin.running.is_none();
+    let mut retry = false;
     match &admin.usage {
         None => {
             ui.label(body_text("Consultando o consumo…", 12.5, TEXT_MUTED));
         }
         Some(Err(error)) => {
             ui.colored_label(YELLOW, error);
-            if button(ui, assets, "Tentar de novo") {
-                admin.usage = None;
-            }
+            retry = button(ui, assets, "Tentar de novo");
         }
-        Some(Ok((found, report))) => {
+        Some(Ok(found)) => {
             relay_usage(ui, &found.usage);
             if found.shared_with > 1 {
                 let shared = format!(
@@ -775,8 +863,20 @@ fn connected(ui: &mut Ui, assets: &PixelAssets, admin: &mut GuildAdmin, click: &
             });
             ui.separator();
             ui.label(body_text("Consumo por live", 13.0, TEXT_SECONDARY));
-            relay_report(ui, report);
+            match &admin.report {
+                None => {
+                    ui.label(body_text("Consultando o consumo…", 12.5, TEXT_MUTED));
+                }
+                Some(Err(error)) => {
+                    ui.colored_label(YELLOW, error);
+                    retry = button(ui, assets, "Tentar de novo");
+                }
+                Some(Ok(report)) => relay_report(ui, report),
+            }
         }
+    }
+    if retry {
+        admin.forget_usage();
     }
     ui.separator();
     ui.add_enabled_ui(free, |ui| {

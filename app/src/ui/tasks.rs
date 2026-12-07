@@ -33,8 +33,10 @@ pub(super) enum Event {
     Tray(tray::Command),
     /// Alguém abriu o Keep de novo.
     Show,
-    /// O uso e, para o dono do bot, o consumo por live.
-    Usage(Arc<AtomicBool>, Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
+    /// O uso da Cloudflare, que diz também se a pessoa é o dono do bot.
+    Usage(Arc<AtomicBool>, Result<RelayUsage>, Box<Account>),
+    /// Só para o dono do bot: o consumo por live, que chega depois do uso, no mesmo pedido.
+    Report(Arc<AtomicBool>, Result<RelayReport>, Box<Account>),
     /// Os servidores da conta.
     Guilds(Arc<AtomicBool>, Result<GuildList>, Box<Account>),
     /// A resposta ao pedido do Keep para um servidor, com o id dele.

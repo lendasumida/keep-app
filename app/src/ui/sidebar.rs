@@ -24,7 +24,12 @@ use super::{
 const WIDTH: f32 = 68.0;
 const PHOTO: f32 = 42.0;
 /// Janela fora de vista por esse tempo fecha a conexão: ninguém está olhando a lista.
-const HIDDEN_LIMIT: Duration = Duration::from_secs(30);
+const HIDDEN_LIMIT: Duration = Duration::from_secs(300);
+
+/// A janela já está fora de vista há `HIDDEN_LIMIT`.
+fn away(hidden_since: Option<Instant>, now: Instant) -> bool {
+    hidden_since.is_some_and(|since| now.duration_since(since) >= HIDDEN_LIMIT)
+}
 
 #[derive(Default)]
 pub(super) struct LiveList {
@@ -102,11 +107,11 @@ impl KeepApp {
         } else {
             self.live_list.hidden_since = None;
         }
-        let away = self.live_list.hidden_since.is_some_and(|since| since.elapsed() >= HIDDEN_LIMIT);
+        let unwatched = away(self.live_list.hidden_since, Instant::now());
         let wanted = self
             .account
             .as_ref()
-            .filter(|_| !away && self.login.is_none())
+            .filter(|_| !unwatched && self.login.is_none())
             .map(|account| (self.config.server_url.as_str(), account.user.id.as_str()));
         let watched = self.live_list.watcher.as_ref();
         if watched.map(|((server, user), _)| (server.as_str(), user.as_str())) == wanted {
@@ -585,6 +590,14 @@ mod tests {
         assert!(has_ring(&focused));
         let names = labels(&focused);
         assert!(names.contains(&"Ana, 2 pessoas assistindo".to_owned()), "{names:?}");
+    }
+
+    #[test]
+    fn the_list_stays_connected_for_five_minutes_out_of_sight() {
+        let since = Instant::now();
+        assert!(!away(None, since));
+        assert!(!away(Some(since), since + Duration::from_secs(299)));
+        assert!(away(Some(since), since + Duration::from_secs(300)));
     }
 
     #[test]
