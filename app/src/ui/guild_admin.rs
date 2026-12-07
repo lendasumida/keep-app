@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use anyhow::Result;
-use eframe::egui::{self, Align, ComboBox, Layout, TextEdit, Ui, text_edit::TextEditState, vec2};
+use eframe::egui::{self, ComboBox, TextEdit, Ui, text_edit::TextEditState, vec2};
 use keep::{
     account::Account,
     server::{
@@ -26,7 +26,7 @@ use super::{
     settings::{relay_report, relay_usage},
     widgets::{
         GREEN, INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        cancel_button, help, pixel_button, pixel_fader, pixel_icon_button, pixel_text, section,
+        cancel_button, help, pixel_button, pixel_fader, section,
     },
 };
 
@@ -555,21 +555,11 @@ impl KeepApp {
     }
 
     pub(super) fn guild_header(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.set_min_height(38.0);
-            if pixel_icon_button(ui, &self.assets, PixelIcon::Back, "Voltar (Esc)", false).clicked()
-            {
-                self.close_guild_admin();
-            }
-            ui.label(pixel_text("OPÇÕES DO SERVIDOR", 17.0, TEXT_PRIMARY));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.guild_admin.as_ref().is_some_and(|admin| admin.running.is_some()) {
-                    ui.spinner();
-                }
-            });
-        });
+        let busy = self.guild_admin.as_ref().is_some_and(|admin| admin.running.is_some());
+        if self.screen_header(ui, "OPÇÕES DO SERVIDOR", busy) {
+            self.close_guild_admin();
+        }
     }
-
     pub(super) fn guild_screen(&mut self, ui: &mut Ui) {
         self.refresh_guilds(false);
         let Some(guild) = self.admin_guild().cloned() else {

@@ -632,6 +632,7 @@ mod controls {
 
     const START: &str = "Iniciar transmissão";
     const STOP: &str = "Parar transmissão";
+    const LIVE_BADGE: &str = "AO VIVO: voltar para a transmissão";
     const TAKEN: &str = "Outro programa já usa essa combinação. Escolha outra.";
 
     fn ready() -> KeepApp {
@@ -957,6 +958,86 @@ mod controls {
     }
 
     #[test]
+    fn the_settings_cover_the_window_without_the_rail_or_the_footer() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        assert!(!has_button(&mut app, "Central de Transmissão"));
+        assert!(!shows(&mut app, START));
+        let about = concat!("SOBRE, v", env!("CARGO_PKG_VERSION"));
+        let order = ["CONTA", "DISCORD", "ATALHO", "JANELA E SONS", about]
+            .map(|title| position(&mut app, title).y);
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+    }
+
+    #[test]
+    fn on_air_the_settings_show_a_live_badge_that_goes_back() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        assert!(!has_button(&mut app, LIVE_BADGE));
+        on_air(&mut app);
+        assert!(!shows(&mut app, STOP));
+        click(&mut app, LIVE_BADGE);
+        assert_eq!(app.screen, Screen::Stream);
+    }
+
+    #[test]
+    fn the_shortcut_keys_are_shown_as_keys_and_still_wait_for_a_new_one() {
+        let mut app = ready();
+        add_tray(&mut app);
+        app.config.hotkey = true;
+        click(&mut app, "Configurações");
+        click(&mut app, "Teclas do atalho: Ctrl+Shift+F9");
+        assert!(app.capturing);
+        assert!(shows(&mut app, "Esc cancela"));
+    }
+
+    #[test]
+    fn the_owner_sections_start_closed_with_a_summary() {
+        let mut app = settings_of(true);
+        app.usage = Some((
+            Instant::now(),
+            Ok(RelayUsage {
+                state: RelayState::Ok,
+                used_bytes: Some(20_000_000_000),
+                limit_bytes: 1_000_000_000_000,
+                window_days: 31,
+                owner: true,
+            }),
+        ));
+        app.report = Some(Ok(RelayReport {
+            state: RelayState::Ok,
+            days: 31,
+            total_bytes: 41_000_000_000,
+            unattributed_bytes: 0,
+            hosts: Vec::new(),
+        }));
+        shows(&mut app, OWNER_PANEL);
+        owner_answers(&mut app, Ok(vec![asked_by_someone("5", "Servidor E")]));
+        assert!(shows(&mut app, OWNER_PANEL));
+        assert!(has_button(&mut app, "Cloudflare TURN: 980 GB disponíveis"));
+        assert!(has_button(&mut app, "Consumo por live: 31 dias · 41,0 GB"));
+        assert!(has_button(&mut app, "Servidores do Keep: 1 pedido"));
+        assert!(!shows(&mut app, "Franquia de retransmissão"));
+        assert!(!has_button(&mut app, APPROVE));
+        click(&mut app, "Cloudflare TURN: 980 GB disponíveis");
+        assert!(shows(&mut app, "Franquia de retransmissão"));
+        click(&mut app, "Cloudflare TURN: 980 GB disponíveis");
+        assert!(!shows(&mut app, "Franquia de retransmissão"));
+    }
+
+    #[test]
+    fn the_server_options_cover_the_window_too() {
+        let mut app = options_of(mine(TurnSource::None));
+        assert!(!has_button(&mut app, "Central de Transmissão"));
+        assert!(!has_button(&mut app, "Configurações"));
+        assert!(!shows(&mut app, START));
+        on_air(&mut app);
+        click(&mut app, LIVE_BADGE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+    }
+
+    #[test]
     fn the_settings_open_and_close_with_the_buttons_and_esc() {
         let mut app = ready();
         click(&mut app, "Configurações");
@@ -991,13 +1072,14 @@ mod controls {
         let before = app.config.hotkey_keys;
         app.config.hotkey = true;
         click(&mut app, "Configurações");
-        click(&mut app, &before.to_string());
+        let field = format!("Teclas do atalho: {before}");
+        click(&mut app, &field);
         assert!(shows(&mut app, "Esc cancela"));
         // O Esc desiste da escolha e fica nas Configurações.
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert!(!app.capturing);
         assert_eq!((app.screen, app.config.hotkey_keys), (Screen::Settings, before));
-        click(&mut app, &before.to_string());
+        click(&mut app, &field);
         press(&mut app, Key::F8, Modifiers::CTRL);
         assert!(!app.capturing);
         assert_eq!(app.config.hotkey_keys, Hotkey::new(true, false, false, "F8").unwrap());
@@ -1020,15 +1102,15 @@ mod controls {
     }
 
     #[test]
-    fn a_stream_can_be_stopped_from_the_settings() {
+    fn a_stream_is_stopped_from_the_settings_through_the_live_badge() {
         let mut app = ready();
         on_air(&mut app);
         click(&mut app, "Configurações");
+        click(&mut app, LIVE_BADGE);
         click(&mut app, STOP);
         assert_eq!(started(), ["stop"]);
         assert!(matches!(app.stream, Stream::Stopping));
         assert!(shows(&mut app, "Encerrando…"));
-        assert_eq!(app.screen, Screen::Settings);
     }
 
     #[test]
@@ -1098,7 +1180,7 @@ mod controls {
         assert!(!shows(&mut app, TAKEN));
 
         // Enquanto se escolhe outra, o atalho é solto: apertá-lo não pode transmitir.
-        let current = app.config.hotkey_keys.to_string();
+        let current = format!("Teclas do atalho: {}", app.config.hotkey_keys);
         click(&mut app, &current);
         app.sync_tray();
         assert_eq!(tray.borrow().hotkeys.last(), Some(&None));
@@ -3095,11 +3177,11 @@ mod controls {
     #[test]
     fn the_relay_panel_is_the_owners_and_the_privacy_notice_is_everyones() {
         let mut app = settings_of(true);
-        assert!(shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(has_button(&mut app, "Cloudflare TURN"));
         assert!(shows(&mut app, "Aviso de privacidade"));
 
         let mut app = settings_of(false);
-        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(!has_button(&mut app, "Cloudflare TURN"));
         assert!(shows(&mut app, "Aviso de privacidade"));
     }
 
@@ -3108,7 +3190,7 @@ mod controls {
         let mut app = ready();
         app.screen = Screen::Settings;
         // Quem diz se a pessoa é o dono é essa consulta.
-        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(!has_button(&mut app, "Cloudflare TURN"));
         assert!(app.usage_request.is_some());
     }
 
@@ -3304,6 +3386,8 @@ mod controls {
                 "Sair da conta" => {
                     app.log_out();
                 }
+                // A tela do servidor cobre a barra lateral: aqui a troca vem por fora.
+                "Configurações" => app.screen = Screen::Settings,
                 "Esc" => {
                     // Com o campo em edição, o primeiro Esc é dele.
                     press(&mut app, Key::Escape, Modifiers::NONE);
@@ -3534,12 +3618,12 @@ mod controls {
     fn an_expired_session_on_the_server_screen_keeps_the_stop_button() {
         let mut app = options_of(mine(TurnSource::None));
         on_air(&mut app);
-        assert!(shows(&mut app, STOP));
+        assert!(has_button(&mut app, LIVE_BADGE));
         paste_token(&mut app, "segredo");
         click(&mut app, CONNECT);
         admin_answers(&mut app, AdminResult::Saved(Err(Unauthorized.into())));
         assert!(app.account.is_some());
-        assert!(shows(&mut app, STOP));
+        assert!(has_button(&mut app, LIVE_BADGE), "o caminho até o botão de parar");
         assert!(shows(&mut app, "Entre com o Discord novamente."));
         assert_eq!(typed_token(&app), ("", ""));
 
@@ -3724,7 +3808,7 @@ mod controls {
         assert!(spans(&mut app, REMOVE).iter().all(|(_, right)| *right <= SIZE.x));
     }
 
-    const OWNER_PANEL: &str = "SERVIDORES DO KEEP";
+    const OWNER_PANEL: &str = "DONO DO KEEP, SÓ VOCÊ VÊ";
     const APPROVE: &str = "Aprovar";
     const REJECT: &str = "Recusar";
     const BLOCK: &str = "Bloquear";
@@ -3742,6 +3826,16 @@ mod controls {
 
     fn seen_as(id: &str, name: &str, keep: KeepState) -> Guild {
         guild(id, name, keep, false)
+    }
+
+    /// Abre uma das linhas do dono, qualquer que seja o resumo dela.
+    fn open_fold(app: &mut KeepApp, title: &str) {
+        let summary = format!("{title}: ");
+        let name = texts(app)
+            .into_iter()
+            .find(|text| text == title || text.starts_with(&summary))
+            .unwrap_or_else(|| panic!("sem a linha {title}"));
+        click(app, &name);
     }
 
     /// As Configurações abertas por quem é, ou não, o dono do Keep.
@@ -3787,6 +3881,7 @@ mod controls {
         let mut app = settings_of(true);
         shows(&mut app, OWNER_PANEL);
         owner_answers(&mut app, Ok(guilds));
+        open_fold(&mut app, "Servidores do Keep");
         started();
         app
     }
@@ -3828,6 +3923,7 @@ mod controls {
     #[test]
     fn the_owner_list_is_asked_once_each_time_the_settings_open() {
         let mut app = settings_of(true);
+        open_fold(&mut app, "Servidores do Keep");
         assert!(shows(&mut app, "Consultando os servidores…"));
         shows(&mut app, OWNER_PANEL);
         assert_eq!(started(), ["owner-guilds"]);
@@ -4052,7 +4148,7 @@ mod controls {
     #[test]
     fn a_failed_owner_list_can_be_asked_again() {
         let mut app = settings_of(true);
-        shows(&mut app, OWNER_PANEL);
+        open_fold(&mut app, "Servidores do Keep");
         owner_answers(&mut app, Err(anyhow::anyhow!("sem rede")));
         assert!(shows(&mut app, "Sem rede"));
         started();
@@ -4090,7 +4186,7 @@ mod controls {
         click(&mut app, APPROVE);
         decided(&mut app, Err(Unauthorized.into()));
         assert!(app.account.is_some());
-        assert!(shows(&mut app, STOP));
+        assert!(has_button(&mut app, LIVE_BADGE), "o caminho até o botão de parar");
         assert!(shows(&mut app, "Entre com o Discord novamente."));
 
         let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);

@@ -7,8 +7,8 @@ use super::{
     assets::PixelIcon,
     widgets::{
         BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, SURFACE,
-        SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text,
-        paint_sprite, pixel_button, pixel_font, pixel_text,
+        SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text, paint_sprite,
+        pixel_button, pixel_font, pixel_text,
     },
 };
 
@@ -29,10 +29,8 @@ impl KeepApp {
                 self.screen = Screen::Stream;
             }
         }
-        let header_frame = egui::Frame::new()
-            .fill(SURFACE_HEADER)
-            .stroke(Stroke::new(1.5, INK))
-            .inner_margin(egui::Margin::symmetric(14, 10));
+        let header_frame =
+            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(14, 10));
         let footer_frame = egui::Frame::new()
             .fill(SURFACE)
             .stroke(Stroke::new(1.5, INK))
@@ -41,35 +39,32 @@ impl KeepApp {
         // O Esc acima só marca a saída; quem apaga o que a tela guardava é isto.
         self.close_guild_admin_if_away();
 
-        // Antes das outras áreas, para ocupar a altura toda.
-        self.sidebar(ui);
+        // As outras telas cobrem a janela: sem a barra lateral e sem o rodapé.
         match self.screen {
-            Screen::Stream => {}
+            Screen::Stream => {
+                // Antes das outras áreas, para ocupar a altura toda.
+                self.sidebar(ui);
+                if signed_in {
+                    egui::Panel::bottom("controls")
+                        .frame(footer_frame)
+                        .show_separator_line(false)
+                        .show(ui, |ui| self.controls(ui));
+                }
+            }
             Screen::Settings => {
-                egui::Panel::top("settings-header")
+                let header = egui::Panel::top("settings-header")
                     .frame(header_frame)
                     .show_separator_line(false)
-                    .show(ui, |ui| {
-                        self.settings_header(ui);
-                    });
+                    .show(ui, |ui| self.settings_header(ui));
+                underline(ui, header.response.rect);
             }
             Screen::Guild => {
-                egui::Panel::top("guild-header")
+                let header = egui::Panel::top("guild-header")
                     .frame(header_frame)
                     .show_separator_line(false)
-                    .show(ui, |ui| {
-                        self.guild_header(ui);
-                    });
+                    .show(ui, |ui| self.guild_header(ui));
+                underline(ui, header.response.rect);
             }
-        }
-        let streaming = !matches!(self.stream, Stream::Idle);
-        #[cfg(debug_assertions)]
-        let streaming = streaming || self.preview_live;
-        if signed_in && (self.screen == Screen::Stream || streaming) {
-            egui::Panel::bottom("controls")
-                .frame(footer_frame)
-                .show_separator_line(false)
-                .show(ui, |ui| self.controls(ui));
         }
         let body =
             egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(14, 12));
@@ -169,6 +164,12 @@ impl KeepApp {
             self.error = None;
         }
     }
+}
+
+/// O filete que separa o cabeçalho do conteúdo.
+fn underline(ui: &Ui, header: egui::Rect) {
+    let line = egui::Rect::from_min_max(header.left_bottom() - vec2(0.0, 2.0), header.max);
+    ui.painter().rect_filled(line, CornerRadius::ZERO, INK);
 }
 
 fn alert_frame(ui: &mut Ui, accent: Color32, content: impl FnOnce(&mut Ui)) {

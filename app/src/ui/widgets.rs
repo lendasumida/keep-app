@@ -4,16 +4,16 @@ use std::{ops::RangeInclusive, time::Duration};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Popup, Pos2, Rect, Response, RichText, Sense, Stroke,
-    StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
+    StrokeKind, TextureHandle, Ui, Vec2, collapsing_header::CollapsingState, pos2, vec2,
 };
 
 use super::assets::{PixelAssets, PixelIcon};
 pub use super::theme::{
     ACCENT, ACCENT_DARK, ACCENT_GLOW, BACKGROUND, BORDER_STEEL, CHIP_ON, CHIP_ON_LIGHT, COPPER,
     COPPER_LIGHT, FOCUS, GREEN, GREEN_DARK, INK, LIVE_LED, LIVE_STRIP, PIXEL_RADIUS, PIXEL_SHADOW,
-    RED, RED_DARK, SIDEBAR, SURFACE, SURFACE_ELEVATED, SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, mono_font, pixel_font,
-    pixel_heading, pixel_text, strong_font, theme,
+    RED, RED_DARK, SIDEBAR, SURFACE, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, YELLOW, body_font, body_text, mono_font, pixel_font, pixel_heading, pixel_text,
+    strong_font, theme,
 };
 
 const ICON_BUTTON: f32 = 30.0;
@@ -167,6 +167,71 @@ pub fn paint_dashed_rule(ui: &Ui, from: Pos2, to_x: f32) {
         x += 8.0;
     }
 }
+/// Linha "▸ título … resumo" que abre ao clicar; começa fechada. Sem animação, para não
+/// pedir quadros.
+pub fn fold_row(
+    ui: &mut Ui,
+    id_salt: &str,
+    title: &str,
+    summary: Option<(&str, Color32)>,
+    body: impl FnOnce(&mut Ui),
+) {
+    let id = ui.make_persistent_id(id_salt);
+    let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let size = vec2(ui.available_width(), 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        state.toggle(ui);
+        state.store(ui.ctx());
+    }
+    let open = state.is_open();
+    response.widget_info(|| {
+        let name = match summary {
+            Some((summary, _)) => format!("{title}: {summary}"),
+            None => title.to_owned(),
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+    });
+    let color = if response.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let center = pos2(rect.left() + 5.0, rect.center().y);
+    let arrow = if open {
+        [vec2(-4.0, -2.0), vec2(4.0, -2.0), vec2(0.0, 3.0)]
+    } else {
+        [vec2(-2.0, -4.0), vec2(3.0, 0.0), vec2(-2.0, 4.0)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        arrow.map(|offset| center + offset).to_vec(),
+        color,
+        Stroke::NONE,
+    ));
+    let mut right = rect.right();
+    if let Some((summary, summary_color)) = summary {
+        let drawn = ui.painter().text(
+            pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            summary,
+            mono_font(14.0),
+            summary_color,
+        );
+        right = drawn.left() - 8.0;
+    }
+    let left = rect.left() + 15.0;
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(title.to_owned(), body_font(13.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    ui.painter().galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, color);
+    focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided {
+        response.on_hover_text(title);
+    }
+    if open {
+        body(ui);
+    }
+}
+
 pub fn heading(title: &str) -> RichText {
     pixel_heading(title)
 }
@@ -375,7 +440,8 @@ pub fn broadcast_button(
     let below = top + title.size().y + 2.0;
     ui.painter().galley(pos2(x, top), title, text_color);
     if let Some(keys) = shortcut {
-        paint_keys(ui, pos2(x, below), keys, text_color);
+        let shade = Color32::from_black_alpha(90);
+        paint_keys(ui, pos2(x, below), keys, text_color, shade, shade);
     }
 
     let response = if elided { response.on_hover_text(text) } else { response };
@@ -386,7 +452,7 @@ const BROADCAST_HEIGHT: f32 = 54.0;
 const BROADCAST_TITLE: f32 = 15.0;
 /// O ícone de 24 px e o espaço até o texto.
 const BROADCAST_ICON_SPACE: f32 = 34.0;
-const KEY_HEIGHT: f32 = 13.0;
+pub const KEY_HEIGHT: f32 = 13.0;
 const KEY_FONT: f32 = 8.0;
 const KEY_PADDING: f32 = 4.0;
 const KEY_GAP: f32 = 3.0;
@@ -403,22 +469,31 @@ fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
 /// A largura do bloco do botão grande: o ícone e o que for maior, o título ou as teclas.
 pub fn broadcast_content_width(ui: &Ui, text: &str, shortcut: Option<&str>) -> f32 {
     let title = text_width(ui, &text.to_uppercase(), BROADCAST_TITLE);
-    let keys = shortcut.map_or(0.0, |shortcut| {
-        let keys = shortcut_keys(shortcut);
-        let caps: f32 = keys
-            .iter()
-            .map(|key| text_width(ui, &key.to_uppercase(), KEY_FONT) + 2.0 * KEY_PADDING)
-            .sum();
-        let joins = keys.len().saturating_sub(1) as f32;
-        caps + joins * (text_width(ui, "+", KEY_FONT) + 2.0 * KEY_GAP)
-    });
+    let keys = shortcut.map_or(0.0, |shortcut| keys_width(ui, shortcut));
     BROADCAST_ICON_SPACE + title.max(keys)
 }
 
+/// A largura das teclinhas de um atalho.
+pub fn keys_width(ui: &Ui, shortcut: &str) -> f32 {
+    let keys = shortcut_keys(shortcut);
+    let caps: f32 = keys
+        .iter()
+        .map(|key| text_width(ui, &key.to_uppercase(), KEY_FONT) + 2.0 * KEY_PADDING)
+        .sum();
+    let joins = keys.len().saturating_sub(1) as f32;
+    caps + joins * (text_width(ui, "+", KEY_FONT) + 2.0 * KEY_GAP)
+}
+
 /// Teclinhas com "+" entre elas, a partir do canto superior esquerdo.
-fn paint_keys(ui: &Ui, from: Pos2, shortcut: &str, color: Color32) {
+pub fn paint_keys(
+    ui: &Ui,
+    from: Pos2,
+    shortcut: &str,
+    color: Color32,
+    cap_fill: Color32,
+    ledge_fill: Color32,
+) {
     let painter = ui.painter();
-    let shade = Color32::from_black_alpha(90);
     let mut x = from.x;
     for (index, key) in shortcut_keys(shortcut).into_iter().enumerate() {
         if index > 0 {
@@ -436,15 +511,14 @@ fn paint_keys(ui: &Ui, from: Pos2, shortcut: &str, color: Color32) {
             pos2(x, from.y),
             vec2(galley.size().x + 2.0 * KEY_PADDING, KEY_HEIGHT),
         );
-        painter.rect_filled(cap, CornerRadius::ZERO, shade);
+        painter.rect_filled(cap, CornerRadius::ZERO, cap_fill);
         let ledge = Rect::from_min_max(pos2(cap.left(), cap.bottom() - 2.0), cap.max);
-        painter.rect_filled(ledge, CornerRadius::ZERO, shade);
+        painter.rect_filled(ledge, CornerRadius::ZERO, ledge_fill);
         let at = pos2(cap.left() + KEY_PADDING, cap.center().y - galley.size().y / 2.0 - 0.5);
         painter.galley(at, galley, color);
         x = cap.right();
     }
 }
-
 /// Botão-chave pequeno, com um LED verde aceso quando está ligado.
 pub fn toggle_chip(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     let enabled = ui.is_enabled();

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Ui, vec2};
 use keep::{
     config::UI_SCALES,
     hotkey::Hotkey,
@@ -14,49 +14,88 @@ use super::{
     KeepApp, Screen, Stream,
     assets::PixelIcon,
     widgets::{
-        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, FOCUS, GREEN, INK, PIXEL_RADIUS,
-        RED, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW,
-        body_text, help, mono_font, paint_pixel_box, pixel_avatar, pixel_button, pixel_icon_button,
-        pixel_segmented, pixel_switch, pixel_text, section, segmented_progress_bar, shorten,
+        ACCENT, ACCENT_DARK, ACCENT_GLOW, COPPER, COPPER_LIGHT, FOCUS, GREEN, INK, KEY_HEIGHT,
+        LIVE_LED, PIXEL_RADIUS, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
+        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text, focus_ring, fold_row, help, keys_width,
+        mono_font, paint_keys, paint_step_box, pixel_avatar, pixel_button, pixel_font,
+        pixel_icon_button, pixel_segmented, pixel_switch, pixel_text, section,
+        segmented_progress_bar, shorten,
     },
 };
-
 impl KeepApp {
     pub(super) fn settings_header(&mut self, ui: &mut Ui) {
+        if self.screen_header(ui, "CONFIGURAÇÕES", false) {
+            self.screen = Screen::Stream;
+        }
+    }
+
+    /// O cabeçalho das telas que cobrem a janela: voltar, título, o selo de quem está no ar
+    /// e a dica do Esc. `true` quando a pessoa pede para voltar.
+    pub(super) fn screen_header(&mut self, ui: &mut Ui, title: &str, busy: bool) -> bool {
+        // Sem o rodapé, o selo é o que lembra que a transmissão continua.
+        let live = !matches!(self.stream, Stream::Idle);
+        #[cfg(debug_assertions)]
+        let live = live || self.preview_live;
+        let mut back = false;
         ui.horizontal(|ui| {
-            ui.set_min_height(38.0);
-            if pixel_icon_button(ui, &self.assets, PixelIcon::Back, "Voltar (Esc)", false).clicked()
-            {
-                self.screen = Screen::Stream;
+            ui.set_min_height(30.0);
+            back = pixel_icon_button(ui, &self.assets, PixelIcon::Back, "Voltar (Esc)", false)
+                .clicked();
+            ui.label(RichText::new(title).font(pixel_font(15.0)).color(TEXT_PRIMARY));
+            if live {
+                back |= live_pill(ui).clicked();
             }
-            ui.label(pixel_text("CONFIGURAÇÕES", 17.0, TEXT_PRIMARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (esc_rect, esc_resp) =
-                    ui.allocate_exact_size(vec2(48.0, 24.0), egui::Sense::hover());
-                paint_pixel_box(ui, esc_rect, SURFACE_SUNKEN, BORDER_STEEL, None, None, None);
+                    ui.allocate_exact_size(vec2(34.0, 18.0), egui::Sense::hover());
+                ui.painter().rect_filled(esc_rect, CornerRadius::ZERO, INK);
                 ui.painter().text(
                     esc_rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "ESC",
-                    pixel_font_small(),
-                    TEXT_SECONDARY,
+                    pixel_font(9.0),
+                    TEXT_MUTED,
                 );
                 // Só uma dica da tecla: quem clica usa a seta ao lado.
                 esc_resp.on_hover_text("A tecla Esc também volta");
+                if busy {
+                    ui.spinner();
+                }
             });
         });
+        back
     }
-
     pub(super) fn settings_screen(&mut self, ui: &mut Ui) {
         self.account_settings(ui);
         self.discord_settings(ui);
+        self.hotkey_settings(ui);
         self.window_settings(ui);
         if self.account.is_some() {
-            self.usage_settings(ui);
-            self.report_settings(ui);
-            self.owner_settings(ui);
+            self.keep_owner_settings(ui);
         }
         self.about_settings(ui);
+    }
+
+    /// O que só o dono do Keep vê, em linhas que abrem ao clicar. É a consulta de uso que
+    /// diz quem ele é.
+    fn keep_owner_settings(&mut self, ui: &mut Ui) {
+        self.refresh_usage(false);
+        if !matches!(&self.usage, Some((_, Ok(usage))) if usage.owner) {
+            return;
+        }
+        let assets = Arc::clone(&self.assets);
+        let margin = egui::Margin { left: 12, ..egui::Margin::ZERO };
+        let block = egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+            let badge = Some(("SÓ VOCÊ VÊ", COPPER_LIGHT));
+            section(ui, &assets, Some(PixelIcon::Cloud), "DONO DO KEEP", badge, |ui| {
+                self.usage_settings(ui);
+                self.report_settings(ui);
+                self.owner_settings(ui);
+            });
+        });
+        let rect = block.response.rect;
+        let line = egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height()));
+        ui.painter().rect_filled(line, CornerRadius::ZERO, COPPER);
     }
 
     /// Quem está conectado e a saída da conta.
@@ -156,9 +195,9 @@ impl KeepApp {
         });
     }
 
-    fn window_settings(&mut self, ui: &mut Ui) {
+    fn hotkey_settings(&mut self, ui: &mut Ui) {
         let assets = Arc::clone(&self.assets);
-        section(ui, &assets, Some(PixelIcon::Hotkey), "ATALHO E JANELA", None, |ui| {
+        section(ui, &assets, Some(PixelIcon::Hotkey), "ATALHO", None, |ui| {
             ui.add_enabled_ui(self.tray.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     pixel_switch(
@@ -174,7 +213,14 @@ impl KeepApp {
                     );
                 });
                 self.hotkey_picker(ui);
-                ui.add_space(2.0);
+            });
+        });
+    }
+
+    fn window_settings(&mut self, ui: &mut Ui) {
+        let assets = Arc::clone(&self.assets);
+        section(ui, &assets, Some(PixelIcon::Window), "JANELA E SONS", None, |ui| {
+            ui.add_enabled_ui(self.tray.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     pixel_switch(
                         ui,
@@ -198,7 +244,6 @@ impl KeepApp {
                      escondido.",
                 );
             });
-            ui.separator();
             ui.horizontal(|ui| {
                 ui.label(body_text("Tamanho da interface", 13.0, TEXT_SECONDARY));
                 help(
@@ -214,49 +259,35 @@ impl KeepApp {
         });
     }
 
-    /// Mostra a combinação atual; um clique espera a nova.
+    /// Mostra a combinação atual em teclas; um clique espera a nova.
     fn hotkey_picker(&mut self, ui: &mut Ui) {
         let keys = self.config.hotkey_keys;
         ui.add_enabled_ui(self.config.hotkey, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().interact_size.y = 28.0;
-                ui.label(body_text("Teclas", 13.0, TEXT_SECONDARY));
-                let text = if self.capturing {
-                    "Pressione a combinação…".to_owned()
-                } else {
-                    keys.to_string()
-                };
-                let (fill, border) = if self.capturing {
-                    (ACCENT_DARK, FOCUS)
-                } else {
-                    (SURFACE_SUNKEN, BORDER_STEEL)
-                };
-                let key_btn = egui::Button::new(
-                    RichText::new(text).font(mono_font(12.5)).color(TEXT_PRIMARY),
-                )
-                .fill(fill)
-                .stroke(Stroke::new(1.5, border))
-                .corner_radius(CornerRadius::same(PIXEL_RADIUS));
-                let response = ui.add(key_btn).on_hover_text("Clique para mudar");
+            ui.horizontal(|ui| {
+                ui.add_space(40.0);
+                let response = hotkey_field(ui, &keys.to_string(), self.capturing);
                 if response.clicked() {
                     self.capturing = !self.capturing;
                     self.capture_problem = None;
                 }
                 if self.capturing {
                     ui.label(body_text("Esc cancela", 12.0, FOCUS));
-                } else if keys != Hotkey::default()
-                    && pixel_button(
-                        ui,
-                        &self.assets,
-                        None,
-                        "Restaurar",
-                        SURFACE_ELEVATED,
-                        INK,
-                        vec2(88.0, 26.0),
-                    )
-                    .clicked()
-                {
-                    self.config.hotkey_keys = Hotkey::default();
+                } else if keys != Hotkey::default() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pixel_button(
+                            ui,
+                            &self.assets,
+                            None,
+                            "Restaurar",
+                            SURFACE_ELEVATED,
+                            INK,
+                            vec2(88.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            self.config.hotkey_keys = Hotkey::default();
+                        }
+                    });
                 }
             });
         });
@@ -268,7 +299,6 @@ impl KeepApp {
             ui.colored_label(YELLOW, "Outro programa já usa essa combinação. Escolha outra.");
         }
     }
-
     /// Enquanto espera o novo atalho, as teclas são dele e de mais ninguém.
     pub(super) fn capture_hotkey(&mut self, ui: &mut Ui) {
         self.capturing &= self.screen == Screen::Settings && self.config.hotkey;
@@ -291,15 +321,14 @@ impl KeepApp {
         }
     }
 
-    /// Quanto da franquia da Cloudflare já foi usado. Só aparece para o dono do bot, e é a
-    /// própria consulta que diz quem ele é.
+    /// Quanto da franquia da Cloudflare já foi usado.
     fn usage_settings(&mut self, ui: &mut Ui) {
-        self.refresh_usage(false);
-        if !matches!(&self.usage, Some((_, Ok(usage))) if usage.owner) {
-            return;
-        }
-        let assets = Arc::clone(&self.assets);
-        section(ui, &assets, Some(PixelIcon::Cloud), "CLOUDFLARE TURN", None, |ui| {
+        let summary = match &self.usage {
+            Some((_, Ok(usage))) => usage_summary(usage),
+            _ => None,
+        };
+        let summary = summary.as_deref().map(|text| (text, TEXT_SECONDARY));
+        fold_row(ui, "owner-usage", "Cloudflare TURN", summary, |ui| {
             ui.horizontal(|ui| {
                 ui.label(body_text("Franquia de retransmissão", 13.0, TEXT_SECONDARY));
                 help(
@@ -330,13 +359,15 @@ impl KeepApp {
         });
     }
 
-    /// Consumo por live e por quem transmitiu. Só aparece para o dono do bot.
+    /// Consumo por live e por quem transmitiu.
     fn report_settings(&mut self, ui: &mut Ui) {
-        if !matches!(&self.usage, Some((_, Ok(usage))) if usage.owner) {
-            return;
-        }
+        let summary = match &self.report {
+            Some(Ok(report)) if report.days == self.report_days => report_summary(report),
+            _ => None,
+        };
+        let summary = summary.as_deref().map(|text| (text, TEXT_SECONDARY));
         let mut changed = false;
-        section(ui, &self.assets, Some(PixelIcon::Broadcast), "CONSUMO POR LIVE", None, |ui| {
+        fold_row(ui, "owner-report", "Consumo por live", summary, |ui| {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(self.usage_request.is_none(), |ui| {
                     changed |= pixel_segmented(
@@ -368,7 +399,6 @@ impl KeepApp {
             self.refresh_usage(true);
         }
     }
-
     /// Versão, atualização e os arquivos que o Keep grava.
     fn about_settings(&mut self, ui: &mut Ui) {
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -409,7 +439,7 @@ impl KeepApp {
             if !self.update_status.is_empty() {
                 ui.label(body_text(&self.update_status, 12.5, TEXT_SECONDARY));
             }
-            ui.separator();
+            self.storage(ui);
             ui.label(body_text(
                 "O consumo de cada live fica ligado a quem transmitiu por até 32 dias.",
                 12.0,
@@ -418,11 +448,8 @@ impl KeepApp {
             if ui.link("Aviso de privacidade").clicked() {
                 self.open_privacy();
             }
-            ui.separator();
-            self.storage(ui);
         });
     }
-
     /// Onde o Keep grava os arquivos dele e quanto eles ocupam.
     fn storage(&mut self, ui: &mut Ui) {
         let dir = match (self.system.data_dir)() {
@@ -443,34 +470,105 @@ impl KeepApp {
                 ui,
                 "Configurações, sessão do Discord e registro. As transmissões não são gravadas.",
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pixel_button(
+                    ui,
+                    &self.assets,
+                    Some(PixelIcon::Folder),
+                    "Abrir pasta",
+                    SURFACE_ELEVATED,
+                    INK,
+                    vec2(124.0, 28.0),
+                )
+                .clicked()
+                    && let Err(error) = shell::open_folder(&dir)
+                {
+                    self.error = Some(error.to_string());
+                }
+            });
         });
+        // Cortado com "…"; o caminho inteiro aparece na dica.
         ui.add(
             egui::Label::new(
                 RichText::new(dir.display().to_string()).font(mono_font(11.5)).color(TEXT_MUTED),
             )
-            .wrap(),
+            .truncate(),
         );
-        if pixel_button(
-            ui,
-            &self.assets,
-            Some(PixelIcon::Folder),
-            "Abrir pasta",
-            SURFACE_ELEVATED,
-            INK,
-            vec2(124.0, 28.0),
-        )
-        .clicked()
-            && let Err(error) = shell::open_folder(&dir)
-        {
-            self.error = Some(error.to_string());
-        }
     }
 }
 
-fn pixel_font_small() -> egui::FontId {
-    super::theme::pixel_font(11.5)
+/// O selo vermelho de quem está no ar; clicar volta para a transmissão.
+fn live_pill(ui: &mut Ui) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap("AO VIVO".to_owned(), pixel_font(9.0), TEXT_PRIMARY);
+    let size = vec2(galley.size().x + 28.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        let name = "AO VIVO: voltar para a transmissão";
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+    });
+    let fill = if response.hovered() { RED } else { RED_DARK };
+    paint_step_box(ui, rect, fill, INK, Some(RED));
+    let led = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 11.0, rect.center().y),
+        vec2(6.0, 6.0),
+    );
+    ui.painter().rect_filled(led, CornerRadius::ZERO, LIVE_LED);
+    let at = egui::pos2(rect.left() + 20.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, TEXT_PRIMARY);
+    focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Voltar para a transmissão")
 }
 
+/// O campo do atalho: as teclas como as do botão grande, ou o pedido da nova combinação.
+fn hotkey_field(ui: &mut Ui, keys: &str, capturing: bool) -> egui::Response {
+    const WAITING: &str = "Pressione a combinação…";
+    let enabled = ui.is_enabled();
+    let color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let waiting = capturing
+        .then(|| ui.painter().layout_no_wrap(WAITING.to_owned(), mono_font(12.5), TEXT_PRIMARY));
+    let width = waiting.as_ref().map_or_else(|| keys_width(ui, keys), |text| text.size().x);
+    let (rect, response) = ui.allocate_exact_size(vec2(width + 18.0, 25.0), egui::Sense::click());
+    response.widget_info(|| {
+        let name = if capturing { WAITING.to_owned() } else { format!("Teclas do atalho: {keys}") };
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, name)
+    });
+    let (fill, border) = if capturing { (ACCENT_DARK, FOCUS) } else { (SURFACE_SUNKEN, INK) };
+    paint_step_box(ui, rect, fill, border, None);
+    match waiting {
+        Some(text) => {
+            let at = egui::pos2(rect.left() + 9.0, rect.center().y - text.size().y / 2.0);
+            ui.painter().galley(at, text, TEXT_PRIMARY);
+        }
+        None => {
+            let from = egui::pos2(rect.left() + 9.0, rect.center().y - KEY_HEIGHT / 2.0);
+            paint_keys(ui, from, keys, color, SURFACE_ELEVATED, INK);
+        }
+    }
+    focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+    let response = response.on_hover_text("Clique para mudar");
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
+
+/// O espaço que sobra da franquia, quando ele é conhecido.
+fn usage_summary(usage: &RelayUsage) -> Option<String> {
+    if matches!(usage.state, RelayState::Off | RelayState::Unknown) {
+        return None;
+    }
+    let left = usage.limit_bytes.saturating_sub(usage.used_bytes?);
+    Some(format!("{} disponíveis", gigabytes(left)))
+}
+
+/// O período e o total do consumo.
+fn report_summary(report: &RelayReport) -> Option<String> {
+    if matches!(report.state, RelayState::Off | RelayState::Unknown) {
+        return None;
+    }
+    let period =
+        if report.days == 1 { "24 horas".to_owned() } else { format!("{} dias", report.days) };
+    Some(format!("{period} · {}", traffic(report.total_bytes)))
+}
 /// Retira os eventos de teclado e devolve a primeira tecla apertada, com Ctrl, Alt e
 /// Shift. Assim o Esc não volta de tela e o Espaço não aciona botões durante a escolha.
 fn take_keys(events: &mut Vec<egui::Event>) -> Option<(&'static str, egui::Modifiers)> {
