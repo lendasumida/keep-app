@@ -728,6 +728,111 @@ mod controls {
         assert!(blocks.iter().all(|rect| rect.top() >= TITLE_BAR), "{blocks:?}");
     }
 
+    /// Cada tela, com nomes compridos e o que costuma aparecer nela.
+    fn crowded_screens() -> Vec<(&'static str, KeepApp)> {
+        let long = "Um nome comprido demais para caber numa linha da janela estreita do Keep";
+        let mut stream = ready();
+        set_guilds(&mut stream, vec![guild("1", long, KeepState::Approved, true)]);
+        stream.apps = vec![app_entry(&format!("{}.exe", "aplicativo".repeat(8)), true)];
+
+        let mut except = ready();
+        except.config.audio.mode = AudioMode::SystemExcept;
+
+        let mut live = ready();
+        on_air(&mut live);
+
+        let mut owner = owner_area(vec![
+            asked_by_someone("5", long),
+            seen_as("6", long, KeepState::Approved),
+            seen_as("7", long, KeepState::Rejected),
+        ]);
+        open_fold(&mut owner, "Cloudflare TURN");
+        open_fold(&mut owner, "Consumo por live");
+
+        let mut server = mine(TurnSource::Own);
+        server.name = long.to_owned();
+
+        vec![
+            ("transmiss\u{e3}o", stream),
+            ("tudo menos um", except),
+            ("ao vivo", live),
+            ("entrada", app_with_recorded_tasks()),
+            ("dono", owner),
+            ("servidor", options_of(server)),
+            ("servidor sem retransmiss\u{e3}o", options_of(mine(TurnSource::None))),
+        ]
+    }
+
+    #[test]
+    fn at_the_minimum_width_no_label_or_button_wraps_or_leaves_the_window() {
+        use egui::accesskit::Role;
+
+        let single_line =
+            [Role::Button, Role::CheckBox, Role::Heading, Role::ComboBox, Role::RadioButton];
+        let mut problems = Vec::new();
+        for (screen, mut app) in crowded_screens() {
+            let wide = nodes_at_width(&mut app, 1200.0);
+            let narrow = nodes_at_width(&mut app, 440.0);
+            // Texto pintado \u{e0} m\u{e3}o pode vazar do bot\u{e3}o sem que o controle cres\u{e7}a.
+            let buttons: Vec<_> = narrow
+                .iter()
+                .filter(|node| node.role() == Role::Button)
+                .filter_map(|node| node.bounds())
+                .collect();
+            for clipped in draw_at_width(&mut app, 440.0).shapes {
+                let egui::Shape::Text(text) = &clipped.shape else { continue };
+                let rect = text.visual_bounding_rect();
+                let said = &text.galley.job.text;
+                if rect.right() > 440.5 {
+                    problems.push(format!("{screen}: texto {said:?} sai {rect:?}"));
+                }
+                let (x, y) = (f64::from(rect.center().x), f64::from(rect.center().y));
+                for b in &buttons {
+                    let inside = b.x0 < x && x < b.x1 && b.y0 < y && y < b.y1;
+                    let leaks =
+                        f64::from(rect.left()) < b.x0 - 1.0 || f64::from(rect.right()) > b.x1 + 1.0;
+                    if inside && leaks {
+                        problems.push(format!(
+                            "{screen}: texto {said:?} vaza do bot\u{e3}o {b:?} {rect:?}"
+                        ));
+                    }
+                }
+            }
+            for node in narrow {
+                let Some(b) = node.bounds() else { continue };
+                let name = node.label().or_else(|| node.value());
+                let height = b.y1 - b.y0;
+                if b.x1 > 440.5 || b.x0 < -0.5 {
+                    problems.push(format!(
+                        "{screen}: {:?} {name:?} sai {}..{}",
+                        node.role(),
+                        b.x0,
+                        b.x1
+                    ));
+                }
+                let usual = wide
+                    .iter()
+                    .filter(|other| other.role() == node.role())
+                    .filter(|other| other.label().or_else(|| other.value()) == name)
+                    .filter_map(|other| other.bounds())
+                    .map(|other| other.y1 - other.y0)
+                    .fold(None, |most: Option<f64>, h| Some(most.map_or(h, |most| most.max(h))));
+                if single_line.contains(&node.role())
+                    && (height >= 60.0 || usual.is_some_and(|usual| height > usual + 1.0))
+                {
+                    problems.push(format!(
+                        "{screen}: {:?} {name:?} quebra {usual:?} {height}",
+                        node.role()
+                    ));
+                }
+                if node.role() == Role::Label && usual.is_some_and(|usual| height > usual + 1.0) {
+                    eprintln!("quebra (r\u{f3}tulo) {screen}: {name:?}");
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
     #[test]
     fn the_shortcut_is_split_into_keys() {
         assert_eq!(shortcut_keys("Ctrl+Shift+F9"), ["Ctrl", "Shift", "F9"]);

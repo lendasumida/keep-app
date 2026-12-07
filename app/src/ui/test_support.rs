@@ -279,6 +279,17 @@ fn nodes(app: &mut KeepApp) -> Vec<accesskit::Node> {
     update.nodes.into_iter().map(|(_, node)| node).collect()
 }
 
+/// O que um leitor de tela encontra numa janela de outra largura, depois de assentar.
+pub(super) fn nodes_at_width(app: &mut KeepApp, width: f32) -> Vec<accesskit::Node> {
+    for _ in 0..3 {
+        draw_at_width(app, width);
+    }
+    let output = draw_at_width(app, width);
+    let update =
+        output.platform_output.accesskit_update.expect("\u{e1}rvore para leitores de tela");
+    update.nodes.into_iter().map(|(_, node)| node).collect()
+}
+
 fn name(node: &accesskit::Node) -> Option<&str> {
     node.label().or_else(|| node.value())
 }
