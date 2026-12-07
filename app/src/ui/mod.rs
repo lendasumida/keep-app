@@ -52,7 +52,7 @@ use eframe::egui;
 use keep::{
     account::{Account, Restored},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
-    config::Config,
+    config::{self, Config},
     hotkey::Hotkey,
     instance::Instance,
     lives,
@@ -95,6 +95,8 @@ const USAGE_REFRESH: Duration = Duration::from_secs(60);
 const TASK_FAILED: &str = "O Windows não conseguiu iniciar a tarefa. Tente de novo.";
 /// Quanto o fechamento da janela espera a transmissão terminar de iniciar ou de parar.
 const CLOSE_LIMIT: Duration = Duration::from_secs(10);
+/// Quanto a janela fica parada num tamanho antes de ele ser lembrado.
+const WINDOW_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Screen {
@@ -272,6 +274,10 @@ pub struct KeepApp {
     frame_focus: Option<bool>,
     /// Quadros que faltam para ajustar a janela ao tamanho da interface e à tela.
     fit_window: Option<u8>,
+    /// O último tamanho normal da janela e desde quando ela está nele.
+    size_seen: Option<([u32; 2], Instant)>,
+    /// O tamanho de abertura já foi conferido com a tela.
+    size_checked: bool,
     /// Último aviso sobre a imagem já mostrado.
     notice: Option<&'static str>,
     /// Último problema de som já mostrado.
@@ -450,6 +456,8 @@ impl KeepApp {
             frame_handle: None,
             frame_focus: None,
             fit_window: Some(FIT_FRAMES),
+            size_seen: None,
+            size_checked: false,
             notice: None,
             audio_notice: None,
             usage: None,
@@ -868,7 +876,7 @@ impl KeepApp {
             return;
         };
         let margin = SCREEN_MARGIN / context.pixels_per_point();
-        let (min, size) = fit_window(inner.size(), monitor, margin);
+        let (min, size) = fit_to_screen(inner.size(), monitor, margin);
         context.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
         // Maximizada ou encaixada, a janela já ocupa o que o Windows lhe deu: pedir outro
         // tamanho a tiraria desse estado.
@@ -877,6 +885,36 @@ impl KeepApp {
         }
         self.fit_window = None;
     }
+
+    /// Lembra o tamanho da janela para a próxima abertura e, ao abrir, o reduz se ele não
+    /// couber na tela de agora.
+    fn sync_window_size(&mut self, context: &egui::Context) {
+        let (inner, monitor, normal) = context.input(|i| {
+            let viewport = i.viewport();
+            let normal = viewport.minimized != Some(true)
+                && viewport.maximized != Some(true)
+                && viewport.fullscreen != Some(true);
+            (viewport.inner_rect, viewport.monitor_size, normal)
+        });
+        let zoom = context.zoom_factor();
+        let current =
+            inner.filter(|_| normal && !self.hidden).map(|rect| logical_size(rect.size(), zoom));
+        if !self.size_checked
+            && let (Some(size), Some(monitor)) = (current, monitor)
+        {
+            self.size_checked = true;
+            let fitted = fit_window(size, Some(monitor * zoom));
+            if fitted != size {
+                // O comando é em pontos, que já contam o tamanho da interface.
+                let points = egui::vec2(fitted[0] as f32, fitted[1] as f32) / zoom;
+                context.send_viewport_cmd(egui::ViewportCommand::InnerSize(points));
+            }
+        }
+        if let Some(size) = window_size_to_keep(&mut self.size_seen, current, Instant::now()) {
+            self.config.window_size = Some(size);
+        }
+    }
+
     pub(super) fn mascot_state(&self) -> (assets::MascotState, &'static str) {
         use assets::MascotState;
         #[cfg(debug_assertions)]
@@ -1319,6 +1357,7 @@ impl eframe::App for KeepApp {
         let away = minimized || self.hidden;
         self.attentive = focused && !away;
         self.sync_scale(context, minimized);
+        self.sync_window_size(context);
         // Só quando o foco muda: a barra de título e a borda acompanham a janela em uso.
         if let Some(handle) = self.frame_handle
             && self.frame_focus != Some(focused)
@@ -1366,6 +1405,10 @@ impl eframe::App for KeepApp {
         }
         self.sync_choice();
         self.save_failed = None;
+        // Quem redimensiona e fecha em seguida não espera o tamanho assentar.
+        if let Some((size, _)) = self.size_seen {
+            self.config.window_size = Some(size);
+        }
         self.persist(true);
         (self.system.finish_account)();
         // Antes de encerrar a transmissão, que demora: quem reabrir logo não é barrado.
@@ -1539,21 +1582,56 @@ fn show_licenses() -> Result<()> {
 const FIT_WAIT: u8 = 3;
 /// Quadros em que a janela tenta se ajustar, contando a espera, antes de desistir.
 const FIT_FRAMES: u8 = 30;
-/// O menor tamanho em que a interface cabe, em pontos.
-const MIN_WINDOW: egui::Vec2 = egui::vec2(440.0, 560.0);
+
 /// O que a barra de título, as bordas e a barra de tarefas tomam da tela.
 const SCREEN_MARGIN: egui::Vec2 = egui::vec2(16.0, 90.0);
 
 /// O tamanho mínimo e o tamanho da janela, em pontos, para a tela e o tamanho de interface
 /// de agora: nunca menor que o mínimo, nunca maior que a tela, e o mínimo cede à tela.
-fn fit_window(
+fn fit_to_screen(
     current: egui::Vec2,
     monitor: egui::Vec2,
     margin: egui::Vec2,
 ) -> (egui::Vec2, egui::Vec2) {
     let room = (monitor - margin).max(egui::vec2(320.0, 320.0));
-    let min = MIN_WINDOW.min(room);
+    let [width, height] = config::MIN_WINDOW.map(|side| side as f32);
+    let min = egui::vec2(width, height).min(room);
     (min, current.max(min).min(room))
+}
+
+/// O tamanho a lembrar: o que está há `WINDOW_SETTLE` sem mudar. `current` é `None` com a
+/// janela maximizada, minimizada ou escondida, que nunca são lembradas; o último tamanho
+/// normal continua em `seen`.
+pub(super) fn window_size_to_keep(
+    seen: &mut Option<([u32; 2], Instant)>,
+    current: Option<[u32; 2]>,
+    now: Instant,
+) -> Option<[u32; 2]> {
+    let current = current?;
+    match *seen {
+        Some((size, since)) if size == current => {
+            (now.saturating_duration_since(since) >= WINDOW_SETTLE).then_some(size)
+        }
+        _ => {
+            *seen = Some((current, now));
+            None
+        }
+    }
+}
+
+/// O tamanho da janela em pixels lógicos do Windows: os pontos do egui já divididos pelo
+/// tamanho da interface voltam a ser multiplicados.
+pub(super) fn logical_size(inner: egui::Vec2, zoom: f32) -> [u32; 2] {
+    let size = inner * zoom;
+    [size.x.round() as u32, size.y.round() as u32]
+}
+
+/// O tamanho, reduzido ao que cabe na tela quando ela é conhecida.
+pub(super) fn fit_window(size: [u32; 2], monitor: Option<egui::Vec2>) -> [u32; 2] {
+    match monitor {
+        Some(monitor) => [size[0].min(monitor.x as u32), size[1].min(monitor.y as u32)],
+        None => size,
+    }
 }
 
 fn describe(error: &anyhow::Error) -> String {

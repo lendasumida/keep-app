@@ -6,11 +6,11 @@ use super::stream::logo_scale;
 use super::updates::{CHECK_FAILED, check_failed_text};
 use super::{
     Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
-    VOLUME_SETTLE, config_to_save, config_to_write, finish_login, follow_rejected_switch,
-    hotkey_needs_request, idle_source, merge_windows, missing_text, newly_shown, save_changes,
-    screen_notice, start_warning,
+    VOLUME_SETTLE, config_to_save, config_to_write, finish_login, fit_window,
+    follow_rejected_switch, hotkey_needs_request, idle_source, logical_size, merge_windows,
+    missing_text, newly_shown, save_changes, screen_notice, start_warning,
     test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started},
-    volume_deferred, window_label,
+    volume_deferred, window_label, window_size_to_keep,
 };
 use eframe::egui;
 use keep::{
@@ -3998,22 +3998,25 @@ fn a_dropped_photo_stays_dropped_when_its_late_answer_arrives() {
 fn the_window_never_ends_smaller_than_the_minimum_or_bigger_than_the_screen() {
     use eframe::egui::vec2;
 
-    use crate::ui::fit_window;
+    use crate::ui::fit_to_screen;
 
     let margin = vec2(16.0, 90.0);
 
     // Janela normal numa tela grande: não muda.
-    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(1920.0, 1080.0), margin);
+    let (min, size) = fit_to_screen(vec2(500.0, 760.0), vec2(1920.0, 1080.0), margin);
     assert_eq!((min, size), (vec2(440.0, 560.0), vec2(500.0, 760.0)));
     // Interface a 150%: a mesma janela passa a ter 333×507 pontos e cresce até o mínimo.
-    let (_, size) =
-        fit_window(vec2(500.0 / 1.5, 760.0 / 1.5), vec2(1920.0 / 1.5, 1080.0 / 1.5), margin / 1.5);
+    let (_, size) = fit_to_screen(
+        vec2(500.0 / 1.5, 760.0 / 1.5),
+        vec2(1920.0 / 1.5, 1080.0 / 1.5),
+        margin / 1.5,
+    );
     assert_eq!(size, vec2(440.0, 560.0));
     // Tela baixa: a janela cabe nela, mesmo que o padrão seja mais alto.
-    let (_, size) = fit_window(vec2(500.0, 760.0), vec2(1280.0, 720.0), margin);
+    let (_, size) = fit_to_screen(vec2(500.0, 760.0), vec2(1280.0, 720.0), margin);
     assert_eq!(size, vec2(500.0, 630.0));
     // Tela menor que o mínimo: o mínimo cede.
-    let (min, size) = fit_window(vec2(500.0, 760.0), vec2(400.0, 500.0), margin);
+    let (min, size) = fit_to_screen(vec2(500.0, 760.0), vec2(400.0, 500.0), margin);
     assert_eq!((min, size), (vec2(384.0, 410.0), vec2(384.0, 410.0)));
 }
 
@@ -4136,4 +4139,27 @@ mod window_icons {
             assert_eq!(before, after, "os ícones da janela não podem mudar");
         }
     }
+}
+
+#[test]
+fn the_window_size_is_kept_only_after_it_settles() {
+    let t0 = Instant::now();
+    let mut seen = None;
+    let ms = |ms| t0 + Duration::from_millis(ms);
+    assert_eq!(window_size_to_keep(&mut seen, Some([600, 800]), t0), None);
+    assert_eq!(window_size_to_keep(&mut seen, Some([620, 800]), ms(500)), None);
+    assert_eq!(window_size_to_keep(&mut seen, Some([620, 800]), ms(1600)), Some([620, 800]));
+    // Maximizada, minimizada ou escondida chega como None e nunca grava.
+    assert_eq!(window_size_to_keep(&mut seen, None, ms(5000)), None);
+}
+
+#[test]
+fn the_kept_size_ignores_the_interface_zoom() {
+    assert_eq!(logical_size(egui::vec2(400.0, 560.0), 1.5), [600, 840]);
+}
+
+#[test]
+fn a_window_never_opens_larger_than_the_monitor() {
+    assert_eq!(fit_window([3000, 2000], Some(egui::vec2(1920.0, 1040.0))), [1920, 1040]);
+    assert_eq!(fit_window([600, 800], None), [600, 800]);
 }

@@ -149,7 +149,15 @@ pub struct Config {
     /// Última tela ou janela escolhida.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SavedSource>,
+    /// Último tamanho da janela, em pixels lógicos do Windows (sem o tamanho da interface).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<[u32; 2]>,
 }
+
+/// O menor tamanho em que a interface cabe.
+pub const MIN_WINDOW: [u32; 2] = [440, 560];
+/// Teto para um valor absurdo escrito à mão no arquivo.
+const MAX_WINDOW: u32 = 16_384;
 
 /// Os tamanhos de interface oferecidos; qualquer outro valor no arquivo vira o mais próximo.
 pub const UI_SCALES: [u32; 4] = [90, 100, 125, 150];
@@ -175,6 +183,7 @@ impl Default for Config {
             announce: true,
             ui_scale: 100,
             source: None,
+            window_size: None,
         }
     }
 }
@@ -221,6 +230,10 @@ impl Config {
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
         self.ui_scale =
             UI_SCALES.into_iter().min_by_key(|scale| scale.abs_diff(self.ui_scale)).unwrap_or(100);
+        if let Some([width, height]) = &mut self.window_size {
+            *width = (*width).clamp(MIN_WINDOW[0], MAX_WINDOW);
+            *height = (*height).clamp(MIN_WINDOW[1], MAX_WINDOW);
+        }
         if self.server_url.trim().is_empty() {
             self.server_url = BUILD_SERVER_URL.unwrap_or_default().to_owned();
         }
@@ -590,6 +603,16 @@ mod tests {
         let mut loud: Config = toml::from_str("[audio]\nvolume = 999").unwrap();
         loud.sanitize();
         assert_eq!(loud.audio.volume, MAX_VOLUME);
+    }
+
+    #[test]
+    fn a_saved_window_size_is_read_back_and_kept_above_the_minimum() {
+        let root = fresh_dir("window-size");
+        let path = root.join("config.toml");
+        fs::write(&path, "window_size = [300, 900]\n").unwrap();
+        assert_eq!(Config::load_from(&path).window_size, Some([440, 900]));
+        assert_eq!(Config::default().window_size, None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
