@@ -44,6 +44,11 @@ pub(super) fn download_avatar(url: &str) -> Result<egui::ColorImage> {
 
 impl KeepApp {
     pub(super) fn restore_account(&mut self) {
+        // A prévia usa uma conta fictícia, e restaurar pode apagar a sessão de verdade.
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
         self.cancel_usage();
         self.avatar = None;
         self.usage = None;

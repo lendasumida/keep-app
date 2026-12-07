@@ -12,7 +12,7 @@
 ## Como usar
 
 1. Abra o `keep-portable.exe`. Não há instalação.
-2. Clique em **Entrar com Discord**. O Keep lê apenas o seu nome e a sua foto.
+2. Clique em **Entrar com Discord**. O Keep lê o seu nome, a sua foto e a lista dos seus servidores.
 3. Escolha a **Tela** e o **Áudio**. Para transmitir, sua conta precisa participar do servidor do Discord; não é preciso estar em um canal de voz.
 4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal de texto do servidor. Para não avisar, desmarque **Avisar no chat do Discord**.
 

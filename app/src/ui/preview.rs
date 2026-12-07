@@ -16,8 +16,11 @@ pub struct Preview {
 
 impl Preview {
     pub fn from_env() -> Option<Self> {
-        let path = std::env::var_os("KEEP_UI_PREVIEW")?.into();
-        Some(Self { path, started: Instant::now(), requested: false })
+        Some(Self::new(std::env::var_os("KEEP_UI_PREVIEW")?.into()))
+    }
+
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, started: Instant::now(), requested: false }
     }
 
     pub fn step(&mut self, context: &egui::Context) {

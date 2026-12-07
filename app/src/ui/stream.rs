@@ -249,7 +249,11 @@ impl KeepApp {
                     self.log_in();
                 }
                 ui.add_space(6.0);
-                ui.label(body_text("O Keep só lê o seu nome e a sua foto.", 12.5, TEXT_MUTED));
+                ui.label(body_text(
+                    "O Keep lê o seu nome, a sua foto e a lista dos seus servidores.",
+                    12.5,
+                    TEXT_MUTED,
+                ));
                 if ready && ui.link("Aviso de privacidade").clicked() {
                     self.open_privacy();
                 }

@@ -841,6 +841,23 @@ mod controls {
     }
 
     #[test]
+    fn the_welcome_screen_says_everything_the_login_reads() {
+        let mut app = app_with_recorded_tasks();
+        assert!(shows(&mut app, "O Keep lê o seu nome, a sua foto e a lista dos seus servidores."));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_ui_preview_never_touches_the_saved_session() {
+        let mut app = app_with_recorded_tasks();
+        // Restaurar apaga uma sessão antiga demais.
+        app.system.restore_account = |_| panic!("a prévia procurou a sessão de verdade");
+        app.preview = Some(crate::ui::preview::Preview::new("previa.png".into()));
+        app.restore_account();
+        assert!(app.account.is_none());
+    }
+
+    #[test]
     fn signing_out_reports_if_the_session_cannot_be_removed_from_disk() {
         let mut app = ready();
         app.system.forget_account = || anyhow::bail!("arquivo inacessível");
