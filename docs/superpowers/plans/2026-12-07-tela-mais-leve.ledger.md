@@ -3,3 +3,5 @@
 Trabalhar no worktree keep-app-tela-mais-leve. Ruling: ordem 2,4,3,5,6,7,8,9,1,10 (valor primeiro caso os tokens acabem).
 Task 2: complete (e705878, review clean; falta conferir na janela real)
 Task 4: implemented (3c767bf)
+Task 4: complete (3c767bf + fix 25635cb). Ruling: sem re-review do fix (testes RED->GREEN; a revisao final cobre) - economia de tokens.
+Ruling: tasks 3+5 e 6+7 em um agente por par, um commit por tarefa.
