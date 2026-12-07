@@ -98,6 +98,29 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 /// Quanto a janela fica parada num tamanho antes de ele ser lembrado.
 const WINDOW_SETTLE: Duration = Duration::from_secs(1);
 
+/// O estado do Keep, para o texto e a cor que o mostram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mood {
+    Idle,
+    Prep,
+    Live,
+    Empty,
+    Warn,
+    Update,
+    Ended,
+}
+
+#[expect(dead_code, reason = "a cor do estado é do rodapé com a pessoa")]
+pub(super) fn status_color(mood: Mood) -> egui::Color32 {
+    match mood {
+        Mood::Live | Mood::Update => widgets::GREEN,
+        Mood::Warn => widgets::YELLOW,
+        Mood::Prep => widgets::ACCENT_GLOW,
+        Mood::Ended => widgets::COPPER,
+        Mood::Idle | Mood::Empty => widgets::TEXT_SECONDARY,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Screen {
     Stream,
@@ -234,7 +257,7 @@ pub struct KeepApp {
     stream: Stream,
     /// O som de abertura desta transmissão já tocou: ela entrou no ar.
     announced_live: bool,
-    /// Instante do encerramento recente para o mascote exibir a reação correspondente.
+    /// Instante do encerramento recente para o estado mostrar "ENCERRADA".
     last_stream_ended: Option<Instant>,
     error: Option<String>,
     link_copied: bool,
@@ -835,7 +858,7 @@ impl KeepApp {
             self.play(Sound::Closed);
         }
         // Se parou sozinha, o motivo já foi avisado; e uma queda não é "encerrada com
-        // sucesso" para o mascote.
+        // sucesso".
         if self.error.is_none() {
             self.last_stream_ended = Some(Instant::now());
             self.notify_stream("Transmissão encerrada.");
@@ -915,11 +938,11 @@ impl KeepApp {
         }
     }
 
-    pub(super) fn mascot_state(&self) -> (assets::MascotState, &'static str) {
-        use assets::MascotState;
+    /// Como o Keep está agora, em uma palavra.
+    pub(super) fn status(&self) -> (Mood, &'static str) {
         #[cfg(debug_assertions)]
         if self.preview_live {
-            return (MascotState::Live, "NO AR");
+            return (Mood::Live, "NO AR");
         }
         match &self.stream {
             Stream::Live(session) => {
@@ -931,44 +954,36 @@ impl KeepApp {
                     || status.video.rate_problem.is_some()
                     || status.audio_problem.is_some();
                 if problem {
-                    (MascotState::Warn, "ATENÇÃO")
+                    (Mood::Warn, "ATENÇÃO")
                 } else if matches!(status.phase, Phase::Connecting) {
-                    (MascotState::Prep, "CONECTANDO")
+                    (Mood::Prep, "CONECTANDO")
                 } else {
-                    (MascotState::Live, "NO AR")
+                    (Mood::Live, "NO AR")
                 }
             }
-            Stream::Starting | Stream::Stopping => (MascotState::Prep, "PREPARANDO"),
+            Stream::Starting | Stream::Stopping => (Mood::Prep, "PREPARANDO"),
             Stream::Idle => {
                 if self.login.is_some() {
-                    (MascotState::Prep, "CONECTANDO")
+                    (Mood::Prep, "CONECTANDO")
                 } else if self.error.is_some()
                     || self.selected_window_warning().is_some()
                     || self.missing_source().is_some()
                 {
-                    (MascotState::Warn, "VERIFIQUE")
+                    (Mood::Warn, "VERIFIQUE")
                 } else if self.release.is_some() && !self.update_deferred {
-                    (MascotState::Update, "NOVA VERSÃO")
+                    (Mood::Update, "NOVA VERSÃO")
                 } else if self
                     .last_stream_ended
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(8))
                 {
-                    (MascotState::Ended, "ENCERRADA")
+                    (Mood::Ended, "ENCERRADA")
                 } else if self.account.is_some() && self.live_list.is_confirmed_empty() {
-                    (MascotState::Empty, "SEM LIVES")
+                    (Mood::Empty, "SEM LIVES")
                 } else {
-                    (MascotState::Idle, "EM ESPERA")
+                    (Mood::Idle, "EM ESPERA")
                 }
             }
         }
-    }
-
-    pub(super) fn mascot_frame(&self, ui: &egui::Ui) -> u8 {
-        if self.attentive {
-            ui.ctx().request_repaint_after(Duration::from_millis(650));
-        }
-        let ticks = (ui.ctx().input(|i| i.time) * 1.5) as u64;
-        (ticks % 2) as u8
     }
 
     fn receive(&mut self, context: &egui::Context) {

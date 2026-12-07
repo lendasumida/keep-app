@@ -16,7 +16,7 @@ use super::{
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, FOCUS, GREEN, INK, PIXEL_RADIUS,
         RED, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW,
-        body_text, help, mono_font, paint_pixel_box, pixel_button, pixel_icon_button,
+        body_text, help, mono_font, paint_pixel_box, pixel_avatar, pixel_button, pixel_icon_button,
         pixel_segmented, pixel_switch, pixel_text, section, segmented_progress_bar, shorten,
     },
 };
@@ -48,6 +48,7 @@ impl KeepApp {
     }
 
     pub(super) fn settings_screen(&mut self, ui: &mut Ui) {
+        self.account_settings(ui);
         self.discord_settings(ui);
         self.window_settings(ui);
         if self.account.is_some() {
@@ -58,6 +59,52 @@ impl KeepApp {
         self.about_settings(ui);
     }
 
+    /// Quem está conectado e a saída da conta.
+    fn account_settings(&mut self, ui: &mut Ui) {
+        let Some(name) = self.account.as_ref().map(|account| account.user.name.clone()) else {
+            return;
+        };
+        let assets = Arc::clone(&self.assets);
+        let idle = matches!(self.stream, Stream::Idle);
+        let ring = if idle { ACCENT } else { GREEN };
+        let leave = section(ui, &assets, None, "CONTA", None, |ui| {
+            ui.horizontal(|ui| {
+                let (photo, _) = ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
+                let initial: String =
+                    name.chars().next().map_or_else(String::new, |c| c.to_uppercase().collect());
+                pixel_avatar(ui, photo, self.avatar.as_ref(), &initial, ring, ACCENT);
+                // O botão fica à direita; o nome corta no que sobrar.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clicked = ui
+                        .add_enabled_ui(idle, |ui| {
+                            pixel_button(
+                                ui,
+                                &assets,
+                                None,
+                                "Sair da conta",
+                                SURFACE_SUNKEN,
+                                INK,
+                                vec2(106.0, 28.0),
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let name = body_text(&name, 16.0, TEXT_PRIMARY).strong();
+                        ui.add(egui::Label::new(name).truncate());
+                        ui.label(body_text("Entrou com Discord", 12.5, TEXT_MUTED));
+                    });
+                    clicked
+                })
+                .inner
+            })
+            .inner
+        });
+        if leave {
+            self.log_out();
+        }
+    }
     fn discord_settings(&mut self, ui: &mut Ui) {
         section(ui, &self.assets, Some(PixelIcon::Discord), "DISCORD", None, |ui| {
             ui.horizontal(|ui| {

@@ -35,21 +35,9 @@ pub enum PixelIcon {
     RadioWarn,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MascotState {
-    Idle,
-    Prep,
-    Live,
-    Empty,
-    Warn,
-    Update,
-    Ended,
-}
-
 pub struct PixelAssets {
     pub logo: TextureHandle,
     icons: HashMap<PixelIcon, TextureHandle>,
-    mascot: HashMap<(MascotState, u8), TextureHandle>,
 }
 
 impl PixelAssets {
@@ -152,109 +140,11 @@ impl PixelAssets {
             );
         }
 
-        let mut mascot = HashMap::with_capacity(14);
-        let mascot_bytes: &[(MascotState, u8, &str, &[u8])] = &[
-            (
-                MascotState::Idle,
-                0,
-                "px-mascot-idle-0",
-                include_bytes!("../../assets/pixel/mascot_idle_0.png"),
-            ),
-            (
-                MascotState::Idle,
-                1,
-                "px-mascot-idle-1",
-                include_bytes!("../../assets/pixel/mascot_idle_1.png"),
-            ),
-            (
-                MascotState::Prep,
-                0,
-                "px-mascot-prep-0",
-                include_bytes!("../../assets/pixel/mascot_prep_0.png"),
-            ),
-            (
-                MascotState::Prep,
-                1,
-                "px-mascot-prep-1",
-                include_bytes!("../../assets/pixel/mascot_prep_1.png"),
-            ),
-            (
-                MascotState::Live,
-                0,
-                "px-mascot-live-0",
-                include_bytes!("../../assets/pixel/mascot_live_0.png"),
-            ),
-            (
-                MascotState::Live,
-                1,
-                "px-mascot-live-1",
-                include_bytes!("../../assets/pixel/mascot_live_1.png"),
-            ),
-            (
-                MascotState::Empty,
-                0,
-                "px-mascot-empty-0",
-                include_bytes!("../../assets/pixel/mascot_empty_0.png"),
-            ),
-            (
-                MascotState::Empty,
-                1,
-                "px-mascot-empty-1",
-                include_bytes!("../../assets/pixel/mascot_empty_1.png"),
-            ),
-            (
-                MascotState::Warn,
-                0,
-                "px-mascot-warn-0",
-                include_bytes!("../../assets/pixel/mascot_warn_0.png"),
-            ),
-            (
-                MascotState::Warn,
-                1,
-                "px-mascot-warn-1",
-                include_bytes!("../../assets/pixel/mascot_warn_1.png"),
-            ),
-            (
-                MascotState::Update,
-                0,
-                "px-mascot-update-0",
-                include_bytes!("../../assets/pixel/mascot_update_0.png"),
-            ),
-            (
-                MascotState::Update,
-                1,
-                "px-mascot-update-1",
-                include_bytes!("../../assets/pixel/mascot_update_1.png"),
-            ),
-            (
-                MascotState::Ended,
-                0,
-                "px-mascot-ended-0",
-                include_bytes!("../../assets/pixel/mascot_ended_0.png"),
-            ),
-            (
-                MascotState::Ended,
-                1,
-                "px-mascot-ended-1",
-                include_bytes!("../../assets/pixel/mascot_ended_1.png"),
-            ),
-        ];
-        for (state, frame, id, bytes) in mascot_bytes {
-            mascot.insert(
-                (*state, *frame),
-                context.load_texture(*id, decode_png(bytes), TextureOptions::NEAREST),
-            );
-        }
-
-        Self { logo, icons, mascot }
+        Self { logo, icons }
     }
 
     pub fn icon(&self, kind: PixelIcon) -> &TextureHandle {
         self.icons.get(&kind).expect("ícone embutido")
-    }
-
-    pub fn mascot(&self, state: MascotState, frame: u8) -> &TextureHandle {
-        self.mascot.get(&(state, frame % 2)).expect("quadro do mascote embutido")
     }
 }
 

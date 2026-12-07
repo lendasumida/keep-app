@@ -702,8 +702,7 @@ mod controls {
 
     #[test]
     fn the_volume_and_microphone_rows_are_in_sight_without_scrolling() {
-        // Com o topo e os painéis de hoje não cabe em 760; apertar quando eles saírem.
-        let size = egui::vec2(500.0, 860.0);
+        let size = egui::vec2(500.0, 760.0);
         let mut app = ready();
         app.apps = (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect();
         for marked in [false, true] {
@@ -792,7 +791,7 @@ mod controls {
 
     #[test]
     fn the_wheel_scrolls_away_from_the_focused_app() {
-        let size = egui::vec2(500.0, 860.0);
+        let size = egui::vec2(500.0, 760.0);
         let mut app = ready();
         app.apps = many_apps();
         focus_app(&mut app, "App00", size);
@@ -818,7 +817,7 @@ mod controls {
 
     #[test]
     fn a_focused_app_that_moves_is_scrolled_back_into_sight() {
-        let size = egui::vec2(500.0, 860.0);
+        let size = egui::vec2(500.0, 760.0);
         let mut app = ready();
         app.apps = many_apps();
         focus_app(&mut app, "App29", size);
@@ -1047,6 +1046,24 @@ mod controls {
     }
 
     #[test]
+    fn signing_out_lives_in_the_account_section_of_the_settings() {
+        let mut app = ready();
+        assert!(!has_button(&mut app, "Sair da conta"));
+        click(&mut app, "Configurações");
+        assert!(shows(&mut app, "CONTA"));
+        click(&mut app, "Sair da conta");
+        assert!(app.account.is_none());
+    }
+
+    #[test]
+    fn signing_out_waits_for_the_stream_to_stop() {
+        let mut app = ready();
+        on_air(&mut app);
+        click(&mut app, "Configurações");
+        assert!(!is_enabled(&mut app, "Sair da conta"));
+    }
+
+    #[test]
     fn signing_out_forgets_the_session_through_the_window_system() {
         thread_local! { static FORGOTTEN: Cell<bool> = const { Cell::new(false) }; }
         let mut app = ready();
@@ -1054,12 +1071,12 @@ mod controls {
             FORGOTTEN.set(true);
             Ok(())
         };
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(FORGOTTEN.get());
         assert!(app.account.is_none());
         assert!(shows(&mut app, "Entrar com Discord"));
     }
-
     #[test]
     fn an_outdated_session_asks_to_sign_in_again() {
         const NOTICE: &str = "Entre de novo para ver seus servidores.";
@@ -1102,6 +1119,7 @@ mod controls {
     fn signing_out_reports_if_the_session_cannot_be_removed_from_disk() {
         let mut app = ready();
         app.system.forget_account = || anyhow::bail!("arquivo inacessível");
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(app.account.is_none());
         assert!(shows(
@@ -1134,6 +1152,7 @@ mod controls {
         app.refresh_usage(true);
         let request = app.usage_request.clone().unwrap();
         let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(app.usage_request.is_none());
         assert!(request.load(std::sync::atomic::Ordering::Acquire));
@@ -1216,6 +1235,7 @@ mod controls {
         let context = app.mailbox.context.clone();
         app.mailbox.post(Event::Usage(request.clone(), Ok(owner_usage()), account.clone()));
         app.receive(&context);
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         app.mailbox.post(Event::Report(request, Ok(empty_report()), account));
         app.receive(&context);
@@ -1616,6 +1636,7 @@ mod controls {
         app.refresh_guilds(true);
         let request = app.guilds_request.clone().unwrap();
         let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Configurações");
         click(&mut app, "Sair da conta");
         assert!(app.guilds_request.is_none() && app.guilds.is_none());
         assert!(request.load(std::sync::atomic::Ordering::Acquire));
@@ -2161,16 +2182,16 @@ mod controls {
     }
 
     #[test]
-    fn a_stream_that_dropped_does_not_make_the_mascot_celebrate() {
-        use crate::ui::assets::MascotState;
+    fn a_stream_that_dropped_is_not_shown_as_ended() {
+        use crate::ui::Mood;
 
         let mut app = ready();
         app.error = Some("A transmissão caiu.".to_owned());
         app.stopped();
         app.error = None;
-        assert!(!matches!(app.mascot_state().0, MascotState::Ended));
+        assert!(!matches!(app.status().0, Mood::Ended));
         app.stopped();
-        assert!(matches!(app.mascot_state().0, MascotState::Ended));
+        assert!(matches!(app.status().0, Mood::Ended));
     }
 
     #[test]

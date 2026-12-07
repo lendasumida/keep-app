@@ -1,5 +1,5 @@
-//! A central de transmissão: cabeçalho com mascote, fonte de vídeo, qualidade,
-//! mesa de áudio WASAPI e HUD durante a transmissão.
+//! A central de transmissão: servidor, tela, qualidade, áudio e o HUD durante a
+//! transmissão.
 
 use std::{
     collections::BTreeSet,
@@ -24,12 +24,12 @@ use super::{
     assets::{PixelAssets, PixelIcon},
     screen_notice,
     widgets::{
-        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, GREEN_DARK, INK,
-        PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
-        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
-        cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite,
-        pixel_avatar, pixel_button, pixel_fader, pixel_font, pixel_icon_button, pixel_segmented,
-        pixel_switch, pixel_text, pixel_toggle, section, segmented_vu_meter, watching,
+        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, RED,
+        RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+        YELLOW, body_font, body_text, broadcast_button, cancel_button, focus_ring, heading, help,
+        mono_font, paint_pixel_box, paint_sprite, pixel_button, pixel_fader, pixel_font,
+        pixel_icon_button, pixel_segmented, pixel_switch, pixel_text, pixel_toggle, section,
+        segmented_vu_meter, watching,
     },
     window_label,
 };
@@ -51,110 +51,8 @@ pub(super) fn logo_scale(logo_width: f32, available_width: f32, pixels_per_point
 }
 
 impl KeepApp {
-    pub(super) fn header(&mut self, ui: &mut Ui) {
-        let (mascot_state, status_label) = self.mascot_state();
-        let frame = self.mascot_frame(ui);
-        let status_color = match mascot_state {
-            super::assets::MascotState::Live | super::assets::MascotState::Update => GREEN,
-            super::assets::MascotState::Warn => YELLOW,
-            super::assets::MascotState::Prep => ACCENT_GLOW,
-            super::assets::MascotState::Ended => COPPER,
-            super::assets::MascotState::Idle | super::assets::MascotState::Empty => TEXT_SECONDARY,
-        };
-        let avatar_ring = if self.is_live_or_preview() { GREEN } else { ACCENT };
-
-        ui.horizontal(|ui| {
-            // Coluna esquerda: identidade do usuário, estado e botão de saída.
-            let booth_reserve = 140.0;
-            let info_w = (ui.available_width() - booth_reserve).max(160.0);
-            ui.allocate_ui_with_layout(vec2(info_w, 96.0), Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    let (av_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
-                    let initial: String = self
-                        .account
-                        .as_ref()
-                        .and_then(|a| a.user.name.chars().next())
-                        .map_or_else(|| "K".to_owned(), |c| c.to_uppercase().collect());
-                    pixel_avatar(ui, av_rect, self.avatar.as_ref(), &initial, avatar_ring, ACCENT);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        if let Some(account) = &self.account {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&account.user.name)
-                                        .font(body_font(16.0))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .truncate(),
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            let (led, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                            ui.painter().rect_filled(led, CornerRadius::ZERO, status_color);
-                            ui.label(pixel_text(status_label, 12.0, status_color));
-                        });
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                ui.horizontal(|ui| {
-                    let idle = matches!(self.stream, Stream::Idle);
-                    let clicked = ui
-                        .add_enabled_ui(idle, |ui| {
-                            pixel_button(
-                                ui,
-                                &self.assets,
-                                None,
-                                "Sair da conta",
-                                SURFACE_SUNKEN,
-                                INK,
-                                vec2(106.0, 28.0),
-                            )
-                            .clicked()
-                        })
-                        .inner;
-                    if clicked {
-                        self.log_out();
-                        return;
-                    }
-                    if let Some((Some(keys), true)) = self.hotkey {
-                        ui.label(
-                            RichText::new(keys.to_string()).font(mono_font(11.5)).color(TEXT_MUTED),
-                        );
-                    }
-                });
-            });
-
-            // Coluna direita: cabine animada do mascote em escala inteira exata 2× (128×96).
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (booth_rect, response) =
-                    ui.allocate_exact_size(vec2(132.0, 100.0), Sense::hover());
-                paint_pixel_box(
-                    ui,
-                    booth_rect,
-                    SURFACE_SUNKEN,
-                    INK,
-                    Some(BORDER_STEEL),
-                    Some(PIXEL_SHADOW),
-                    Some(COPPER),
-                );
-                let sprite_rect = Rect::from_center_size(booth_rect.center(), vec2(128.0, 96.0));
-                paint_sprite(
-                    ui,
-                    sprite_rect,
-                    self.assets.mascot(mascot_state, frame),
-                    Color32::WHITE,
-                );
-                response.on_hover_text(mascot_tooltip(mascot_state));
-            });
-        });
-    }
-
     pub(super) fn welcome(&mut self, ui: &mut Ui) {
-        let (mascot_state, status_label) = self.mascot_state();
-        let frame = self.mascot_frame(ui);
+        let (_, status_label) = self.status();
 
         ui.with_layout(Layout::top_down(Align::Max), |ui| {
             if pixel_icon_button(ui, &self.assets, PixelIcon::Gear, "Configurações", false)
@@ -179,25 +77,6 @@ impl KeepApp {
 
             ui.add_space(12.0);
 
-            // Cabine de apresentação do mascote Keepinho em 2× (128×96).
-            let (booth, _) = ui.allocate_exact_size(vec2(132.0, 100.0), Sense::hover());
-            paint_pixel_box(
-                ui,
-                booth,
-                SURFACE_SUNKEN,
-                INK,
-                Some(BORDER_STEEL),
-                Some(PIXEL_SHADOW),
-                Some(COPPER),
-            );
-            paint_sprite(
-                ui,
-                Rect::from_center_size(booth.center(), vec2(128.0, 96.0)),
-                self.assets.mascot(mascot_state, frame),
-                Color32::WHITE,
-            );
-
-            ui.add_space(8.0);
             ui.label(pixel_text(format!("ESTAÇÃO KEEP · {status_label}"), 14.0, ACCENT_GLOW));
             ui.label(body_text(
                 "Transmita a sua tela escolhendo quais programas são ouvidos.",
@@ -1083,19 +962,6 @@ fn audio_row(
         );
         control(ui);
     });
-}
-
-fn mascot_tooltip(state: super::assets::MascotState) -> &'static str {
-    use super::assets::MascotState;
-    match state {
-        MascotState::Idle => "Keepinho · Estação pronta para transmitir",
-        MascotState::Prep => "Keepinho · Preparando equipamentos de sinal",
-        MascotState::Live => "Keepinho · Ao vivo na central de transmissão",
-        MascotState::Empty => "Keepinho · Ninguém ao vivo nos seus servidores",
-        MascotState::Warn => "Keepinho · Atenção necessária no sinal ou janela",
-        MascotState::Update => "Keepinho · Nova versão do Keep disponível",
-        MascotState::Ended => "Keepinho · Transmissão encerrada com sucesso",
-    }
 }
 
 fn now_secs() -> u64 {

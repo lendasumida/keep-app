@@ -41,12 +41,6 @@ impl KeepApp {
         // Antes das outras áreas, para ocupar a altura toda.
         self.sidebar(ui);
         match self.screen {
-            Screen::Stream if signed_in => {
-                egui::Panel::top("header")
-                    .frame(header_frame)
-                    .show_separator_line(false)
-                    .show(ui, |ui| self.header(ui));
-            }
             Screen::Stream => {}
             Screen::Settings => {
                 egui::Panel::top("settings-header")
