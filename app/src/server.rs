@@ -320,12 +320,14 @@ impl std::error::Error for Unauthorized {}
 pub struct Server {
     base: String,
     agent: Agent,
+    /// Para conectar a Cloudflare: o Worker faz várias consultas a ela antes de responder.
+    slow_agent: Agent,
 }
 
 /// Agente da API do Keep. Não segue redirecionamentos: o pedido leva credenciais (o
 /// token de acesso e o `x-peek-token`) que não podem ir para outro endereço, e o
 /// servidor do Keep não precisa redirecionar chamadas de API.
-fn api_agent(https_only: bool) -> Agent {
+fn api_agent(https_only: bool, timeout: Duration) -> Agent {
     Agent::config_builder()
         .tls_config(
             TlsConfig::builder()
@@ -336,7 +338,7 @@ fn api_agent(https_only: bool) -> Agent {
         .http_status_as_error(false)
         .max_redirects(0)
         .https_only(https_only)
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(15)))
         .user_agent(USER_AGENT)
         .build()
@@ -347,7 +349,9 @@ impl Server {
     pub fn new(url: &str) -> Result<Self> {
         let base = normalize_url(url)?;
         let https_only = base.starts_with("https://");
-        Ok(Self { base, agent: api_agent(https_only) })
+        let agent = api_agent(https_only, Duration::from_secs(15));
+        let slow_agent = api_agent(https_only, Duration::from_secs(45));
+        Ok(Self { base, agent, slow_agent })
     }
 
     pub fn url(&self) -> &str {
@@ -410,7 +414,7 @@ impl Server {
 
     /// Um admin pede o Keep num servidor onde o bot já entrou.
     pub fn request_guild(&self, access_token: &str, guild_id: &str) -> Result<Guild> {
-        let url = format!("{}/api/app/guilds/{guild_id}/request", self.base);
+        let url = format!("{}/api/app/guilds/{}/request", self.base, snowflake(guild_id)?);
         one_guild(
             self.agent
                 .post(url)
@@ -425,8 +429,8 @@ impl Server {
         struct Channels {
             channels: Vec<Channel>,
         }
-        let found: Channels =
-            self.get(access_token, &format!("/api/app/guilds/{guild_id}/channels"))?;
+        let path = format!("/api/app/guilds/{}/channels", snowflake(guild_id)?);
+        let found: Channels = self.get(access_token, &path)?;
         Ok(found.channels)
     }
 
@@ -438,7 +442,8 @@ impl Server {
         channel_id: &str,
     ) -> Result<Guild> {
         let body = serde_json::json!({ "channelId": channel_id });
-        one_guild(self.put(access_token, guild_id, "announce", &body)).map_err(|error| {
+        let path = format!("/api/app/guilds/{}/announce", snowflake(guild_id)?);
+        one_guild(self.put(&self.agent, access_token, &path, &body)).map_err(|error| {
             // Aqui não há aviso de live para desmarcar: o que resta é a permissão.
             if error.to_string() == BOT_FAILED { anyhow!(CHANNEL_FAILED) } else { error }
         })
@@ -468,8 +473,9 @@ impl Server {
         if let Some(account_id) = account_id {
             body["accountId"] = account_id.into();
         }
+        let path = format!("/api/app/guilds/{}/cloudflare", snowflake(guild_id)?);
         let mut response =
-            self.put(access_token, guild_id, "cloudflare", &body).context(UNREACHABLE)?;
+            self.put(&self.slow_agent, access_token, &path, &body).context(UNREACHABLE)?;
         if response.status().as_u16() != 422 {
             return one_guild(Ok(response));
         }
@@ -484,17 +490,19 @@ impl Server {
     }
 
     pub fn disconnect_cloudflare(&self, access_token: &str, guild_id: &str) -> Result<Guild> {
-        one_guild(self.delete(access_token, &format!("/api/app/guilds/{guild_id}/cloudflare")))
+        let path = format!("/api/app/guilds/{}/cloudflare", snowflake(guild_id)?);
+        one_guild(self.delete(access_token, &path))
     }
 
     /// Limite mensal de retransmissão, em GB, para todos os servidores da mesma conta.
     pub fn set_limit(&self, access_token: &str, guild_id: &str, gb: u32) -> Result<Guild> {
         let body = serde_json::json!({ "limitGb": gb });
-        one_guild(self.put(access_token, guild_id, "limit", &body))
+        let path = format!("/api/app/guilds/{}/limit", snowflake(guild_id)?);
+        one_guild(self.put(&self.agent, access_token, &path, &body))
     }
 
     pub fn guild_usage(&self, access_token: &str, guild_id: &str) -> Result<GuildUsage> {
-        self.get(access_token, &format!("/api/app/guilds/{guild_id}/usage"))
+        self.get(access_token, &format!("/api/app/guilds/{}/usage", snowflake(guild_id)?))
     }
 
     /// Como `relay_report`, com as lives só deste servidor.
@@ -504,12 +512,14 @@ impl Server {
         guild_id: &str,
         days: u32,
     ) -> Result<RelayReport> {
-        self.get(access_token, &format!("/api/app/guilds/{guild_id}/report?days={days}"))
+        let id = snowflake(guild_id)?;
+        self.get(access_token, &format!("/api/app/guilds/{id}/report?days={days}"))
     }
 
     /// Apaga a configuração do servidor e faz o bot sair.
     pub fn remove_guild(&self, access_token: &str, guild_id: &str) -> Result<()> {
-        let answer = self.delete(access_token, &format!("/api/app/guilds/{guild_id}"));
+        let path = format!("/api/app/guilds/{}", snowflake(guild_id)?);
+        let answer = self.delete(access_token, &path);
         read::<serde_json::Value>(answer).map(drop)
     }
 
@@ -524,7 +534,8 @@ impl Server {
     }
 
     pub fn decide(&self, access_token: &str, guild_id: &str, decision: Decision) -> Result<Guild> {
-        let url = format!("{}/api/app/owner/guilds/{guild_id}/{}", self.base, decision.path());
+        let id = snowflake(guild_id)?;
+        let url = format!("{}/api/app/owner/guilds/{id}/{}", self.base, decision.path());
         one_guild(
             self.agent
                 .post(url)
@@ -544,13 +555,13 @@ impl Server {
 
     fn put(
         &self,
+        agent: &Agent,
         access_token: &str,
-        guild_id: &str,
-        action: &str,
+        path: &str,
         body: &serde_json::Value,
     ) -> Result<Response<Body>, ureq::Error> {
-        self.agent
-            .put(format!("{}/api/app/guilds/{guild_id}/{action}", self.base))
+        agent
+            .put(format!("{}{path}", self.base))
             .header("Authorization", format!("Bearer {access_token}"))
             .send_json(body)
     }
@@ -596,6 +607,16 @@ impl Server {
         )?;
         Ok(ice.ice_servers)
     }
+}
+
+const BAD_GUILD: &str = "Servidor do Discord inválido.";
+
+/// O id entra no caminho do pedido: só dígitos, para ele não virar outra rota.
+fn snowflake(guild_id: &str) -> Result<&str> {
+    if guild_id.is_empty() || !guild_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!(BAD_GUILD);
+    }
+    Ok(guild_id)
 }
 
 fn read<T: DeserializeOwned>(result: Result<Response<Body>, ureq::Error>) -> Result<T> {
@@ -734,6 +755,43 @@ pub fn normalize_url(url: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guild_id_that_is_not_a_number_never_reaches_a_path() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        for id in ["", "../owner", "1/2", "1?x=1", "12a", "１２"] {
+            let refused = [
+                server.request_guild("t", id).map(drop),
+                server.channels("t", id).map(drop),
+                server.set_announce("t", id, "1").map(drop),
+                server.connect_cloudflare("t", id, "c", None).map(drop),
+                server.disconnect_cloudflare("t", id).map(drop),
+                server.set_limit("t", id, 1).map(drop),
+                server.guild_usage("t", id).map(drop),
+                server.guild_report("t", id, 7).map(drop),
+                server.remove_guild("t", id),
+                server.decide("t", id, Decision::Approve).map(drop),
+            ];
+            for (route, result) in refused.into_iter().enumerate() {
+                assert_eq!(result.unwrap_err().to_string(), BAD_GUILD, "rota {route}, {id:?}");
+            }
+        }
+        assert_eq!(snowflake("123456789012345678").unwrap(), "123456789012345678");
+    }
+
+    #[test]
+    fn connecting_cloudflare_waits_longer_with_the_same_protections() {
+        for (url, https_only) in [("https://keep.invalid", true), ("http://localhost:3000", false)]
+        {
+            let server = Server::new(url).unwrap();
+            for (agent, seconds) in [(&server.agent, 15), (&server.slow_agent, 45)] {
+                let config = agent.config();
+                assert_eq!(config.timeouts().global, Some(Duration::from_secs(seconds)));
+                assert_eq!(config.max_redirects(), 0);
+                assert_eq!(config.https_only(), https_only);
+            }
+        }
+    }
 
     #[test]
     fn requires_https_outside_this_computer() {
