@@ -348,7 +348,10 @@ impl KeepApp {
         }
         let from = std::mem::replace(&mut self.screen, screen);
         if self.animations {
-            self.transition = Some(Transition { from, started: now });
+            // O que a tela do servidor mostrava já foi apagado: começa pela metade, com
+            // os blocos cobrindo tudo, para não aparecer vazia.
+            let skipped = if from == Screen::Guild { transition::DURATION / 2.0 } else { 0.0 };
+            self.transition = Some(Transition { from, started: now - skipped });
         }
     }
 

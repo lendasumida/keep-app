@@ -430,6 +430,20 @@ pub(super) fn radio_groups(app: &mut KeepApp) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// Leva o foco do teclado ao controle chamado `label`, apertando Tab.
+pub(super) fn focus(app: &mut KeepApp, label: &str) {
+    for _ in 0..40 {
+        press(app, egui::Key::Tab, egui::Modifiers::NONE);
+        let output = draw(app, Vec::new());
+        let update = output.platform_output.accesskit_update.expect("árvore para leitores de tela");
+        let focused = update.nodes.iter().find(|(id, _)| *id == update.focus);
+        if focused.and_then(|(_, node)| name(node)) == Some(label) {
+            return;
+        }
+    }
+    panic!("o Tab não chega em \"{label}\"");
+}
+
 /// Onde está o único controle chamado `label`.
 pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| name(node) == Some(label))

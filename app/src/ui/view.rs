@@ -46,14 +46,13 @@ impl KeepApp {
         self.close_guild_admin_if_away();
 
         // Até a metade da transição, a tela à vista ainda é a anterior, e não aceita
-        // cliques nem teclas.
+        // cliques nem teclas. Ela não é desabilitada, para não ficar cinza.
         let mut shown = self.screen;
         if let Some(transition) = &self.transition {
             match super::transition::progress(transition, now) {
                 Some(progress) if !super::transition::shows_destination(progress) => {
                     shown = transition.from;
-                    ui.visuals_mut().disabled_alpha = 1.0;
-                    ui.disable();
+                    ui.input_mut(|input| input.events.retain(|event| !from_keyboard(event)));
                 }
                 Some(_) => {}
                 None => self.transition = None,
@@ -96,9 +95,7 @@ impl KeepApp {
                     Screen::Stream if signed_in => self.stream_screen(ui),
                     Screen::Stream => self.welcome(ui),
                     Screen::Settings => self.settings_screen(ui),
-                    // Ao sair, o que a tela do servidor guardava já foi apagado.
-                    Screen::Guild if self.guild_admin.is_some() => self.guild_screen(ui),
-                    Screen::Guild => {}
+                    Screen::Guild => self.guild_screen(ui),
                 }
             });
         });
@@ -110,6 +107,10 @@ impl KeepApp {
         {
             let seed = transition.started.to_bits();
             super::transition::paint(&super::frame::overlay(ui), area, progress, seed);
+            // Já no quadro da troca, para valer no clique seguinte.
+            if !super::transition::shows_destination(progress) {
+                block_pointer(ui, area);
+            }
             ui.ctx().request_repaint();
         }
         super::titlebar::resize_edges(ui, maximized);
@@ -194,6 +195,27 @@ impl KeepApp {
             self.error = None;
         }
     }
+}
+
+/// Uma área transparente por cima de tudo em `area`: o mouse não alcança o que está embaixo.
+fn block_pointer(ui: &Ui, area: egui::Rect) {
+    egui::Area::new(egui::Id::unique("keep-transition-blocker"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(area.min)
+        .fade_in(false)
+        .show(ui.ctx(), |ui| ui.allocate_rect(area, egui::Sense::click_and_drag()));
+}
+
+fn from_keyboard(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { .. }
+            | egui::Event::Text(_)
+            | egui::Event::Paste(_)
+            | egui::Event::Copy
+            | egui::Event::Cut
+            | egui::Event::Ime(_)
+    )
 }
 
 /// O filete que separa o cabeçalho do conteúdo.

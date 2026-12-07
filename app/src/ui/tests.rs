@@ -1252,6 +1252,38 @@ mod controls {
     }
 
     #[test]
+    fn the_screen_that_is_leaving_is_not_greyed_out() {
+        let mut app = ready();
+        app.animations = true;
+        click(&mut app, "Configurações");
+        assert!(is_enabled(&mut app, "Conta"));
+        assert!(app.transition.is_some());
+    }
+
+    #[test]
+    fn a_key_in_the_first_half_does_not_reach_the_screen_that_is_leaving() {
+        let mut app = ready();
+        focus(&mut app, "Avisar no chat");
+        let before = app.config.announce;
+        app.animations = true;
+        let now = app.mailbox.context.input(|input| input.time);
+        app.go_to(Screen::Settings, now);
+        press(&mut app, Key::Space, Modifiers::NONE);
+        assert_eq!(app.config.announce, before);
+    }
+
+    #[test]
+    fn leaving_the_server_options_never_shows_them_empty() {
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, "segredo");
+        app.animations = true;
+        click(&mut app, "Voltar (Esc)");
+        assert!(app.guild_admin.is_none() && !field_remembers(&app));
+        assert!(app.transition.is_some());
+        assert!(!has_button(&mut app, "Voltar (Esc)"), "já é a tela de destino");
+    }
+
+    #[test]
     fn leaving_with_the_transition_does_not_ask_the_owner_list_again() {
         let mut app = owner_area(Vec::new());
         app.animations = true;
