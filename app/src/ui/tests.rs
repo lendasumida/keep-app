@@ -2480,6 +2480,16 @@ mod controls {
         app.receive(&context);
     }
 
+    /// Como `admin_answers`, para o consumo por live, que chega depois do uso.
+    fn report_answers(app: &mut KeepApp, result: AdminResult) {
+        let admin = app.guild_admin.as_ref().expect("a tela do servidor está aberta");
+        let request = admin.report_wait.clone().expect("há um relatório a caminho");
+        let account = Box::new(app.account.clone().unwrap());
+        app.mailbox.post(Event::GuildAdmin(request, result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
     fn channels() -> AdminResult {
         let channel = |id: &str, name: &str| Channel { id: id.to_owned(), name: name.to_owned() };
         AdminResult::Channels(Ok(vec![channel("10", "geral"), channel("20", "lives")]))
@@ -2493,14 +2503,17 @@ mod controls {
             window_days: 31,
             owner: false,
         };
-        let report = RelayReport {
+        AdminResult::Usage(Ok(GuildUsage { usage, shared_with }))
+    }
+
+    fn report() -> AdminResult {
+        AdminResult::Report(Ok(RelayReport {
             state: RelayState::Ok,
             days: 31,
             total_bytes: 20_000_000_000,
             unattributed_bytes: 0,
             hosts: Vec::new(),
-        };
-        AdminResult::Usage(Ok((GuildUsage { usage, shared_with }, report)))
+        }))
     }
 
     fn refused(code: &str, accounts: &[(&str, &str)]) -> AdminResult {
@@ -2531,6 +2544,7 @@ mod controls {
         if own {
             shows(&mut app, "CLOUDFLARE");
             admin_answers(&mut app, usage(1));
+            report_answers(&mut app, report());
         }
         started();
         app
@@ -2821,6 +2835,7 @@ mod controls {
         shows(&mut app, "CLOUDFLARE");
         assert_eq!(running(&app), Some(Op::Usage));
         admin_answers(&mut app, usage(3));
+        report_answers(&mut app, report());
         assert!(shows(&mut app, phrase));
         assert!(shows(&mut app, "20,0 GB usados de 750 GB nos últimos 31 dias"));
         assert!(shows(&mut app, "TOTAL: 20,0 GB"));
@@ -2867,6 +2882,65 @@ mod controls {
         assert_eq!(running(&app), Some(Op::Disconnect));
         admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::None))));
         assert!(has_button(&mut app, TOKEN_PAGE));
+    }
+
+    const LIMIT: &str = "Limite: 750 GB em 31 dias";
+    const ASKING_USAGE: &str = "Consultando o consumo…";
+
+    /// A tela do servidor com o limite já lido e o relatório ainda a caminho.
+    fn waiting_for_the_report() -> KeepApp {
+        let mut app = opened_options(mine(TurnSource::Own));
+        admin_answers(&mut app, channels());
+        shows(&mut app, "CLOUDFLARE");
+        admin_answers(&mut app, usage(1));
+        started();
+        app
+    }
+
+    #[test]
+    fn the_server_limit_shows_before_its_report() {
+        let mut app = waiting_for_the_report();
+        assert!(shows(&mut app, LIMIT));
+        assert!(shows(&mut app, ASKING_USAGE));
+        assert_eq!(running(&app), None);
+        report_answers(&mut app, report());
+        assert!(!shows(&mut app, ASKING_USAGE));
+        assert!(shows(&mut app, "TOTAL: 20,0 GB"));
+    }
+
+    #[test]
+    fn a_failed_report_keeps_the_limit_on_screen() {
+        let mut app = waiting_for_the_report();
+        report_answers(&mut app, AdminResult::Report(Err(anyhow::anyhow!("sem rede"))));
+        assert!(shows(&mut app, LIMIT));
+        assert!(shows(&mut app, "Sem rede"));
+        click(&mut app, "Tentar de novo");
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(running(&app), Some(Op::Usage));
+        assert!(app.guild_admin.as_ref().unwrap().report.is_none());
+    }
+
+    #[test]
+    fn saving_the_limit_discards_the_report_on_the_way() {
+        let mut app = waiting_for_the_report();
+        let old = app.guild_admin.as_ref().unwrap().report_wait.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        app.guild_admin.as_mut().unwrap().limit_gb = Some(500);
+        click(&mut app, "Salvar limite");
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        assert!(old.load(std::sync::atomic::Ordering::Acquire));
+        app.mailbox.post(Event::GuildAdmin(old, report(), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.guild_admin.as_ref().unwrap().report.is_none());
+    }
+
+    #[test]
+    fn leaving_the_screen_cancels_the_report_on_the_way() {
+        let mut app = waiting_for_the_report();
+        let old = app.guild_admin.as_ref().unwrap().report_wait.clone().unwrap();
+        click(&mut app, "Voltar (Esc)");
+        assert!(old.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]
