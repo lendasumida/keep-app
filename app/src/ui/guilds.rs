@@ -171,6 +171,7 @@ impl KeepApp {
         self.guilds = None;
         self.guild_notice = None;
         self.stop_adding();
+        self.forget_owner();
         // As opções de um servidor, e o token digitado nelas, são da conta que sai.
         self.close_guild_admin();
     }

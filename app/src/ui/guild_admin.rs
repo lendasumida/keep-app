@@ -37,7 +37,7 @@ const WHY_CLOUDFLARE: &str = "Isso deixa as lives funcionarem em qualquer rede, 
 const CHANNEL_SAVED: &str = "Canal salvo. O bot mandou uma mensagem de teste lá.";
 const ACCOUNT_REFUSED: &str = "A Cloudflare não aceitou essa conta.";
 /// Em segundos: um segundo clique antes disso é um clique duplo, não uma confirmação.
-const CONFIRM_AFTER: f64 = 0.6;
+pub(super) const CONFIRM_AFTER: f64 = 0.6;
 
 /// O que está sendo pedido ao servidor Keep. O token não faz parte, para nunca ir junto
 /// de uma comparação ou de um registro.
@@ -390,7 +390,7 @@ impl KeepApp {
     }
 
     /// Consulta a lista de novo, sem deixar uma consulta mais antiga responder no lugar.
-    fn reload_guilds(&mut self) {
+    pub(super) fn reload_guilds(&mut self) {
         self.drop_older_guilds_request();
         self.refresh_guilds(true);
     }

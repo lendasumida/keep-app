@@ -13,10 +13,21 @@
 
 1. Abra o `keep-portable.exe`. Não há instalação.
 2. Clique em **Entrar com Discord**. O Keep lê o seu nome, a sua foto e a lista dos seus servidores.
-3. Escolha a **Tela** e o **Áudio**. Para transmitir, sua conta precisa participar do servidor do Discord; não é preciso estar em um canal de voz.
-4. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal de texto do servidor. Para não avisar, desmarque **Avisar no chat do Discord**.
+3. Em **Servidor**, escolha onde transmitir. Aparecem os servidores do Discord em que você está e que já têm o Keep; não é preciso estar em um canal de voz.
+4. Escolha a **Tela** e o **Áudio**.
+5. Clique em **Iniciar transmissão**. O link é copiado e o bot avisa no canal de texto escolhido para o servidor. Para não avisar, desmarque **Avisar no chat do Discord**.
 
 Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (**Mais informações → Executar assim mesmo**) e o antivírus pode marcá-lo por engano. Baixe somente desta página.
+
+## Servidores
+
+Um admin (**Gerenciar servidor**, **Administrador** ou o dono do servidor) coloca o Keep nele pelo próprio app:
+
+1. Clique em **Adicionar Keep a um servidor** (ou no item de mesmo nome na lista de servidores), escolha o servidor e autorize o bot no navegador.
+2. De volta ao app, o pedido é enviado. O dono do Keep aprova ou recusa, pela mensagem que o bot manda a ele ou em **Configurações → Servidores do Keep**.
+3. Aprovado, abra **Opções do servidor**: escolha o canal de aviso (obrigatório para transmitir) e, se quiser, conecte a conta Cloudflare do servidor para a retransmissão. Sem ela, há só a conexão direta.
+
+Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não pode pedir enquanto não for desbloqueado. O passo a passo completo está no [guia para admins](https://github.com/lendasumida/keep-worker/blob/main/docs/guia-admin.md).
 
 ## Recursos
 
@@ -38,8 +49,10 @@ Enquanto o app não tiver assinatura digital, o Windows pode mostrar um aviso (*
 - Um Keep por vez: abrir de novo mostra a janela já aberta.
 
 **Discord**
-- Aviso da transmissão em um canal fixo do servidor, que pode ser desligado antes de iniciar.
-- Consumo da retransmissão por live e por quem transmitiu, em Configurações, visível só para o dono do bot.
+- Vários servidores, com a escolha lembrada; ela não muda durante uma transmissão.
+- Aviso da transmissão no canal escolhido para o servidor, que pode ser desligado antes de iniciar.
+- Consumo da retransmissão por live e por quem transmitiu: do servidor, em **Opções do servidor**, para os admins dele; da conta do Keep, em **Configurações**, só para o dono do bot.
+- Para o dono do Keep, **Configurações → Servidores do Keep**: aprovar, recusar, bloquear e desbloquear servidores.
 - Barra lateral com quem está ao vivo nos seus servidores. O nome aparece ao passar o mouse; o clique abre a transmissão. Sem ninguém ao vivo, ela mostra um sinal apagado.
 - Status no seu perfil enquanto transmite, com botão **Assistir** opcional.
 - Você pode ficar fora da lista e desligar o status.
@@ -83,6 +96,8 @@ cargo test
 cargo build --release      # target\release\keep.exe
 ```
 
+O endereço do Worker é fixado no build, por `KEEP_SERVER_URL`; a interface não o mostra nem deixa mudar. Sem ele, o app avisa que foi gerado sem servidor. Para testes de desenvolvimento, `server_url` em `%APPDATA%\Keep\config.toml` vale no lugar do endereço do build. O app grava essa linha no arquivo: apague-a para voltar ao endereço do build.
+
 No Windows, `cargo test` usa o Windows PowerShell para rodar os testes em
 `%LOCALAPPDATA%\Keep\cargo-tests\keep-tests.exe`. Isso também vale para `cargo bench`.
 Se aparecer um aviso do Firewall para esse arquivo, pode cancelar: o Windows guarda a
@@ -107,9 +122,9 @@ e publica o `keep-portable.exe`.
 
 O app depende do Worker do Keep (projeto separado):
 
-- rotas `/api/app/oauth`, `/rooms`, `/usage`, `/report` e `/lives`;
-- redirect `http://127.0.0.1:53682/callback` no portal do Discord;
-- variáveis `DISCORD_APPLICATION_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN` e `DISCORD_GUILD_IDS`.
+- rotas `/api/app/oauth`, `/rooms`, `/usage`, `/report`, `/lives`, `/guilds` e `/owner/guilds`, descritas no [protocolo](design/PROTOCOL.md);
+- redirect `http://127.0.0.1:53682/callback` e **Public Bot** ligado no portal do Discord;
+- variáveis `DISCORD_APPLICATION_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN` e `KEEP_SECRETS_KEY`. Os servidores são cadastrados pelo app; `DISCORD_GUILD_IDS` só semeia o cadastro com os que já usavam o Keep.
 
 Nenhum segredo fica no app nem neste repositório.
 

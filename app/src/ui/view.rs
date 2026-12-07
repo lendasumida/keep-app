@@ -98,6 +98,7 @@ impl KeepApp {
         });
         // A barra lateral e o rodapé podem ter trocado de tela neste quadro.
         self.close_guild_admin_if_away();
+        self.leave_owner_area_if_away();
         // Por último, para ficar por cima de tudo: a borda da janela.
         let focused = ui.input(|i| i.viewport().focused != Some(false));
         super::frame::paint_border(ui, focused);

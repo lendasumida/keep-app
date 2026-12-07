@@ -7,6 +7,7 @@ mod choice;
 mod frame;
 mod guild_admin;
 mod guilds;
+mod owner;
 #[cfg(debug_assertions)]
 mod preview;
 mod settings;
@@ -28,6 +29,7 @@ use guild_admin::GuildAdmin;
 #[cfg(test)]
 use guild_admin::{AdminResult, Op};
 use guilds::{Adding, GuildNotice};
+use owner::OwnerArea;
 #[cfg(test)]
 use tasks::Task;
 use tasks::{Event, Mailbox, start_thread};
@@ -54,7 +56,7 @@ use keep::{
     instance::Instance,
     lives,
     presence::{Activity, Presence},
-    server::{GuildList, RelayReport, RelayUsage, Server, Unauthorized},
+    server::{Guild, GuildList, RelayReport, RelayUsage, Server, Unauthorized},
     session::{Options, Phase, Session},
     tray::{self, Tray},
     update::{self, Release},
@@ -281,6 +283,9 @@ pub struct KeepApp {
     report: Option<Result<RelayReport, String>>,
     report_days: u32,
     live_list: sidebar::LiveList,
+    /// Só para o dono do Keep: os servidores cadastrados e o que está sendo decidido.
+    owner_guilds: Option<Result<Vec<Guild>, String>>,
+    owner: OwnerArea,
     /// Fotos da lista por endereço, com o estado de cada tentativa.
     photos: HashMap<String, Photo>,
     #[cfg(debug_assertions)]
@@ -445,6 +450,8 @@ impl KeepApp {
             guild_admin: None,
             report: None,
             report_days: 31,
+            owner_guilds: None,
+            owner: OwnerArea::default(),
             live_list: sidebar::LiveList::default(),
             photos: HashMap::new(),
             #[cfg(debug_assertions)]
@@ -938,6 +945,12 @@ impl KeepApp {
                 Event::GuildAdmin(request, result, account) => {
                     self.receive_guild_admin(request, result, *account);
                 }
+                Event::OwnerGuilds(request, result, account) => {
+                    self.receive_owner_guilds(request, result, *account);
+                }
+                Event::Decided(request, result, account) => {
+                    self.receive_decision(request, result, *account);
+                }
                 Event::Login(attempt, result) => {
                     let save = self.system.save_account;
                     match finish_login(&mut self.login, &attempt, result, save) {
@@ -1056,6 +1069,7 @@ impl KeepApp {
         self.sync_choice();
         self.settle_guild();
         self.close_guild_admin_if_away();
+        self.leave_owner_area_if_away();
         // Aqui, e não no desenho: a pessoa está no navegador, talvez com o Keep escondido.
         self.step_adding(Instant::now());
         self.sync_presence();

@@ -53,6 +53,7 @@ impl KeepApp {
         if self.account.is_some() {
             self.usage_settings(ui);
             self.report_settings(ui);
+            self.owner_settings(ui);
         }
         self.about_settings(ui);
     }
