@@ -680,6 +680,7 @@ impl KeepApp {
         self.source_choices.clear();
         self.stream = Stream::Starting;
         let (listed, announce) = (self.config.list_me, self.config.announce);
+        let guild_id = self.config.guild_id.clone().unwrap_or_default();
         let options = Options {
             server: server.clone(),
             video: VideoSettings {
@@ -697,7 +698,7 @@ impl KeepApp {
         let started = self.mailbox.spawn("start", move |mailbox| {
             // Renova a sessão antes de preparar a captura.
             let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
-                Session::start(options, || server.create_room(&token, listed, announce))
+                Session::start(options, || server.create_room(&token, &guild_id, listed, announce))
                     .map(Box::new)
             });
             mailbox.post(Event::Started(result, Box::new(account)));

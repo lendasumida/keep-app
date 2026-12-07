@@ -22,6 +22,11 @@
   },
   "roomRequest": {
     "listed": true,
+    "announce": false,
+    "guildId": "300000000000000003"
+  },
+  "roomRequestLegacy": {
+    "listed": true,
     "announce": false
   },
   "room": {
@@ -89,6 +94,109 @@
       }
     ]
   },
+  "guilds": {
+    "guilds": [
+      {
+        "id": "300000000000000003",
+        "name": "Servidor de Exemplo",
+        "iconUrl": "https://cdn.discordapp.com/icons/300000000000000003/icone.png?size=128",
+        "isAdmin": true,
+        "keep": "approved",
+        "botMissing": false,
+        "announceChannelId": "400000000000000004",
+        "turn": "legacy",
+        "installUrl": null
+      },
+      {
+        "id": "300000000000000004",
+        "name": "Outro Servidor",
+        "iconUrl": null,
+        "isAdmin": true,
+        "keep": "none",
+        "botMissing": false,
+        "announceChannelId": null,
+        "turn": "none",
+        "installUrl": "https://discord.com/oauth2/authorize?client_id=100000000000000001&scope=bot+applications.commands&permissions=19456&guild_id=300000000000000004&disable_guild_select=true"
+      }
+    ],
+    "cloudflareTokenUrl": "https://dash.cloudflare.com/?to=/:account/api-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22b711942448db4b0aace44d1312f9fdb0%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_analytics%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&name=Keep"
+  },
+  "channels": {
+    "channels": [
+      { "id": "400000000000000005", "name": "lives" },
+      { "id": "400000000000000006", "name": "avisos" }
+    ]
+  },
+  "announceRequest": {
+    "channelId": "400000000000000005"
+  },
+  "cloudflareRequest": {
+    "token": "token-cloudflare-de-exemplo",
+    "accountId": "0123456789abcdef0123456789abcdef"
+  },
+  "chooseAccount": {
+    "error": "Choose which Cloudflare account to use.",
+    "code": "choose-account",
+    "accounts": [
+      { "id": "0123456789abcdef0123456789abcdef", "name": "Conta de Exemplo" },
+      { "id": "fedcba9876543210fedcba9876543210", "name": "Outra Conta" }
+    ]
+  },
+  "limitRequest": {
+    "limitGb": 900
+  },
+  "guildUsage": {
+    "state": "ok",
+    "usedBytes": 1200,
+    "limitBytes": 900000000000,
+    "windowDays": 31,
+    "sharedWith": 1
+  },
+  "guildRemoved": {
+    "ok": true
+  },
+  "ownerGuilds": {
+    "guilds": [
+      {
+        "id": "300000000000000003",
+        "name": "Servidor de Exemplo",
+        "iconUrl": "https://cdn.discordapp.com/icons/300000000000000003/icone.png?size=128",
+        "keep": "approved",
+        "botMissing": false,
+        "announceChannelId": "400000000000000005",
+        "turn": "legacy",
+        "installUrl": null,
+        "requestedBy": null,
+        "requestedAt": null
+      },
+      {
+        "id": "300000000000000004",
+        "name": "Outro Servidor",
+        "iconUrl": null,
+        "keep": "pending",
+        "botMissing": false,
+        "announceChannelId": null,
+        "turn": "none",
+        "installUrl": null,
+        "requestedBy": "200000000000000002",
+        "requestedAt": 1790000000000
+      }
+    ]
+  },
+  "ownerDecision": {
+    "guild": {
+      "id": "300000000000000004",
+      "name": "Outro Servidor",
+      "iconUrl": null,
+      "keep": "approved",
+      "botMissing": false,
+      "announceChannelId": null,
+      "turn": "none",
+      "installUrl": null,
+      "requestedBy": "200000000000000002",
+      "requestedAt": 1790000000000
+    }
+  },
   "error": {
     "error": "You are not a member of an allowed server."
   },
@@ -100,6 +208,23 @@
     { "status": 403, "code": "not-a-member", "error": "You are not a member of an allowed server." },
     { "status": 403, "code": "stream-not-allowed", "error": "You cannot stream yet: accept the server rules or wait for your timeout to end." },
     { "status": 403, "code": "owner-only", "error": "Only the owner can see this report." },
+    { "status": 400, "code": "invalid-channel", "error": "Choose a text or announcement channel of this server." },
+    { "status": 403, "code": "not-guild-admin", "error": "Only a server admin can do this." },
+    { "status": 403, "code": "guild-not-approved", "error": "This server is not approved for Keep." },
+    { "status": 403, "code": "guild-blocked", "error": "This server is blocked from using Keep." },
+    { "status": 403, "code": "guild-rejected", "error": "The request for this server was declined. Try again in a few days." },
+    { "status": 403, "code": "owner-only", "error": "Only the owner can do this." },
+    { "status": 404, "code": "guild-not-found", "error": "Server not found." },
+    { "status": 409, "code": "bot-not-in-guild", "error": "The Keep bot has not joined this server yet." },
+    { "status": 409, "code": "bot-missing", "error": "The Keep bot is no longer in this server." },
+    { "status": 409, "code": "guild-not-configured", "error": "This server has no announcement channel yet." },
+    { "status": 422, "code": "token-invalid", "error": "Cloudflare did not accept this token. Create a new one and paste all of it." },
+    { "status": 422, "code": "choose-account", "error": "Choose which Cloudflare account to use." },
+    { "status": 422, "code": "missing-realtime", "error": "The token lacks the Calls Write (Realtime) permission. Create it again." },
+    { "status": 422, "code": "missing-analytics", "error": "The token lacks the Account Analytics Read permission. Create it again." },
+    { "status": 400, "code": "invalid-limit", "error": "Choose a limit from 1 to 1000 GB." },
+    { "status": 409, "code": "cloudflare-not-connected", "error": "Connect a Cloudflare account to this server first." },
+    { "status": 502, "code": "cloudflare-unavailable", "error": "Could not reach Cloudflare. Try again." },
     { "status": 404, "code": "not-found", "error": "Not found." },
     { "status": 413, "code": "request-too-large", "error": "Request too large." },
     { "status": 426, "code": "websocket-required", "error": "Expected a WebSocket upgrade." },

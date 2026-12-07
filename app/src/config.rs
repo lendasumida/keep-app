@@ -117,6 +117,9 @@ pub enum SavedSource {
 #[serde(default)]
 pub struct Config {
     pub server_url: String,
+    /// Servidor do Discord escolhido para transmitir.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<String>,
     pub resolution: Resolution,
     pub fps: u32,
     pub monitor_capture: MonitorCapture,
@@ -153,6 +156,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server_url: BUILD_SERVER_URL.unwrap_or_default().to_owned(),
+            guild_id: None,
             resolution: Resolution::default(),
             fps: 60,
             monitor_capture: MonitorCapture::default(),
@@ -531,6 +535,15 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join(INVALID_NAME)).unwrap(), "fps = \"segundo\"");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_chosen_discord_server_is_saved_only_when_there_is_one() {
+        let mut config = Config::default();
+        assert!(!toml::to_string_pretty(&config).unwrap().contains("guild_id"));
+        config.guild_id = Some("300000000000000003".into());
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 
     #[test]

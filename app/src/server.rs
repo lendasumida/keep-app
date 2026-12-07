@@ -172,6 +172,138 @@ pub enum RelayState {
     Off,
 }
 
+/// Situação do Keep num servidor do Discord.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeepState {
+    /// Ninguém pediu o Keep.
+    None,
+    Pending,
+    Approved,
+    Rejected,
+    Blocked,
+}
+
+/// De quem é a retransmissão do servidor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TurnSource {
+    /// Conta Cloudflare do próprio servidor.
+    Own,
+    /// Servidor configurado antes do cadastro: usa a conta do Keep.
+    Legacy,
+    /// Só conexão direta.
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Guild {
+    pub id: String,
+    /// Pode vir vazio na área do dono, em servidor configurado antes do cadastro.
+    pub name: String,
+    #[serde(default)]
+    pub icon_url: Option<String>,
+    /// A área do dono não informa.
+    #[serde(default)]
+    pub is_admin: bool,
+    pub keep: KeepState,
+    #[serde(default)]
+    pub bot_missing: bool,
+    #[serde(default)]
+    pub announce_channel_id: Option<String>,
+    pub turn: TurnSource,
+    /// Link para um admin adicionar o bot.
+    #[serde(default)]
+    pub install_url: Option<String>,
+    /// Quem pediu; só na área do dono.
+    #[serde(default)]
+    pub requested_by: Option<String>,
+    /// Em milissegundos desde 1970; só na área do dono.
+    #[serde(default)]
+    pub requested_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuildList {
+    pub guilds: Vec<Guild>,
+    /// Página da Cloudflare que cria o token com as permissões já marcadas.
+    pub cloudflare_token_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+}
+
+/// A decisão do dono do Keep sobre um servidor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Approve,
+    Reject,
+    Block,
+    Unblock,
+}
+
+impl Decision {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::Block => "block",
+            Self::Unblock => "unblock",
+        }
+    }
+}
+
+/// O servidor manda os campos de `RelayUsage` e `sharedWith` no mesmo objeto.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuildUsage {
+    #[serde(flatten)]
+    pub usage: RelayUsage,
+    /// Quantos servidores usam a mesma conta, contando este; 0 sem retransmissão.
+    pub shared_with: u32,
+}
+
+/// Recusa 422 ao conectar a Cloudflare.
+#[derive(Debug)]
+pub struct CloudflareRefused {
+    pub code: String,
+    /// `(id, nome)` das contas, com `choose-account`. Vazia quando a Cloudflare não as
+    /// listou: aí é preciso pedir o Account ID à pessoa.
+    pub accounts: Vec<(String, String)>,
+}
+
+impl std::fmt::Display for CloudflareRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(cloudflare_problem(&self.code))
+    }
+}
+
+impl std::error::Error for CloudflareRefused {}
+
+/// A frase em português de uma recusa do token da Cloudflare.
+pub fn cloudflare_problem(code: &str) -> &'static str {
+    match code {
+        "token-invalid" => "O token não foi aceito. Crie outro pelo botão e cole aqui.",
+        "missing-realtime" => "O token não tem a permissão Realtime. Crie outro pelo botão.",
+        "missing-analytics" => {
+            "O token não tem a permissão Account Analytics. Crie outro pelo botão."
+        }
+        "choose-account" => "Escolha a conta Cloudflare do servidor.",
+        _ => "Não foi possível conectar a Cloudflare com este token.",
+    }
+}
+
+/// O corpo das respostas que trazem um servidor.
+#[derive(Deserialize)]
+struct OneGuild {
+    guild: Guild,
+}
+
 /// A sessão do Discord expirou ou foi revogada.
 #[derive(Debug)]
 pub struct Unauthorized;
@@ -249,15 +381,185 @@ impl Server {
         read(self.agent.post(format!("{}/api/app/oauth", self.base)).send_json(body))
     }
 
-    /// Cria a sala. `listed` controla se ela aparece na lista de lives; `announce`, se o
-    /// bot publica o aviso no canal do Discord.
-    pub fn create_room(&self, access_token: &str, listed: bool, announce: bool) -> Result<Room> {
+    /// Cria a sala no servidor `guild_id`. `listed` controla se ela aparece na lista de
+    /// lives; `announce`, se o bot publica o aviso no canal do Discord. Com `guild_id`
+    /// vazio o campo não vai, e vale o caminho obsoleto do Worker (veja o PROTOCOL.md).
+    pub fn create_room(
+        &self,
+        access_token: &str,
+        guild_id: &str,
+        listed: bool,
+        announce: bool,
+    ) -> Result<Room> {
+        let mut body = serde_json::json!({ "listed": listed, "announce": announce });
+        if !guild_id.is_empty() {
+            body["guildId"] = guild_id.into();
+        }
         read(
             self.agent
                 .post(format!("{}/api/app/rooms", self.base))
                 .header("Authorization", format!("Bearer {access_token}"))
-                .send_json(serde_json::json!({ "listed": listed, "announce": announce })),
+                .send_json(body),
         )
+    }
+
+    /// Os servidores da pessoa e a situação do Keep em cada um.
+    pub fn guilds(&self, access_token: &str) -> Result<GuildList> {
+        self.get(access_token, "/api/app/guilds")
+    }
+
+    /// Um admin pede o Keep num servidor onde o bot já entrou.
+    pub fn request_guild(&self, access_token: &str, guild_id: &str) -> Result<Guild> {
+        let url = format!("{}/api/app/guilds/{guild_id}/request", self.base);
+        one_guild(
+            self.agent
+                .post(url)
+                .header("Authorization", format!("Bearer {access_token}"))
+                .send_empty(),
+        )
+    }
+
+    /// Canais onde as lives podem ser avisadas.
+    pub fn channels(&self, access_token: &str, guild_id: &str) -> Result<Vec<Channel>> {
+        #[derive(Deserialize)]
+        struct Channels {
+            channels: Vec<Channel>,
+        }
+        let found: Channels =
+            self.get(access_token, &format!("/api/app/guilds/{guild_id}/channels"))?;
+        Ok(found.channels)
+    }
+
+    /// Grava o canal de aviso; o bot manda uma mensagem de teste antes.
+    pub fn set_announce(
+        &self,
+        access_token: &str,
+        guild_id: &str,
+        channel_id: &str,
+    ) -> Result<Guild> {
+        let body = serde_json::json!({ "channelId": channel_id });
+        one_guild(self.put(access_token, guild_id, "announce", &body)).map_err(|error| {
+            // Aqui não há aviso de live para desmarcar: o que resta é a permissão.
+            if error.to_string() == BOT_FAILED { anyhow!(CHANNEL_FAILED) } else { error }
+        })
+    }
+
+    /// Liga a conta Cloudflare do servidor. `account_id` só quando uma recusa
+    /// `choose-account` o pedir. Uma recusa do token vem como [`CloudflareRefused`].
+    pub fn connect_cloudflare(
+        &self,
+        access_token: &str,
+        guild_id: &str,
+        token: &str,
+        account_id: Option<&str>,
+    ) -> Result<Guild> {
+        #[derive(Deserialize)]
+        struct Account {
+            id: String,
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct Refusal {
+            code: String,
+            #[serde(default)]
+            accounts: Vec<Account>,
+        }
+        let mut body = serde_json::json!({ "token": token });
+        if let Some(account_id) = account_id {
+            body["accountId"] = account_id.into();
+        }
+        let mut response =
+            self.put(access_token, guild_id, "cloudflare", &body).context(UNREACHABLE)?;
+        if response.status().as_u16() != 422 {
+            return one_guild(Ok(response));
+        }
+        let Ok(refusal) = response.body_mut().read_json::<Refusal>() else {
+            bail!("o servidor Keep respondeu 422");
+        };
+        Err(CloudflareRefused {
+            code: refusal.code,
+            accounts: refusal.accounts.into_iter().map(|a| (a.id, a.name)).collect(),
+        }
+        .into())
+    }
+
+    pub fn disconnect_cloudflare(&self, access_token: &str, guild_id: &str) -> Result<Guild> {
+        one_guild(self.delete(access_token, &format!("/api/app/guilds/{guild_id}/cloudflare")))
+    }
+
+    /// Limite mensal de retransmissão, em GB, para todos os servidores da mesma conta.
+    pub fn set_limit(&self, access_token: &str, guild_id: &str, gb: u32) -> Result<Guild> {
+        let body = serde_json::json!({ "limitGb": gb });
+        one_guild(self.put(access_token, guild_id, "limit", &body))
+    }
+
+    pub fn guild_usage(&self, access_token: &str, guild_id: &str) -> Result<GuildUsage> {
+        self.get(access_token, &format!("/api/app/guilds/{guild_id}/usage"))
+    }
+
+    /// Como `relay_report`, com as lives só deste servidor.
+    pub fn guild_report(
+        &self,
+        access_token: &str,
+        guild_id: &str,
+        days: u32,
+    ) -> Result<RelayReport> {
+        self.get(access_token, &format!("/api/app/guilds/{guild_id}/report?days={days}"))
+    }
+
+    /// Apaga a configuração do servidor e faz o bot sair.
+    pub fn remove_guild(&self, access_token: &str, guild_id: &str) -> Result<()> {
+        let answer = self.delete(access_token, &format!("/api/app/guilds/{guild_id}"));
+        read::<serde_json::Value>(answer).map(drop)
+    }
+
+    /// Todos os servidores cadastrados; só o dono do Keep.
+    pub fn owner_guilds(&self, access_token: &str) -> Result<Vec<Guild>> {
+        #[derive(Deserialize)]
+        struct Guilds {
+            guilds: Vec<Guild>,
+        }
+        let found: Guilds = self.get(access_token, "/api/app/owner/guilds")?;
+        Ok(found.guilds)
+    }
+
+    pub fn decide(&self, access_token: &str, guild_id: &str, decision: Decision) -> Result<Guild> {
+        let url = format!("{}/api/app/owner/guilds/{guild_id}/{}", self.base, decision.path());
+        one_guild(
+            self.agent
+                .post(url)
+                .header("Authorization", format!("Bearer {access_token}"))
+                .send_empty(),
+        )
+    }
+
+    fn get<T: DeserializeOwned>(&self, access_token: &str, path: &str) -> Result<T> {
+        read(
+            self.agent
+                .get(format!("{}{path}", self.base))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .call(),
+        )
+    }
+
+    fn put(
+        &self,
+        access_token: &str,
+        guild_id: &str,
+        action: &str,
+        body: &serde_json::Value,
+    ) -> Result<Response<Body>, ureq::Error> {
+        self.agent
+            .put(format!("{}/api/app/guilds/{guild_id}/{action}", self.base))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .send_json(body)
+    }
+
+    fn delete(&self, access_token: &str, path: &str) -> Result<Response<Body>, ureq::Error> {
+        self.agent
+            .delete(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .call()
     }
 
     pub fn relay_usage(&self, access_token: &str) -> Result<RelayUsage> {
@@ -297,7 +599,7 @@ impl Server {
 }
 
 fn read<T: DeserializeOwned>(result: Result<Response<Body>, ureq::Error>) -> Result<T> {
-    let mut response = result.context("não foi possível conectar ao servidor Keep")?;
+    let mut response = result.context(UNREACHABLE)?;
     let status = response.status().as_u16();
     if (200..300).contains(&status) {
         return response.body_mut().read_json().context("resposta inesperada do servidor Keep");
@@ -317,6 +619,10 @@ fn read<T: DeserializeOwned>(result: Result<Response<Body>, ureq::Error>) -> Res
     Err(anyhow!("{}", explain(status, code, message.unwrap_or_default())))
 }
 
+fn one_guild(result: Result<Response<Body>, ureq::Error>) -> Result<Guild> {
+    read::<OneGuild>(result).map(|answer| answer.guild)
+}
+
 /// A frase em português de uma recusa. O código decide; um código desconhecido vale pelo
 /// status, sem olhar o texto; sem código, o servidor é antigo e o texto ainda conta.
 fn explain(status: u16, code: Option<&str>, message: &str) -> String {
@@ -326,7 +632,22 @@ fn explain(status: u16, code: Option<&str>, message: &str) -> String {
     let known = match code {
         "not-a-member" => "Sua conta não está em um servidor autorizado.",
         "stream-not-allowed" => HELD,
-        "owner-only" => "Só o dono do bot pode ver este relatório.",
+        "owner-only" => "Só o dono do Keep pode fazer isso.",
+        "not-guild-admin" => "Só um admin do servidor pode fazer isso.",
+        "guild-not-found" => "Este servidor não usa o Keep.",
+        "guild-not-approved" => "Este servidor ainda não foi liberado para o Keep.",
+        "guild-not-configured" => "Um admin do servidor ainda precisa escolher o canal de aviso.",
+        "bot-not-in-guild" => "O bot ainda não entrou no servidor. Tente de novo.",
+        "bot-missing" => "O bot do Keep saiu do servidor. Um admin precisa adicioná-lo de novo.",
+        "guild-blocked" => "Este servidor não pode usar o Keep.",
+        "guild-rejected" => "O pedido foi recusado. Tente de novo daqui a alguns dias.",
+        "invalid-channel" => "Escolha um canal de texto.",
+        "invalid-limit" => "Escolha um limite de 1 a 1000 GB.",
+        "cloudflare-not-connected" => "Conecte uma conta Cloudflare a este servidor antes.",
+        "cloudflare-unavailable" => "Não foi possível falar com a Cloudflare. Tente de novo.",
+        "token-invalid" | "choose-account" | "missing-realtime" | "missing-analytics" => {
+            cloudflare_problem(code)
+        }
         "not-found" => OUTDATED,
         "rate-limited" => "Muitos pedidos seguidos. Espere um minuto e tente de novo.",
         "room-not-created" => UNFINISHED,
@@ -346,6 +667,9 @@ const HELD: &str = "Você ainda não pode transmitir: aceite as regras do servid
 const OUTDATED: &str =
     "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.";
 const BOT_FAILED: &str = "O bot não conseguiu publicar o aviso no Discord. Desmarque o aviso para transmitir assim mesmo, ou confira as permissões do bot no canal.";
+const CHANNEL_FAILED: &str =
+    "Dê ao bot permissão de ver o canal, enviar mensagens e inserir links neste canal.";
+const UNREACHABLE: &str = "não foi possível conectar ao servidor Keep";
 const DISCORD_FAILED: &str = "Não foi possível falar com o Discord. Tente de novo.";
 const NOT_CONFIGURED: &str = "O servidor Keep não está configurado para o app.";
 const UNFINISHED: &str = "O servidor Keep não conseguiu concluir o pedido. Tente de novo.";
