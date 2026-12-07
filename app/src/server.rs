@@ -658,7 +658,7 @@ fn explain(status: u16, code: Option<&str>, message: &str) -> String {
         "guild-not-found" => "Este servidor não usa o Keep.",
         "guild-not-approved" => "Este servidor ainda não foi liberado para o Keep.",
         "guild-not-configured" => "Um admin do servidor ainda precisa escolher o canal de aviso.",
-        "bot-not-in-guild" => "O bot ainda não entrou no servidor. Tente de novo.",
+        "bot-not-in-guild" => BOT_NOT_IN_GUILD,
         "bot-missing" => "O bot do Keep saiu do servidor. Um admin precisa adicioná-lo de novo.",
         "guild-blocked" => "Este servidor não pode usar o Keep.",
         "guild-rejected" => "O pedido foi recusado. Tente de novo daqui a alguns dias.",
@@ -684,6 +684,8 @@ fn explain(status: u16, code: Option<&str>, message: &str) -> String {
     known.to_owned()
 }
 
+/// A recusa de um pedido feito antes de o bot entrar: vale a pena perguntar de novo.
+pub const BOT_NOT_IN_GUILD: &str = "O bot ainda não entrou no servidor. Tente de novo.";
 const HELD: &str = "Você ainda não pode transmitir: aceite as regras do servidor no Discord ou espere o castigo terminar.";
 const OUTDATED: &str =
     "Este servidor Keep ainda não tem esse recurso. Publique a versão nova do Worker.";

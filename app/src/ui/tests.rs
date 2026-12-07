@@ -557,14 +557,15 @@ mod controls {
         config::{Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
-        server::{GuildList, KeepState, Unauthorized},
+        server::{Guild, GuildList, KeepState, Unauthorized},
         session::{Phase, Session},
         tray::{Command, State},
         video::sources::{Source, SourceId},
     };
 
     use crate::ui::{
-        CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Screen, Stream, VOLUME_SETTLE, test_support::*,
+        Adding, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Screen, Stream, VOLUME_SETTLE,
+        test_support::*,
     };
 
     const START: &str = "Iniciar transmissão";
@@ -1036,7 +1037,6 @@ mod controls {
 
     const NO_SERVER: &str = "Você ainda não está em nenhum servidor com Keep.";
     const ASK_AN_ADMIN: &str = "Peça a um admin do seu servidor para adicionar o Keep.";
-    const YOU_CAN_ADD: &str = "Você é admin de um servidor e pode adicionar o Keep a ele.";
     const GONE: &str = "O servidor escolhido não está mais disponível; usando Servidor A.";
 
     fn two_servers() -> KeepApp {
@@ -1195,7 +1195,7 @@ mod controls {
         let mut app = ready();
         set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::None, true)]);
         assert!(shows(&mut app, NO_SERVER));
-        assert!(shows(&mut app, YOU_CAN_ADD));
+        assert!(shows(&mut app, "Adicionar Keep a um servidor"));
         assert!(!shows(&mut app, ASK_AN_ADMIN));
         click(&mut app, START);
         assert!(started().is_empty(), "sem servidor não há onde transmitir");
@@ -1209,7 +1209,7 @@ mod controls {
         guilds_arrive(&mut app, Ok(guild_list(Vec::new())));
         assert!(shows(&mut app, NO_SERVER));
         assert!(shows(&mut app, ASK_AN_ADMIN));
-        assert!(!shows(&mut app, YOU_CAN_ADD));
+        assert!(!shows(&mut app, "Adicionar Keep a um servidor"));
         assert_eq!(app.config.guild_id.as_deref(), Some("9"), "pode voltar depois");
         from_the_tray(&mut app);
         assert_eq!(app.error.as_deref(), Some(NO_SERVER));
@@ -1308,6 +1308,302 @@ mod controls {
         assert!(app.account.is_some());
         assert!(shows(&mut app, STOP));
         assert!(shows(&mut app, "Entre com o Discord novamente."));
+    }
+
+    const ADD: &str = "Adicionar Keep a um servidor";
+    const ADD_ITEM: &str = "+ Adicionar Keep a um servidor";
+    const AUTHORIZE: &str = "Autorize o bot no navegador e volte aqui.";
+    const SENT: &str =
+        "Pedido enviado. Você recebe uma mensagem no Discord quando o dono do Keep responder.";
+    const NOT_THERE: &str = "O bot ainda não entrou no servidor. Tente de novo.";
+    const INSTALL: &str = "https://discord.com/oauth2/authorize?client_id=100000000000000001&scope=bot+applications.commands&permissions=19456&guild_id=3&disable_guild_select=true";
+
+    thread_local! {
+        static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn addable(id: &str, name: &str) -> Guild {
+        Guild { install_url: Some(INSTALL.to_owned()), ..guild(id, name, KeepState::None, true) }
+    }
+
+    /// Um admin sem nenhum servidor com Keep, com o painel de adicionar aberto.
+    fn choosing(guilds: Vec<Guild>) -> KeepApp {
+        let mut app = ready();
+        app.system.open_url = |url| {
+            OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
+            Ok(())
+        };
+        OPENED.take();
+        set_guilds(&mut app, guilds);
+        click(&mut app, ADD);
+        app
+    }
+
+    fn waiting() -> KeepApp {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        click(&mut app, "Servidor C");
+        app
+    }
+
+    /// Desde quando se espera e o pedido em andamento.
+    fn wait_state(app: &KeepApp) -> (Instant, Option<Arc<AtomicBool>>) {
+        match &app.adding {
+            Some(Adding::Waiting { since, request, .. }) => (*since, request.clone()),
+            _ => panic!("esperava estar aguardando o bot"),
+        }
+    }
+
+    fn answer(app: &mut KeepApp, result: anyhow::Result<Guild>) {
+        let request = wait_state(app).1.expect("há um pedido em andamento");
+        let account = Box::new(app.account.clone().unwrap());
+        app.mailbox.post(Event::GuildRequested(request, "3".to_owned(), result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    fn after(app: &mut KeepApp, seconds: u64) {
+        let since = wait_state(app).0;
+        app.step_adding(since + Duration::from_secs(seconds));
+    }
+
+    fn not_there() -> anyhow::Result<Guild> {
+        Err(anyhow::anyhow!(NOT_THERE))
+    }
+
+    #[test]
+    fn adding_opens_the_install_page_of_the_chosen_server() {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        assert!(shows(&mut app, "ADICIONAR KEEP"));
+        assert!(OPENED.with_borrow(Vec::is_empty));
+        click(&mut app, "Servidor C");
+        assert_eq!(OPENED.take(), [INSTALL]);
+        assert!(shows(&mut app, AUTHORIZE));
+        assert!(started().is_empty(), "o primeiro pedido espera a pessoa autorizar");
+    }
+
+    #[test]
+    fn the_server_list_offers_to_add_keep_to_admins_only() {
+        let mut app = two_servers();
+        click(&mut app, "Servidor A");
+        click(&mut app, ADD_ITEM);
+        assert!(matches!(app.adding, Some(Adding::Choosing)));
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+
+        let mut app = ready();
+        click(&mut app, "Servidor A");
+        assert!(!shows(&mut app, ADD_ITEM));
+    }
+
+    #[test]
+    fn only_servers_where_keep_can_be_added_are_listed() {
+        let mut app = ready();
+        set_guilds(
+            &mut app,
+            vec![
+                // Com o bot fora, o endereço vem, mas repor o bot não é adicionar.
+                Guild { keep: KeepState::Approved, bot_missing: true, ..addable("1", "Aprovado") },
+                guild("2", "Bloqueado", KeepState::Blocked, true),
+                Guild { is_admin: false, ..addable("4", "Sem poder") },
+            ],
+        );
+        app.adding = Some(Adding::Choosing);
+        assert!(shows(&mut app, "Não há servidor seu para adicionar o Keep."));
+        for hidden in ["Aprovado", "Bloqueado", "Sem poder"] {
+            assert!(!shows(&mut app, hidden), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_pending_server_is_shown_without_a_button() {
+        let mut app = choosing(vec![guild("3", "Servidor C", KeepState::Pending, true)]);
+        assert!(shows(&mut app, "Servidor C"));
+        assert!(shows(&mut app, "Aguardando aprovação"));
+        assert!(!has_button(&mut app, "Servidor C"));
+        assert!(has_button(&mut app, "Cancelar"));
+    }
+
+    #[test]
+    fn waiting_retries_until_the_bot_arrives() {
+        let mut app = waiting();
+        after(&mut app, 4);
+        assert!(started().is_empty());
+        after(&mut app, 5);
+        assert_eq!(started(), ["request-guild"]);
+        after(&mut app, 11);
+        assert!(started().is_empty(), "um pedido por vez");
+        answer(&mut app, not_there());
+        assert!(wait_state(&app).1.is_none());
+        after(&mut app, 9);
+        assert!(started().is_empty());
+        after(&mut app, 10);
+        assert_eq!(started(), ["request-guild"]);
+        answer(&mut app, Ok(guild("3", "Servidor C", KeepState::Pending, true)));
+        assert!(app.adding.is_none());
+    }
+
+    #[test]
+    fn the_wait_wakes_the_window_for_the_next_try() {
+        let mut app = waiting();
+        let context = app.mailbox.context.clone();
+        let mut output = context.run_ui(RawInput::default(), |_| app.step_adding(Instant::now()));
+        let delay = output.viewport_output.remove(&ViewportId::ROOT).unwrap().repaint_delay;
+        output.textures_delta.clear();
+        assert!(delay <= Duration::from_secs(5), "{delay:?}");
+    }
+
+    #[test]
+    fn the_authorized_button_asks_right_away() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        assert_eq!(started(), ["request-guild"]);
+        click(&mut app, "Já autorizei");
+        assert!(started().is_empty(), "um pedido por vez");
+    }
+
+    #[test]
+    fn waiting_gives_up_after_two_minutes() {
+        let mut app = waiting();
+        let since = wait_state(&app).0;
+        app.step_adding(since + Duration::from_secs(120));
+        assert!(matches!(app.adding, Some(Adding::Failed { .. })));
+        assert!(started().is_empty());
+        assert!(shows(&mut app, NOT_THERE));
+        click(&mut app, "Tentar de novo");
+        assert_eq!(OPENED.take(), [INSTALL, INSTALL]);
+        assert!(wait_state(&app).0 > since);
+    }
+
+    #[test]
+    fn a_refused_request_shows_why_and_stops() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Err(anyhow::anyhow!("Este servidor não pode usar o Keep.")));
+        assert!(shows(&mut app, "Este servidor não pode usar o Keep."));
+        assert!(shows(&mut app, "Tentar de novo"));
+        started();
+        app.step_adding(Instant::now() + Duration::from_secs(60));
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn trying_again_without_an_install_page_asks_right_away() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Err(anyhow::anyhow!("Sem rede.")));
+        set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::Pending, true)]);
+        started();
+        OPENED.take();
+        click(&mut app, "Tentar de novo");
+        assert_eq!(started(), ["request-guild"]);
+        assert!(OPENED.with_borrow(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_browser_that_does_not_open_is_reported() {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        app.system.open_url = |_| Err(anyhow::anyhow!("não foi possível abrir o navegador"));
+        click(&mut app, "Servidor C");
+        assert!(shows(&mut app, "Não foi possível abrir o navegador"));
+        assert!(matches!(app.adding, Some(Adding::Failed { .. })));
+    }
+
+    #[test]
+    fn a_sent_request_says_what_happens_next() {
+        let mut app = waiting();
+        let tray = add_tray(&mut app);
+        app.attentive = false;
+        // Uma consulta começada antes do pedido não o conhece.
+        app.refresh_guilds(true);
+        let older = app.guilds_request.clone().unwrap();
+        click(&mut app, "Já autorizei");
+        app.attentive = false;
+        answer(&mut app, Ok(guild("3", "Servidor C", KeepState::Pending, true)));
+        assert!(app.adding.is_none());
+        assert!(older.load(std::sync::atomic::Ordering::Acquire));
+        let newer = app.guilds_request.clone().expect("a lista é consultada de novo");
+        assert!(!Arc::ptr_eq(&older, &newer));
+        assert!(tray.borrow().notices.iter().any(|notice| notice == SENT));
+        assert!(shows(&mut app, SENT));
+    }
+
+    #[test]
+    fn an_already_approved_server_does_not_say_a_request_was_sent() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Ok(approved("3", "Servidor C")));
+        assert!(shows(&mut app, "O Keep já está liberado neste servidor."));
+        assert!(!shows(&mut app, SENT));
+    }
+
+    #[test]
+    fn cancel_leaves_every_step_and_drops_the_pending_request() {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        click(&mut app, "Cancelar");
+        assert!(app.adding.is_none());
+
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        let request = wait_state(&app).1.unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Cancelar");
+        assert!(app.adding.is_none());
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        // A resposta antiga não vale nem para uma nova espera do mesmo servidor.
+        click(&mut app, ADD);
+        click(&mut app, "Servidor C");
+        let result = Ok(approved("3", "Servidor C"));
+        app.mailbox.post(Event::GuildRequested(request, "3".to_owned(), result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(matches!(app.adding, Some(Adding::Waiting { .. })));
+
+        let since = wait_state(&app).0;
+        app.step_adding(since + Duration::from_secs(120));
+        click(&mut app, "Cancelar");
+        assert!(app.adding.is_none());
+    }
+
+    #[test]
+    fn signing_out_or_changing_account_stops_the_wait() {
+        for restore in [false, true] {
+            let mut app = waiting();
+            click(&mut app, "Já autorizei");
+            let request = wait_state(&app).1.unwrap();
+            if restore {
+                app.restore_account();
+            } else {
+                assert!(app.log_out());
+            }
+            assert!(app.adding.is_none());
+            assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn an_expired_session_seen_by_the_request_signs_out() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_none() && app.adding.is_none());
+        assert_eq!(app.error.as_deref(), Some("Entre com o Discord novamente."));
+
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        on_air(&mut app);
+        answer(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_some());
+        assert!(shows(&mut app, "Entre com o Discord novamente."));
+    }
+
+    #[test]
+    fn a_request_that_cannot_start_says_so() {
+        let mut app = app_without_tasks();
+        app.account = Some(Account::preview());
+        set_guilds(&mut app, vec![addable("3", "Servidor C")]);
+        app.adding = Some(Adding::Choosing);
+        click(&mut app, "Servidor C");
+        click(&mut app, "Já autorizei");
+        assert!(shows(&mut app, "O Windows não conseguiu iniciar a tarefa. Tente de novo."));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use keep::{
     account::Account,
     audio::sessions,
     lives,
-    server::{GuildList, RelayReport, RelayUsage},
+    server::{Guild, GuildList, RelayReport, RelayUsage},
     session::Session,
     tray,
     update::{self, Release},
@@ -35,6 +35,8 @@ pub(super) enum Event {
     Usage(Arc<AtomicBool>, Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
     /// Os servidores da conta.
     Guilds(Arc<AtomicBool>, Result<GuildList>, Box<Account>),
+    /// A resposta ao pedido do Keep para um servidor, com o id dele.
+    GuildRequested(Arc<AtomicBool>, String, Result<Guild>, Box<Account>),
     /// Novidade da lista de lives, com o servidor e a conta da conexão.
     Lives((String, String), lives::Update),
     Renewed(Box<Account>),

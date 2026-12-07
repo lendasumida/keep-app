@@ -23,6 +23,7 @@ use choice::missing_text;
 #[cfg(test)]
 use choice::{Choice, follow_rejected_switch, idle_source, merge_windows, start_warning};
 use choice::{StartWarning, screen_notice, window_label};
+use guilds::Adding;
 #[cfg(test)]
 use tasks::Task;
 use tasks::{Event, Mailbox, start_thread};
@@ -264,8 +265,10 @@ pub struct KeepApp {
     /// Os servidores da conta e quando foram consultados.
     guilds: Option<(Instant, Result<GuildList, String>)>,
     guilds_request: Option<Arc<AtomicBool>>,
-    /// A escolha salva deixou de servir e outra entrou no lugar.
+    /// O que o painel do servidor tem a contar: a escolha trocada ou o pedido enviado.
     guild_notice: Option<String>,
+    /// Presente enquanto o Keep está sendo adicionado a um servidor.
+    adding: Option<Adding>,
     /// Só para o dono: o consumo por live no período escolhido, em dias.
     report: Option<Result<RelayReport, String>>,
     report_days: u32,
@@ -430,6 +433,7 @@ impl KeepApp {
             guilds: None,
             guilds_request: None,
             guild_notice: None,
+            adding: None,
             report: None,
             report_days: 31,
             live_list: sidebar::LiveList::default(),
@@ -918,6 +922,9 @@ impl KeepApp {
                 Event::Guilds(request, result, account) => {
                     self.receive_guilds(request, result, *account);
                 }
+                Event::GuildRequested(request, guild_id, result, account) => {
+                    self.receive_guild_request(request, guild_id, result, *account);
+                }
                 Event::Login(attempt, result) => {
                     let save = self.system.save_account;
                     match finish_login(&mut self.login, &attempt, result, save) {
@@ -1035,6 +1042,8 @@ impl KeepApp {
         }
         self.sync_choice();
         self.settle_guild();
+        // Aqui, e não no desenho: a pessoa está no navegador, talvez com o Keep escondido.
+        self.step_adding(Instant::now());
         self.sync_presence();
         self.sync_tray();
         self.sync_lives(self.away);

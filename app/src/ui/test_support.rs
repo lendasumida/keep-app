@@ -258,6 +258,12 @@ pub(super) fn shows(app: &mut KeepApp, text: &str) -> bool {
     texts(app).iter().any(|found| found == text)
 }
 
+pub(super) fn has_button(app: &mut KeepApp, label: &str) -> bool {
+    nodes(app)
+        .iter()
+        .any(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
+}
+
 /// Cada grupo de opções à vista, com o nome do grupo e os das opções.
 pub(super) fn radio_groups(app: &mut KeepApp) -> Vec<(String, Vec<String>)> {
     for _ in 0..3 {
