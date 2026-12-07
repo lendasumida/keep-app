@@ -39,6 +39,13 @@ pub(super) fn handle_of(window: &impl HasWindowHandle) -> Option<isize> {
     }
 }
 
+/// Sem a sombra que o winit dá à janela sem barra: ela desce o conteúdo 1 px, o que corta a
+/// borda de baixo e deixa uma linha a mais em cima. O preço é a janela não projetar sombra.
+pub(super) fn drop_shadow_off(window: &winit::window::Window) {
+    use winit::platform::windows::WindowExtWindows as _;
+    window.set_undecorated_shadow(false);
+}
+
 /// A borda acende quando a janela está em uso.
 pub(super) fn border_color(focused: bool) -> Color32 {
     if focused { ACCENT } else { BORDER_STEEL }

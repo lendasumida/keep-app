@@ -2350,6 +2350,7 @@ dependencies = [
  "webrtc",
  "windows",
  "windows-core",
+ "winit",
  "winresource",
 ]
 

@@ -388,6 +388,9 @@ impl KeepApp {
         // O tamanho da interface é uma opção do app: Ctrl +/- brigaria com ela.
         cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let frame_handle = frame::handle_of(cc);
+        if let Some(window) = cc.winit_window() {
+            frame::drop_shadow_off(window);
+        }
         // Os ícones do executável nos tamanhos do sistema; se falhar, vale o que o winit pôs.
         if let Some(handle) = frame_handle {
             frame::apply_icons(handle);
