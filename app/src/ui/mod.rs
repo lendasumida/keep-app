@@ -15,6 +15,7 @@ mod sidebar;
 mod stream;
 mod tasks;
 mod theme;
+mod titlebar;
 mod transition;
 mod updates;
 mod view;

@@ -51,6 +51,8 @@ fn viewport(saved: Option<[u32; 2]>) -> egui::ViewportBuilder {
     let [width, height] = saved.unwrap_or([500, 760]);
     egui::ViewportBuilder::default()
         .with_title("Keep")
+        // A barra de título é do próprio Keep (`ui/titlebar.rs`).
+        .with_decorations(false)
         // Vazio de propósito: o eframe reaplica o ícone de `with_icon` a cada quadro até a janela
         // ficar ativa, por cima dos ícones do executável que `KeepApp::new` aplica.
         .with_icon(egui::IconData::default())

@@ -17,12 +17,15 @@ pub(super) const FOOTER_MARGIN: egui::Margin = egui::Margin::symmetric(14, 12);
 
 impl KeepApp {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
+        let now = ui.input(|i| i.time);
+        let maximized = ui.input(|i| i.viewport().maximized == Some(true));
+        // Primeiro, por cima de todas as telas; como a do Windows, atende mesmo fechando.
+        super::titlebar::title_bar(ui, maximized);
         if self.restarting || self.closing.is_some() {
             ui.disable();
         }
-        let now = ui.input(|i| i.time);
-        // A área toda da janela, onde os blocos da transição são pintados.
-        let area = ui.max_rect();
+        // Abaixo da barra de título: onde os blocos da transição são pintados.
+        let area = ui.available_rect_before_wrap();
         // Antes de tudo: as teclas apertadas agora são do novo atalho.
         self.capture_hotkey(ui);
         if self.screen != Screen::Stream && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -109,6 +112,7 @@ impl KeepApp {
             super::transition::paint(&super::frame::overlay(ui), area, progress, seed);
             ui.ctx().request_repaint();
         }
+        super::titlebar::resize_edges(ui, maximized);
         // Por último, para ficar por cima de tudo: a borda da janela.
         let focused = ui.input(|i| i.viewport().focused != Some(false));
         super::frame::paint_border(ui, focused);

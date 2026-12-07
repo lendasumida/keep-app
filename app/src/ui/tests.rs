@@ -627,7 +627,8 @@ mod controls {
         Adding, AdminResult, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Op, Screen, Stream,
         VOLUME_SETTLE,
         test_support::*,
-        widgets::{broadcast_content_width, shortcut_keys, theme},
+        titlebar::TITLE_BAR,
+        widgets::{BACKGROUND, broadcast_content_width, shortcut_keys, theme},
     };
 
     const START: &str = "Iniciar transmissão";
@@ -654,6 +655,77 @@ mod controls {
         app.mailbox.post(Event::Tray(Command::Toggle));
         let context = app.mailbox.context.clone();
         app.receive(&context);
+    }
+
+    fn commands(output: &egui::FullOutput) -> Vec<String> {
+        let root = &output.viewport_output[&egui::ViewportId::ROOT];
+        root.commands.iter().map(|command| format!("{command:?}")).collect()
+    }
+
+    #[test]
+    fn the_title_bar_buttons_minimize_maximize_and_close() {
+        let mut app = ready();
+        for (label, expected) in [
+            ("Minimizar", "Minimized(true)"),
+            ("Maximizar", "Maximized(true)"),
+            ("Fechar", "Close"),
+        ] {
+            let output = click_and_output(&mut app, label);
+            assert!(commands(&output).iter().any(|c| c == expected), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_title_bar_shows_on_every_screen() {
+        let mut signed_out = app_with_recorded_tasks();
+        assert!(has_button(&mut signed_out, "Fechar"));
+        assert!(shows(&mut signed_out, "KEEP"));
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        assert!(has_button(&mut app, "Fechar"));
+        assert!(shows(&mut app, "KEEP"));
+    }
+
+    #[test]
+    fn pressing_an_edge_asks_windows_to_resize() {
+        let mut app = ready();
+        draw(&mut app, Vec::new());
+        let pos = egui::pos2(1.0, 300.0);
+        draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        let press = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+        };
+        let output = draw(&mut app, vec![press]);
+        assert!(commands(&output).iter().any(|c| c == "BeginResize(West)"));
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeWest);
+    }
+
+    #[test]
+    fn the_transition_leaves_the_title_bar_alone() {
+        let mut app = ready();
+        app.animations = true;
+        draw(&mut app, Vec::new());
+        app.go_to(Screen::Settings, 0.0);
+        app.transition.as_mut().expect("transi\u{e7}\u{e3}o").started =
+            app.mailbox.context.input(|i| i.time) - 0.1;
+        let output = draw(&mut app, Vec::new());
+        let blocks: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape)
+                    if shape.fill == BACKGROUND && shape.rect.size().max_elem() <= 16.0 =>
+                {
+                    Some(shape.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().all(|rect| rect.top() >= TITLE_BAR), "{blocks:?}");
     }
 
     #[test]

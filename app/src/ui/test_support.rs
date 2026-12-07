@@ -482,6 +482,20 @@ pub(super) fn click(app: &mut KeepApp, label: &str) {
     click_at(app, pos);
 }
 
+/// Clica no controle e devolve o que a janela pediu ao Windows no quadro do clique.
+pub(super) fn click_and_output(app: &mut KeepApp, label: &str) -> egui::FullOutput {
+    let pos = position(app, label);
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    draw(app, vec![egui::Event::PointerMoved(pos)]);
+    draw(app, vec![button(true)]);
+    draw(app, vec![button(false)])
+}
+
 /// Aperta e solta uma tecla.
 pub(super) fn press(app: &mut KeepApp, key: egui::Key, modifiers: egui::Modifiers) {
     let event = |pressed| egui::Event::Key {
