@@ -7,3 +7,5 @@ Task 4: complete (3c767bf + fix 25635cb). Ruling: sem re-review do fix (testes R
 Ruling: tasks 3+5 e 6+7 em um agente por par, um commit por tarefa.
 Task 3: implemented (72fe0e3)
 Task 5: implemented (d11bbb3)
+Task 6: implemented (c52beb7)
+Task 7: implemented (5c53516)
