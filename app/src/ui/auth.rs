@@ -1,7 +1,7 @@
 //! A conta: entrar com o Discord, cancelar, sair e buscar a foto.
 
 use std::sync::{
-    Arc,
+    Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -12,6 +12,8 @@ use keep::account::{self, Restored};
 use super::{Event, KeepApp, Screen, TASK_FAILED, capitalize, sidebar};
 
 const AVATAR_LIMIT: u64 = 2 * 1024 * 1024;
+/// Um só para todas as fotos: as seguintes aproveitam a conexão já aberta.
+static AVATAR_AGENT: LazyLock<ureq::Agent> = LazyLock::new(keep::server::http_agent);
 
 /// Conclui um login: só a tentativa em andamento grava a sessão. Roda na thread da
 /// janela, a mesma do botão Cancelar, então um cancelamento não passa despercebido.
@@ -32,7 +34,7 @@ pub(super) fn download_avatar(url: &str) -> Result<egui::ColorImage> {
     if !url.starts_with("https://cdn.discordapp.com/") {
         return Err(anyhow!("endereço de foto inesperado"));
     }
-    let mut response = keep::server::http_agent().get(url).call()?;
+    let mut response = AVATAR_AGENT.get(url).call()?;
     if !response.status().is_success() {
         return Err(anyhow!("o Discord respondeu {}", response.status()));
     }

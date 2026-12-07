@@ -36,6 +36,7 @@ use tasks::{Event, Mailbox, start_thread};
 use updates::{PREPARE_FAILED, check_failed_text};
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::PathBuf,
     sync::{
@@ -184,6 +185,8 @@ pub struct KeepApp {
     screen: Screen,
     config: Config,
     saved: Config,
+    /// O último servidor usado e o endereço dele: as chamadas reaproveitam as conexões.
+    server_cache: RefCell<Option<(String, Server)>>,
     /// Quando a gravação das configurações falhou pela última vez.
     save_failed: Option<Instant>,
     /// O último volume visto e quando ele mudou: ajustes seguidos viram uma gravação só.
@@ -390,6 +393,7 @@ impl KeepApp {
             events,
             screen: Screen::Stream,
             saved: config.clone(),
+            server_cache: RefCell::new(None),
             save_failed: None,
             volume_seen: (config.audio.volume, Instant::now()),
             limit_seen: (config.max_bitrate_kbps, Instant::now()),
@@ -657,8 +661,16 @@ impl KeepApp {
         }
     }
 
+    /// O servidor do endereço configurado, o mesmo enquanto o endereço não mudar.
     fn server(&self) -> Result<Server> {
-        Server::new(&self.config.server_url)
+        let url = &self.config.server_url;
+        let mut cache = self.server_cache.borrow_mut();
+        if let Some((_, server)) = cache.as_ref().filter(|(used, _)| used == url) {
+            return Ok(server.clone());
+        }
+        let server = Server::new(url)?;
+        *cache = Some((url.clone(), server.clone()));
+        Ok(server)
     }
 
     /// Mantém a foto pronta ou em andamento; tentativas recusadas podem ser repetidas.

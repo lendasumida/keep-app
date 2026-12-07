@@ -26,6 +26,60 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn calls_to_the_same_server_reuse_the_connection() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut app = app_without_tasks();
+    app.config.server_url = format!("http://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut requests = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while requests.read_line(&mut line).is_ok_and(|read| read > 0) {
+                    // A linha vazia encerra um pedido sem corpo.
+                    if line == "\r\n" {
+                        let body = r#"{"clientId":"1","redirectUri":"x"}"#;
+                        let length = body.len();
+                        let answer =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
+                        if stream.write_all(answer.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+    for _ in 0..2 {
+        app.server().unwrap().oauth_settings().unwrap();
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_new_server_address_is_used_at_once_and_a_bad_one_is_not_kept() {
+    let mut app = app_without_tasks();
+    app.config.server_url = "https://um.invalid".into();
+    assert_eq!(app.server().unwrap().url(), "https://um.invalid");
+    app.config.server_url = "http://fora.invalid".into();
+    assert!(app.server().is_err());
+    assert!(app.server().is_err());
+    app.config.server_url = "https://dois.invalid".into();
+    assert_eq!(app.server().unwrap().url(), "https://dois.invalid");
+}
+
 /// Um app de teste no lugar do Keep aberto, com um nome só deste teste.
 fn app_as_only_instance(label: &str) -> (KeepApp, String) {
     let name = format!(r"Local\keep-teste-ui-{label}-{}", std::process::id());
