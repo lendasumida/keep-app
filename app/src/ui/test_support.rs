@@ -287,6 +287,27 @@ pub(super) fn password_field(app: &mut KeepApp) -> egui::Pos2 {
     field(app, accesskit::Role::PasswordInput)
 }
 
+pub(super) fn password_field_enabled(app: &mut KeepApp) -> bool {
+    let nodes = nodes(app);
+    let field = nodes.iter().find(|node| node.role() == accesskit::Role::PasswordInput);
+    !field.expect("campo do token").is_disabled()
+}
+
+/// O começo do único controle deslizante, onde fica o menor valor.
+pub(super) fn slider_start(app: &mut KeepApp) -> egui::Pos2 {
+    let nodes = nodes(app);
+    let slider = nodes.iter().find(|node| node.role() == accesskit::Role::Slider);
+    let bounds = slider.and_then(accesskit::Node::bounds).expect("controle deslizante");
+    egui::pos2(bounds.x0 as f32 + 2.0, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+}
+
+/// Deixa o tempo da janela passar, quadro a quadro.
+pub(super) fn wait(app: &mut KeepApp, seconds: f32) {
+    for _ in 0..(seconds * 60.0).ceil() as u32 {
+        draw(app, Vec::new());
+    }
+}
+
 /// Clica no campo e cola, como a pessoa faz.
 fn paste(app: &mut KeepApp, at: egui::Pos2, text: &str) {
     click_at(app, at);

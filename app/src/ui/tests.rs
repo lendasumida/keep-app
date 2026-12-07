@@ -2514,10 +2514,6 @@ mod controls {
         for leave in ["Voltar (Esc)", "Configurações", "Sair da conta", "Esc"] {
             let mut app = options_of(mine(TurnSource::None));
             paste_token(&mut app, "segredo");
-            click(&mut app, CONNECT);
-            let request = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
-            // Outro token colado enquanto o primeiro pedido anda.
-            paste_token(&mut app, "outro");
             assert!(field_remembers(&app));
             match leave {
                 "Sair da conta" => {
@@ -2535,7 +2531,6 @@ mod controls {
             shows(&mut app, "STATUS");
             assert!(app.guild_admin.is_none(), "{leave}");
             assert!(!field_remembers(&app), "{leave}");
-            assert!(request.load(std::sync::atomic::Ordering::Acquire), "{leave}");
         }
     }
 
@@ -2616,6 +2611,7 @@ mod controls {
         click(&mut app, REMOVE);
         assert!(started().is_empty());
         assert_eq!(running(&app), None);
+        wait(&mut app, 1.0);
         click(&mut app, CONFIRM);
         assert_eq!(running(&app), Some(Op::Remove));
         assert_eq!(started(), ["guild-remove"]);
@@ -2633,6 +2629,7 @@ mod controls {
         let phrase = "Só o dono do Keep pode fazer isso.";
         let mut app = options_of(mine(TurnSource::Legacy));
         click(&mut app, REMOVE);
+        wait(&mut app, 1.0);
         click(&mut app, CONFIRM);
         admin_answers(&mut app, AdminResult::Removed(Err(anyhow::anyhow!(phrase))));
         assert_eq!(app.screen, Screen::Guild);
@@ -2703,6 +2700,157 @@ mod controls {
         click(&mut app, CONNECT);
         admin_answers(&mut app, AdminResult::Saved(Err(Unauthorized.into())));
         assert!(app.account.is_none() && app.guild_admin.is_none());
+    }
+
+    /// Sai da tela com um pedido em andamento e entrega a resposta depois.
+    fn answer_after_leaving(mut app: KeepApp, result: AdminResult) -> KeepApp {
+        let request = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Voltar (Esc)");
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        app.guilds_request = None;
+        app.mailbox.post(Event::GuildAdmin(request, result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        app
+    }
+
+    #[test]
+    fn an_answer_that_arrives_after_leaving_refreshes_the_server_list() {
+        for result in [
+            AdminResult::Saved(Ok(mine(TurnSource::Own))),
+            AdminResult::Saved(Err(anyhow::anyhow!("sem rede"))),
+            AdminResult::Removed(Ok(())),
+        ] {
+            let app = answer_after_leaving(connecting("segredo"), result);
+            assert!(app.guilds_request.is_some(), "a lista é consultada de novo");
+            assert!(app.guild_admin.is_none() && app.screen == Screen::Stream);
+            assert!(app.error.is_none());
+            // Quem aplica a mudança é a lista nova, não a resposta largada.
+            assert_eq!(app.streamable_guilds()[0].turn, TurnSource::None);
+        }
+        // Uma consulta que só lia não muda nada no servidor.
+        let app = answer_after_leaving(opened_options(mine(TurnSource::None)), channels());
+        assert!(app.guilds_request.is_none());
+    }
+
+    #[test]
+    fn an_answer_of_another_session_refreshes_nothing() {
+        let mut app = connecting("segredo");
+        let request = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        app.log_out();
+        app.mailbox.post(Event::GuildAdmin(request, AdminResult::Removed(Ok(())), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.guilds_request.is_none() && app.guilds.is_none());
+    }
+
+    #[test]
+    fn a_list_asked_before_a_correction_cannot_win() {
+        let gone = Guild { bot_missing: true, ..mine(TurnSource::None) };
+        let mut app = opened_options(gone);
+        let older = app.guilds_request.clone().expect("abrir a tela consulta a lista");
+        click(&mut app, "Conferir de novo");
+        assert!(older.load(std::sync::atomic::Ordering::Acquire));
+        let newer = app.guilds_request.clone().expect("uma consulta nova");
+        assert!(!Arc::ptr_eq(&older, &newer));
+
+        admin_answers(&mut app, AdminResult::Channels(Err(anyhow::anyhow!("sem o bot"))));
+        assert!(newer.load(std::sync::atomic::Ordering::Acquire));
+        assert!(app.guilds_request.as_ref().is_some_and(|last| !Arc::ptr_eq(&newer, last)));
+    }
+
+    #[test]
+    fn nothing_can_be_changed_while_an_operation_runs() {
+        let mut app = connecting("segredo");
+        assert!(!password_field_enabled(&mut app));
+        paste_token(&mut app, "outro");
+        assert_eq!(typed_token(&app).0, "");
+
+        let mut app = options_of(mine(TurnSource::None));
+        click(&mut app, "Escolha um canal");
+        click(&mut app, "#lives");
+        click(&mut app, "Salvar");
+        click(&mut app, "#lives");
+        assert!(!shows(&mut app, "#geral"), "a lista de canais não abre");
+
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, "Desconectar");
+        let left = slider_start(&mut app);
+        click_at(&mut app, left);
+        assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, None);
+    }
+
+    #[test]
+    fn the_account_cannot_be_changed_while_it_is_being_connected() {
+        let mut app = connecting("segredo");
+        let (first, second) = ("a".repeat(32), "b".repeat(32));
+        let accounts = [(first.as_str(), "Primeira"), (second.as_str(), "Segunda")];
+        admin_answers(&mut app, refused("choose-account", &accounts));
+        click(&mut app, CONNECT);
+        click(&mut app, "Primeira");
+        assert!(!shows(&mut app, "Segunda"), "a lista de contas não abre");
+    }
+
+    #[test]
+    fn connecting_leaves_nothing_in_the_token_field() {
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, "segredo");
+        click(&mut app, CONNECT);
+        app.guild_admin.as_mut().unwrap().token = "sobra".to_owned();
+        shows(&mut app, "CLOUDFLARE");
+        assert!(field_remembers(&app));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(!field_remembers(&app));
+    }
+
+    #[test]
+    fn usage_of_an_account_that_left_is_forgotten() {
+        let mut app = options_of(mine(TurnSource::Own));
+        app.guild_admin.as_mut().unwrap().limit_gb = Some(500);
+        set_guilds(&mut app, vec![mine(TurnSource::None)]);
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, None);
+        set_guilds(&mut app, vec![mine(TurnSource::Own)]);
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(running(&app), Some(Op::Usage), "a conta nova é consultada");
+    }
+
+    #[test]
+    fn a_double_click_does_not_remove_the_server() {
+        let mut app = options_of(mine(TurnSource::None));
+        let button = button_position(&mut app, REMOVE);
+        click_at(&mut app, button);
+        let confirm = button_position(&mut app, CONFIRM);
+        click_at(&mut app, confirm);
+        assert_eq!(running(&app), None);
+        assert!(started().is_empty());
+        wait(&mut app, 1.0);
+        click_at(&mut app, confirm);
+        assert_eq!(running(&app), Some(Op::Remove));
+    }
+
+    #[test]
+    fn a_pending_server_without_the_bot_has_nothing_to_check() {
+        let pending = Guild {
+            bot_missing: true,
+            install_url: Some(INSTALL.to_owned()),
+            ..guild("3", "Servidor C", KeepState::Pending, true)
+        };
+        let mut app = choosing(vec![pending]);
+        click(&mut app, OPTIONS);
+        assert!(has_button(&mut app, "Adicionar o bot de novo"));
+        assert!(!has_button(&mut app, "Conferir de novo"));
+    }
+
+    #[test]
+    fn the_limit_goes_down_to_one_gigabyte() {
+        let mut app = options_of(mine(TurnSource::Own));
+        let left = slider_start(&mut app);
+        click_at(&mut app, left);
+        assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, Some(1));
     }
 
     #[test]

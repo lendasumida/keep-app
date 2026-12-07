@@ -36,6 +36,8 @@ const WHY_CLOUDFLARE: &str = "Isso deixa as lives funcionarem em qualquer rede, 
                               gratuita de 1 TB por mês da conta do seu servidor.";
 const CHANNEL_SAVED: &str = "Canal salvo. O bot mandou uma mensagem de teste lá.";
 const ACCOUNT_REFUSED: &str = "A Cloudflare não aceitou essa conta.";
+/// Em segundos: um segundo clique antes disso é um clique duplo, não uma confirmação.
+const CONFIRM_AFTER: f64 = 0.6;
 
 /// O que está sendo pedido ao servidor Keep. O token não faz parte, para nunca ir junto
 /// de uma comparação ou de um registro.
@@ -122,7 +124,8 @@ pub(super) struct GuildAdmin {
     pub(super) limit_gb: Option<u32>,
     pub(super) running: Option<(Arc<AtomicBool>, Op)>,
     message: Option<Message>,
-    confirm_remove: bool,
+    /// Quando a remoção foi pedida e passou a esperar a confirmação.
+    confirm_remove: Option<f64>,
 }
 
 /// O que a pessoa pediu neste quadro.
@@ -140,7 +143,7 @@ impl KeepApp {
         self.guild_admin = Some(GuildAdmin { guild_id, ..GuildAdmin::default() });
         self.screen = Screen::Guild;
         // A situação mostrada é a de agora, não a de minutos atrás.
-        self.refresh_guilds(true);
+        self.reload_guilds();
     }
 
     /// Sai da tela, descarta o pedido em andamento e apaga o token.
@@ -254,7 +257,7 @@ impl KeepApp {
         // Um pedido começado pela pessoa apaga o aviso anterior e a confirmação.
         if !matches!(op, Op::Channels | Op::Usage) {
             admin.message = None;
-            admin.confirm_remove = false;
+            admin.confirm_remove = None;
         }
         if !started {
             match op {
@@ -283,12 +286,14 @@ impl KeepApp {
         result: AdminResult,
         account: Account,
     ) {
+        let waited = self.guild_admin.as_ref().and_then(|admin| admin.running.as_ref());
+        if !waited.is_some_and(|(current, _)| Arc::ptr_eq(current, &request)) {
+            self.discarded_admin_answer(&result, account);
+            return;
+        }
         let Some(admin) = &mut self.guild_admin else {
             return;
         };
-        if !admin.running.as_ref().is_some_and(|(current, _)| Arc::ptr_eq(current, &request)) {
-            return;
-        }
         let Some((_, op)) = admin.running.take() else {
             return;
         };
@@ -305,7 +310,7 @@ impl KeepApp {
                 admin.channels = Some(Ok(channels));
                 // Listar os canais é como o servidor Keep descobre que o bot voltou.
                 if self.admin_guild().is_some_and(|guild| guild.bot_missing) {
-                    self.refresh_guilds(true);
+                    self.reload_guilds();
                 }
                 return;
             }
@@ -364,8 +369,30 @@ impl KeepApp {
         }
         // A recusa pode ser sinal de que o servidor mudou: o bot saiu, o Keep foi bloqueado.
         if !expired {
-            self.refresh_guilds(true);
+            self.reload_guilds();
         }
+    }
+
+    /// A pessoa saiu da tela antes da resposta. Nada dela é mostrado, mas o pedido pode
+    /// ter mudado o servidor: a lista é consultada de novo.
+    fn discarded_admin_answer(&mut self, result: &AdminResult, account: Account) {
+        if !matches!(result, AdminResult::Saved(_) | AdminResult::Removed(_)) {
+            return;
+        }
+        let Some(current) = &mut self.account else {
+            return;
+        };
+        if !current.same_session(&account) {
+            return;
+        }
+        current.adopt(account);
+        self.reload_guilds();
+    }
+
+    /// Consulta a lista de novo, sem deixar uma consulta mais antiga responder no lugar.
+    fn reload_guilds(&mut self) {
+        self.drop_older_guilds_request();
+        self.refresh_guilds(true);
     }
 
     /// Larga a consulta de servidores começada antes: ela traria a situação antiga.
@@ -382,6 +409,9 @@ impl KeepApp {
         {
             *slot = guild;
         }
+        if matches!(op, Op::Connect(_)) {
+            self.forget_token_field();
+        }
         let Some(admin) = &mut self.guild_admin else {
             return;
         };
@@ -391,6 +421,7 @@ impl KeepApp {
                 Some(CHANNEL_SAVED)
             }
             Op::Connect(_) => {
+                admin.token.clear();
                 admin.held.clear();
                 admin.accounts = None;
                 admin.account_id.clear();
@@ -423,8 +454,7 @@ impl KeepApp {
             self.config.guild_id = None;
         }
         self.close_guild_admin();
-        self.drop_older_guilds_request();
-        self.refresh_guilds(true);
+        self.reload_guilds();
     }
 
     pub(super) fn guild_header(&mut self, ui: &mut Ui) {
@@ -458,6 +488,12 @@ impl KeepApp {
         {
             admin.held.clear();
             admin.accounts = None;
+        }
+        if guild.turn != TurnSource::Own
+            && let Some(admin) = &mut self.guild_admin
+        {
+            admin.usage = None;
+            admin.limit_gb = None;
         }
         self.fetch_admin(&guild);
         let token_url = match &self.guilds {
@@ -494,7 +530,7 @@ impl KeepApp {
                     admin.channels = None;
                     admin.message = None;
                 }
-                self.refresh_guilds(true);
+                self.reload_guilds();
             }
             None => {}
         }
@@ -532,7 +568,8 @@ fn status_panel(ui: &mut Ui, assets: &PixelAssets, guild: &Guild, click: &mut Op
             {
                 *click = Some(Click::Open(url.clone()));
             }
-            if button(ui, assets, "Conferir de novo") {
+            // Quem descobre que o bot voltou é a lista de canais, só de servidor liberado.
+            if guild.keep == KeepState::Approved && button(ui, assets, "Conferir de novo") {
                 *click = Some(Click::CheckAgain);
             }
         }
@@ -568,7 +605,12 @@ fn channel_panel(
                 let options = channels
                     .iter()
                     .map(|channel| (channel.id.as_str(), format!("#{}", channel.name)));
-                if let Some(id) = combo(ui, "announce-channel", &text, chosen.as_deref(), options) {
+                let picked = ui
+                    .add_enabled_ui(admin.running.is_none(), |ui| {
+                        combo(ui, "announce-channel", &text, chosen.as_deref(), options)
+                    })
+                    .inner;
+                if let Some(id) = picked {
                     admin.channel = Some(id);
                 }
                 let ready = chosen.filter(|_| admin.running.is_none());
@@ -623,7 +665,8 @@ fn connect_form(
         }
         let next = "Crie o token no navegador, copie, cole aqui e clique em Conectar.";
         ui.label(body_text(next, 12.0, TEXT_MUTED));
-        ui.add(
+        ui.add_enabled(
+            free,
             TextEdit::singleline(&mut admin.token)
                 .id(egui::Id::unique(TOKEN_FIELD))
                 .password(true)
@@ -641,7 +684,8 @@ fn connect_form(
         let why = "A Cloudflare não informou a conta deste token.";
         ui.label(body_text(why, 12.5, TEXT_SECONDARY));
         ui.label(body_text("ID da conta Cloudflare", 13.0, TEXT_PRIMARY));
-        ui.add(
+        ui.add_enabled(
+            free,
             TextEdit::singleline(&mut admin.account_id)
                 .id_salt("cloudflare-account")
                 .desired_width(f32::INFINITY),
@@ -654,8 +698,12 @@ fn connect_form(
         let name = accounts.iter().find(|(id, _)| *id == admin.account_id);
         let name = name.map_or_else(String::new, |(_, name)| name.clone());
         let options = accounts.iter().map(|(id, name)| (id.as_str(), name.clone()));
-        if let Some(id) = combo(ui, "cloudflare-accounts", &name, Some(&admin.account_id), options)
-        {
+        let picked = ui
+            .add_enabled_ui(free, |ui| {
+                combo(ui, "cloudflare-accounts", &name, Some(&admin.account_id), options)
+            })
+            .inner;
+        if let Some(id) = picked {
             admin.account_id = id;
         }
     }
@@ -703,7 +751,9 @@ fn connected(ui: &mut Ui, assets: &PixelAssets, admin: &mut GuildAdmin, click: &
             let label = format!("Limite: {limit} GB em {} dias", found.usage.window_days);
             ui.label(body_text(label, 13.0, TEXT_PRIMARY));
             let before = limit;
-            pixel_fader(ui, &mut limit, 50..=1000, None, "Limite de retransmissão em GB");
+            ui.add_enabled_ui(free, |ui| {
+                pixel_fader(ui, &mut limit, 1..=1000, None, "Limite de retransmissão em GB");
+            });
             if limit != before {
                 admin.limit_gb = Some(limit);
             }
@@ -734,17 +784,20 @@ fn remove_panel(
     pixel_panel(ui, assets, None, "REMOVER", None, |ui| {
         let gone = "A configuração é apagada e o bot sai do servidor.";
         ui.label(body_text(gone, 12.5, TEXT_SECONDARY));
-        let text = if admin.confirm_remove {
+        let text = if admin.confirm_remove.is_some() {
             "Clique de novo para confirmar"
         } else {
             "Remover o Keep deste servidor"
         };
         ui.add_enabled_ui(admin.running.is_none(), |ui| {
             if button(ui, assets, text) {
-                if admin.confirm_remove {
-                    *click = Some(Click::Run(Op::Remove));
-                } else {
-                    admin.confirm_remove = true;
+                let now = ui.input(|input| input.time);
+                match admin.confirm_remove {
+                    None => admin.confirm_remove = Some(now),
+                    Some(asked) if now - asked >= CONFIRM_AFTER => {
+                        *click = Some(Click::Run(Op::Remove));
+                    }
+                    Some(_) => {}
                 }
             }
         });
@@ -772,6 +825,7 @@ fn combo<'a>(
 ) -> Option<String> {
     let mut chosen = None;
     let width = ui.available_width();
+    let enabled = ui.is_enabled();
     ui.scope(|ui| {
         ui.set_max_width(width);
         ComboBox::from_id_salt(salt)
@@ -780,6 +834,11 @@ fn combo<'a>(
             .truncate()
             .selected_text(selected_text)
             .show_ui(ui, |ui| {
+                // A lista aberta é outra área, que não se desabilita com o seletor.
+                if !enabled {
+                    ui.close();
+                    return;
+                }
                 // Sem limite, um nome comprido alargaria a lista para fora da janela.
                 ui.set_max_width(width);
                 for (id, name) in options {
