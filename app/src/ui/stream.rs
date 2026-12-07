@@ -926,6 +926,9 @@ fn app_box(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(2.0, 4.0))));
     ui.shrink_clip_rect(rect.shrink(2.0));
     let mut toggled = None;
+    let focus_id = ui.make_persistent_id("app-focus");
+    let previous: Option<(egui::Id, f32)> = ui.data(|data| data.get_temp(focus_id)).flatten();
+    let mut focused = None;
     ScrollArea::vertical().id_salt("apps").auto_shrink(false).show(&mut ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         let rows = app_rows(apps, &audio.apps);
@@ -948,11 +951,12 @@ fn app_box(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
                     ui.label(pixel_text(row.group.title(), 9.0, TEXT_MUTED));
                 });
             }
-            if app_line(ui, row, audio.apps.contains(row.exe)) {
+            if app_line(ui, row, audio.apps.contains(row.exe), previous, &mut focused) {
                 toggled = Some(row.exe.to_owned());
             }
         }
     });
+    ui.data_mut(|data| data.insert_temp(focus_id, focused));
     if let Some(exe) = toggled
         && !audio.apps.remove(&exe)
     {
@@ -961,14 +965,30 @@ fn app_box(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
 }
 
 /// Uma linha clicável por inteiro: caixa de marcar, nome e, à direita, o estado.
-fn app_line(ui: &mut Ui, row: &AppRow<'_>, marked: bool) -> bool {
+///
+/// `previous` é a linha que tinha o foco no quadro anterior e onde ela estava.
+fn app_line(
+    ui: &mut Ui,
+    row: &AppRow<'_>,
+    marked: bool,
+    previous: Option<(egui::Id, f32)>,
+    focused: &mut Option<(egui::Id, f32)>,
+) -> bool {
     let name = AudioApp::display_name(row.exe);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 24.0));
+    // O id vem do programa, não do lugar: o foco o acompanha quando a lista se reordena.
+    let id = ui.make_persistent_id(("app", row.exe));
+    let response = ui.interact(rect, id, Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), marked, &name)
     });
+    // Rola só quando o foco chega ou a linha muda de lugar, para a roda do mouse valer.
     if response.has_focus() {
-        response.scroll_to_me(None);
+        let at = (id, rect.top() - ui.min_rect().top());
+        if previous != Some(at) || response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        *focused = Some(at);
     }
     let painter = ui.painter();
     if marked {

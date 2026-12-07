@@ -754,6 +754,88 @@ mod controls {
         assert_eq!(height(&mut app), before);
     }
 
+    /// Leva o foco do teclado à linha do app, como um leitor de tela faria.
+    fn focus_app(app: &mut KeepApp, name: &str, size: egui::Vec2) {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        for _ in 0..3 {
+            draw_sized(app, Vec::new(), size);
+        }
+        let output = draw_sized(app, Vec::new(), size);
+        let update = output.platform_output.accesskit_update.expect("árvore");
+        let (target, _) =
+            update.nodes.iter().find(|(_, node)| node.label() == Some(name)).expect("o app");
+        let focus = egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Focus,
+            target_tree: TreeId::ROOT,
+            target_node: *target,
+            data: None,
+        });
+        draw_sized(app, vec![focus], size);
+    }
+
+    fn many_apps() -> Vec<AudioApp> {
+        (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect()
+    }
+
+    #[test]
+    fn the_keyboard_stays_on_the_same_app_when_the_list_reorders() {
+        let mut app = ready();
+        app.apps = vec![app_entry("alfa.exe", false), app_entry("beta.exe", false)];
+        focus_app(&mut app, "Beta", SIZE);
+        press(&mut app, Key::Space, Modifiers::NONE);
+        assert_eq!(Vec::from_iter(&app.config.audio.apps), ["beta.exe"]);
+        // Marcado, o Beta subiu para cima do Alfa; o foco vai junto.
+        press(&mut app, Key::Space, Modifiers::NONE);
+        assert!(app.config.audio.apps.is_empty(), "{:?}", app.config.audio.apps);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_away_from_the_focused_app() {
+        let size = egui::vec2(500.0, 860.0);
+        let mut app = ready();
+        app.apps = many_apps();
+        focus_app(&mut app, "App00", size);
+        let before = rects_at(&mut app, "App00", size)[0];
+        draw_sized(&mut app, vec![egui::Event::PointerMoved(before.center())], size);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::default(),
+        };
+        draw_sized(&mut app, vec![wheel], size);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        let after = rects_at(&mut app, "App00", size);
+        assert!(
+            after.first().is_none_or(|after| after.top() < before.top() - 100.0),
+            "a lista voltou para o app focado: {before:?} {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_focused_app_that_moves_is_scrolled_back_into_sight() {
+        let size = egui::vec2(500.0, 860.0);
+        let mut app = ready();
+        app.apps = many_apps();
+        focus_app(&mut app, "App29", size);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        let bottom = rects_at(&mut app, "App29", size)[0];
+        press(&mut app, Key::Space, Modifiers::NONE);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        // Foi para o topo, em MARCADOS: precisa continuar à vista, abaixo do seletor.
+        let moved = rects_at(&mut app, "App29", size)[0];
+        let heading = rects_at(&mut app, "MESA DE ÁUDIO, WASAPI", size)[0];
+        assert!(moved.top() > heading.bottom() && moved.top() < bottom.top(), "{moved:?}");
+    }
+
     #[test]
     fn marking_an_app_in_the_list_keeps_it_in_the_selection() {
         let mut app = ready();
