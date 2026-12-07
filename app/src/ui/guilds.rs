@@ -33,6 +33,7 @@ const NO_SERVER: &str = "Você ainda não está em nenhum servidor com Keep.";
 const UNKNOWN_SERVER: &str =
     "Ainda não sei em qual servidor transmitir. Abra o Keep e confira a lista de servidores.";
 const ADD_KEEP: &str = "Adicionar Keep a um servidor";
+const OPTIONS: &str = "Opções do servidor";
 const REQUEST_SENT: &str =
     "Pedido enviado. Você recebe uma mensagem no Discord quando o dono do Keep responder.";
 const ALREADY_APPROVED: &str = "O Keep já está liberado neste servidor.";
@@ -170,6 +171,8 @@ impl KeepApp {
         self.guilds = None;
         self.guild_notice = None;
         self.stop_adding();
+        // As opções de um servidor, e o token digitado nelas, são da conta que sai.
+        self.close_guild_admin();
     }
 
     /// Sai do painel de adicionar e descarta o pedido em andamento.
@@ -413,7 +416,7 @@ impl KeepApp {
                 self.adding_steps(ui);
                 return;
             }
-            let mut add = false;
+            let (mut add, mut options) = (false, false);
             match &self.guilds {
                 Some((_, Ok(list))) if self.streamable_guilds().is_empty() => {
                     let admin = list.guilds.iter().any(|guild| guild.is_admin);
@@ -425,7 +428,12 @@ impl KeepApp {
                         ui.label(body_text(ask, 12.5, TEXT_SECONDARY));
                     }
                 }
-                Some((_, Ok(_))) => self.guild_picker(ui),
+                Some((_, Ok(_))) => {
+                    self.guild_picker(ui);
+                    if self.current_guild().is_some_and(|guild| guild.is_admin) {
+                        options = small_button(ui, &assets, Some(PixelIcon::Gear), OPTIONS);
+                    }
+                }
                 Some((_, Err(error))) => {
                     ui.colored_label(YELLOW, error);
                     if self.guilds_request.is_some() {
@@ -441,6 +449,9 @@ impl KeepApp {
             }
             if add {
                 self.start_adding();
+            }
+            if options && let Some(id) = self.current_guild().map(|guild| guild.id.clone()) {
+                self.open_guild_admin(id);
             }
             if let Some(notice) = &self.guild_notice {
                 ui.colored_label(YELLOW, notice.text());
@@ -459,7 +470,7 @@ impl KeepApp {
             let found = list.iter().find(|guild| guild.id == id);
             found.map_or_else(String::new, |guild| guild.name.clone())
         };
-        let (mut add, mut ask) = (None, false);
+        let (mut add, mut ask, mut options) = (None, false, None);
         match &self.adding {
             Some(Adding::Choosing) => {
                 let mut any = false;
@@ -470,6 +481,9 @@ impl KeepApp {
                             any = true;
                             ui.label(body_text(&guild.name, 13.0, TEXT_PRIMARY));
                             ui.label(body_text("Aguardando aprovação", 12.0, TEXT_MUTED));
+                            if small_button(ui, &assets, Some(PixelIcon::Gear), OPTIONS) {
+                                options = Some(guild.id.clone());
+                            }
                         }
                         KeepState::None | KeepState::Rejected if guild.install_url.is_some() => {
                             any = true;
@@ -511,6 +525,8 @@ impl KeepApp {
             self.add_guild(id);
         } else if ask {
             self.send_guild_request(Instant::now());
+        } else if let Some(id) = options {
+            self.open_guild_admin(id);
         }
     }
 

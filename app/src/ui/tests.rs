@@ -551,21 +551,25 @@ mod controls {
 
     use eframe::egui::{
         Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
+        text_edit::TextEditState,
     };
     use keep::{
         account::{Account, Restored},
         config::{Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
-        server::{Guild, GuildList, KeepState, Unauthorized},
+        server::{
+            Channel, CloudflareRefused, Guild, GuildList, GuildUsage, KeepState, RelayReport,
+            RelayState, RelayUsage, TurnSource, Unauthorized,
+        },
         session::{Phase, Session},
         tray::{Command, State},
         video::sources::{Source, SourceId},
     };
 
     use crate::ui::{
-        Adding, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Screen, Stream, VOLUME_SETTLE,
-        test_support::*,
+        Adding, AdminResult, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Op, Screen, Stream,
+        VOLUME_SETTLE, test_support::*,
     };
 
     const START: &str = "Iniciar transmissão";
@@ -2276,6 +2280,452 @@ mod controls {
         from_the_tray(&mut app);
         assert!(started().is_empty());
         assert!(matches!(app.stream, Stream::Live(_)));
+    }
+
+    const OPTIONS: &str = "Opções do servidor";
+    const TOKEN_PAGE: &str = "Conectar Cloudflare";
+    const CONNECT: &str = "Conectar";
+    const REMOVE: &str = "Remover o Keep deste servidor";
+    const CONFIRM: &str = "Clique de novo para confirmar";
+
+    /// Um servidor liberado, escolhido, de que a conta de teste é admin.
+    fn mine(turn: TurnSource) -> Guild {
+        Guild { turn, ..guild("1", "Servidor A", KeepState::Approved, true) }
+    }
+
+    fn running(app: &KeepApp) -> Option<Op> {
+        let admin = app.guild_admin.as_ref().expect("a tela do servidor está aberta");
+        admin.running.as_ref().map(|(_, op)| op.clone())
+    }
+
+    fn admin_answers(app: &mut KeepApp, result: AdminResult) {
+        let admin = app.guild_admin.as_ref().expect("a tela do servidor está aberta");
+        let request = admin.running.as_ref().expect("há uma operação").0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        app.mailbox.post(Event::GuildAdmin(request, result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    fn channels() -> AdminResult {
+        let channel = |id: &str, name: &str| Channel { id: id.to_owned(), name: name.to_owned() };
+        AdminResult::Channels(Ok(vec![channel("10", "geral"), channel("20", "lives")]))
+    }
+
+    fn usage(shared_with: u32) -> AdminResult {
+        let usage = RelayUsage {
+            state: RelayState::Ok,
+            used_bytes: Some(20_000_000_000),
+            limit_bytes: 750_000_000_000,
+            window_days: 31,
+            owner: false,
+        };
+        let report = RelayReport {
+            state: RelayState::Ok,
+            days: 31,
+            total_bytes: 20_000_000_000,
+            unattributed_bytes: 0,
+            hosts: Vec::new(),
+        };
+        AdminResult::Usage(Ok((GuildUsage { usage, shared_with }, report)))
+    }
+
+    fn refused(code: &str, accounts: &[(&str, &str)]) -> AdminResult {
+        let accounts =
+            accounts.iter().map(|(id, name)| ((*id).to_owned(), (*name).to_owned())).collect();
+        AdminResult::Saved(Err(CloudflareRefused { code: code.to_owned(), accounts }.into()))
+    }
+
+    /// A tela do servidor recém-aberta pelo botão, antes de qualquer resposta.
+    fn opened_options(guild: Guild) -> KeepApp {
+        let mut app = ready();
+        app.system.open_url = |url| {
+            OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
+            Ok(())
+        };
+        OPENED.take();
+        set_guilds(&mut app, vec![guild]);
+        click(&mut app, OPTIONS);
+        shows(&mut app, "STATUS");
+        app
+    }
+
+    /// A tela do servidor com os canais e, se houver conta própria, o consumo já lidos.
+    fn options_of(guild: Guild) -> KeepApp {
+        let own = guild.turn == TurnSource::Own;
+        let mut app = opened_options(guild);
+        admin_answers(&mut app, channels());
+        if own {
+            shows(&mut app, "CLOUDFLARE");
+            admin_answers(&mut app, usage(1));
+        }
+        started();
+        app
+    }
+
+    /// Se o campo do token ainda guarda o próprio histórico, com cópias do que teve.
+    fn field_remembers(app: &KeepApp) -> bool {
+        let id = eframe::egui::Id::unique("cloudflare-token");
+        TextEditState::load(&app.mailbox.context, id).is_some()
+    }
+
+    fn typed_token(app: &KeepApp) -> (&str, &str) {
+        let admin = app.guild_admin.as_ref().expect("a tela do servidor está aberta");
+        (&admin.token, &admin.held)
+    }
+
+    fn connecting(token: &str) -> KeepApp {
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, token);
+        click(&mut app, CONNECT);
+        app
+    }
+
+    #[test]
+    fn only_admins_see_the_configure_button() {
+        let mut app = ready();
+        assert!(!shows(&mut app, OPTIONS));
+        set_guilds(&mut app, vec![mine(TurnSource::None)]);
+        assert!(has_button(&mut app, OPTIONS));
+        click(&mut app, OPTIONS);
+        assert_eq!(app.screen, Screen::Guild);
+        assert!(shows(&mut app, "Liberado"));
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+    }
+
+    #[test]
+    fn a_pending_server_waits_and_can_only_be_removed() {
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        let mut app = choosing(vec![pending]);
+        click(&mut app, OPTIONS);
+        assert!(shows(&mut app, "Aguardando aprovação"));
+        assert!(!shows(&mut app, "CANAL DE AVISO"));
+        assert!(!shows(&mut app, "CLOUDFLARE"));
+        assert!(has_button(&mut app, REMOVE));
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn the_channel_is_saved_from_the_list() {
+        let mut app = options_of(mine(TurnSource::None));
+        assert!(!is_enabled(&mut app, "Salvar"));
+        click(&mut app, "Escolha um canal");
+        click(&mut app, "#lives");
+        click(&mut app, "Salvar");
+        assert_eq!(running(&app), Some(Op::Announce("20".to_owned())));
+        assert_eq!(started(), ["guild-save"]);
+        assert!(!is_enabled(&mut app, "Salvar"), "uma operação por vez");
+        let saved = Guild { announce_channel_id: Some("20".to_owned()), ..mine(TurnSource::None) };
+        admin_answers(&mut app, AdminResult::Saved(Ok(saved)));
+        assert!(shows(&mut app, "Canal salvo. O bot mandou uma mensagem de teste lá."));
+        assert!(shows(&mut app, "#lives"));
+        let Some((_, Ok(list))) = &app.guilds else { panic!("sem lista") };
+        assert_eq!(list.guilds[0].announce_channel_id.as_deref(), Some("20"));
+    }
+
+    #[test]
+    fn connect_is_disabled_until_a_token_is_pasted() {
+        let mut app = options_of(mine(TurnSource::None));
+        assert!(!is_enabled(&mut app, CONNECT));
+        paste_token(&mut app, "   ");
+        assert!(!is_enabled(&mut app, CONNECT));
+        paste_token(&mut app, "abc");
+        assert!(is_enabled(&mut app, CONNECT));
+        click(&mut app, TOKEN_PAGE);
+        assert_eq!(OPENED.take(), ["https://keep.invalid/token"]);
+    }
+
+    #[test]
+    fn the_pasted_token_is_trimmed_and_cleared_after_sending() {
+        let mut app = connecting("  segredo-123 \n");
+        assert!(!field_remembers(&app), "o desfazer do campo guardaria o token");
+        assert_eq!(running(&app), Some(Op::Connect(None)));
+        assert_eq!(typed_token(&app), ("", "segredo-123"));
+        assert!(!texts(&mut app).iter().any(|text| text.contains("segredo")));
+
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        assert_eq!(typed_token(&app), ("", ""));
+
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, AdminResult::Saved(Err(anyhow::anyhow!("sem rede"))));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(shows(&mut app, "Sem rede"));
+    }
+
+    #[test]
+    fn choosing_an_account_resends_with_it() {
+        let mut app = connecting("segredo");
+        let accounts = [("a".repeat(32), "Primeira"), ("b".repeat(32), "Segunda")];
+        let accounts: Vec<(&str, &str)> =
+            accounts.iter().map(|(id, name)| (id.as_str(), *name)).collect();
+        admin_answers(&mut app, refused("choose-account", &accounts));
+        assert!(shows(&mut app, "Escolha a conta Cloudflare do servidor."));
+        assert_eq!(typed_token(&app), ("", "segredo"));
+        click(&mut app, "Primeira");
+        click(&mut app, "Segunda");
+        click(&mut app, CONNECT);
+        assert_eq!(running(&app), Some(Op::Connect(Some("b".repeat(32)))));
+        assert_eq!(typed_token(&app), ("", "segredo"));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(!shows(&mut app, "Escolha a conta Cloudflare do servidor."));
+    }
+
+    #[test]
+    fn an_account_that_was_not_listed_is_asked_by_its_id() {
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, refused("choose-account", &[]));
+        assert!(shows(&mut app, "ID da conta Cloudflare"));
+        assert!(!is_enabled(&mut app, CONNECT));
+        paste_account_id(&mut app, "123");
+        assert!(!is_enabled(&mut app, CONNECT));
+        let id = "0123456789abcdef0123456789ABCDEF";
+        app.guild_admin.as_mut().unwrap().account_id.clear();
+        paste_account_id(&mut app, &format!(" {id} "));
+        click(&mut app, CONNECT);
+        assert_eq!(running(&app), Some(Op::Connect(Some(id.to_owned()))));
+        admin_answers(&mut app, refused("missing-realtime", &[]));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(!shows(&mut app, "ID da conta Cloudflare"));
+    }
+
+    #[test]
+    fn giving_up_on_choosing_an_account_forgets_the_token() {
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, refused("choose-account", &[]));
+        click(&mut app, "Cancelar");
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(has_button(&mut app, TOKEN_PAGE));
+    }
+
+    #[test]
+    fn an_account_connected_by_someone_else_ends_the_choice_and_forgets_the_token() {
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, refused("choose-account", &[]));
+        set_guilds(&mut app, vec![mine(TurnSource::Own)]);
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(typed_token(&app).1, "");
+    }
+
+    #[test]
+    fn leaving_the_screen_forgets_the_token() {
+        for leave in ["Voltar (Esc)", "Configurações", "Sair da conta", "Esc"] {
+            let mut app = options_of(mine(TurnSource::None));
+            paste_token(&mut app, "segredo");
+            click(&mut app, CONNECT);
+            let request = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
+            // Outro token colado enquanto o primeiro pedido anda.
+            paste_token(&mut app, "outro");
+            assert!(field_remembers(&app));
+            match leave {
+                "Sair da conta" => {
+                    app.log_out();
+                }
+                "Esc" => {
+                    // Com o campo em edição, o primeiro Esc é dele.
+                    press(&mut app, Key::Escape, Modifiers::NONE);
+                    if app.guild_admin.is_some() {
+                        press(&mut app, Key::Escape, Modifiers::NONE);
+                    }
+                }
+                _ => click(&mut app, leave),
+            }
+            shows(&mut app, "STATUS");
+            assert!(app.guild_admin.is_none(), "{leave}");
+            assert!(!field_remembers(&app), "{leave}");
+            assert!(request.load(std::sync::atomic::Ordering::Acquire), "{leave}");
+        }
+    }
+
+    #[test]
+    fn a_missing_permission_is_explained() {
+        for (code, phrase) in [
+            ("missing-realtime", "O token não tem a permissão Realtime. Crie outro pelo botão."),
+            (
+                "missing-analytics",
+                "O token não tem a permissão Account Analytics. Crie outro pelo botão.",
+            ),
+        ] {
+            let mut app = connecting("segredo");
+            admin_answers(&mut app, refused(code, &[]));
+            assert!(shows(&mut app, phrase), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_shared_account_says_how_many_servers_use_it() {
+        let phrase = "Esta conta é usada por 3 servidores; o limite vale para todos.";
+        let mut app = opened_options(mine(TurnSource::Own));
+        admin_answers(&mut app, channels());
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(running(&app), Some(Op::Usage));
+        admin_answers(&mut app, usage(3));
+        assert!(shows(&mut app, phrase));
+        assert!(shows(&mut app, "20,0 GB usados de 750 GB nos últimos 31 dias"));
+        assert!(shows(&mut app, "TOTAL: 20,0 GB"));
+
+        let mut app = options_of(mine(TurnSource::Own));
+        assert!(!texts(&mut app).iter().any(|text| text.starts_with("Esta conta é usada")));
+    }
+
+    #[test]
+    fn usage_is_only_asked_for_an_own_account_and_only_once() {
+        let mut app = opened_options(mine(TurnSource::Own));
+        admin_answers(&mut app, channels());
+        shows(&mut app, "CLOUDFLARE");
+        admin_answers(&mut app, AdminResult::Usage(Err(anyhow::anyhow!("sem rede"))));
+        assert!(shows(&mut app, "Sem rede"));
+        assert_eq!(running(&app), None);
+        assert_eq!(started(), ["guild-channels", "guild-usage"]);
+        click(&mut app, "Tentar de novo");
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(started(), ["guild-usage"]);
+
+        for turn in [TurnSource::None, TurnSource::Legacy] {
+            let mut app = options_of(mine(turn));
+            shows(&mut app, "CLOUDFLARE");
+            assert_eq!(running(&app), None);
+            assert!(started().is_empty());
+        }
+        let mut app = options_of(mine(TurnSource::Legacy));
+        assert!(shows(&mut app, "Usa a retransmissão do dono do Keep."));
+    }
+
+    #[test]
+    fn the_limit_is_saved_and_the_account_can_be_disconnected() {
+        let mut app = options_of(mine(TurnSource::Own));
+        assert!(!is_enabled(&mut app, "Salvar limite"));
+        app.guild_admin.as_mut().unwrap().limit_gb = Some(500);
+        click(&mut app, "Salvar limite");
+        assert_eq!(running(&app), Some(Op::Limit(500)));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(running(&app), Some(Op::Usage), "o consumo é lido de novo");
+        admin_answers(&mut app, usage(1));
+        click(&mut app, "Desconectar");
+        assert_eq!(running(&app), Some(Op::Disconnect));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::None))));
+        assert!(has_button(&mut app, TOKEN_PAGE));
+    }
+
+    #[test]
+    fn removing_asks_for_confirmation() {
+        let mut app = options_of(mine(TurnSource::None));
+        click(&mut app, REMOVE);
+        assert!(started().is_empty());
+        assert_eq!(running(&app), None);
+        click(&mut app, CONFIRM);
+        assert_eq!(running(&app), Some(Op::Remove));
+        assert_eq!(started(), ["guild-remove"]);
+        app.guilds_request = None;
+        admin_answers(&mut app, AdminResult::Removed(Ok(())));
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+        assert!(app.guilds_request.is_some(), "a lista é consultada de novo");
+        assert!(app.streamable_guilds().is_empty());
+        assert!(app.config.guild_id.is_none(), "quem removeu não precisa de aviso");
+    }
+
+    #[test]
+    fn an_owner_only_refusal_is_shown() {
+        let phrase = "Só o dono do Keep pode fazer isso.";
+        let mut app = options_of(mine(TurnSource::Legacy));
+        click(&mut app, REMOVE);
+        click(&mut app, CONFIRM);
+        admin_answers(&mut app, AdminResult::Removed(Err(anyhow::anyhow!(phrase))));
+        assert_eq!(app.screen, Screen::Guild);
+        assert!(shows(&mut app, phrase));
+        assert!(has_button(&mut app, REMOVE), "a confirmação recomeça");
+    }
+
+    #[test]
+    fn a_server_without_the_bot_offers_to_add_it_again() {
+        let gone = Guild {
+            bot_missing: true,
+            install_url: Some(INSTALL.to_owned()),
+            ..mine(TurnSource::None)
+        };
+        let mut app = opened_options(gone);
+        assert!(shows(&mut app, "O bot saiu"));
+        click(&mut app, "Adicionar o bot de novo");
+        assert_eq!(OPENED.take(), [INSTALL]);
+        admin_answers(&mut app, AdminResult::Channels(Err(anyhow::anyhow!("sem o bot"))));
+        started();
+        click(&mut app, "Conferir de novo");
+        shows(&mut app, "STATUS");
+        assert_eq!(started(), ["guild-channels"]);
+        app.guilds_request = None;
+        admin_answers(&mut app, channels());
+        assert!(app.guilds_request.is_some(), "o bot voltou: a lista muda");
+    }
+
+    #[test]
+    fn late_answers_of_the_server_screen_are_discarded() {
+        let mut app = opened_options(mine(TurnSource::None));
+        let old = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Voltar (Esc)");
+        click(&mut app, OPTIONS);
+        shows(&mut app, "STATUS");
+        app.mailbox.post(Event::GuildAdmin(old, channels(), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.guild_admin.as_ref().unwrap().channels.is_none());
+        assert_eq!(running(&app), Some(Op::Channels));
+    }
+
+    #[test]
+    fn a_server_that_stops_being_mine_closes_its_screen() {
+        let mut app = options_of(mine(TurnSource::None));
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        shows(&mut app, "SERVIDOR");
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+    }
+
+    #[test]
+    fn an_expired_session_on_the_server_screen_keeps_the_stop_button() {
+        let mut app = options_of(mine(TurnSource::None));
+        on_air(&mut app);
+        assert!(shows(&mut app, STOP));
+        paste_token(&mut app, "segredo");
+        click(&mut app, CONNECT);
+        admin_answers(&mut app, AdminResult::Saved(Err(Unauthorized.into())));
+        assert!(app.account.is_some());
+        assert!(shows(&mut app, STOP));
+        assert!(shows(&mut app, "Entre com o Discord novamente."));
+        assert_eq!(typed_token(&app), ("", ""));
+
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, "segredo");
+        click(&mut app, CONNECT);
+        admin_answers(&mut app, AdminResult::Saved(Err(Unauthorized.into())));
+        assert!(app.account.is_none() && app.guild_admin.is_none());
+    }
+
+    #[test]
+    fn long_names_fit_the_server_screen() {
+        let long = "Servidor com um nome muito comprido ".repeat(3);
+        let channel = "canal-muito-comprido".repeat(5);
+        let guild = Guild {
+            name: long.clone(),
+            announce_channel_id: Some("10".to_owned()),
+            ..mine(TurnSource::None)
+        };
+        let mut app = opened_options(guild);
+        let found = vec![Channel { id: "10".to_owned(), name: channel.clone() }];
+        admin_answers(&mut app, AdminResult::Channels(Ok(found)));
+        for name in [long, format!("#{channel}")] {
+            let found = spans(&mut app, &name);
+            assert!(!found.is_empty(), "{name}");
+            assert!(
+                found.iter().all(|(left, right)| *left >= 0.0 && *right <= SIZE.x),
+                "{found:?}"
+            );
+        }
+        assert!(spans(&mut app, REMOVE).iter().all(|(_, right)| *right <= SIZE.x));
     }
 }
 

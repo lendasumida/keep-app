@@ -14,6 +14,8 @@ use keep::{
     update::{self, Release},
 };
 
+use super::guild_admin::AdminResult;
+
 pub(super) enum Event {
     PerAppSupport(bool),
     Apps(Vec<sessions::AudioApp>),
@@ -37,6 +39,8 @@ pub(super) enum Event {
     Guilds(Arc<AtomicBool>, Result<GuildList>, Box<Account>),
     /// A resposta ao pedido do Keep para um servidor, com o id dele.
     GuildRequested(Arc<AtomicBool>, String, Result<Guild>, Box<Account>),
+    /// A resposta a um pedido das opções de um servidor.
+    GuildAdmin(Arc<AtomicBool>, AdminResult, Box<Account>),
     /// Novidade da lista de lives, com o servidor e a conta da conexão.
     Lives((String, String), lives::Update),
     Renewed(Box<Account>),

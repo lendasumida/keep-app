@@ -5,6 +5,7 @@ mod assets;
 mod auth;
 mod choice;
 mod frame;
+mod guild_admin;
 mod guilds;
 #[cfg(debug_assertions)]
 mod preview;
@@ -23,6 +24,9 @@ use choice::missing_text;
 #[cfg(test)]
 use choice::{Choice, follow_rejected_switch, idle_source, merge_windows, start_warning};
 use choice::{StartWarning, screen_notice, window_label};
+use guild_admin::GuildAdmin;
+#[cfg(test)]
+use guild_admin::{AdminResult, Op};
 use guilds::{Adding, GuildNotice};
 #[cfg(test)]
 use tasks::Task;
@@ -92,6 +96,8 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 enum Screen {
     Stream,
     Settings,
+    /// As opções de um servidor, para os admins dele.
+    Guild,
 }
 
 enum Photo {
@@ -269,6 +275,8 @@ pub struct KeepApp {
     guild_notice: Option<GuildNotice>,
     /// Presente enquanto o Keep está sendo adicionado a um servidor.
     adding: Option<Adding>,
+    /// Presente enquanto as opções de um servidor estão na tela.
+    guild_admin: Option<GuildAdmin>,
     /// Só para o dono: o consumo por live no período escolhido, em dias.
     report: Option<Result<RelayReport, String>>,
     report_days: u32,
@@ -434,6 +442,7 @@ impl KeepApp {
             guilds_request: None,
             guild_notice: None,
             adding: None,
+            guild_admin: None,
             report: None,
             report_days: 31,
             live_list: sidebar::LiveList::default(),
@@ -926,6 +935,9 @@ impl KeepApp {
                 Event::GuildRequested(request, guild_id, result, account) => {
                     self.receive_guild_request(request, guild_id, result, *account);
                 }
+                Event::GuildAdmin(request, result, account) => {
+                    self.receive_guild_admin(request, result, *account);
+                }
                 Event::Login(attempt, result) => {
                     let save = self.system.save_account;
                     match finish_login(&mut self.login, &attempt, result, save) {
@@ -1043,6 +1055,7 @@ impl KeepApp {
         }
         self.sync_choice();
         self.settle_guild();
+        self.close_guild_admin_if_away();
         // Aqui, e não no desenho: a pessoa está no navegador, talvez com o Keep escondido.
         self.step_adding(Instant::now());
         self.sync_presence();

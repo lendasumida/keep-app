@@ -264,6 +264,45 @@ pub(super) fn has_button(app: &mut KeepApp, label: &str) -> bool {
         .any(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
 }
 
+/// Se o único botão chamado `label` aceita cliques.
+pub(super) fn is_enabled(app: &mut KeepApp, label: &str) -> bool {
+    let nodes = nodes(app);
+    let found: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
+        .collect();
+    let [node] = found.as_slice() else {
+        panic!("esperava um botão “{label}”, há {}", found.len());
+    };
+    !node.is_disabled()
+}
+
+/// Onde está o único campo desse tipo.
+fn field(app: &mut KeepApp, role: accesskit::Role) -> egui::Pos2 {
+    position_of(app, "campo de texto", |node| node.role() == role)
+}
+
+/// Onde está o campo do token, que esconde o que é digitado.
+pub(super) fn password_field(app: &mut KeepApp) -> egui::Pos2 {
+    field(app, accesskit::Role::PasswordInput)
+}
+
+/// Clica no campo e cola, como a pessoa faz.
+fn paste(app: &mut KeepApp, at: egui::Pos2, text: &str) {
+    click_at(app, at);
+    draw(app, vec![egui::Event::Paste(text.to_owned())]);
+}
+
+pub(super) fn paste_token(app: &mut KeepApp, text: &str) {
+    let at = password_field(app);
+    paste(app, at, text);
+}
+
+pub(super) fn paste_account_id(app: &mut KeepApp, text: &str) {
+    let at = field(app, accesskit::Role::TextInput);
+    paste(app, at, text);
+}
+
 /// As bordas esquerda e direita de tudo o que se chama `label`.
 pub(super) fn spans(app: &mut KeepApp, label: &str) -> Vec<(f32, f32)> {
     nodes(app)

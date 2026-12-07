@@ -463,7 +463,7 @@ fn key_name(logical: egui::Key, physical: Option<egui::Key>) -> &'static str {
     physical.filter(by_position).unwrap_or(logical).name()
 }
 
-fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
+pub(super) fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
     match (usage.state, usage.used_bytes) {
         (RelayState::Off, _) => {
             ui.label(body_text(
@@ -505,7 +505,7 @@ fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
     }
 }
 
-fn relay_report(ui: &mut Ui, report: &RelayReport) {
+pub(super) fn relay_report(ui: &mut Ui, report: &RelayReport) {
     match report.state {
         RelayState::Off => {
             ui.label(body_text(
