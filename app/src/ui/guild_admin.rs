@@ -26,7 +26,7 @@ use super::{
     settings::{relay_report, relay_usage},
     widgets::{
         GREEN, INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_text,
+        help, pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_text,
     },
 };
 
@@ -34,6 +34,12 @@ const REPORT_DAYS: u32 = 31;
 const TOKEN_FIELD: &str = "cloudflare-token";
 const WHY_CLOUDFLARE: &str = "Isso deixa as lives funcionarem em qualquer rede, usando a cota \
                               gratuita de 1 TB por mês da conta do seu servidor.";
+const TOKEN_HELP: &str = "Conta nova: antes, ative o Realtime no painel da Cloudflare. \
+                          Ela pede um cartão de crédito, mas só cobra acima de 1 TB por mês, e o \
+                          Keep desliga a retransmissão no limite escolhido (750 GB de início). \
+                          Depois, o botão abre a página do token com as permissões necessárias já \
+                          marcadas: não precisa mudar nada. Se ela pedir, escolha a conta, avance \
+                          até criar o token, copie e cole aqui.";
 const CHANNEL_SAVED: &str = "Canal salvo. O bot mandou uma mensagem de teste lá.";
 const RELAY_LOST: &str = "Este servidor usa a retransmissão do dono do Keep. Ao remover, ele a \
                           perde para sempre: adicionar o Keep de novo não a devolve.";
@@ -662,9 +668,12 @@ fn connect_form(
     let free = admin.running.is_none();
     let Some(accounts) = &admin.accounts else {
         ui.label(body_text(WHY_CLOUDFLARE, 12.5, TEXT_SECONDARY));
-        if button(ui, assets, "Conectar Cloudflare") {
-            *click = Some(Click::Open(token_url.to_owned()));
-        }
+        ui.horizontal(|ui| {
+            if button(ui, assets, "Conectar Cloudflare") {
+                *click = Some(Click::Open(token_url.to_owned()));
+            }
+            help(ui, TOKEN_HELP);
+        });
         let next = "Crie o token no navegador, copie, cole aqui e clique em Conectar.";
         ui.label(body_text(next, 12.0, TEXT_MUTED));
         ui.add_enabled(

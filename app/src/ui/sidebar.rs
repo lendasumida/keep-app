@@ -66,7 +66,7 @@ impl LiveList {
     }
 
     /// Esquece o que veio da conexão anterior.
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.watcher = None;
         self.lives.clear();
         self.problem = None;

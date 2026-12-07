@@ -1726,6 +1726,67 @@ mod controls {
         assert_eq!(started(), ["request-guild"]);
     }
 
+    /// Um servidor liberado e outro com o pedido esperando a resposta do dono.
+    fn awaiting_approval() -> (KeepApp, Instant) {
+        let mut app = ready();
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        set_guilds(&mut app, vec![approved("1", "Servidor A"), pending]);
+        started();
+        let at = app.guilds.as_ref().unwrap().0;
+        (app, at)
+    }
+
+    #[test]
+    fn a_pending_request_is_checked_again_soon() {
+        let (mut app, at) = awaiting_approval();
+        app.step_guilds(at + Duration::from_secs(19));
+        assert_eq!(guild_queries(), 0);
+        app.step_guilds(at + Duration::from_secs(20));
+        assert_eq!(guild_queries(), 1);
+        app.step_guilds(at + Duration::from_secs(40));
+        assert_eq!(guild_queries(), 0, "uma consulta por vez");
+    }
+
+    #[test]
+    fn nothing_extra_is_asked_without_a_pending_request_or_out_of_sight() {
+        let (mut app, at) = awaiting_approval();
+        app.away = true;
+        app.step_guilds(at + Duration::from_secs(60));
+        assert_eq!(guild_queries(), 0);
+
+        let mut app = ready();
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        started();
+        app.step_guilds(Instant::now() + Duration::from_secs(60));
+        assert_eq!(guild_queries(), 0);
+    }
+
+    #[test]
+    fn the_pending_check_does_not_depend_on_the_panel_being_drawn() {
+        let (mut app, at) = awaiting_approval();
+        app.guilds.as_mut().unwrap().0 = at.checked_sub(Duration::from_secs(20)).unwrap();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(guild_queries(), 1);
+    }
+
+    #[test]
+    fn a_newly_approved_server_reopens_the_live_list() {
+        let (mut app, _) = awaiting_approval();
+        let arrive = |app: &mut KeepApp, guilds: Vec<Guild>| {
+            app.live_list.problem = Some("conexão de antes".to_owned());
+            app.refresh_guilds(true);
+            let request = app.guilds_request.clone().unwrap();
+            let account = app.account.clone().unwrap();
+            app.receive_guilds(request, Ok(guild_list(guilds)), account);
+        };
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        arrive(&mut app, vec![pending, approved("1", "Servidor A")]);
+        assert!(app.live_list.problem.is_some(), "os mesmos servidores, a mesma conexão");
+        arrive(&mut app, vec![approved("1", "Servidor A"), approved("3", "Servidor C")]);
+        assert!(app.live_list.problem.is_none());
+    }
+
     #[test]
     fn settings_no_longer_show_the_server_field() {
         let mut app = ready();
@@ -2515,6 +2576,17 @@ mod controls {
     }
 
     #[test]
+    fn a_question_mark_explains_the_card_and_the_permissions() {
+        let mut app = options_of(mine(TurnSource::None));
+        let help = "Ajuda: Conta nova: antes, ative o Realtime no painel da Cloudflare. Ela pede um cartão de crédito, mas só cobra acima de 1 TB por mês, e o Keep \
+            desliga a retransmissão no limite escolhido (750 GB de início). Depois, o botão abre a \
+            página do token com as permissões necessárias já marcadas: não precisa mudar nada. Se \
+            ela pedir, escolha a conta, avance até criar o token, copie e cole aqui.";
+        click(&mut app, help);
+        assert!(shows(&mut app, help.trim_start_matches("Ajuda: ")));
+    }
+
+    #[test]
     fn the_pasted_token_is_trimmed_and_cleared_after_sending() {
         let mut app = connecting("  segredo-123 \n");
         assert!(!field_remembers(&app), "o desfazer do campo guardaria o token");
@@ -2614,7 +2686,10 @@ mod controls {
     #[test]
     fn a_missing_permission_is_explained() {
         for (code, phrase) in [
-            ("missing-realtime", "O token não tem a permissão Realtime. Crie outro pelo botão."),
+            (
+                "missing-realtime",
+                "A Cloudflare não deixou criar o TURN. Em conta nova, ative antes o Realtime (pede um cartão). Se já está ativo, crie outro token pelo botão.",
+            ),
             (
                 "missing-analytics",
                 "O token não tem a permissão Account Analytics. Crie outro pelo botão.",

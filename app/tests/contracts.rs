@@ -436,7 +436,10 @@ fn a_cloudflare_refusal_keeps_its_code_and_accounts() {
 
     for (code, phrase) in [
         ("token-invalid", "O token não foi aceito. Crie outro pelo botão e cole aqui."),
-        ("missing-realtime", "O token não tem a permissão Realtime. Crie outro pelo botão."),
+        (
+            "missing-realtime",
+            "A Cloudflare não deixou criar o TURN. Em conta nova, ative antes o Realtime (pede um cartão). Se já está ativo, crie outro token pelo botão.",
+        ),
         (
             "missing-analytics",
             "O token não tem a permissão Account Analytics. Crie outro pelo botão.",

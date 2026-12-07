@@ -104,6 +104,11 @@ pub(super) fn started() -> Vec<String> {
     tasks
 }
 
+/// Quantas consultas da lista de servidores começaram; `started` não as conta.
+pub(super) fn guild_queries() -> usize {
+    TASKS.take().iter().filter(|name| *name == "guilds").count()
+}
+
 pub(super) fn monitor() -> Source {
     Source {
         id: SourceId::Monitor(1),
