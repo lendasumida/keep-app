@@ -1403,7 +1403,7 @@ impl eframe::App for KeepApp {
         if let Some(handle) = self.frame_handle
             && self.frame_focus != Some(focused)
         {
-            frame::apply(handle, focused);
+            frame::apply(handle);
             self.frame_focus = Some(focused);
         }
         self.away = away;

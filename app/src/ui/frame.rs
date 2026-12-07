@@ -1,7 +1,7 @@
 //! A moldura da janela: a borda com as cores do Pixelcast e os ícones.
 //!
-//! A barra de título é do próprio Keep (veja `titlebar`). O Windows 11 ainda aceita a cor
-//! da borda e os cantos retos; a borda desenhada dentro da janela (veja [`paint_border`])
+//! A barra de título é do próprio Keep (veja `titlebar`). O Windows 11 ainda tira a borda dele
+//! e aceita os cantos retos; a borda desenhada dentro da janela (veja [`paint_border`])
 //! é igual nas duas versões do Windows.
 
 use std::ffi::c_void;
@@ -21,13 +21,15 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::theme::{ACCENT, BORDER_STEEL, INK};
+use super::theme::{ACCENT, BORDER_STEEL};
 
 const USE_IMMERSIVE_DARK_MODE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(20);
 const WINDOW_CORNER_PREFERENCE: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(33);
 const BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 /// `DWMWCP_DONOTROUND`: cantos retos, como o resto da interface pixelada.
 const DO_NOT_ROUND: u32 = 1;
+/// `DWMWA_COLOR_NONE`: sem a borda do Windows, que somada à nossa fazia uma linha dupla.
+const NO_BORDER: u32 = 0xFFFF_FFFE;
 
 /// O identificador da janela do Windows, para ajustar a moldura depois.
 pub(super) fn handle_of(window: &impl HasWindowHandle) -> Option<isize> {
@@ -42,13 +44,13 @@ pub(super) fn border_color(focused: bool) -> Color32 {
     if focused { ACCENT } else { BORDER_STEEL }
 }
 
-/// Modo escuro, cantos retos e cor da borda. Um Windows que não conhece algum atributo apenas o
+/// Modo escuro, cantos retos e nenhuma borda do Windows. Um Windows que não conhece algum atributo apenas o
 /// ignora: a janela continua com a moldura padrão dele.
-pub(super) fn apply(handle: isize, focused: bool) {
+pub(super) fn apply(handle: isize) {
     let window = HWND(handle as *mut c_void);
     set(window, USE_IMMERSIVE_DARK_MODE, 1_u32);
     set(window, WINDOW_CORNER_PREFERENCE, DO_NOT_ROUND);
-    set(window, BORDER_COLOR, colorref(border_color(focused)));
+    set(window, BORDER_COLOR, NO_BORDER);
 }
 
 fn set(window: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
@@ -59,11 +61,6 @@ fn set(window: HWND, attribute: DWMWINDOWATTRIBUTE, value: u32) {
     if let Err(error) = result {
         log::debug!("moldura da janela: atributo {} não aplicado: {error}", attribute.0);
     }
-}
-
-/// `COLORREF`, que guarda o azul no byte mais alto: `0x00BBGGRR`.
-pub(super) fn colorref(color: Color32) -> u32 {
-    u32::from(color.r()) | u32::from(color.g()) << 8 | u32::from(color.b()) << 16
 }
 
 /// A camada por cima da janela. O que for pintado antes da borda fica por baixo dela.
@@ -77,8 +74,7 @@ pub(super) fn paint_border(ui: &egui::Ui, focused: bool) {
     let rect = ui.ctx().content_rect();
     let painter = overlay(ui);
     let color = border_color(focused);
-    painter.rect_stroke(rect, 0.0, Stroke::new(3.0, INK), StrokeKind::Inside);
-    painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(1.5, color), StrokeKind::Inside);
+    painter.rect_stroke(rect, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
 }
 
 /// Dá à janela os ícones do executável (recurso 1) nos tamanhos do sistema: o grande para
@@ -148,11 +144,6 @@ unsafe fn load_icon(module: HINSTANCE, width: i32, height: i32) -> Option<HICON>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn colorref_puts_blue_in_the_high_byte() {
-        assert_eq!(colorref(Color32::from_rgb(0x11, 0x22, 0x33)), 0x0033_2211);
-    }
 
     #[test]
     fn the_border_lights_up_only_while_the_window_is_in_use() {

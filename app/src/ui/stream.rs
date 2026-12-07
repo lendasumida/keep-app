@@ -720,7 +720,9 @@ impl KeepApp {
             ui.add(egui::Label::new(elapsed).selectable(false));
             // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
             if status.phase == Phase::Live {
-                let text = format!("· {}", audience(status.viewers.len(), status.connected));
+                // O espaço desta fonte é estreito demais ao lado dos algarismos: vão dois.
+                let text = format!("· {}", audience(status.viewers.len(), status.connected))
+                    .replace(' ', "  ");
                 let text = body_text(text, 13.0, TEXT_SECONDARY);
                 let people = ui.add(egui::Label::new(text).truncate().selectable(false));
                 if !status.viewers.is_empty() {

@@ -946,7 +946,7 @@ mod controls {
         let copy = position(&mut app, "Copiar link").y;
         let stop = position(&mut app, STOP).y;
         assert!(audio < live && live < copy && copy < stop, "{audio} {live} {copy} {stop}");
-        assert!(shows(&mut app, "· 3 assistindo"));
+        assert!(shows(&mut app, "·  3  assistindo"));
         assert!(shows(&mut app, "Conta"));
     }
 
@@ -969,7 +969,7 @@ mod controls {
         app.preview_live = true;
         app.link_copied = true;
         app.hotkey = Some((Some(Hotkey::default()), true));
-        for label in ["Copiar link", "Parar transmissão (Ctrl+Shift+F9)", "· 3 assistindo"] {
+        for label in ["Copiar link", "Parar transmissão (Ctrl+Shift+F9)", "·  3  assistindo"] {
             let (left, right) = spans_at_width(&mut app, label, 440.0)[0];
             assert!(left >= 68.0 && right <= 440.0 - 14.0, "{label}: {left}..{right}");
         }
