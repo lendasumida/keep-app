@@ -35,11 +35,8 @@ pub(super) fn title_bar(ui: &mut Ui, maximized: bool) {
             let bar = ui.max_rect();
             // Antes dos botões, que ficam por cima e levam os próprios cliques.
             let drag = ui.interact(bar, ui.make_persistent_id("drag"), Sense::click_and_drag());
-            let on_edge = !maximized
-                && drag.interact_pointer_pos().is_some_and(|pointer| {
-                    resize_direction(pointer, ui.ctx().content_rect(), RESIZE_GRIP).is_some()
-                });
-            if drag.double_clicked() {
+            let on_edge = on_resize_edge(&drag, maximized);
+            if drag.double_clicked() && !on_edge {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             } else if drag.drag_started_by(egui::PointerButton::Primary) && !on_edge {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
@@ -71,7 +68,7 @@ pub(super) fn title_bar(ui: &mut Ui, maximized: bool) {
             for (glyph, label, command) in buttons {
                 let rect = Rect::from_min_size(pos2(left, bar.top()), BUTTON);
                 left += BUTTON.x;
-                if button(ui, rect, glyph, label) {
+                if button(ui, rect, glyph, label, maximized) {
                     ui.ctx().send_viewport_cmd(command);
                 }
             }
@@ -80,7 +77,16 @@ pub(super) fn title_bar(ui: &mut Ui, maximized: bool) {
         });
 }
 
-fn button(ui: &mut Ui, rect: Rect, glyph: Glyph, label: &str) -> bool {
+/// O clique foi na borda que redimensiona, onde o aperto já tem dono.
+fn on_resize_edge(response: &egui::Response, maximized: bool) -> bool {
+    let window = response.ctx.content_rect();
+    !maximized
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|pointer| resize_direction(pointer, window, RESIZE_GRIP).is_some())
+}
+
+fn button(ui: &mut Ui, rect: Rect, glyph: Glyph, label: &str, maximized: bool) -> bool {
     let response = ui.interact(rect, ui.make_persistent_id(label), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let lit = response.hovered() || response.has_focus();
@@ -89,7 +95,7 @@ fn button(ui: &mut Ui, rect: Rect, glyph: Glyph, label: &str) -> bool {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     }
     paint_glyph(ui, rect.center(), glyph, if lit { TEXT_PRIMARY } else { TEXT_SECONDARY });
-    response.clicked()
+    response.clicked() && !on_resize_edge(&response, maximized)
 }
 
 /// Os desenhos de 10 px, em blocos de 2.

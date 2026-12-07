@@ -703,6 +703,53 @@ mod controls {
         assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::ResizeWest);
     }
 
+    /// Os pedidos feitos ao Windows ao clicar, ou clicar duas vezes, num ponto.
+    fn commands_of_clicks(
+        app: &mut KeepApp,
+        pos: egui::Pos2,
+        times: usize,
+        maximized: bool,
+    ) -> Vec<String> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        };
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for _ in 0..times {
+            events.extend([button(true), button(false)]);
+        }
+        let context = app.mailbox.context.clone();
+        let mut sent = Vec::new();
+        for event in [None].into_iter().chain(events.into_iter().map(Some)) {
+            let mut input = egui::RawInput {
+                events: event.into_iter().collect(),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                focused: true,
+                ..Default::default()
+            };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(maximized);
+            let mut output = context.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+            sent.extend(commands(&output));
+        }
+        sent
+    }
+
+    #[test]
+    fn a_press_on_the_resize_edge_does_not_reach_the_title_bar() {
+        let corner = egui::pos2(SIZE.x - 2.0, 2.0);
+        let sent = commands_of_clicks(&mut ready(), corner, 1, false);
+        assert!(sent.iter().any(|c| c == "BeginResize(NorthEast)"), "{sent:?}");
+        assert!(!sent.iter().any(|c| c == "Close"), "{sent:?}");
+        let top = egui::pos2(100.0, 2.0);
+        let sent = commands_of_clicks(&mut ready(), top, 2, false);
+        assert!(!sent.iter().any(|c| c.starts_with("Maximized")), "{sent:?}");
+        // Maximizada n\u{e3}o redimensiona: o canto continua sendo do Fechar.
+        let sent = commands_of_clicks(&mut ready(), corner, 1, true);
+        assert!(sent.iter().any(|c| c == "Close"), "{sent:?}");
+    }
     #[test]
     fn the_transition_leaves_the_title_bar_alone() {
         let mut app = ready();
