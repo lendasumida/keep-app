@@ -8,7 +8,7 @@ use keep::{
     account::Account,
     audio::sessions,
     lives,
-    server::{RelayReport, RelayUsage},
+    server::{GuildList, RelayReport, RelayUsage},
     session::Session,
     tray,
     update::{self, Release},
@@ -33,6 +33,8 @@ pub(super) enum Event {
     Show,
     /// O uso e, para o dono do bot, o consumo por live.
     Usage(Arc<AtomicBool>, Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
+    /// Os servidores da conta.
+    Guilds(Arc<AtomicBool>, Result<GuildList>, Box<Account>),
     /// Novidade da lista de lives, com o servidor e a conta da conexão.
     Lives((String, String), lives::Update),
     Renewed(Box<Account>),

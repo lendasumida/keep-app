@@ -9,6 +9,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc},
+    time::Instant,
 };
 
 use anyhow::{Result, anyhow};
@@ -19,7 +20,7 @@ use keep::{
     hotkey::Hotkey,
     lives::Watcher,
     presence::Presence,
-    server::Server,
+    server::{Guild, GuildList, KeepState, Server, TurnSource},
     tray,
     video::sources::{Source, SourceId},
 };
@@ -95,11 +96,11 @@ fn no_lives(_: Server, _: Account, _: Mailbox, _: (String, String)) -> Result<Wa
     Err(anyhow!("sem rede nos testes"))
 }
 
-/// As tarefas pedidas desde a última pergunta, menos a consulta de uso, que as
-/// Configurações repetem sozinhas.
+/// As tarefas pedidas desde a última pergunta, menos as consultas de uso e de servidores,
+/// que as telas repetem sozinhas.
 pub(super) fn started() -> Vec<String> {
     let mut tasks = TASKS.take();
-    tasks.retain(|name| name != "usage");
+    tasks.retain(|name| name != "usage" && name != "guilds");
     tasks
 }
 
@@ -143,9 +144,45 @@ fn simulated_window_state(id: SourceId) -> (bool, bool) {
     })
 }
 
-/// Com a conta de mentira e o monitor selecionado, como logo depois de entrar.
+pub(super) fn guild(id: &str, name: &str, keep: KeepState, is_admin: bool) -> Guild {
+    Guild {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        icon_url: None,
+        is_admin,
+        keep,
+        bot_missing: false,
+        announce_channel_id: None,
+        turn: TurnSource::None,
+        install_url: None,
+        requested_by: None,
+        requested_at: None,
+    }
+}
+
+pub(super) fn approved(id: &str, name: &str) -> Guild {
+    guild(id, name, KeepState::Approved, false)
+}
+
+pub(super) fn guild_list(guilds: Vec<Guild>) -> GuildList {
+    GuildList { guilds, cloudflare_token_url: "https://keep.invalid/token".to_owned() }
+}
+
+/// Como se a lista de servidores tivesse acabado de chegar.
+pub(super) fn set_guilds(app: &mut KeepApp, guilds: Vec<Guild>) {
+    app.guilds = Some((Instant::now(), Ok(guild_list(guilds))));
+}
+
+/// Com a conta de mentira, um servidor com o Keep e o monitor selecionado, como logo
+/// depois de entrar.
 pub(super) fn sign_in(app: &mut KeepApp) {
     app.account = Some(Account::preview());
+    set_guilds(app, vec![approved("1", "Servidor A")]);
+    // Já escolhido e gravado: o primeiro desenho não tem o que mudar nas configurações.
+    if app.config.guild_id.is_none() {
+        app.config.guild_id = Some("1".to_owned());
+        app.saved.guild_id = app.config.guild_id.clone();
+    }
     app.refresh_sources();
 }
 
@@ -251,12 +288,6 @@ pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
 pub(super) fn button_position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| {
         node.role() == accesskit::Role::Button && name(node) == Some(label)
-    })
-}
-
-pub(super) fn text_field_position(app: &mut KeepApp, value: &str) -> egui::Pos2 {
-    position_of(app, value, |node| {
-        node.role() == accesskit::Role::TextInput && node.value() == Some(value)
     })
 }
 

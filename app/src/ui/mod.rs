@@ -5,6 +5,7 @@ mod assets;
 mod auth;
 mod choice;
 mod frame;
+mod guilds;
 #[cfg(debug_assertions)]
 mod preview;
 mod settings;
@@ -48,7 +49,7 @@ use keep::{
     instance::Instance,
     lives,
     presence::{Activity, Presence},
-    server::{RelayReport, RelayUsage, Server, Unauthorized},
+    server::{GuildList, RelayReport, RelayUsage, Server, Unauthorized},
     session::{Options, Phase, Session},
     tray::{self, Tray},
     update::{self, Release},
@@ -182,7 +183,6 @@ pub struct KeepApp {
     limit_seen: (u32, Instant),
     /// O aviso dessa falha, separado para não esconder nem ser escondido por outro erro.
     save_warning: bool,
-    server_input: String,
     account: Option<Account>,
     /// A sessão salva era antiga demais: a tela de entrada explica por quê.
     relogin_notice: bool,
@@ -261,6 +261,11 @@ pub struct KeepApp {
     /// Uso da Cloudflare e quando foi consultado.
     usage: Option<(Instant, Result<RelayUsage, String>)>,
     usage_request: Option<Arc<AtomicBool>>,
+    /// Os servidores da conta e quando foram consultados.
+    guilds: Option<(Instant, Result<GuildList, String>)>,
+    guilds_request: Option<Arc<AtomicBool>>,
+    /// A escolha salva deixou de servir e outra entrou no lugar.
+    guild_notice: Option<String>,
     /// Só para o dono: o consumo por live no período escolhido, em dias.
     report: Option<Result<RelayReport, String>>,
     report_days: u32,
@@ -332,6 +337,7 @@ impl KeepApp {
             // `KEEP_UI_PREVIEW_SIGNED_OUT` mostra a tela de entrada.
             let signed_out = std::env::var_os("KEEP_UI_PREVIEW_SIGNED_OUT").is_some();
             app.account = (!signed_out).then(Account::preview);
+            app.guilds = Some((Instant::now(), Ok(preview::guilds())));
             app.refresh_sources();
             if signed_out {
                 app.avatar = None;
@@ -372,7 +378,6 @@ impl KeepApp {
             volume_seen: (config.audio.volume, Instant::now()),
             limit_seen: (config.max_bitrate_kbps, Instant::now()),
             save_warning: false,
-            server_input: config.server_url.clone(),
             selection: Arc::new(Mutex::new(config.audio.clone())),
             config,
             account: None,
@@ -422,6 +427,9 @@ impl KeepApp {
             audio_notice: None,
             usage: None,
             usage_request: None,
+            guilds: None,
+            guilds_request: None,
+            guild_notice: None,
             report: None,
             report_days: 31,
             live_list: sidebar::LiveList::default(),
@@ -658,18 +666,6 @@ impl KeepApp {
         self.photos.retain(|url, photo| matches!(photo, Photo::Loading) || wanted.contains(url));
     }
 
-    fn apply_server(&mut self) {
-        match keep::server::normalize_url(&self.server_input) {
-            Ok(url) => {
-                self.server_input.clone_from(&url);
-                self.config.server_url = url;
-                self.error = None;
-                self.restore_account();
-            }
-            Err(error) => self.error = Some(capitalize(&error.to_string())),
-        }
-    }
-
     fn start_stream(&mut self) {
         let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
             return;
@@ -681,13 +677,19 @@ impl KeepApp {
                 return;
             }
         };
+        let guild_id = match self.guild_to_stream() {
+            Ok(id) => id,
+            Err(reason) => {
+                self.fail(reason.into());
+                return;
+            }
+        };
         self.error = None;
         self.last_stream_ended = None;
         self.link_copied = false;
         self.source_choices.clear();
         self.stream = Stream::Starting;
         let (listed, announce) = (self.config.list_me, self.config.announce);
-        let guild_id = self.config.guild_id.clone().unwrap_or_default();
         let options = Options {
             server: server.clone(),
             video: VideoSettings {
@@ -913,6 +915,9 @@ impl KeepApp {
                         self.usage = Some((Instant::now(), result.map_err(describe)));
                     }
                 }
+                Event::Guilds(request, result, account) => {
+                    self.receive_guilds(request, result, *account);
+                }
                 Event::Login(attempt, result) => {
                     let save = self.system.save_account;
                     match finish_login(&mut self.login, &attempt, result, save) {
@@ -1029,6 +1034,7 @@ impl KeepApp {
             self.stop_stream();
         }
         self.sync_choice();
+        self.settle_guild();
         self.sync_presence();
         self.sync_tray();
         self.sync_lives(self.away);
@@ -1239,6 +1245,7 @@ impl eframe::App for KeepApp {
         self.instance = None;
         self.cancel_login();
         self.cancel_usage();
+        self.forget_guilds();
         self.presence = None;
         self.live_list = sidebar::LiveList::default();
         self.tray = None;

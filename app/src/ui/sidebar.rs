@@ -319,8 +319,10 @@ impl KeepApp {
             );
         }
 
+        let server = self.live_server(live);
         response.widget_info(|| {
-            let name = format!("{}, {}", live_name(live, mine), watching(live.viewers as usize));
+            let who = live_name(live, mine, server.as_deref());
+            let name = format!("{who}, {}", watching(live.viewers as usize));
             egui::WidgetInfo::labeled(egui::Role::Button, true, name)
         });
         focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
@@ -331,7 +333,7 @@ impl KeepApp {
         }
         let response = response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(describe(live, mine));
+            .on_hover_text(describe(live, mine, server.as_deref()));
         if response.clicked()
             && let Err(error) = (self.system.open_url)(&live.url)
         {
@@ -429,13 +431,21 @@ fn initial(name: &str) -> String {
     name.chars().next().map_or_else(|| "?".into(), |c| c.to_uppercase().collect())
 }
 
-fn live_name(live: &Live, mine: bool) -> String {
-    if mine { format!("{} (você)", live.name) } else { live.name.clone() }
+/// `server` só vem para quem está em mais de um.
+fn live_name(live: &Live, mine: bool, server: Option<&str>) -> String {
+    let mut name = live.name.clone();
+    if mine {
+        name.push_str(" (você)");
+    }
+    if let Some(server) = server {
+        name = format!("{name} · {server}");
+    }
+    name
 }
 
-fn describe(live: &Live, mine: bool) -> String {
+fn describe(live: &Live, mine: bool, server: Option<&str>) -> String {
     let people = watching(live.viewers as usize);
-    format!("{}\n{people}\nClique para assistir", live_name(live, mine))
+    format!("{}\n{people}\nClique para assistir", live_name(live, mine, server))
 }
 
 #[cfg(test)]
@@ -516,7 +526,32 @@ mod tests {
             avatar_url: None,
             url: format!("https://keep.invalid/s/{room}"),
             viewers: 0,
+            guild_id: None,
         }
+    }
+
+    #[test]
+    fn a_live_says_its_server_only_to_who_has_more_than_one() {
+        use crate::ui::test_support::{approved, set_guilds};
+        use crate::ui::widgets::tests::{frame, labels};
+
+        let mut app = crate::ui::test_support::app_without_tasks();
+        let live = Live { guild_id: Some("2".into()), ..sample_live("ana", "Ana") };
+        app.live_list.lives = vec![live.clone()];
+        let context = egui::Context::default();
+        set_guilds(&mut app, vec![approved("2", "Servidor B")]);
+        assert_eq!(app.live_server(&live), None);
+        let names = labels(&frame(&context, &[], |ui| app.live_buttons(ui)));
+        assert!(names.contains(&"Ana, ninguém assistindo".to_owned()), "{names:?}");
+
+        set_guilds(&mut app, vec![approved("1", "Servidor A"), approved("2", "Servidor B")]);
+        let server = app.live_server(&live);
+        assert_eq!(
+            describe(&live, false, server.as_deref()),
+            "Ana · Servidor B\nninguém assistindo\nClique para assistir"
+        );
+        let names = labels(&frame(&context, &[], |ui| app.live_buttons(ui)));
+        assert!(names.contains(&"Ana · Servidor B, ninguém assistindo".to_owned()), "{names:?}");
     }
 
     #[test]
@@ -540,6 +575,7 @@ mod tests {
             avatar_url: None,
             url: "https://keep.example/s/sala".into(),
             viewers: 2,
+            guild_id: None,
         };
         let context = egui::Context::default();
         app.live_list.lives = vec![live];
@@ -568,6 +604,7 @@ mod tests {
             avatar_url: None,
             url: "https://keep.example/s/sala".into(),
             viewers: 0,
+            guild_id: None,
         };
         list.apply(Update::Lives(vec![live]));
         assert_eq!(list.placeholder(), None, "com fotos não há aviso");

@@ -111,6 +111,7 @@ fn a_stream_that_cannot_start_goes_back_to_idle() {
     let mut app = app_without_tasks();
     app.account = Some(Account::preview());
     app.source = Some(SourceId::Monitor(1));
+    app.config.guild_id = Some("1".to_owned());
     app.start_stream();
     assert!(matches!(app.stream, Stream::Idle));
     assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
@@ -556,6 +557,7 @@ mod controls {
         config::{Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
+        server::{GuildList, KeepState, Unauthorized},
         session::{Phase, Session},
         tray::{Command, State},
         video::sources::{Source, SourceId},
@@ -628,21 +630,6 @@ mod controls {
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert!(!shows(&mut app, explanation));
         assert_eq!(app.screen, Screen::Settings);
-        press(&mut app, Key::Escape, Modifiers::NONE);
-        assert_eq!(app.screen, Screen::Stream);
-    }
-
-    #[test]
-    fn esc_leaves_the_server_field_before_leaving_settings() {
-        let mut app = ready();
-        click(&mut app, "Configurações");
-        click(&mut app, "AVANÇADO");
-        let field = text_field_position(&mut app, "https://keep.invalid");
-        click_at(&mut app, field);
-        assert!(app.mailbox.context.egui_wants_keyboard_input());
-        press(&mut app, Key::Escape, Modifiers::NONE);
-        assert_eq!(app.screen, Screen::Settings);
-        assert!(!app.mailbox.context.egui_wants_keyboard_input());
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert_eq!(app.screen, Screen::Stream);
     }
@@ -1045,6 +1032,240 @@ mod controls {
         let sizes = keep::config::UI_SCALES.map(|scale| format!("{scale}%"));
         let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
         assert_eq!(groups, [group("Tamanho da interface", &sizes)]);
+    }
+
+    const NO_SERVER: &str = "Você ainda não está em nenhum servidor com Keep.";
+    const ASK_AN_ADMIN: &str = "Peça a um admin do seu servidor para adicionar o Keep.";
+    const YOU_CAN_ADD: &str = "Você é admin de um servidor e pode adicionar o Keep a ele.";
+    const GONE: &str = "O servidor escolhido não está mais disponível; usando Servidor A.";
+
+    fn two_servers() -> KeepApp {
+        let mut app = ready();
+        set_guilds(
+            &mut app,
+            vec![
+                approved("1", "Servidor A"),
+                approved("2", "Servidor B"),
+                guild("3", "Servidor C", KeepState::Pending, true),
+            ],
+        );
+        app
+    }
+
+    /// A resposta da consulta de servidores chega à janela.
+    fn guilds_arrive(app: &mut KeepApp, result: anyhow::Result<GuildList>) {
+        app.refresh_guilds(true);
+        let request = app.guilds_request.clone().expect("a consulta começou");
+        let account = Box::new(app.account.clone().unwrap());
+        app.mailbox.post(Event::Guilds(request, result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    #[test]
+    fn the_stream_screen_offers_the_approved_servers() {
+        let mut app = two_servers();
+        assert!(shows(&mut app, "SERVIDOR"));
+        assert!(!shows(&mut app, "Servidor B"));
+        click(&mut app, "Servidor A");
+        assert!(shows(&mut app, "Servidor B"));
+        assert!(!shows(&mut app, "Servidor C"), "pedido pendente não transmite");
+    }
+
+    #[test]
+    fn the_choice_is_saved_and_used_to_create_the_room() {
+        let mut app = two_servers();
+        click(&mut app, "Servidor A");
+        click(&mut app, "Servidor B");
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+        assert_eq!(app.start_guild().as_deref(), Some("2"));
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_missing_choice_falls_back_to_the_first_server_and_says_so() {
+        let mut app = ready();
+        let tray = add_tray(&mut app);
+        app.attentive = false;
+        app.config.guild_id = Some("9".to_owned());
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("1", "Servidor A")])));
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert_eq!(tray.borrow().notices, [GONE]);
+        assert!(shows(&mut app, GONE));
+    }
+
+    #[test]
+    fn the_first_choice_ever_is_made_without_a_warning() {
+        let mut app = ready();
+        app.config.guild_id = None;
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("1", "Servidor A")])));
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert!(!shows(&mut app, GONE));
+    }
+
+    #[test]
+    fn the_selector_is_locked_while_streaming() {
+        let mut app = two_servers();
+        app.config.guild_id = Some("2".to_owned());
+        on_air(&mut app);
+        click(&mut app, "Servidor B");
+        assert!(!shows(&mut app, "Servidor A"), "a lista não abre no ar");
+        assert!(shows(&mut app, "Pare a transmissão para trocar de servidor."));
+        // O Keep saiu do servidor da live: a escolha só muda depois de parar.
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("1", "Servidor A")])));
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+        assert!(!shows(&mut app, GONE));
+        app.stop_stream();
+        app.stopped();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert!(shows(&mut app, GONE));
+    }
+
+    #[test]
+    fn without_servers_an_admin_is_offered_to_add_keep() {
+        let mut app = ready();
+        set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::None, true)]);
+        assert!(shows(&mut app, NO_SERVER));
+        assert!(shows(&mut app, YOU_CAN_ADD));
+        assert!(!shows(&mut app, ASK_AN_ADMIN));
+        click(&mut app, START);
+        assert!(started().is_empty(), "sem servidor não há onde transmitir");
+        assert!(matches!(app.stream, Stream::Idle));
+    }
+
+    #[test]
+    fn without_servers_a_member_is_told_to_ask_an_admin() {
+        let mut app = ready();
+        app.config.guild_id = Some("9".to_owned());
+        guilds_arrive(&mut app, Ok(guild_list(Vec::new())));
+        assert!(shows(&mut app, NO_SERVER));
+        assert!(shows(&mut app, ASK_AN_ADMIN));
+        assert!(!shows(&mut app, YOU_CAN_ADD));
+        assert_eq!(app.config.guild_id.as_deref(), Some("9"), "pode voltar depois");
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(NO_SERVER));
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+    }
+
+    #[test]
+    fn a_failed_server_list_can_be_asked_again_and_keeps_the_choice() {
+        let mut app = ready();
+        app.config.guild_id = Some("2".to_owned());
+        app.guilds = None;
+        guilds_arrive(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, "Sem rede"));
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+        assert!(app.guilds_request.is_none(), "não pede de novo sozinho logo em seguida");
+        click(&mut app, "Tentar de novo");
+        assert!(app.guilds_request.is_some());
+        // Sem a lista, vale a escolha salva.
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn the_server_list_is_asked_when_the_screen_needs_it_and_again_after_a_while() {
+        let mut app = ready();
+        shows(&mut app, "SERVIDOR");
+        assert!(app.guilds_request.is_none(), "a lista é nova");
+        app.guilds = None;
+        shows(&mut app, "SERVIDOR");
+        assert!(app.guilds_request.is_some());
+        app.guilds_request = None;
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        let old = Instant::now().checked_sub(Duration::from_secs(5 * 60)).unwrap();
+        app.guilds.as_mut().unwrap().0 = old;
+        shows(&mut app, "SERVIDOR");
+        assert!(app.guilds_request.is_some());
+    }
+
+    #[test]
+    fn the_shortcut_uses_the_saved_server_before_the_list_arrives() {
+        let mut app = ready();
+        app.guilds = None;
+        app.config.guild_id = Some("7".to_owned());
+        assert_eq!(app.start_guild().as_deref(), Some("7"));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+
+        let mut app = ready();
+        app.guilds = None;
+        app.config.guild_id = None;
+        from_the_tray(&mut app);
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(
+            app.error.as_deref(),
+            Some(
+                "Ainda não sei em qual servidor transmitir. Abra o Keep e confira a lista de \
+                 servidores."
+            )
+        );
+        assert!(app.guilds_request.is_some(), "aproveita para buscar a lista");
+    }
+
+    #[test]
+    fn a_server_list_from_a_previous_account_is_ignored() {
+        let mut app = ready();
+        app.guilds = None;
+        app.refresh_guilds(true);
+        let request = app.guilds_request.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Sair da conta");
+        assert!(app.guilds_request.is_none() && app.guilds.is_none());
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        sign_in(&mut app);
+        app.guilds = None;
+        app.refresh_guilds(true);
+        app.mailbox.post(Event::Guilds(request, Err(anyhow::anyhow!("antiga")), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.guilds.is_none());
+        assert!(app.guilds_request.is_some());
+    }
+
+    #[test]
+    fn an_expired_session_seen_by_the_server_list_signs_out() {
+        let mut app = ready();
+        guilds_arrive(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_none() && app.guilds.is_none());
+        assert_eq!(app.error.as_deref(), Some("Entre com o Discord novamente."));
+
+        // No ar, sair tiraria da tela o botão de parar.
+        let mut app = ready();
+        on_air(&mut app);
+        guilds_arrive(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_some());
+        assert!(shows(&mut app, STOP));
+        assert!(shows(&mut app, "Entre com o Discord novamente."));
+    }
+
+    #[test]
+    fn settings_no_longer_show_the_server_field() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        assert!(shows(&mut app, "CONFIGURAÇÕES"));
+        for gone in ["AVANÇADO", "Servidor Keep", "https://keep.invalid"] {
+            assert!(!shows(&mut app, gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn welcome_without_a_built_in_server_says_so() {
+        const MISSING: &str = "Esta cópia do Keep foi gerada sem servidor.";
+        let mut app = app_with_recorded_tasks();
+        assert!(!shows(&mut app, MISSING));
+        app.config.server_url.clear();
+        assert!(shows(&mut app, MISSING));
+        assert!(!shows(&mut app, "Configurar servidor"));
+        click(&mut app, "Entrar com Discord");
+        assert!(app.login.is_none() && app.error.is_none());
+        assert!(!started().contains(&"login".to_owned()));
     }
 
     #[test]
@@ -1688,6 +1909,7 @@ fn live_with_photo(index: usize) -> keep::lives::Live {
         avatar_url: Some(format!("https://cdn.discordapp.com/{}.png", index % 150)),
         url: String::new(),
         viewers: 0,
+        guild_id: None,
     }
 }
 
