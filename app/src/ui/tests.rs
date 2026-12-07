@@ -1429,6 +1429,25 @@ mod controls {
     }
 
     #[test]
+    fn hidden_servers_leave_no_gap_above_the_list() {
+        let mut alone = choosing(vec![addable("3", "Servidor C")]);
+        let expected = position(&mut alone, "Servidor C");
+
+        let mut app = ready();
+        set_guilds(
+            &mut app,
+            vec![
+                guild("1", "Aprovado", KeepState::Approved, true),
+                guild("2", "Bloqueado", KeepState::Blocked, true),
+                addable("3", "Servidor C"),
+            ],
+        );
+        // Com um servidor aprovado o painel abre pelo seletor, não pelo botão.
+        app.adding = Some(Adding::Choosing);
+        assert_eq!(position(&mut app, "Servidor C"), expected);
+    }
+
+    #[test]
     fn a_pending_server_is_shown_without_a_button() {
         let mut app = choosing(vec![guild("3", "Servidor C", KeepState::Pending, true)]);
         assert!(shows(&mut app, "Servidor C"));
