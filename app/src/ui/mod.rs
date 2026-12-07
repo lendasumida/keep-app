@@ -1072,6 +1072,7 @@ impl KeepApp {
         self.leave_owner_area_if_away();
         // Aqui, e não no desenho: a pessoa está no navegador, talvez com o Keep escondido.
         self.step_adding(Instant::now());
+        self.step_guilds(Instant::now());
         self.sync_presence();
         self.sync_tray();
         self.sync_lives(self.away);

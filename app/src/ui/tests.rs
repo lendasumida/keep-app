@@ -1726,6 +1726,67 @@ mod controls {
         assert_eq!(started(), ["request-guild"]);
     }
 
+    /// Um servidor liberado e outro com o pedido esperando a resposta do dono.
+    fn awaiting_approval() -> (KeepApp, Instant) {
+        let mut app = ready();
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        set_guilds(&mut app, vec![approved("1", "Servidor A"), pending]);
+        started();
+        let at = app.guilds.as_ref().unwrap().0;
+        (app, at)
+    }
+
+    #[test]
+    fn a_pending_request_is_checked_again_soon() {
+        let (mut app, at) = awaiting_approval();
+        app.step_guilds(at + Duration::from_secs(19));
+        assert_eq!(guild_queries(), 0);
+        app.step_guilds(at + Duration::from_secs(20));
+        assert_eq!(guild_queries(), 1);
+        app.step_guilds(at + Duration::from_secs(40));
+        assert_eq!(guild_queries(), 0, "uma consulta por vez");
+    }
+
+    #[test]
+    fn nothing_extra_is_asked_without_a_pending_request_or_out_of_sight() {
+        let (mut app, at) = awaiting_approval();
+        app.away = true;
+        app.step_guilds(at + Duration::from_secs(60));
+        assert_eq!(guild_queries(), 0);
+
+        let mut app = ready();
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        started();
+        app.step_guilds(Instant::now() + Duration::from_secs(60));
+        assert_eq!(guild_queries(), 0);
+    }
+
+    #[test]
+    fn the_pending_check_does_not_depend_on_the_panel_being_drawn() {
+        let (mut app, at) = awaiting_approval();
+        app.guilds.as_mut().unwrap().0 = at.checked_sub(Duration::from_secs(20)).unwrap();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(guild_queries(), 1);
+    }
+
+    #[test]
+    fn a_newly_approved_server_reopens_the_live_list() {
+        let (mut app, _) = awaiting_approval();
+        let arrive = |app: &mut KeepApp, guilds: Vec<Guild>| {
+            app.live_list.problem = Some("conexão de antes".to_owned());
+            app.refresh_guilds(true);
+            let request = app.guilds_request.clone().unwrap();
+            let account = app.account.clone().unwrap();
+            app.receive_guilds(request, Ok(guild_list(guilds)), account);
+        };
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        arrive(&mut app, vec![pending, approved("1", "Servidor A")]);
+        assert!(app.live_list.problem.is_some(), "os mesmos servidores, a mesma conexão");
+        arrive(&mut app, vec![approved("1", "Servidor A"), approved("3", "Servidor C")]);
+        assert!(app.live_list.problem.is_none());
+    }
+
     #[test]
     fn settings_no_longer_show_the_server_field() {
         let mut app = ready();

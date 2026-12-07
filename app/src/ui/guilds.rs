@@ -2,6 +2,7 @@
 //! painel da tela principal.
 
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -29,6 +30,8 @@ use super::{
 
 /// O servidor também guarda a lista por cinco minutos.
 const GUILDS_REFRESH: Duration = Duration::from_secs(5 * 60);
+/// Com um pedido esperando o dono, a resposta deve aparecer sem a pessoa fazer nada.
+const PENDING_REFRESH: Duration = Duration::from_secs(20);
 const NO_SERVER: &str = "Você ainda não está em nenhum servidor com Keep.";
 const UNKNOWN_SERVER: &str =
     "Ainda não sei em qual servidor transmitir. Abra o Keep e confira a lista de servidores.";
@@ -40,6 +43,15 @@ const ALREADY_APPROVED: &str = "O Keep já está liberado neste servidor.";
 /// De quanto em quanto tempo perguntar se o bot já entrou, e por quanto tempo.
 const ADD_RETRY: Duration = Duration::from_secs(5);
 const ADD_GIVE_UP: Duration = Duration::from_secs(120);
+
+/// Onde dá para transmitir, sem depender da ordem em que o servidor manda.
+fn approved_ids(list: &GuildList) -> BTreeSet<&str> {
+    list.guilds
+        .iter()
+        .filter(|guild| guild.keep == KeepState::Approved)
+        .map(|guild| guild.id.as_str())
+        .collect()
+}
 
 /// O que o painel do servidor tem a contar, e até quando.
 pub(super) enum GuildNotice {
@@ -109,6 +121,25 @@ impl KeepApp {
         }
     }
 
+    /// Consulta de novo, com a janela à vista, enquanto houver pedido sem resposta.
+    pub(super) fn step_guilds(&mut self, now: Instant) {
+        if self.away {
+            return;
+        }
+        let Some((at, Ok(list))) = &self.guilds else {
+            return;
+        };
+        if !list.guilds.iter().any(|guild| guild.keep == KeepState::Pending) {
+            return;
+        }
+        let due = *at + PENDING_REFRESH;
+        if now < due {
+            self.mailbox.context.request_repaint_after(due - now);
+        } else {
+            self.refresh_guilds(true);
+        }
+    }
+
     /// Uma lista boa continua valendo até o próximo intervalo; sem ela, o erro aparece.
     fn guilds_failed(&mut self, error: String) {
         if let Some((at, Ok(_))) = &mut self.guilds {
@@ -145,6 +176,12 @@ impl KeepApp {
                         .any(|guild| guild.id == *guild_id && guild.keep == KeepState::Pending)
                 {
                     self.guild_notice = None;
+                }
+                // A conexão da lista de lives vale para os servidores de quando abriu.
+                if let Some((_, Ok(before))) = &self.guilds
+                    && approved_ids(before) != approved_ids(&list)
+                {
+                    self.live_list.reset();
                 }
                 self.guilds = Some((Instant::now(), Ok(list)));
                 return;
