@@ -2576,6 +2576,17 @@ mod controls {
     }
 
     #[test]
+    fn a_question_mark_explains_the_card_and_the_permissions() {
+        let mut app = options_of(mine(TurnSource::None));
+        let help = "Ajuda: Conta nova: antes, ative o Realtime no painel da Cloudflare. Ela pede um cartão de crédito, mas só cobra acima de 1 TB por mês, e o Keep \
+            desliga a retransmissão no limite escolhido (750 GB de início). Depois, o botão abre a \
+            página do token com as permissões necessárias já marcadas: não precisa mudar nada. Se \
+            ela pedir, escolha a conta, avance até criar o token, copie e cole aqui.";
+        click(&mut app, help);
+        assert!(shows(&mut app, help.trim_start_matches("Ajuda: ")));
+    }
+
+    #[test]
     fn the_pasted_token_is_trimmed_and_cleared_after_sending() {
         let mut app = connecting("  segredo-123 \n");
         assert!(!field_remembers(&app), "o desfazer do campo guardaria o token");
@@ -2675,7 +2686,10 @@ mod controls {
     #[test]
     fn a_missing_permission_is_explained() {
         for (code, phrase) in [
-            ("missing-realtime", "O token não tem a permissão Realtime. Crie outro pelo botão."),
+            (
+                "missing-realtime",
+                "A Cloudflare não deixou criar o TURN. Em conta nova, ative antes o Realtime (pede um cartão). Se já está ativo, crie outro token pelo botão.",
+            ),
             (
                 "missing-analytics",
                 "O token não tem a permissão Account Analytics. Crie outro pelo botão.",
