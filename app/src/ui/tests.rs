@@ -2396,6 +2396,83 @@ mod controls {
     }
 
     #[test]
+    fn the_relay_panel_is_the_owners_and_the_privacy_notice_is_everyones() {
+        let mut app = settings_of(true);
+        assert!(shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(shows(&mut app, "Aviso de privacidade"));
+
+        let mut app = settings_of(false);
+        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(shows(&mut app, "Aviso de privacidade"));
+    }
+
+    #[test]
+    fn the_settings_ask_for_the_usage_even_without_the_relay_panel() {
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        // Quem diz se a pessoa é o dono é essa consulta.
+        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(app.usage_request.is_some());
+    }
+
+    #[test]
+    fn a_pending_server_is_named_while_there_is_nowhere_to_stream() {
+        let mut app = ready();
+        set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::Pending, true)]);
+        assert!(shows(&mut app, NO_SERVER));
+        assert!(shows(&mut app, "Aguardando aprovação: Servidor C"));
+
+        set_guilds(
+            &mut app,
+            vec![approved("1", "Servidor A"), guild("3", "Servidor C", KeepState::Pending, true)],
+        );
+        assert!(!shows(&mut app, "Aguardando aprovação: Servidor C"));
+    }
+
+    #[test]
+    fn the_empty_server_panel_can_ask_for_the_list_again() {
+        for is_admin in [true, false] {
+            let mut app = ready();
+            set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::None, is_admin)]);
+            assert!(has_button(&mut app, "Atualizar"));
+            assert!(app.guilds_request.is_none(), "a lista é recente");
+            click(&mut app, "Atualizar");
+            assert!(app.guilds_request.is_some());
+        }
+    }
+
+    #[test]
+    fn opening_the_add_panel_reads_the_list_again() {
+        let app = choosing(vec![addable("3", "Servidor C")]);
+        assert!(app.guilds_request.is_some());
+
+        let mut app = two_servers();
+        app.refresh_guilds(true);
+        let older = app.guilds_request.clone().unwrap();
+        click(&mut app, "Servidor A");
+        click(&mut app, ADD_ITEM);
+        let newer = app.guilds_request.clone().unwrap();
+        assert!(!Arc::ptr_eq(&older, &newer), "uma consulta anterior traria a lista antiga");
+    }
+
+    #[test]
+    fn removing_a_migrated_server_says_the_owners_relay_is_lost() {
+        const LOST: &str = "Este servidor usa a retransmissão do dono do Keep. Ao remover, ele a \
+                            perde para sempre: adicionar o Keep de novo não a devolve.";
+        let mut app = options_of(mine(TurnSource::Legacy));
+        assert!(!shows(&mut app, LOST));
+        let before = button_position(&mut app, REMOVE);
+        click(&mut app, REMOVE);
+        assert!(shows(&mut app, LOST));
+        assert_eq!(button_position(&mut app, CONFIRM).y, before.y, "o botão não sai do lugar");
+
+        let mut app = options_of(mine(TurnSource::None));
+        click(&mut app, REMOVE);
+        assert!(has_button(&mut app, CONFIRM));
+        assert!(!shows(&mut app, LOST));
+    }
+
+    #[test]
     fn a_pending_server_waits_and_can_only_be_removed() {
         let pending = guild("3", "Servidor C", KeepState::Pending, true);
         let mut app = choosing(vec![pending]);

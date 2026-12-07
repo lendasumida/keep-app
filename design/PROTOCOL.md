@@ -63,6 +63,10 @@ Campos:
 - `usage`: `state` é `ok`, `blocked`, `unknown` ou `off`; `usedBytes` e `limitBytes` em
   bytes (`usedBytes` é `null` com `unknown` ou `off`); `windowDays` em dias; `owner` pode
   faltar em um servidor antigo.
+- `GET /api/app/usage` é o consumo da conta do próprio Keep. Com um login com o escopo
+  `guilds`, os números vão só para o dono do Keep e para quem está num servidor `legacy`
+  aprovado (pela lista de servidores da pessoa); os demais recebem `state` `off` e
+  `usedBytes` `null`. Se o Discord não entregar a lista, `401 login-required`.
 - `report`: `state` é `ok`, `unknown` ou `off` (nos dois últimos, totais zerados e `hosts`
   vazio); `days` (outro valor pedido vira 31); `totalBytes` e `unattributedBytes` (consumo
   sem live conhecida); `hosts[]` com `name`, `bytes`, `hostBytes`, `viewerBytes` e
@@ -82,7 +86,8 @@ Keep.
 - `GET /api/app/lives` com um login sem o escopo `guilds`: só os servidores `legacy`
   aprovados onde o bot encontra a pessoa.
 
-Enquanto isso, `GET /api/app/usage` continua como antes, com o consumo da conta do Keep.
+Enquanto isso, `GET /api/app/usage` com um login sem o escopo `guilds` continua como antes,
+com o consumo da conta do Keep para qualquer pessoa.
 
 ### Servidores
 

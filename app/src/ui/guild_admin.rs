@@ -35,6 +35,8 @@ const TOKEN_FIELD: &str = "cloudflare-token";
 const WHY_CLOUDFLARE: &str = "Isso deixa as lives funcionarem em qualquer rede, usando a cota \
                               gratuita de 1 TB por mês da conta do seu servidor.";
 const CHANNEL_SAVED: &str = "Canal salvo. O bot mandou uma mensagem de teste lá.";
+const RELAY_LOST: &str = "Este servidor usa a retransmissão do dono do Keep. Ao remover, ele a \
+                          perde para sempre: adicionar o Keep de novo não a devolve.";
 const ACCOUNT_REFUSED: &str = "A Cloudflare não aceitou essa conta.";
 /// Em segundos: um segundo clique antes disso é um clique duplo, não uma confirmação.
 pub(super) const CONFIRM_AFTER: f64 = 0.6;
@@ -510,7 +512,7 @@ impl KeepApp {
             channel_panel(ui, &assets, admin, &guild, &mut click);
             cloudflare_panel(ui, &assets, admin, &guild, &token_url, &mut click);
         }
-        remove_panel(ui, &assets, admin, &mut click);
+        remove_panel(ui, &assets, admin, &guild, &mut click);
         match click {
             Some(Click::Run(op)) => self.run_admin(op),
             Some(Click::Open(url)) => {
@@ -779,6 +781,7 @@ fn remove_panel(
     ui: &mut Ui,
     assets: &PixelAssets,
     admin: &mut GuildAdmin,
+    guild: &Guild,
     click: &mut Option<Click>,
 ) {
     pixel_panel(ui, assets, None, "REMOVER", None, |ui| {
@@ -801,6 +804,10 @@ fn remove_panel(
                 }
             }
         });
+        // Embaixo do botão, para ele não sair do lugar entre os dois cliques.
+        if admin.confirm_remove.is_some() && guild.turn == TurnSource::Legacy {
+            ui.colored_label(YELLOW, RELAY_LOST);
+        }
         message(ui, admin, Part::Remove);
     });
 }

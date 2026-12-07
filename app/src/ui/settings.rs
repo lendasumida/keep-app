@@ -232,9 +232,13 @@ impl KeepApp {
         }
     }
 
-    /// Quanto da franquia da Cloudflare já foi usado.
+    /// Quanto da franquia da Cloudflare já foi usado. Só aparece para o dono do bot, e é a
+    /// própria consulta que diz quem ele é.
     fn usage_settings(&mut self, ui: &mut Ui) {
         self.refresh_usage(false);
+        if !matches!(&self.usage, Some((_, Ok(usage))) if usage.owner) {
+            return;
+        }
         let assets = Arc::clone(&self.assets);
         pixel_panel(ui, &assets, Some(PixelIcon::Cloud), "CLOUDFLARE TURN", None, |ui| {
             ui.horizontal(|ui| {
@@ -261,22 +265,8 @@ impl KeepApp {
                     }
                 });
             });
-            match &self.usage {
-                None => {
-                    ui.label(body_text("Consultando…", 12.5, TEXT_MUTED));
-                }
-                Some((_, Err(error))) => {
-                    ui.colored_label(YELLOW, error);
-                }
-                Some((_, Ok(usage))) => relay_usage(ui, usage),
-            }
-            ui.label(body_text(
-                "O consumo de cada live fica ligado a quem transmitiu por até 32 dias.",
-                12.0,
-                TEXT_MUTED,
-            ));
-            if ui.link("Aviso de privacidade").clicked() {
-                self.open_privacy();
+            if let Some((_, Ok(usage))) = &self.usage {
+                relay_usage(ui, usage);
             }
         });
     }
@@ -365,6 +355,15 @@ impl KeepApp {
                 });
                 if !self.update_status.is_empty() {
                     ui.label(body_text(&self.update_status, 12.5, TEXT_SECONDARY));
+                }
+                ui.separator();
+                ui.label(body_text(
+                    "O consumo de cada live fica ligado a quem transmitiu por até 32 dias.",
+                    12.0,
+                    TEXT_MUTED,
+                ));
+                if ui.link("Aviso de privacidade").clicked() {
+                    self.open_privacy();
                 }
                 ui.separator();
                 self.storage(ui);

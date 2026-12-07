@@ -27,6 +27,10 @@ Um admin (**Gerenciar servidor**, **Administrador** ou o dono do servidor) coloc
 2. De volta ao app, o pedido é enviado. O dono do Keep aprova ou recusa, pela mensagem que o bot manda a ele ou em **Configurações → Servidores do Keep**.
 3. Aprovado, abra **Opções do servidor**: escolha o canal de aviso (obrigatório para transmitir) e, se quiser, conecte a conta Cloudflare do servidor para a retransmissão. Sem ela, há só a conexão direta.
 
+Enquanto não há nenhum servidor liberado, a tela principal mostra os pedidos aguardando aprovação e o botão **Atualizar**.
+
+Remover um servidor que já usava o Keep antes do cadastro tira dele, para sempre, a retransmissão do dono; o app avisa antes de confirmar.
+
 Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não pode pedir enquanto não for desbloqueado. O passo a passo completo está no [guia para admins](https://github.com/lendasumida/keep-worker/blob/main/docs/guia-admin.md).
 
 ## Recursos
@@ -51,7 +55,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 **Discord**
 - Vários servidores, com a escolha lembrada; ela não muda durante uma transmissão.
 - Aviso da transmissão no canal escolhido para o servidor, que pode ser desligado antes de iniciar.
-- Consumo da retransmissão por live e por quem transmitiu: do servidor, em **Opções do servidor**, para os admins dele; da conta do Keep, em **Configurações**, só para o dono do bot.
+- Consumo da retransmissão por live e por quem transmitiu: do servidor, em **Opções do servidor**, para os admins dele; da conta do Keep, com a franquia, em **Configurações**, só para o dono do bot.
 - Para o dono do Keep, **Configurações → Servidores do Keep**: aprovar, recusar, bloquear e desbloquear servidores.
 - Barra lateral com quem está ao vivo nos seus servidores. O nome aparece ao passar o mouse; o clique abre a transmissão. Sem ninguém ao vivo, ela mostra um sinal apagado.
 - Status no seu perfil enquanto transmite, com botão **Assistir** opcional.
@@ -74,9 +78,9 @@ Se o Windows perguntar sobre o firewall na primeira transmissão, permita: é a 
 
 ## Privacidade e arquivos
 
-- O vídeo e o som vão direto para quem assiste. Quando a conexão direta não é possível, passam pela retransmissão da Cloudflare; o quanto resta dela aparece nas Configurações.
+- O vídeo e o som vão direto para quem assiste. Quando a conexão direta não é possível, passam pela retransmissão da Cloudflare. Quanto resta dela aparece em **Opções do servidor**, para os admins de um servidor com conta própria, e nas **Configurações** só para o dono do Keep.
 - O servidor recebe o necessário para o login, a sala e a lista de quem está ao vivo.
-- O consumo de retransmissão de cada live fica ligado a quem transmitiu por até 32 dias; quem assiste não é identificado. O aviso completo está em `/privacidade`, no servidor.
+- O consumo de retransmissão de cada live fica ligado a quem transmitiu por até 32 dias; quem assiste não é identificado. O aviso completo está em **Configurações → Sobre → Aviso de privacidade** (a página `/privacidade` do servidor).
 - O Keep **não grava** as transmissões.
 - Configurações, sessão (cifrada pelo Windows) e registro ficam em `%APPDATA%\Keep`.
 - **Para remover:** apague o `keep-portable.exe` e essa pasta.

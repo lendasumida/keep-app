@@ -186,6 +186,8 @@ impl KeepApp {
     fn start_adding(&mut self) {
         self.guild_notice = None;
         self.adding = Some(Adding::Choosing);
+        // Um servidor ou um cargo recém-ganho pode faltar na lista guardada.
+        self.reload_guilds();
     }
 
     /// O painel volta a mostrar onde a transmissão vai acontecer. A espera pelo bot segue.
@@ -417,16 +419,26 @@ impl KeepApp {
                 self.adding_steps(ui);
                 return;
             }
-            let (mut add, mut options) = (false, false);
+            let (mut add, mut options, mut reload) = (false, false, false);
             match &self.guilds {
                 Some((_, Ok(list))) if self.streamable_guilds().is_empty() => {
                     let admin = list.guilds.iter().any(|guild| guild.is_admin);
                     ui.label(body_text(NO_SERVER, 13.0, TEXT_PRIMARY));
+                    for guild in list.guilds.iter().filter(|guild| guild.keep == KeepState::Pending)
+                    {
+                        let waiting = format!("Aguardando aprovação: {}", guild.name);
+                        ui.label(body_text(waiting, 12.5, YELLOW));
+                    }
                     if admin {
                         add = small_button(ui, &assets, None, ADD_KEEP);
                     } else {
                         let ask = "Peça a um admin do seu servidor para adicionar o Keep.";
                         ui.label(body_text(ask, 12.5, TEXT_SECONDARY));
+                    }
+                    if self.guilds_request.is_some() {
+                        ui.spinner();
+                    } else {
+                        reload = small_button(ui, &assets, Some(PixelIcon::Refresh), "Atualizar");
                     }
                 }
                 Some((_, Ok(_))) => {
@@ -450,6 +462,9 @@ impl KeepApp {
             }
             if add {
                 self.start_adding();
+            }
+            if reload {
+                self.refresh_guilds(true);
             }
             if options && let Some(id) = self.current_guild().map(|guild| guild.id.clone()) {
                 self.open_guild_admin(id);
