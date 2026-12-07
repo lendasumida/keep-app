@@ -117,10 +117,14 @@ fn publish(
         };
         *connection = Some(connect(id)?);
     }
-    let image = REPOSITORY.filter(|repository| !repository.is_empty()).map(|repository| {
-        format!("https://raw.githubusercontent.com/{repository}/main/app/assets/keep.png")
-    });
+    let image = REPOSITORY.filter(|repository| !repository.is_empty()).map(image_url);
     connection.as_mut().context("sem conexão")?.set_activity(payload(activity, image.as_deref()))
+}
+
+/// O Discord guarda a imagem pelo endereço; a versão nele faz um logo novo aparecer.
+fn image_url(repository: &str) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!("https://raw.githubusercontent.com/{repository}/main/app/assets/keep.png?v={version}")
 }
 
 /// O Discord atende em uma de dez portas locais.
@@ -279,6 +283,18 @@ mod tests {
 
     fn activity() -> Activity {
         Activity { viewers: 3, started: 1_800_000_000, link: None }
+    }
+
+    #[test]
+    fn the_image_address_changes_with_each_version() {
+        // O Discord guarda a imagem pelo endereço: o mesmo de sempre mostraria a antiga.
+        assert_eq!(
+            image_url("dono/keep-app"),
+            format!(
+                "https://raw.githubusercontent.com/dono/keep-app/main/app/assets/keep.png?v={}",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
     }
 
     #[test]
