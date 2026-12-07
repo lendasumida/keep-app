@@ -1,0 +1,255 @@
+<style>
+  @font-face { font-family: Silk; src: url("/files/Silkscreen-Bold.ttf"); }
+  @font-face { font-family: Pxf; src: url("/files/PixelifySans-Keep.ttf"); }
+  @font-face { font-family: Jer; src: url("/files/Jersey15-Digitos.ttf"); }
+  .k { --bg:#12131d; --side:#0d0e16; --surf:#1d2030; --elev:#25293e; --sunk:#161825; --head:#212438;
+       --acc:#4752c4; --accd:#2d358a; --glow:#7885f5; --copper:#bd7a48; --copl:#e6a873; --ink:#161317; --steel:#353b59; --shadow:#0a0b12;
+       --t1:#f1f2fa; --t2:#b4b8d4; --t3:#8289ad; --green:#47d69b; --greend:#207856; --yellow:#f2b441; --red:#e84a5f; --redd:#8f2334;
+       font-family: Pxf, sans-serif; font-size:14px; color:var(--t1); background:var(--bg);
+       width:440px; height:720px; display:flex; border:2px solid var(--ink); overflow:hidden; image-rendering:pixelated; }
+  .k { flex:none; }
+  .cards { grid-template-columns: repeat(auto-fit, minmax(490px, 1fr)) !important; }
+  .card-image { overflow-x:auto; }
+  .tbar { height:32px; flex:none; background:var(--side); border-bottom:2px solid var(--ink); display:flex; align-items:center; }
+  .tb-l { width:68px; display:flex; justify-content:center; }
+  .tb-t { flex:1; text-align:center; font-size:11px; color:var(--t2); padding-right:68px; }
+  .tb-b { display:flex; height:100%; margin-left:auto; position:absolute; right:0; }
+  .k { position:relative; }
+  .wb { width:40px; height:30px; display:flex; align-items:center; justify-content:center; position:relative; }
+  .wb:hover { background:var(--elev); } .wb.cl:hover { background:var(--red); }
+  .wb .mn { width:10px; height:2px; background:var(--t2); margin-top:6px; }
+  .wb .mx { width:10px; height:10px; border:2px solid var(--t2); box-shadow: inset 0 2px 0 var(--t2); }
+  .wb .x1, .wb .x2 { position:absolute; width:12px; height:12px; background:var(--t2);
+     clip-path: polygon(0 0,2px 0,6px 4px,10px 0,12px 0,12px 2px,8px 6px,12px 10px,12px 12px,10px 12px,6px 8px,2px 12px,0 12px,0 10px,4px 6px,0 2px); }
+  .wb .x2 { display:none; }
+  .wb.cl:hover .x1 { background:var(--t1); }
+  .tbar .tb-t { position:absolute; left:0; right:0; padding:0; pointer-events:none; }
+  .k * { box-sizing:border-box; }
+  .k img { image-rendering:pixelated; width:16px; height:16px; flex:none; }
+  .silk { font-family: Silk, monospace; text-transform:uppercase; letter-spacing:.5px; }
+  .dig { font-family: Jer, monospace; font-size:17px; }
+  .step { clip-path: polygon(2px 0, calc(100% - 2px) 0, calc(100% - 2px) 2px, 100% 2px, 100% calc(100% - 2px), calc(100% - 2px) calc(100% - 2px), calc(100% - 2px) 100%, 2px 100%, 2px calc(100% - 2px), 0 calc(100% - 2px), 0 2px, 2px 2px); }
+  .rail { width:68px; background:var(--side); border-right:2px solid var(--ink); display:flex; flex-direction:column; align-items:center; padding:10px 0; gap:9px; flex:none; }
+  .rail .b { width:42px; height:42px; background:var(--ink); padding:2px; }
+  .rail .b > div { width:100%; height:100%; background:var(--surf); display:flex; align-items:center; justify-content:center; box-shadow: inset 0 2px 0 var(--steel); }
+  .rail .b.on { background:var(--glow); } .rail .b.on > div { background:var(--acc); }
+  .rail .b img.big { width:32px; height:32px; }
+  .rail .pic { width:42px; height:42px; background:var(--green); padding:2px; }
+  .rail .pic > div { width:100%; height:100%; background:linear-gradient(135deg,#6a5acd,#2a3350); }
+  .rail .div { width:36px; height:2px; background:repeating-linear-gradient(90deg,var(--copper) 0 4px,transparent 4px 6px); }
+  .rail .sp { flex:1; }
+  .rail .led { width:18px; height:8px; background:var(--ink); padding:2px; } .rail .led i { display:block; height:100%; background:var(--green); }
+  .main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  .body { flex:1; overflow:hidden; padding:12px 14px; display:flex; flex-direction:column; gap:14px; }
+  .st { display:flex; align-items:center; gap:7px; font-size:11px; color:var(--t2); margin-bottom:7px; }
+  .st::after { content:""; flex:1; height:2px; background:repeating-linear-gradient(90deg,var(--steel) 0 4px,transparent 4px 8px); }
+  .st .tag { order:2; }
+  .tag { font-family:Silk; font-size:9px; padding:2px 5px 1px; background:var(--ink); }
+  .row { display:flex; gap:8px; align-items:center; }
+  .k .row > *, .k .qual > * { white-space:nowrap; }
+  .ell { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+  .combo { flex:1; min-width:0; height:30px; background:var(--ink); padding:2px; }
+  .combo > div { height:100%; background:var(--sunk); display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 8px; box-shadow: inset 0 2px 0 #0f1019; }
+  .combo > div > span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .combo .arr { flex:none; width:10px; height:6px; background:var(--t2); clip-path: polygon(0 0,100% 0,100% 2px,80% 2px,80% 4px,60% 4px,60% 6px,40% 6px,40% 4px,20% 4px,20% 2px,0 2px); }
+  .ib { width:30px; height:30px; background:var(--ink); padding:2px; flex:none; box-shadow:2px 2px 0 var(--shadow); }
+  .ib > div { width:100%; height:100%; background:var(--elev); display:flex; align-items:center; justify-content:center; box-shadow: inset 0 2px 0 var(--steel); }
+  .qual { margin-top:8px; display:flex; flex-direction:column; gap:3px; }
+  .qual .h { display:flex; align-items:center; gap:6px; }
+  .qual .v { padding-left:12px; color:var(--t2); display:flex; align-items:center; gap:6px; }
+  .tri { width:6px; height:10px; background:var(--t3); clip-path: polygon(0 0,2px 0,2px 2px,4px 2px,4px 4px,6px 4px,6px 6px,4px 6px,4px 8px,2px 8px,2px 10px,0 10px); }
+  .apps { background:var(--ink); padding:2px; flex:1; min-height:0; }
+  .apps > div { height:100%; background:var(--sunk); padding:4px 0; box-shadow: inset 0 2px 0 #0f1019; }
+  .a { display:flex; align-items:center; gap:9px; padding:5px 10px; }
+  .a.on { background:rgba(71,82,196,.22); box-shadow: inset 2px 0 0 var(--glow); }
+  .grp { font-family:Silk; font-size:9px; color:var(--t3); padding:6px 10px 2px; letter-spacing:1px; }
+  .chk { width:14px; height:14px; background:var(--steel); padding:2px; flex:none; }
+  .chk i { display:block; width:100%; height:100%; background:var(--sunk); }
+  .chk.on { background:var(--glow); } .chk.on i { background:var(--acc); position:relative; }
+  .chk.on i::after { content:""; position:absolute; left:2px; top:2px; width:6px; height:6px; background:var(--t1); }
+  .eq { display:flex; gap:1px; align-items:flex-end; height:10px; margin-left:auto; } .eq i { width:3px; background:var(--green); }
+  .lab2 { width:100px; color:var(--t2); font-size:13px; flex:none; display:flex; gap:6px; align-items:center; }
+  .fad { flex:1; height:14px; position:relative; }
+  .fad .tr { position:absolute; left:0; right:0; top:4px; height:6px; background:var(--ink); padding:1px; }
+  .fad .tr i { display:block; height:100%; width:55%; background:repeating-linear-gradient(90deg,var(--glow) 0 4px,var(--acc) 4px 6px); }
+  .fad .kn { position:absolute; left:calc(55% - 5px); top:0; width:10px; height:14px; background:var(--ink); padding:2px; } .fad .kn i { display:block; height:100%; background:var(--copl); }
+  .fad .mk { position:absolute; left:calc(50% - 1px); top:-3px; width:2px; height:3px; background:var(--t3); }
+  .sw { width:32px; height:16px; background:var(--ink); padding:2px; display:flex; flex:none; }
+  .sw i { width:12px; height:100%; background:var(--t2); }
+  .sw.on { justify-content:flex-end; } .sw.on::before { content:""; flex:1; background:var(--greend); } .sw.on i { background:var(--t1); }
+  .sw.off::after { content:""; flex:1; background:var(--steel); }
+  .foot { background:var(--surf); border-top:2px solid var(--ink); box-shadow: inset 0 2px 0 var(--steel); padding:12px 14px; display:flex; flex-direction:column; gap:10px; }
+  .av { width:42px; height:42px; background:var(--glow); padding:2px; flex:none; box-shadow:2px 2px 0 var(--shadow); position:relative; }
+  .av > div { width:100%; height:100%; background:linear-gradient(135deg,#8b6bd6 0 50%,#5a4aa8 50%); display:flex; align-items:center; justify-content:center; font-family:Silk; font-size:16px; }
+  .av.live { background:var(--green); }
+  .av .dot { position:absolute; right:-3px; bottom:-3px; width:12px; height:12px; background:var(--ink); padding:2px; } .av .dot i { display:block; height:100%; background:var(--t3); }
+  .av.live .dot i { background:var(--red); }
+  /* botão de aviso: menor, sem ícone, na linha do nome */
+  .chip { height:22px; background:var(--ink); padding:2px; box-shadow:2px 2px 0 var(--shadow); flex:none; margin-left:auto; }
+  .chip > div { height:100%; display:flex; align-items:center; gap:6px; padding:0 7px; background:var(--elev); box-shadow: inset 0 2px 0 var(--steel); font-family:Silk; font-size:9px; color:var(--t2); }
+  .chip .l { width:8px; height:8px; background:var(--ink); padding:1px; } .chip .l i { display:block; height:100%; background:var(--steel); }
+  .chip.on > div { background:#1f3a35; box-shadow: inset 0 2px 0 #2f6a58; color:var(--t1); } .chip.on .l i { background:var(--green); }
+  /* botão grande */
+  .go { height:54px; position:relative; flex:1; min-width:0; }
+  .go .sh { position:absolute; inset:3px -2px -3px 2px; background:var(--shadow); }
+  .go .ledge { position:absolute; left:1px; right:1px; bottom:0; height:4px; }
+  .go .face { position:absolute; inset:0 0 4px 0; background:var(--ink); padding:2px; }
+  .go .face > div { height:100%; display:flex; align-items:center; justify-content:center; gap:10px; position:relative; padding:0 10px; }
+  .go .face > div::before { content:""; position:absolute; left:2px; right:2px; top:0; height:2px; background:rgba(255,255,255,.25); }
+  .go .face img { width:24px; height:24px; }
+  .go .txt { display:flex; flex-direction:column; align-items:flex-start; gap:3px; min-width:0; }
+  .go .title { font-family:Silk; font-size:15px; line-height:15px; white-space:nowrap; }
+  .keys { display:flex; align-items:center; gap:3px; }
+  .key { font-family:Silk; font-size:8px; line-height:8px; color:var(--t1); background:rgba(0,0,0,.35); box-shadow: inset 0 -2px 0 rgba(0,0,0,.35); padding:2px 4px 3px; }
+  .plus { font-family:Silk; font-size:8px; color:rgba(255,255,255,.55); }
+  /* faixa ao vivo, agora no rodapé */
+  .strip { margin:-12px -14px 0; background:#2a1520; border-bottom:2px solid var(--ink); box-shadow: inset 0 2px 0 var(--red); padding:10px 14px 9px; display:flex; flex-direction:column; gap:7px;
+           background-image: radial-gradient(rgba(232,74,95,.18) 1px, transparent 1px); background-size:4px 4px; }
+  .liveled { width:10px; height:10px; background:var(--ink); padding:2px; flex:none; } .liveled i { display:block; height:100%; background:#ff94a4; }
+  .vu { display:flex; gap:2px; height:10px; background:var(--ink); padding:2px; } .vu i { flex:1; background:var(--green); } .vu i.y { background:var(--yellow); } .vu i.off { background:#2b2f47; }
+  .copy { height:24px; background:var(--ink); padding:2px; box-shadow:2px 2px 0 var(--shadow); flex:none; } .copy > div { height:100%; background:var(--elev); display:flex; align-items:center; gap:5px; padding:0 7px; font-size:12px; box-shadow: inset 0 2px 0 var(--steel); }
+  .muted { color:var(--t3); font-size:12px; }
+  .gap-audio { margin-top:8px; }
+</style>
+
+<h2>Barra de título no estilo do Keep</h2>
+<p class="subtitle">A barra de cima agora faz parte do app, como no Discord: mesma cor da barra lateral, o selo do Keep alinhado com ela, o nome no meio e os botões de minimizar, maximizar e fechar desenhados em pixel. Passe o mouse nos botões: o de fechar fica vermelho.</p>
+
+<div class="cards">
+
+  <div class="card" data-choice="v4-parado" onclick="toggleSelect(this)">
+    <div class="card-image" style="display:flex;justify-content:center;padding:12px;background:#0b0c12">
+      <div class="k" style="flex-direction:column;height:752px"><div class="tbar"><div class="tb-l"></div><div class="tb-t silk">Keep</div><div class="tb-b"><span class="wb" title="Minimizar"><i class="mn"></i></span><span class="wb" title="Maximizar"><i class="mx"></i></span><span class="wb cl" title="Fechar"><i class="x1"></i><i class="x2"></i></span></div></div><div style="display:flex;flex:1;min-height:0">
+        <div class="rail">
+          <div class="b on step"><div><img class="big" src="/files/keep_badge.png"></div></div>
+          <div class="div"></div>
+          <div class="pic step"><div></div></div>
+          <div class="pic step" style="background:var(--steel)"><div style="background:linear-gradient(135deg,#d9825b,#5b3a2a)"></div></div>
+          <div class="sp"></div>
+          <div class="b step" style="height:36px"><div><img src="/files/icon_gear.png"></div></div>
+          <div class="led"><i></i></div>
+        </div>
+        <div class="main">
+          <div class="body">
+            <div>
+              <div class="st silk"><img src="/files/icon_discord.png">Servidor</div>
+              <div class="row"><div class="combo step"><div><span>Meu servidor</span><span class="arr"></span></div></div><div class="ib step"><div><img src="/files/icon_gear.png"></div></div></div>
+            </div>
+            <div>
+              <div class="st silk"><img src="/files/icon_monitor.png">Tela <span class="tag" style="color:var(--glow)">monitor</span></div>
+              <div class="row"><div class="combo step"><div><span>Monitor 1 (principal) · 2560×1440</span><span class="arr"></span></div></div><div class="ib step"><div><img src="/files/icon_refresh.png"></div></div></div>
+              <div class="qual">
+                <div class="h"><span class="tri"></span><span class="silk" style="font-size:10px;color:var(--t2)">Qualidade</span></div>
+                <div class="v"><span class="dig" style="font-size:15px">1080p · 60 fps · até 8 Mbps</span></div>
+              </div>
+            </div>
+            <div class="gap-audio" style="flex:1;min-height:0;display:flex;flex-direction:column">
+              <div class="st silk"><img src="/files/icon_audio_apps.png">Áudio <span class="tag" style="color:var(--green)">wasapi</span></div>
+              <div class="row" style="margin-bottom:8px"><div class="combo step"><div><span>Só os apps marcados</span><span class="arr"></span></div></div><div class="ib step"><div><img src="/files/icon_help.png"></div></div></div>
+              <div class="apps step"><div>
+                <div class="grp">▪ Tocando agora</div>
+                <div class="a on"><span class="chk on"><i></i></span>Jogo.exe<span class="eq"><i style="height:6px"></i><i style="height:10px"></i><i style="height:4px"></i></span></div>
+                <div class="a"><span class="chk"><i></i></span>Spotify<span class="eq"><i style="height:9px"></i><i style="height:5px"></i><i style="height:8px"></i></span></div>
+                <div class="grp">▪ Marcados</div>
+                <div class="a on"><span class="chk on"><i></i></span>Emulador<span class="tag" style="margin-left:auto;color:var(--t3)">fechado</span></div>
+                <div class="grp">▪ Outros</div>
+                <div class="a"><span class="chk"><i></i></span>Discord</div>
+              </div></div>
+              <div style="display:flex;flex-direction:column;gap:9px;margin-top:10px">
+                <div class="row"><span class="lab2"><img src="/files/icon_speaker.png">Transmissão</span><div class="fad"><div class="tr"><i></i></div><div class="mk"></div><div class="kn"><i></i></div></div><span class="dig" style="width:44px;text-align:right">100%</span></div>
+                <div class="row"><span class="lab2"><img src="/files/icon_mic_off.png">Microfone</span><span class="sw off"><i></i></span><span class="muted">desligado</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="foot">
+            <div class="row" style="align-items:flex-start">
+              <div class="av step"><div>L</div><span class="dot"><i></i></span></div>
+              <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:5px;padding-top:1px">
+                <div class="row" style="height:22px"><b class="ell" style="font-size:16px">Lenda</b><div class="chip on step"><div>Avisar no chat<span class="l"><i></i></span></div></div></div>
+                <span class="silk" style="font-size:10px;color:var(--t2)">■ em espera</span>
+              </div>
+            </div>
+            <div class="row">
+              <div class="go">
+                <div class="sh"></div><div class="ledge" style="background:var(--accd)"></div>
+                <div class="face step"><div style="background:var(--acc)">
+                  <img src="/files/icon_broadcast.png">
+                  <div class="txt"><span class="title">Iniciar transmissão</span><span class="keys"><span class="key">Ctrl</span><span class="plus">+</span><span class="key">Shift</span><span class="plus">+</span><span class="key">F9</span></span></div>
+                </div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div></div>
+    </div>
+    <div class="card-body"><h3>Parado</h3><p>"Avisar no chat" ficou sem o ícone, um pouco menor e na mesma linha do seu nome. Os números da qualidade descem para baixo do título "Qualidade", e o Áudio ganhou mais espaço antes dele. No botão de iniciar, o ícone e o texto ficam centralizados juntos, e o atalho aparece embaixo do texto como teclinhas.</p></div>
+  </div>
+
+  <div class="card" data-choice="v4-ao-vivo" onclick="toggleSelect(this)">
+    <div class="card-image" style="display:flex;justify-content:center;padding:12px;background:#0b0c12">
+      <div class="k" style="flex-direction:column;height:752px"><div class="tbar"><div class="tb-l"></div><div class="tb-t silk">Keep</div><div class="tb-b"><span class="wb" title="Minimizar"><i class="mn"></i></span><span class="wb" title="Maximizar"><i class="mx"></i></span><span class="wb cl" title="Fechar"><i class="x1"></i><i class="x2"></i></span></div></div><div style="display:flex;flex:1;min-height:0">
+        <div class="rail">
+          <div class="b on step"><div><img class="big" src="/files/keep_badge.png"></div></div>
+          <div class="div"></div>
+          <div class="pic step"><div></div></div>
+          <div class="sp"></div>
+          <div class="b step" style="height:36px"><div><img src="/files/icon_gear.png"></div></div>
+          <div class="led"><i></i></div>
+        </div>
+        <div class="main">
+          <div class="body">
+            <div>
+              <div class="st silk"><img src="/files/icon_discord.png">Servidor</div>
+              <div class="row" style="opacity:.6"><div class="combo step"><div><span>Meu servidor</span><span class="arr"></span></div></div></div>
+            </div>
+            <div>
+              <div class="st silk"><img src="/files/icon_monitor.png">Tela <span class="tag" style="color:var(--glow)">monitor</span></div>
+              <div class="row"><div class="combo step"><div><span>Monitor 1 (principal) · 2560×1440</span><span class="arr"></span></div></div><div class="ib step"><div><img src="/files/icon_refresh.png"></div></div></div>
+              <div class="qual">
+                <div class="h"><span class="tri"></span><span class="silk" style="font-size:10px;color:var(--t2)">Qualidade</span></div>
+                <div class="v"><span class="dig ell" style="font-size:15px" title="NVIDIA H.264 Encoder MFT">1920×1080 · 60 fps · 7,9 Mbps</span><span class="tag" style="color:var(--green)">gpu</span></div>
+              </div>
+            </div>
+            <div class="gap-audio" style="flex:1;min-height:0;display:flex;flex-direction:column">
+              <div class="st silk"><img src="/files/icon_audio_apps.png">Áudio <span class="tag" style="color:var(--green)">wasapi</span></div>
+              <div class="row" style="margin-bottom:8px"><div class="combo step"><div><span>Só os apps marcados</span><span class="arr"></span></div></div><div class="ib step"><div><img src="/files/icon_help.png"></div></div></div>
+              <div class="apps step"><div>
+                <div class="grp">▪ Tocando agora</div>
+                <div class="a on"><span class="chk on"><i></i></span>Jogo.exe<span class="eq"><i style="height:6px"></i><i style="height:10px"></i><i style="height:4px"></i></span></div>
+                <div class="grp">▪ Outros</div>
+                <div class="a"><span class="chk"><i></i></span>Discord</div>
+              </div></div>
+              <div style="display:flex;flex-direction:column;gap:9px;margin-top:10px">
+                <div class="row"><span class="lab2"><img src="/files/icon_speaker.png">Transmissão</span><div class="fad"><div class="tr"><i></i></div><div class="mk"></div><div class="kn"><i></i></div></div><span class="dig" style="width:44px;text-align:right">100%</span></div>
+                <div class="row"><span class="lab2"><img src="/files/icon_mic_on.png">Microfone</span><span class="sw on"><i></i></span><span class="muted" style="color:var(--green)">ligado</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="foot">
+            <div class="strip">
+              <div class="row">
+                <span class="liveled"><i></i></span>
+                <span class="silk" style="color:var(--red);font-size:14px">Ao vivo</span>
+                <span class="dig">04:14</span>
+                <span class="ell" style="font-size:13px;color:var(--t2)">· 3 assistindo</span>
+              </div>
+              <div class="row"><div class="vu" style="flex:1"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="y"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i><i class="off"></i></div><div class="copy step"><div><img src="/files/icon_copy.png">Copiar link</div></div></div>
+            </div>
+            <div class="row">
+              <div class="av live step"><div>L</div><span class="dot"><i></i></span></div>
+              <div class="go">
+                <div class="sh"></div><div class="ledge" style="background:var(--redd)"></div>
+                <div class="face step"><div style="background:var(--red)">
+                  <img src="/files/icon_stop.png">
+                  <div class="txt"><span class="title">Parar transmissão</span><span class="keys"><span class="key">Ctrl</span><span class="plus">+</span><span class="key">Shift</span><span class="plus">+</span><span class="key">F9</span></span></div>
+                </div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div></div>
+    </div>
+    <div class="card-body"><h3>Ao vivo</h3><p>A faixa vermelha pontilhada desceu para o rodapé, logo acima do botão Parar. Na faixa ficam AO VIVO, o tempo, quem assiste, o medidor e o "Copiar link". O botão Parar usa o mesmo alinhamento do Iniciar e mostra o atalho, porque o mesmo atalho também para a transmissão.</p></div>
+  </div>
+
+</div>
