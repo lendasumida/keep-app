@@ -617,6 +617,7 @@ mod controls {
             RelayReport, RelayState, RelayUsage, TurnSource, Unauthorized,
         },
         session::{Phase, Session},
+        sound::Sound,
         tray::{Command, State},
         video::sources::{Source, SourceId},
     };
@@ -2377,6 +2378,160 @@ mod controls {
         from_the_tray(&mut app);
         assert_eq!(started(), ["start"]);
         app
+    }
+
+    fn receive(app: &mut KeepApp) {
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    /// Uma transmissão pedida pelo atalho, que acabou de chegar ainda conectando.
+    fn still_connecting() -> KeepApp {
+        // Esquece as tarefas de uma transmissão anterior no mesmo teste.
+        started();
+        let mut app = starting();
+        let account = Box::new(app.account.clone().unwrap());
+        let session = Box::new(Session::inert(SourceId::Monitor(1), Phase::Connecting));
+        app.mailbox.post(Event::Started(Ok(session), account));
+        receive(&mut app);
+        app
+    }
+
+    fn turns(app: &mut KeepApp, phase: Phase) {
+        let Stream::Live(session) = &app.stream else { panic!("a transmissão devia existir") };
+        session.set_inert_phase(phase);
+        receive(app);
+    }
+
+    fn finishes_stopping(app: &mut KeepApp) {
+        app.mailbox.post(Event::Stopped);
+        receive(app);
+    }
+
+    #[test]
+    fn going_on_air_sounds_once() {
+        let mut app = still_connecting();
+        assert_eq!(played(), []);
+        turns(&mut app, Phase::Live);
+        assert_eq!(played(), [Sound::Opened]);
+        turns(&mut app, Phase::Reconnecting);
+        turns(&mut app, Phase::Live);
+        assert_eq!(played(), []);
+    }
+
+    #[test]
+    fn stopping_a_live_sounds_when_it_has_finished() {
+        let mut app = still_connecting();
+        turns(&mut app, Phase::Live);
+        played();
+        from_the_tray(&mut app);
+        assert_eq!(played(), [], "a captura ainda pode estar ligada");
+        finishes_stopping(&mut app);
+        assert_eq!(played(), [Sound::Closed]);
+
+        // A próxima toca de novo.
+        from_the_tray(&mut app);
+        session_arrives(&mut app, Ok(()));
+        receive(&mut app);
+        assert_eq!(played(), [Sound::Opened]);
+    }
+
+    #[test]
+    fn giving_up_before_going_on_air_is_silent() {
+        let mut app = still_connecting();
+        from_the_tray(&mut app);
+        finishes_stopping(&mut app);
+        assert_eq!(played(), []);
+    }
+
+    #[test]
+    fn a_live_that_drops_sounds_only_the_failure() {
+        for was_on_air in [false, true] {
+            let mut app = still_connecting();
+            if was_on_air {
+                turns(&mut app, Phase::Live);
+            }
+            played();
+            turns(&mut app, Phase::Ended("A sala caiu.".to_owned()));
+            finishes_stopping(&mut app);
+            assert_eq!(played(), [Sound::Failed], "no ar: {was_on_air}");
+        }
+    }
+
+    #[test]
+    fn a_live_that_does_not_open_sounds_the_failure() {
+        let mut app = starting();
+        session_arrives(&mut app, Err(anyhow::anyhow!("sem placa de vídeo")));
+        receive(&mut app);
+        assert_eq!(played(), [Sound::Failed]);
+
+        let mut app = app_with_recorded_tasks();
+        from_the_tray(&mut app);
+        assert_eq!(played(), [Sound::Failed], "sem conta");
+
+        let mut app = app_without_tasks();
+        sign_in(&mut app);
+        from_the_tray(&mut app);
+        assert_eq!(played(), [Sound::Failed], "a tarefa não começou");
+
+        let mut app = ready();
+        set_guilds(&mut app, Vec::new());
+        from_the_tray(&mut app);
+        assert_eq!(played(), [Sound::Failed], "sem servidor");
+    }
+
+    #[test]
+    fn closing_the_program_is_silent() {
+        let mut app = still_connecting();
+        turns(&mut app, Phase::Live);
+        played();
+        app.closing = Some(Instant::now());
+        app.stop_stream();
+        finishes_stopping(&mut app);
+        assert_eq!(played(), []);
+
+        started();
+        let mut app = starting();
+        app.closing = Some(Instant::now());
+        session_arrives(&mut app, Err(anyhow::anyhow!("sem placa de vídeo")));
+        receive(&mut app);
+        assert_eq!(played(), []);
+    }
+
+    #[test]
+    fn the_windows_notices_about_the_live_are_quiet_while_the_sounds_are_on() {
+        for sounds in [true, false] {
+            let mut app = ready();
+            app.config.sounds = sounds;
+            app.attentive = false;
+            let tray = add_tray(&mut app);
+            from_the_tray(&mut app);
+            session_arrives(&mut app, Ok(()));
+            receive(&mut app);
+            app.mailbox.post(Event::Tray(Command::CopyLink));
+            receive(&mut app);
+            from_the_tray(&mut app);
+            finishes_stopping(&mut app);
+            from_the_tray(&mut app);
+            session_arrives(&mut app, Err(anyhow::anyhow!("falhou")));
+            receive(&mut app);
+
+            // Início, link copiado, fim e falha.
+            assert_eq!(tray.borrow().quiet, [sounds, false, sounds, sounds]);
+            let expected: &[Sound] =
+                if sounds { &[Sound::Opened, Sound::Closed, Sound::Failed] } else { &[] };
+            assert_eq!(played(), expected);
+        }
+    }
+
+    #[test]
+    fn the_sounds_can_be_turned_off_in_the_settings() {
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        assert!(app.config.sounds, "vêm ligados");
+        let switch = switch_position(&mut app, "Sons da transmissão");
+        click_at(&mut app, switch);
+        assert!(!app.config.sounds);
     }
 
     #[test]

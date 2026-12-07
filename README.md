@@ -48,6 +48,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 **Durante o jogo**
 - Atalho para iniciar e parar, **Ctrl+Shift+F9** por padrão. Troque em **Configurações → Atalho e janela**.
 - Ícone na bandeja, com opção de minimizar para ela.
+- Sons curtos quando a transmissão abre, fecha ou falha, para saber sem olhar o Keep. Nos modos que capturam o som do computador, quem assiste também ouve o de abertura.
 - O jogo tem prioridade quando o computador está no limite.
 - Aviso quando a imagem está preta ou a janela está minimizada.
 - Um Keep por vez: abrir de novo mostra a janela já aberta.

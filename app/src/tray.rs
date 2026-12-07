@@ -19,8 +19,8 @@ use windows::{
                 UnregisterHotKey,
             },
             Shell::{
-                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-                NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD,
+                NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -116,9 +116,9 @@ impl Tray {
     }
 
     /// Mostra um aviso do Windows junto ao ícone.
-    pub fn notify(&self, text: &str) {
+    pub fn notify(&self, text: &str, silent: bool) {
         *self.message.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
-        self.post(NOTIFY, 0);
+        self.post(NOTIFY, usize::from(silent));
     }
 
     fn window(&self) -> HWND {
@@ -263,7 +263,8 @@ impl Inner {
                 if let Some(text) = text {
                     let mut data = self.data(window);
                     data.uFlags |= NIF_INFO;
-                    data.dwInfoFlags = NIIF_INFO;
+                    data.dwInfoFlags =
+                        if wparam.0 == 0 { NIIF_INFO } else { NIIF_INFO | NIIF_NOSOUND };
                     copy_text(&mut data.szInfoTitle, "Keep");
                     copy_text(&mut data.szInfo, &text);
                     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };

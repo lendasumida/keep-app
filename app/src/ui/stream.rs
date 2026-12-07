@@ -730,7 +730,7 @@ impl KeepApp {
                     // Confere de novo a tela ou janela: a lista pode ter mudado desde o desenho.
                     match self.check_start_source(true) {
                         Ok(()) => self.start_stream(),
-                        Err(reason) => self.fail(reason),
+                        Err(reason) => self.fail_stream(reason),
                     }
                 }
             }

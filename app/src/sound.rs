@@ -22,15 +22,19 @@ const RATE: u32 = 48_000;
 
 /// Toca sem esperar o som terminar; um novo interrompe o anterior.
 pub fn play(sound: Sound) {
+    if !start(sound) {
+        log::warn!("o Windows não tocou o som da transmissão ({sound:?})");
+    }
+}
+
+fn start(sound: Sound) -> bool {
     // Com `SND_ASYNC` o Windows continua lendo a memória depois da chamada: os arquivos
     // ficam guardados até o programa fechar.
     static FILES: [OnceLock<Vec<u8>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let file = FILES[sound as usize].get_or_init(|| wav(sound));
     let flags = SND_MEMORY | SND_ASYNC | SND_NODEFAULT;
     // SAFETY: com `SND_MEMORY` o ponteiro é o de um arquivo WAV inteiro, e não um texto.
-    if !unsafe { PlaySoundW(PCWSTR(file.as_ptr().cast()), None, flags) }.as_bool() {
-        log::warn!("o Windows não tocou o som da transmissão ({sound:?})");
-    }
+    unsafe { PlaySoundW(PCWSTR(file.as_ptr().cast()), None, flags) }.as_bool()
 }
 
 fn samples(seconds: f64) -> usize {
@@ -131,6 +135,16 @@ mod tests {
 
     fn number(bytes: &[u8]) -> u32 {
         bytes.iter().rev().fold(0, |total, byte| total << 8 | u32::from(*byte))
+    }
+
+    /// Para ouvir: `cargo test --lib hear_the_sounds -- --ignored`.
+    #[test]
+    #[ignore = "toca de verdade pela saída de som"]
+    fn hear_the_sounds() {
+        for sound in [Sound::Opened, Sound::Closed, Sound::Failed] {
+            assert!(start(sound), "{sound:?}");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
 
     #[test]
