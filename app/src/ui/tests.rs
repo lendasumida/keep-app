@@ -917,6 +917,88 @@ mod controls {
         assert_eq!(app.usage.unwrap().1.unwrap_err(), "Resposta atual");
     }
 
+    fn owner_usage() -> RelayUsage {
+        RelayUsage {
+            state: RelayState::Ok,
+            used_bytes: Some(20_000_000_000),
+            limit_bytes: 750_000_000_000,
+            window_days: 31,
+            owner: true,
+        }
+    }
+
+    fn empty_report() -> RelayReport {
+        RelayReport {
+            state: RelayState::Ok,
+            days: 31,
+            total_bytes: 0,
+            unattributed_bytes: 0,
+            hosts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_relay_limit_shows_before_the_report_arrives() {
+        let mut app = ready();
+        app.refresh_usage(true);
+        let request = app.usage_request.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        let context = app.mailbox.context.clone();
+        app.mailbox.post(Event::Usage(request.clone(), Ok(owner_usage()), account.clone()));
+        app.receive(&context);
+        assert!(app.usage.as_ref().unwrap().1.is_ok());
+        assert!(app.report.is_none());
+        assert!(app.usage_request.is_some(), "o relatório ainda vem");
+        app.mailbox.post(Event::Report(request, Ok(empty_report()), account));
+        app.receive(&context);
+        assert!(app.report.as_ref().unwrap().is_ok());
+        assert!(app.usage_request.is_none());
+    }
+
+    #[test]
+    fn someone_who_is_not_the_owner_waits_for_no_report() {
+        let mut app = ready();
+        app.refresh_usage(true);
+        let request = app.usage_request.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        let context = app.mailbox.context.clone();
+        let usage = RelayUsage { owner: false, ..owner_usage() };
+        app.mailbox.post(Event::Usage(request, Ok(usage), account));
+        app.receive(&context);
+        assert!(app.usage_request.is_none());
+        assert!(app.report.is_none());
+    }
+
+    #[test]
+    fn a_report_that_arrives_after_signing_out_is_ignored() {
+        let mut app = ready();
+        app.refresh_usage(true);
+        let request = app.usage_request.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        let context = app.mailbox.context.clone();
+        app.mailbox.post(Event::Usage(request.clone(), Ok(owner_usage()), account.clone()));
+        app.receive(&context);
+        click(&mut app, "Sair da conta");
+        app.mailbox.post(Event::Report(request, Ok(empty_report()), account));
+        app.receive(&context);
+        assert!(app.report.is_none());
+    }
+
+    #[test]
+    fn a_failed_report_keeps_the_relay_limit_on_screen() {
+        let mut app = ready();
+        app.refresh_usage(true);
+        let request = app.usage_request.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        let context = app.mailbox.context.clone();
+        app.mailbox.post(Event::Usage(request.clone(), Ok(owner_usage()), account.clone()));
+        app.mailbox.post(Event::Report(request, Err(anyhow::anyhow!("sem rede")), account));
+        app.receive(&context);
+        assert!(app.usage.as_ref().unwrap().1.is_ok());
+        assert_eq!(app.report.as_ref().unwrap().as_ref().unwrap_err(), "Sem rede");
+        assert!(app.usage_request.is_none());
+    }
+
     #[test]
     fn a_live_uses_the_configured_presence_and_drops_it_when_disabled() {
         thread_local! {
