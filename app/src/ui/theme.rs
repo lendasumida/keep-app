@@ -74,10 +74,17 @@ pub const GAP_SM: f32 = 8.0;
 pub const PIXEL_RADIUS: u8 = 2;
 
 // ---------------------------------------------------------------------------
-// Tipografia: Silkscreen (display/HUD) + IBM Plex Sans (interface/leitura)
+// Tipografia: Silkscreen (display/HUD) + Pixelify Sans (interface/leitura)
 // ---------------------------------------------------------------------------
 
 const PIXEL_FONT: &[u8] = include_bytes!("../../assets/fonts/Silkscreen-Bold.ttf");
+const BODY_FONT: &[u8] = include_bytes!("../../assets/fonts/PixelifySans-Keep.ttf");
+/// A Pixelify Sans sai um pouco menor que a IBM Plex no mesmo corpo.
+const BODY_SCALE: f32 = 1.05;
+/// Os algarismos vêm da Jersey 15: o 2 e o 5 da Pixelify se confundem em corpo pequeno.
+const DIGIT_FONT: &[u8] = include_bytes!("../../assets/fonts/Jersey15-Digitos.ttf");
+const DIGIT_SCALE: f32 = 1.3;
+/// Reserva para os caracteres que a de leitura não tem, e fonte dos números pequenos.
 const BODY_FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf");
 const BODY_FONT_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf");
 
@@ -182,9 +189,18 @@ pub(super) fn install_fonts(context: &egui::Context) {
         .font_data
         .insert("ibm_plex_semibold".to_owned(), FontData::from_static(BODY_FONT_SEMIBOLD).into());
 
+    let mut body = FontData::from_static(BODY_FONT);
+    body.tweak.scale = BODY_SCALE;
+    fonts.font_data.insert("pixelify".to_owned(), body.into());
+    let mut digits = FontData::from_static(DIGIT_FONT);
+    digits.tweak.scale = DIGIT_SCALE;
+    fonts.font_data.insert("jersey_digits".to_owned(), digits.into());
+
     if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
         proportional.insert(0, "ibm_plex_semibold".to_owned());
         proportional.insert(0, "ibm_plex_regular".to_owned());
+        proportional.insert(0, "jersey_digits".to_owned());
+        proportional.insert(0, "pixelify".to_owned());
     }
 
     fonts.families.insert(
