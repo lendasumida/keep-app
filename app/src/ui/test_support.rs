@@ -9,17 +9,18 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{Arc, mpsc},
+    time::Instant,
 };
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, accesskit};
 use keep::{
-    account::Account,
+    account::{Account, Restored},
     config::Config,
     hotkey::Hotkey,
     lives::Watcher,
     presence::Presence,
-    server::Server,
+    server::{Guild, GuildList, KeepState, Server, TurnSource},
     tray,
     video::sources::{Source, SourceId},
 };
@@ -80,6 +81,9 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
         watch_lives: no_lives,
         open_url: |_| Ok(()),
         start_presence: |_| Presence::inert(mpsc::channel().0),
+        // A sessão de verdade nunca é lida, gravada nem apagada.
+        restore_account: |_| Restored::None,
+        save_account: |_| Ok(()),
         forget_account: || Ok(()),
         finish_account: || {},
         // Nada de gravar no config.toml de verdade.
@@ -92,11 +96,11 @@ fn no_lives(_: Server, _: Account, _: Mailbox, _: (String, String)) -> Result<Wa
     Err(anyhow!("sem rede nos testes"))
 }
 
-/// As tarefas pedidas desde a última pergunta, menos a consulta de uso, que as
-/// Configurações repetem sozinhas.
+/// As tarefas pedidas desde a última pergunta, menos as consultas de uso e de servidores,
+/// que as telas repetem sozinhas.
 pub(super) fn started() -> Vec<String> {
     let mut tasks = TASKS.take();
-    tasks.retain(|name| name != "usage");
+    tasks.retain(|name| name != "usage" && name != "guilds");
     tasks
 }
 
@@ -140,9 +144,46 @@ fn simulated_window_state(id: SourceId) -> (bool, bool) {
     })
 }
 
-/// Com a conta de mentira e o monitor selecionado, como logo depois de entrar.
+pub(super) fn guild(id: &str, name: &str, keep: KeepState, is_admin: bool) -> Guild {
+    Guild {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        icon_url: None,
+        is_admin,
+        keep,
+        bot_missing: false,
+        announce_channel_id: None,
+        turn: TurnSource::None,
+        install_url: None,
+        requested_by: None,
+        requested_at: None,
+        legacy: false,
+    }
+}
+
+pub(super) fn approved(id: &str, name: &str) -> Guild {
+    guild(id, name, KeepState::Approved, false)
+}
+
+pub(super) fn guild_list(guilds: Vec<Guild>) -> GuildList {
+    GuildList { guilds, cloudflare_token_url: "https://keep.invalid/token".to_owned() }
+}
+
+/// Como se a lista de servidores tivesse acabado de chegar.
+pub(super) fn set_guilds(app: &mut KeepApp, guilds: Vec<Guild>) {
+    app.guilds = Some((Instant::now(), Ok(guild_list(guilds))));
+}
+
+/// Com a conta de mentira, um servidor com o Keep e o monitor selecionado, como logo
+/// depois de entrar.
 pub(super) fn sign_in(app: &mut KeepApp) {
     app.account = Some(Account::preview());
+    set_guilds(app, vec![approved("1", "Servidor A")]);
+    // Já escolhido e gravado: o primeiro desenho não tem o que mudar nas configurações.
+    if app.config.guild_id.is_none() {
+        app.config.guild_id = Some("1".to_owned());
+        app.saved.guild_id = app.config.guild_id.clone();
+    }
     app.refresh_sources();
 }
 
@@ -181,7 +222,7 @@ pub(super) fn add_tray(app: &mut KeepApp) -> Rc<RefCell<TrayLog>> {
 }
 
 /// A largura da janela do Keep; alta o bastante para as Configurações caberem sem rolar.
-const SIZE: egui::Vec2 = egui::vec2(480.0, 1600.0);
+pub(super) const SIZE: egui::Vec2 = egui::vec2(480.0, 1600.0);
 
 /// Desenha um quadro inteiro da janela, entregando `events`.
 pub(super) fn draw(app: &mut KeepApp, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -218,6 +259,82 @@ pub(super) fn shows(app: &mut KeepApp, text: &str) -> bool {
     texts(app).iter().any(|found| found == text)
 }
 
+pub(super) fn has_button(app: &mut KeepApp, label: &str) -> bool {
+    nodes(app)
+        .iter()
+        .any(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
+}
+
+/// Se o único botão chamado `label` aceita cliques.
+pub(super) fn is_enabled(app: &mut KeepApp, label: &str) -> bool {
+    let nodes = nodes(app);
+    let found: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
+        .collect();
+    let [node] = found.as_slice() else {
+        panic!("esperava um botão “{label}”, há {}", found.len());
+    };
+    !node.is_disabled()
+}
+
+/// Onde está o único campo desse tipo.
+fn field(app: &mut KeepApp, role: accesskit::Role) -> egui::Pos2 {
+    position_of(app, "campo de texto", |node| node.role() == role)
+}
+
+/// Onde está o campo do token, que esconde o que é digitado.
+pub(super) fn password_field(app: &mut KeepApp) -> egui::Pos2 {
+    field(app, accesskit::Role::PasswordInput)
+}
+
+pub(super) fn password_field_enabled(app: &mut KeepApp) -> bool {
+    let nodes = nodes(app);
+    let field = nodes.iter().find(|node| node.role() == accesskit::Role::PasswordInput);
+    !field.expect("campo do token").is_disabled()
+}
+
+/// O começo do único controle deslizante, onde fica o menor valor.
+pub(super) fn slider_start(app: &mut KeepApp) -> egui::Pos2 {
+    let nodes = nodes(app);
+    let slider = nodes.iter().find(|node| node.role() == accesskit::Role::Slider);
+    let bounds = slider.and_then(accesskit::Node::bounds).expect("controle deslizante");
+    egui::pos2(bounds.x0 as f32 + 2.0, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+}
+
+/// Deixa o tempo da janela passar, quadro a quadro.
+pub(super) fn wait(app: &mut KeepApp, seconds: f32) {
+    for _ in 0..(seconds * 60.0).ceil() as u32 {
+        draw(app, Vec::new());
+    }
+}
+
+/// Clica no campo e cola, como a pessoa faz.
+fn paste(app: &mut KeepApp, at: egui::Pos2, text: &str) {
+    click_at(app, at);
+    draw(app, vec![egui::Event::Paste(text.to_owned())]);
+}
+
+pub(super) fn paste_token(app: &mut KeepApp, text: &str) {
+    let at = password_field(app);
+    paste(app, at, text);
+}
+
+pub(super) fn paste_account_id(app: &mut KeepApp, text: &str) {
+    let at = field(app, accesskit::Role::TextInput);
+    paste(app, at, text);
+}
+
+/// As bordas esquerda e direita de tudo o que se chama `label`.
+pub(super) fn spans(app: &mut KeepApp, label: &str) -> Vec<(f32, f32)> {
+    nodes(app)
+        .iter()
+        .filter(|node| name(node) == Some(label))
+        .filter_map(accesskit::Node::bounds)
+        .map(|bounds| (bounds.x0 as f32, bounds.x1 as f32))
+        .collect()
+}
+
 /// Cada grupo de opções à vista, com o nome do grupo e os das opções.
 pub(super) fn radio_groups(app: &mut KeepApp) -> Vec<(String, Vec<String>)> {
     for _ in 0..3 {
@@ -245,15 +362,21 @@ pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| name(node) == Some(label))
 }
 
+/// Os centros de todos os botões chamados `label`, de cima para baixo.
+pub(super) fn button_positions(app: &mut KeepApp, label: &str) -> Vec<egui::Pos2> {
+    let mut found: Vec<_> = nodes(app)
+        .iter()
+        .filter(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
+        .filter_map(accesskit::Node::bounds)
+        .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .collect();
+    found.sort_by(|a, b| a.y.total_cmp(&b.y));
+    found
+}
+
 pub(super) fn button_position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| {
         node.role() == accesskit::Role::Button && name(node) == Some(label)
-    })
-}
-
-pub(super) fn text_field_position(app: &mut KeepApp, value: &str) -> egui::Pos2 {
-    position_of(app, value, |node| {
-        node.role() == accesskit::Role::TextInput && node.value() == Some(value)
     })
 }
 

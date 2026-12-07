@@ -12,7 +12,10 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use keep::{
     rtc::Host,
-    server::{RelayState, Server, Unauthorized},
+    server::{
+        Channel, CloudflareRefused, Decision, KeepState, RelayState, Server, TurnSource,
+        Unauthorized, cloudflare_problem,
+    },
     signal::{self, Event, Frame, Hello},
 };
 use serde_json::{Value, json};
@@ -27,6 +30,7 @@ const HTTP: &str = include_str!("../../contracts/v1/http.json");
 const SOCKET: &str = include_str!("../../contracts/v1/socket.json");
 const SUMS: &str = include_str!("../../contracts/v1/SHA256SUMS");
 const WAIT: Duration = Duration::from_secs(15);
+const GUILD: &str = "300000000000000003";
 
 fn corpus(text: &str) -> Value {
     serde_json::from_str(text).expect("corpus em JSON")
@@ -176,13 +180,15 @@ fn the_login_requests_and_answers_follow_the_examples() {
 #[test]
 fn the_room_and_relay_calls_follow_the_examples() {
     let http = corpus(HTTP);
-    let answers = ["room", "iceOne", "iceMany"].map(|name| (200, with_future_fields(&http[name])));
+    let answers =
+        ["room", "iceOne", "iceMany", "room"].map(|name| (200, with_future_fields(&http[name])));
     let (server, asked) = http_server(answers.to_vec());
 
     let request = &http["roomRequest"];
     let room = server
         .create_room(
             "acesso-de-exemplo",
+            GUILD,
             request["listed"].as_bool().unwrap(),
             request["announce"].as_bool().unwrap(),
         )
@@ -210,6 +216,11 @@ fn the_room_and_relay_calls_follow_the_examples() {
         many[0].credential.as_deref(),
         Some(text(&http, "/iceMany/iceServers/0/credential"))
     );
+    asked.recv_timeout(WAIT).unwrap();
+
+    // Sem servidor escolhido o campo não vai: o Worker trata "" como servidor não liberado.
+    server.create_room("acesso-de-exemplo", "", true, false).unwrap();
+    assert_eq!(asked.recv_timeout(WAIT).unwrap().body, http["roomRequestLegacy"]);
 }
 
 #[test]
@@ -264,15 +275,204 @@ fn the_usage_and_report_answers_follow_the_examples() {
 fn a_refusal_is_explained_without_the_server_text() {
     let http = corpus(HTTP);
     let (server, _asked) = http_server(vec![(403, with_future_fields(&http["error"]))]);
-    let shown = server.create_room("acesso-de-exemplo", true, true).unwrap_err().to_string();
+    let shown = server.create_room("acesso-de-exemplo", GUILD, true, true).unwrap_err().to_string();
     assert!(!shown.contains(text(&http, "/error/error")), "{shown}");
     assert!(shown.contains("autorizado"), "{shown}");
+}
+
+/// O próximo pedido recebido: linha, login e corpo.
+fn expect(asked: &mpsc::Receiver<Asked>, line: &str, body: &Value) {
+    let sent = asked.recv_timeout(WAIT).unwrap();
+    assert_eq!(sent.line, format!("{line} HTTP/1.1"));
+    assert_eq!(sent.header("authorization"), Some("Bearer acesso-de-exemplo"), "{line}");
+    assert_eq!(&sent.body, body, "{line}");
+}
+
+#[test]
+fn the_guild_calls_follow_the_examples() {
+    let http = corpus(HTTP);
+    let listed = &http["guilds"]["guilds"];
+    let one = (200, with_future_fields(&json!({ "guild": listed[0] })));
+    let example = |name: &str| (200, with_future_fields(&http[name]));
+    let (server, asked) = http_server(vec![
+        example("guilds"),
+        one.clone(),
+        example("channels"),
+        one.clone(),
+        one.clone(),
+        one.clone(),
+        one.clone(),
+        one.clone(),
+        example("guildUsage"),
+        example("report"),
+        example("guildRemoved"),
+        example("ownerGuilds"),
+        example("ownerDecision"),
+        example("ownerDecision"),
+        example("ownerDecision"),
+        example("ownerDecision"),
+    ]);
+    let token = "acesso-de-exemplo";
+    let base = format!("/api/app/guilds/{GUILD}");
+    let none = Value::Null;
+
+    let list = server.guilds(token).unwrap();
+    expect(&asked, "GET /api/app/guilds", &none);
+    assert_eq!(list.cloudflare_token_url, text(&http, "/guilds/cloudflareTokenUrl"));
+    assert_eq!(list.guilds.len(), 2);
+    let first = &list.guilds[0];
+    assert_eq!(first.id, GUILD);
+    assert_eq!(first.name, text(&http, "/guilds/guilds/0/name"));
+    assert_eq!(first.icon_url.as_deref(), Some(text(&http, "/guilds/guilds/0/iconUrl")));
+    assert_eq!(
+        (first.is_admin, first.keep, first.bot_missing, first.turn),
+        (true, KeepState::Approved, false, TurnSource::Legacy)
+    );
+    assert_eq!(
+        first.announce_channel_id.as_deref(),
+        Some(text(&http, "/guilds/guilds/0/announceChannelId"))
+    );
+    assert_eq!(first.install_url, None);
+    let other = &list.guilds[1];
+    assert_eq!((other.keep, other.turn), (KeepState::None, TurnSource::None));
+    assert_eq!((&other.icon_url, &other.announce_channel_id), (&None, &None));
+    assert_eq!(other.install_url.as_deref(), Some(text(&http, "/guilds/guilds/1/installUrl")));
+
+    assert_eq!(&server.request_guild(token, GUILD).unwrap(), first);
+    expect(&asked, &format!("POST {base}/request"), &none);
+
+    let channels = server.channels(token, GUILD).unwrap();
+    expect(&asked, &format!("GET {base}/channels"), &none);
+    assert_eq!(
+        channels[0],
+        Channel {
+            id: text(&http, "/channels/channels/0/id").to_owned(),
+            name: text(&http, "/channels/channels/0/name").to_owned(),
+        }
+    );
+    assert_eq!(channels.len(), 2);
+
+    let channel = text(&http, "/announceRequest/channelId");
+    assert_eq!(&server.set_announce(token, GUILD, channel).unwrap(), first);
+    expect(&asked, &format!("PUT {base}/announce"), &http["announceRequest"]);
+
+    let cloudflare = &http["cloudflareRequest"];
+    let cf_token = text(cloudflare, "/token");
+    server
+        .connect_cloudflare(token, GUILD, cf_token, Some(text(cloudflare, "/accountId")))
+        .unwrap();
+    expect(&asked, &format!("PUT {base}/cloudflare"), cloudflare);
+    // Sem conta escolhida o campo não vai.
+    server.connect_cloudflare(token, GUILD, cf_token, None).unwrap();
+    expect(&asked, &format!("PUT {base}/cloudflare"), &json!({ "token": cf_token }));
+
+    server.disconnect_cloudflare(token, GUILD).unwrap();
+    expect(&asked, &format!("DELETE {base}/cloudflare"), &none);
+
+    let limit = u32::try_from(http["limitRequest"]["limitGb"].as_u64().unwrap()).unwrap();
+    server.set_limit(token, GUILD, limit).unwrap();
+    expect(&asked, &format!("PUT {base}/limit"), &http["limitRequest"]);
+
+    let usage = server.guild_usage(token, GUILD).unwrap();
+    expect(&asked, &format!("GET {base}/usage"), &none);
+    assert_eq!(usage.usage.state, RelayState::Ok);
+    assert_eq!(usage.usage.used_bytes, http["guildUsage"]["usedBytes"].as_u64());
+    assert_eq!(Some(usage.usage.limit_bytes), http["guildUsage"]["limitBytes"].as_u64());
+    assert!(!usage.usage.owner);
+    assert_eq!(usage.shared_with, 1);
+
+    let report = server.guild_report(token, GUILD, 7).unwrap();
+    expect(&asked, &format!("GET {base}/report?days=7"), &none);
+    assert_eq!(Some(report.total_bytes), http["report"]["totalBytes"].as_u64());
+
+    server.remove_guild(token, GUILD).unwrap();
+    expect(&asked, &format!("DELETE {base}"), &none);
+
+    let owned = server.owner_guilds(token).unwrap();
+    expect(&asked, "GET /api/app/owner/guilds", &none);
+    assert_eq!((owned[0].is_admin, owned[0].requested_at), (false, None));
+    assert_eq!((owned[0].legacy, owned[1].legacy), (true, false));
+    assert_eq!(owned[1].keep, KeepState::Pending);
+    assert_eq!(
+        owned[1].requested_by.as_deref(),
+        Some(text(&http, "/ownerGuilds/guilds/1/requestedBy"))
+    );
+    assert_eq!(owned[1].requested_at, http["ownerGuilds"]["guilds"][1]["requestedAt"].as_u64());
+
+    let pending = &owned[1].id;
+    for (decision, action) in [
+        (Decision::Approve, "approve"),
+        (Decision::Reject, "reject"),
+        (Decision::Block, "block"),
+        (Decision::Unblock, "unblock"),
+    ] {
+        let decided = server.decide(token, pending, decision).unwrap();
+        assert_eq!(decided.id, text(&http, "/ownerDecision/guild/id"));
+        expect(&asked, &format!("POST /api/app/owner/guilds/{pending}/{action}"), &none);
+    }
+}
+
+#[test]
+fn a_cloudflare_refusal_keeps_its_code_and_accounts() {
+    let http = corpus(HTTP);
+    let refusal = |status: u16, body: Value| {
+        let (server, _asked) = http_server(vec![(status, body)]);
+        server.connect_cloudflare("acesso-de-exemplo", GUILD, "token", None).unwrap_err()
+    };
+
+    let error = refusal(422, with_future_fields(&http["chooseAccount"]));
+    let refused = error.downcast_ref::<CloudflareRefused>().expect("recusa da Cloudflare");
+    assert_eq!(refused.code, "choose-account");
+    let account = |index: usize| {
+        let at = &http["chooseAccount"]["accounts"][index];
+        (text(at, "/id").to_owned(), text(at, "/name").to_owned())
+    };
+    assert_eq!(refused.accounts, [account(0), account(1)]);
+    assert_eq!(error.to_string(), cloudflare_problem("choose-account"));
+
+    // Lista vazia: a Cloudflare não disse a conta; o app vai pedir o Account ID.
+    let error = refusal(422, json!({ "code": "choose-account", "error": "x", "accounts": [] }));
+    assert!(error.downcast_ref::<CloudflareRefused>().unwrap().accounts.is_empty());
+
+    for (code, phrase) in [
+        ("token-invalid", "O token não foi aceito. Crie outro pelo botão e cole aqui."),
+        ("missing-realtime", "O token não tem a permissão Realtime. Crie outro pelo botão."),
+        (
+            "missing-analytics",
+            "O token não tem a permissão Account Analytics. Crie outro pelo botão.",
+        ),
+        ("choose-account", "Escolha a conta Cloudflare do servidor."),
+    ] {
+        let error = refusal(422, json!({ "code": code, "error": "Remote text." }));
+        assert_eq!(error.downcast_ref::<CloudflareRefused>().unwrap().code, code);
+        assert_eq!(error.to_string(), phrase);
+        assert_eq!(cloudflare_problem(code), phrase);
+    }
+
+    // As outras recusas continuam como nas demais chamadas.
+    let error = refusal(403, json!({ "code": "not-guild-admin", "error": "x" }));
+    assert!(error.downcast_ref::<CloudflareRefused>().is_none());
+    assert_eq!(error.to_string(), "Só um admin do servidor pode fazer isso.");
+    let error = refusal(401, json!({ "code": "login-required", "error": "x" }));
+    assert!(error.downcast_ref::<Unauthorized>().is_some());
+    assert_eq!(refusal(422, json!({})).to_string(), "o servidor Keep respondeu 422");
+}
+
+#[test]
+fn a_failed_test_message_asks_for_the_channel_permissions() {
+    let body = json!({ "code": "announcement-failed", "error": "Remote text." });
+    let (server, _asked) = http_server(vec![(502, body)]);
+    let error = server.set_announce("acesso-de-exemplo", GUILD, "1").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Dê ao bot permissão de ver o canal, enviar mensagens e inserir links neste canal."
+    );
 }
 
 /// O que o app mostra ao receber este status e este corpo ao criar uma sala.
 fn shown(status: u16, body: Value) -> anyhow::Error {
     let (server, _asked) = http_server(vec![(status, body)]);
-    server.create_room("acesso-de-exemplo", true, true).unwrap_err()
+    server.create_room("acesso-de-exemplo", GUILD, true, true).unwrap_err()
 }
 
 const RULES: &str = "Você ainda não pode transmitir: aceite as regras do servidor no Discord ou espere o castigo terminar.";
@@ -284,7 +484,8 @@ const DISCORD: &str = "Não foi possível falar com o Discord. Tente de novo.";
 const NOT_CONFIGURED: &str = "O servidor Keep não está configurado para o app.";
 const UNFINISHED: &str = "O servidor Keep não conseguiu concluir o pedido. Tente de novo.";
 const TOO_MANY: &str = "Muitos pedidos seguidos. Espere um minuto e tente de novo.";
-const OWNER_ONLY: &str = "Só o dono do bot pode ver este relatório.";
+const OWNER_ONLY: &str = "Só o dono do Keep pode fazer isso.";
+const VOICE: &str = "Entre em um canal de voz do Discord e tente de novo.";
 
 fn refused(status: u16) -> String {
     format!("O servidor Keep recusou o pedido (código {status}).")
@@ -315,6 +516,31 @@ fn every_refusal_in_the_catalogue_is_explained() {
             "announcement-failed" => BOT.to_owned(),
             "discord-unavailable" => DISCORD.to_owned(),
             "server-not-configured" => NOT_CONFIGURED.to_owned(),
+            "invalid-channel" => "Escolha um canal de texto.".to_owned(),
+            "not-guild-admin" => "Só um admin do servidor pode fazer isso.".to_owned(),
+            "guild-not-found" => "Este servidor não usa o Keep.".to_owned(),
+            "guild-not-approved" => "Este servidor ainda não foi liberado para o Keep.".to_owned(),
+            "guild-not-configured" => {
+                "Um admin do servidor ainda precisa escolher o canal de aviso.".to_owned()
+            }
+            "bot-not-in-guild" => "O bot ainda não entrou no servidor. Tente de novo.".to_owned(),
+            "bot-missing" => {
+                "O bot do Keep saiu do servidor. Um admin precisa adicioná-lo de novo.".to_owned()
+            }
+            "guild-blocked" => "Este servidor não pode usar o Keep.".to_owned(),
+            "guild-rejected" => {
+                "O pedido foi recusado. Tente de novo daqui a alguns dias.".to_owned()
+            }
+            "invalid-limit" => "Escolha um limite de 1 a 1000 GB.".to_owned(),
+            "cloudflare-not-connected" => {
+                "Conecte uma conta Cloudflare a este servidor antes.".to_owned()
+            }
+            "cloudflare-unavailable" => {
+                "Não foi possível falar com a Cloudflare. Tente de novo.".to_owned()
+            }
+            "token-invalid" | "choose-account" | "missing-realtime" | "missing-analytics" => {
+                cloudflare_problem(code).to_owned()
+            }
             // Erros do próprio programa: nada a pedir à pessoa.
             "invalid-json" | "missing-login-code" | "request-too-large" | "websocket-required" => {
                 refused(status)
@@ -338,6 +564,8 @@ fn a_server_without_codes_is_explained_as_before() {
             403 if message.starts_with("You cannot stream yet") => RULES.to_owned(),
             403 => NOT_MEMBER.to_owned(),
             404 => MISSING.to_owned(),
+            // Os 409 de hoje são todos de rotas que um servidor sem códigos não tem.
+            409 => VOICE.to_owned(),
             500 => UNFINISHED.to_owned(),
             502 if message.starts_with("The bot could not post") => BOT.to_owned(),
             502 => DISCORD.to_owned(),
@@ -446,7 +674,7 @@ fn the_keep_api_does_not_follow_redirects() {
         )
         .unwrap();
     });
-    let error = server.create_room("acesso-de-exemplo", true, true).unwrap_err();
+    let error = server.create_room("acesso-de-exemplo", GUILD, true, true).unwrap_err();
     thread::sleep(Duration::from_millis(300));
     assert!(!reached.load(Ordering::SeqCst), "o pedido foi repetido em outro endereço");
     assert_eq!(error.to_string(), "o servidor Keep respondeu 307");
@@ -463,7 +691,7 @@ fn a_body_that_is_not_the_expected_json_is_reported_by_status() {
     for status in [401, 429, 502] {
         for body in bodies {
             let (server, _asked) = raw_server(vec![(status, body.to_owned())]);
-            let error = server.create_room("acesso-de-exemplo", true, true).unwrap_err();
+            let error = server.create_room("acesso-de-exemplo", GUILD, true, true).unwrap_err();
             // O 401 vale mesmo sem corpo legível: é o que pede um novo login.
             assert_eq!(error.downcast_ref::<Unauthorized>().is_some(), status == 401);
             if status != 401 {

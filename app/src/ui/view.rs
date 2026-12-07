@@ -5,7 +5,6 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, ScrollArea, Strok
 use super::{
     KeepApp, SAVE_FAILED, Screen, Stream,
     assets::PixelIcon,
-    settings::SERVER_INPUT_ID,
     widgets::{
         BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, SURFACE,
         SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text,
@@ -20,14 +19,9 @@ impl KeepApp {
         }
         // Antes de tudo: as teclas apertadas agora são do novo atalho.
         self.capture_hotkey(ui);
-        if self.screen == Screen::Settings && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.screen != Screen::Stream && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Com uma lista aberta ou um campo em edição, o Esc é deles.
-            // O egui já retirou o foco do campo antes de começar este quadro.
-            let was_editing_server =
-                ui.memory(|m| m.had_focus_last_frame(egui::Id::unique(SERVER_INPUT_ID)));
-            let busy = was_editing_server
-                || egui::Popup::is_any_open(ui.ctx())
-                || ui.ctx().egui_wants_keyboard_input();
+            let busy = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
             if !busy {
                 self.screen = Screen::Stream;
             }
@@ -41,6 +35,8 @@ impl KeepApp {
             .stroke(Stroke::new(1.5, INK))
             .inner_margin(egui::Margin::symmetric(14, 10));
         let signed_in = self.account.is_some();
+        // O Esc acima só marca a saída; quem apaga o que a tela guardava é isto.
+        self.close_guild_admin_if_away();
 
         // Antes das outras áreas, para ocupar a altura toda.
         self.sidebar(ui);
@@ -66,6 +62,16 @@ impl KeepApp {
                         self.settings_header(ui);
                     });
             }
+            Screen::Guild => {
+                egui::Panel::top("guild-header")
+                    .frame(header_frame)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
+                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
+                        self.guild_header(ui);
+                    });
+            }
         }
         let streaming = !matches!(self.stream, Stream::Idle);
         #[cfg(debug_assertions)]
@@ -86,9 +92,13 @@ impl KeepApp {
                     Screen::Stream if signed_in => self.stream_screen(ui),
                     Screen::Stream => self.welcome(ui),
                     Screen::Settings => self.settings_screen(ui),
+                    Screen::Guild => self.guild_screen(ui),
                 }
             });
         });
+        // A barra lateral e o rodapé podem ter trocado de tela neste quadro.
+        self.close_guild_admin_if_away();
+        self.leave_owner_area_if_away();
         // Por último, para ficar por cima de tudo: a borda da janela.
         let focused = ui.input(|i| i.viewport().focused != Some(false));
         super::frame::paint_border(ui, focused);

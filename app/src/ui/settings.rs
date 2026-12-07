@@ -15,14 +15,11 @@ use super::{
     assets::PixelIcon,
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, FOCUS, GREEN, INK, PIXEL_RADIUS,
-        PIXEL_SHADOW, RED, SURFACE, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY,
-        TEXT_SECONDARY, YELLOW, body_text, help, mono_font, paint_pixel_box, pixel_button,
-        pixel_icon_button, pixel_panel, pixel_segmented, pixel_switch, pixel_text,
-        segmented_progress_bar, shorten,
+        RED, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW,
+        body_text, help, mono_font, paint_pixel_box, pixel_button, pixel_icon_button, pixel_panel,
+        pixel_segmented, pixel_switch, pixel_text, segmented_progress_bar, shorten,
     },
 };
-
-pub(super) const SERVER_INPUT_ID: &str = "keep-server-input";
 
 impl KeepApp {
     pub(super) fn settings_header(&mut self, ui: &mut Ui) {
@@ -56,9 +53,9 @@ impl KeepApp {
         if self.account.is_some() {
             self.usage_settings(ui);
             self.report_settings(ui);
+            self.owner_settings(ui);
         }
         self.about_settings(ui);
-        self.advanced_settings(ui);
     }
 
     fn discord_settings(&mut self, ui: &mut Ui) {
@@ -235,9 +232,13 @@ impl KeepApp {
         }
     }
 
-    /// Quanto da franquia da Cloudflare já foi usado.
+    /// Quanto da franquia da Cloudflare já foi usado. Só aparece para o dono do bot, e é a
+    /// própria consulta que diz quem ele é.
     fn usage_settings(&mut self, ui: &mut Ui) {
         self.refresh_usage(false);
+        if !matches!(&self.usage, Some((_, Ok(usage))) if usage.owner) {
+            return;
+        }
         let assets = Arc::clone(&self.assets);
         pixel_panel(ui, &assets, Some(PixelIcon::Cloud), "CLOUDFLARE TURN", None, |ui| {
             ui.horizontal(|ui| {
@@ -264,22 +265,8 @@ impl KeepApp {
                     }
                 });
             });
-            match &self.usage {
-                None => {
-                    ui.label(body_text("Consultando…", 12.5, TEXT_MUTED));
-                }
-                Some((_, Err(error))) => {
-                    ui.colored_label(YELLOW, error);
-                }
-                Some((_, Ok(usage))) => relay_usage(ui, usage),
-            }
-            ui.label(body_text(
-                "O consumo de cada live fica ligado a quem transmitiu por até 32 dias.",
-                12.0,
-                TEXT_MUTED,
-            ));
-            if ui.link("Aviso de privacidade").clicked() {
-                self.open_privacy();
+            if let Some((_, Ok(usage))) = &self.usage {
+                relay_usage(ui, usage);
             }
         });
     }
@@ -370,6 +357,15 @@ impl KeepApp {
                     ui.label(body_text(&self.update_status, 12.5, TEXT_SECONDARY));
                 }
                 ui.separator();
+                ui.label(body_text(
+                    "O consumo de cada live fica ligado a quem transmitiu por até 32 dias.",
+                    12.0,
+                    TEXT_MUTED,
+                ));
+                if ui.link("Aviso de privacidade").clicked() {
+                    self.open_privacy();
+                }
+                ui.separator();
                 self.storage(ui);
             },
         );
@@ -416,67 +412,6 @@ impl KeepApp {
         {
             self.error = Some(error.to_string());
         }
-    }
-
-    /// O que quase ninguém precisa mexer. Abre sozinho quando falta o servidor.
-    fn advanced_settings(&mut self, ui: &mut Ui) {
-        let missing = self.config.server_url.is_empty();
-        let available = ui.available_width();
-        egui::Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.5, INK))
-            .corner_radius(CornerRadius::same(PIXEL_RADIUS))
-            .shadow(egui::Shadow { offset: [2, 2], blur: 0, spread: 0, color: PIXEL_SHADOW })
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(available - 24.0);
-                egui::CollapsingHeader::new(pixel_text("AVANÇADO", 14.0, TEXT_PRIMARY))
-                    .default_open(missing)
-                    .show_unindented(ui, |ui| {
-                        let idle = matches!(self.stream, Stream::Idle) && self.login.is_none();
-                        ui.horizontal(|ui| {
-                            ui.label(body_text("Servidor Keep", 13.0, TEXT_SECONDARY));
-                            help(
-                                ui,
-                                "Endereço do servidor que cria as salas. Trocar exige entrar com o \
-                                 Discord de novo.",
-                            );
-                        });
-                        ui.add_enabled_ui(idle, |ui| {
-                            ui.horizontal(|ui| {
-                                let width = (ui.available_width() - 96.0).max(120.0);
-                                let field = ui.add(
-                                    egui::TextEdit::singleline(&mut self.server_input)
-                                        .id(egui::Id::unique(SERVER_INPUT_ID))
-                                        .desired_width(width)
-                                        .hint_text("https://keep.exemplo.workers.dev"),
-                                );
-                                let entered = field.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let clicked = pixel_button(
-                                    ui,
-                                    &self.assets,
-                                    None,
-                                    "Aplicar",
-                                    ACCENT,
-                                    ACCENT_DARK,
-                                    vec2(84.0, 28.0),
-                                )
-                                .clicked();
-                                if clicked || entered {
-                                    self.apply_server();
-                                }
-                            });
-                        });
-                        if !idle {
-                            ui.label(body_text(
-                                "Pare a transmissão ou o login para mudar.",
-                                12.0,
-                                TEXT_MUTED,
-                            ));
-                        }
-                    });
-            });
     }
 }
 
@@ -528,7 +463,7 @@ fn key_name(logical: egui::Key, physical: Option<egui::Key>) -> &'static str {
     physical.filter(by_position).unwrap_or(logical).name()
 }
 
-fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
+pub(super) fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
     match (usage.state, usage.used_bytes) {
         (RelayState::Off, _) => {
             ui.label(body_text(
@@ -570,7 +505,7 @@ fn relay_usage(ui: &mut Ui, usage: &RelayUsage) {
     }
 }
 
-fn relay_report(ui: &mut Ui, report: &RelayReport) {
+pub(super) fn relay_report(ui: &mut Ui, report: &RelayReport) {
     match report.state {
         RelayState::Off => {
             ui.label(body_text(

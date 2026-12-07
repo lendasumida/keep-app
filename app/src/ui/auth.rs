@@ -7,7 +7,7 @@ use std::sync::{
 
 use anyhow::{Result, anyhow};
 use eframe::egui;
-use keep::account::{self, Account};
+use keep::account::{self, Restored};
 
 use super::{Event, KeepApp, Screen, TASK_FAILED, capitalize, sidebar};
 
@@ -44,11 +44,32 @@ pub(super) fn download_avatar(url: &str) -> Result<egui::ColorImage> {
 
 impl KeepApp {
     pub(super) fn restore_account(&mut self) {
+        // A prévia usa uma conta fictícia, e restaurar pode apagar a sessão de verdade.
+        #[cfg(debug_assertions)]
+        if self.preview.is_some() {
+            return;
+        }
         self.cancel_usage();
+        self.forget_guilds();
         self.avatar = None;
         self.usage = None;
         self.report = None;
-        self.account = self.server().ok().and_then(|server| Account::load(&server));
+        let restored = match self.server() {
+            Ok(server) => (self.system.restore_account)(&server),
+            Err(_) => Restored::None,
+        };
+        self.account = match restored {
+            Restored::Signed(account) => {
+                self.relogin_notice = false;
+                Some(account)
+            }
+            Restored::Outdated => {
+                self.relogin_notice = true;
+                None
+            }
+            // O aviso continua até a pessoa entrar: o arquivo antigo já não existe.
+            Restored::None => None,
+        };
         self.fetch_avatar();
         // Listar as janelas só faz sentido para quem já pode transmitir.
         if self.account.is_some() {
@@ -99,6 +120,7 @@ impl KeepApp {
         // Fecha a conexão da lista antes de apagar a sessão.
         self.live_list = sidebar::LiveList::default();
         self.cancel_usage();
+        self.forget_guilds();
         let forgotten = (self.system.forget_account)();
         self.usage = None;
         self.report = None;

@@ -217,13 +217,44 @@ pub fn pixel_button(
     shadow_ledge: Color32,
     min_size: Vec2,
 ) -> Response {
+    button(ui, assets, icon, text, fill, shadow_ledge, min_size, f32::INFINITY)
+}
+
+/// Como [`pixel_button`], para textos de fora, como nomes: o que não cabe na largura
+/// disponível é cortado, e o texto inteiro aparece na dica.
+pub fn pixel_button_truncated(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    text: &str,
+    fill: Color32,
+    shadow_ledge: Color32,
+    min_size: Vec2,
+) -> Response {
+    let max_text = ui.available_width() - 22.0;
+    button(ui, assets, None, text, fill, shadow_ledge, min_size, max_text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    icon: Option<PixelIcon>,
+    text: &str,
+    fill: Color32,
+    shadow_ledge: Color32,
+    min_size: Vec2,
+    max_text: f32,
+) -> Response {
     let enabled = ui.is_enabled();
     let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
-    let galley = ui.painter().layout_no_wrap(
+    let mut job = egui::text::LayoutJob::simple_singleline(
         text.to_owned(),
         egui::FontId::new(13.0, egui::FontFamily::Proportional),
         text_color,
     );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text);
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
     let icon_space = if icon.is_some() { 22.0 } else { 0.0 };
     let total_w = icon_space + galley.size().x;
     let alloc_size = vec2(min_size.x.max(total_w + 22.0), min_size.y);
@@ -274,6 +305,15 @@ pub fn pixel_button(
         text_color,
     );
 
+    let response = if elided {
+        response.on_hover_ui(|ui| {
+            // A dica padrão é mais larga que a janela do Keep.
+            ui.set_max_width(280.0);
+            ui.label(text);
+        })
+    } else {
+        response
+    };
     if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 

@@ -55,7 +55,7 @@ impl Drop for ComScope {
 
 /// Só endereços `http(s)` simples chegam ao Shell: sem caracteres de controle, espaços,
 /// aspas nem barras invertidas, que ele poderia ler como outra coisa.
-fn validate_url(url: &str) -> Result<()> {
+pub(crate) fn validate_url(url: &str) -> Result<()> {
     if url.is_empty()
         || url.contains(|c: char| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
     {
@@ -119,7 +119,9 @@ mod tests {
         for valid in [
             "https://keep.example.dev/privacidade",
             "http://localhost:3000/",
-            "https://discord.com/oauth2/authorize?response_type=code&scope=identify&state=a1",
+            "https://discord.com/oauth2/authorize?response_type=code&scope=identify%20guilds&state=a1",
+            // O endereço que instala o bot num servidor, como o Worker o monta.
+            "https://discord.com/oauth2/authorize?client_id=100000000000000001&scope=bot+applications.commands&permissions=19456&guild_id=300000000000000004&disable_guild_select=true",
         ] {
             assert!(validate_url(valid).is_ok(), "{valid}");
         }

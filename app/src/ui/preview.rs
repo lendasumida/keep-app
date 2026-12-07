@@ -7,6 +7,26 @@ use std::{
 };
 
 use eframe::egui;
+use keep::server::{Guild, GuildList, KeepState, TurnSource};
+
+/// Um servidor de mentira, para a tela principal aparecer como no uso.
+pub fn guilds() -> GuildList {
+    let guild = Guild {
+        id: "1".to_owned(),
+        name: "Servidor de exemplo".to_owned(),
+        icon_url: None,
+        is_admin: true,
+        keep: KeepState::Approved,
+        bot_missing: false,
+        announce_channel_id: None,
+        turn: TurnSource::None,
+        install_url: None,
+        requested_by: None,
+        requested_at: None,
+        legacy: false,
+    };
+    GuildList { guilds: vec![guild], cloudflare_token_url: String::new() }
+}
 
 pub struct Preview {
     path: PathBuf,
@@ -16,8 +36,11 @@ pub struct Preview {
 
 impl Preview {
     pub fn from_env() -> Option<Self> {
-        let path = std::env::var_os("KEEP_UI_PREVIEW")?.into();
-        Some(Self { path, started: Instant::now(), requested: false })
+        Some(Self::new(std::env::var_os("KEEP_UI_PREVIEW")?.into()))
+    }
+
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, started: Instant::now(), requested: false }
     }
 
     pub fn step(&mut self, context: &egui::Context) {

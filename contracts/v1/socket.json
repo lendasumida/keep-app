@@ -118,6 +118,7 @@
       "lives": [
         {
           "roomId": "sala00exemplo",
+          "guildId": "300000000000000003",
           "hostId": "200000000000000002",
           "name": "Pessoa de Exemplo",
           "avatarUrl": "https://cdn.discordapp.com/avatars/200000000000000002/exemplo.png",

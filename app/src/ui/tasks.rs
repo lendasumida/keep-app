@@ -8,11 +8,13 @@ use keep::{
     account::Account,
     audio::sessions,
     lives,
-    server::{RelayReport, RelayUsage},
+    server::{Guild, GuildList, RelayReport, RelayUsage},
     session::Session,
     tray,
     update::{self, Release},
 };
+
+use super::guild_admin::AdminResult;
 
 pub(super) enum Event {
     PerAppSupport(bool),
@@ -33,6 +35,16 @@ pub(super) enum Event {
     Show,
     /// O uso e, para o dono do bot, o consumo por live.
     Usage(Arc<AtomicBool>, Result<(RelayUsage, Option<Result<RelayReport>>)>, Box<Account>),
+    /// Os servidores da conta.
+    Guilds(Arc<AtomicBool>, Result<GuildList>, Box<Account>),
+    /// A resposta ao pedido do Keep para um servidor, com o id dele.
+    GuildRequested(Arc<AtomicBool>, String, Result<Guild>, Box<Account>),
+    /// A resposta a um pedido das opções de um servidor.
+    GuildAdmin(Arc<AtomicBool>, AdminResult, Box<Account>),
+    /// Só para o dono do Keep: os servidores cadastrados.
+    OwnerGuilds(Arc<AtomicBool>, Result<Vec<Guild>>, Box<Account>),
+    /// A resposta a uma decisão do dono sobre um servidor.
+    Decided(Arc<AtomicBool>, Result<Guild>, Box<Account>),
     /// Novidade da lista de lives, com o servidor e a conta da conexão.
     Lives((String, String), lives::Update),
     Renewed(Box<Account>),

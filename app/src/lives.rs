@@ -55,6 +55,9 @@ pub struct Live {
     /// Página para assistir.
     pub url: String,
     pub viewers: u32,
+    /// Servidor do Discord onde a live está; um Worker anterior não informa.
+    #[serde(default)]
+    pub guild_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -268,6 +271,8 @@ mod tests {
             (lives[0].name.as_str(), lives[0].viewers, &lives[0].avatar_url),
             ("Ana", 2, &None)
         );
+        // Um Worker anterior não diz o servidor.
+        assert_eq!(lives[0].guild_id, None);
         assert_eq!(parse(r#"{"type":"lives","lives":[]}"#), Some(Vec::new()));
         assert_eq!(parse("pong"), None);
         assert_eq!(parse(r#"{"type":"outra"}"#), None);
@@ -291,6 +296,7 @@ mod tests {
             (text("roomId"), text("hostId"), text("name"), text("url"))
         );
         assert_eq!(live.avatar_url, Some(text("avatarUrl")));
+        assert_eq!(live.guild_id, Some(text("guildId")));
         assert_eq!(u64::from(live.viewers), expected["viewers"].as_u64().unwrap());
     }
 

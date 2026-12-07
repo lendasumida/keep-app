@@ -111,6 +111,7 @@ fn a_stream_that_cannot_start_goes_back_to_idle() {
     let mut app = app_without_tasks();
     app.account = Some(Account::preview());
     app.source = Some(SourceId::Monitor(1));
+    app.config.guild_id = Some("1".to_owned());
     app.start_stream();
     assert!(matches!(app.stream, Stream::Idle));
     assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
@@ -550,18 +551,25 @@ mod controls {
 
     use eframe::egui::{
         Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
+        text_edit::TextEditState,
     };
     use keep::{
+        account::{Account, Restored},
         config::{Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
+        server::{
+            Channel, CloudflareRefused, Decision, Guild, GuildList, GuildUsage, KeepState,
+            RelayReport, RelayState, RelayUsage, TurnSource, Unauthorized,
+        },
         session::{Phase, Session},
         tray::{Command, State},
         video::sources::{Source, SourceId},
     };
 
     use crate::ui::{
-        CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Screen, Stream, VOLUME_SETTLE, test_support::*,
+        Adding, AdminResult, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Op, Screen, Stream,
+        VOLUME_SETTLE, test_support::*,
     };
 
     const START: &str = "Iniciar transmissão";
@@ -627,21 +635,6 @@ mod controls {
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert!(!shows(&mut app, explanation));
         assert_eq!(app.screen, Screen::Settings);
-        press(&mut app, Key::Escape, Modifiers::NONE);
-        assert_eq!(app.screen, Screen::Stream);
-    }
-
-    #[test]
-    fn esc_leaves_the_server_field_before_leaving_settings() {
-        let mut app = ready();
-        click(&mut app, "Configurações");
-        click(&mut app, "AVANÇADO");
-        let field = text_field_position(&mut app, "https://keep.invalid");
-        click_at(&mut app, field);
-        assert!(app.mailbox.context.egui_wants_keyboard_input());
-        press(&mut app, Key::Escape, Modifiers::NONE);
-        assert_eq!(app.screen, Screen::Settings);
-        assert!(!app.mailbox.context.egui_wants_keyboard_input());
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert_eq!(app.screen, Screen::Stream);
     }
@@ -816,6 +809,44 @@ mod controls {
         assert!(FORGOTTEN.get());
         assert!(app.account.is_none());
         assert!(shows(&mut app, "Entrar com Discord"));
+    }
+
+    #[test]
+    fn an_outdated_session_asks_to_sign_in_again() {
+        const NOTICE: &str = "Entre de novo para ver seus servidores.";
+        let mut app = app_with_recorded_tasks();
+        assert!(!shows(&mut app, NOTICE));
+        app.system.restore_account = |_| Restored::Outdated;
+        app.system.save_account = |_| Ok(());
+        app.restore_account();
+        assert!(shows(&mut app, NOTICE));
+        assert!(shows(&mut app, "Entrar com Discord"));
+        assert!(app.error.is_none());
+
+        let attempt = Arc::<AtomicBool>::default();
+        app.login = Some(attempt.clone());
+        app.mailbox.post(Event::Login(attempt, Ok(Account::preview())));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.account.is_some());
+        assert!(!app.relogin_notice);
+    }
+
+    #[test]
+    fn the_welcome_screen_says_everything_the_login_reads() {
+        let mut app = app_with_recorded_tasks();
+        assert!(shows(&mut app, "O Keep lê o seu nome, a sua foto e a lista dos seus servidores."));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_ui_preview_never_touches_the_saved_session() {
+        let mut app = app_with_recorded_tasks();
+        // Restaurar apaga uma sessão antiga demais.
+        app.system.restore_account = |_| panic!("a prévia procurou a sessão de verdade");
+        app.preview = Some(crate::ui::preview::Preview::new("previa.png".into()));
+        app.restore_account();
+        assert!(app.account.is_none());
     }
 
     #[test]
@@ -1006,6 +1037,716 @@ mod controls {
         let sizes = keep::config::UI_SCALES.map(|scale| format!("{scale}%"));
         let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
         assert_eq!(groups, [group("Tamanho da interface", &sizes)]);
+    }
+
+    const NO_SERVER: &str = "Você ainda não está em nenhum servidor com Keep.";
+    const ASK_AN_ADMIN: &str = "Peça a um admin do seu servidor para adicionar o Keep.";
+    const GONE: &str = "O servidor escolhido não está mais disponível; usando Servidor A.";
+
+    fn two_servers() -> KeepApp {
+        let mut app = ready();
+        set_guilds(
+            &mut app,
+            vec![
+                approved("1", "Servidor A"),
+                approved("2", "Servidor B"),
+                guild("3", "Servidor C", KeepState::Pending, true),
+            ],
+        );
+        app
+    }
+
+    /// A resposta da consulta de servidores chega à janela.
+    fn guilds_arrive(app: &mut KeepApp, result: anyhow::Result<GuildList>) {
+        app.refresh_guilds(true);
+        let request = app.guilds_request.clone().expect("a consulta começou");
+        let account = Box::new(app.account.clone().unwrap());
+        app.mailbox.post(Event::Guilds(request, result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    #[test]
+    fn the_stream_screen_offers_the_approved_servers() {
+        let mut app = two_servers();
+        assert!(shows(&mut app, "SERVIDOR"));
+        assert!(!shows(&mut app, "Servidor B"));
+        click(&mut app, "Servidor A");
+        assert!(shows(&mut app, "Servidor B"));
+        assert!(!shows(&mut app, "Servidor C"), "pedido pendente não transmite");
+    }
+
+    #[test]
+    fn the_choice_is_saved_and_used_to_create_the_room() {
+        let mut app = two_servers();
+        click(&mut app, "Servidor A");
+        click(&mut app, "Servidor B");
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+        assert_eq!(app.start_guild().as_deref(), Some("2"));
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_missing_choice_falls_back_to_the_first_server_and_says_so() {
+        let mut app = ready();
+        let tray = add_tray(&mut app);
+        app.attentive = false;
+        app.config.guild_id = Some("9".to_owned());
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("1", "Servidor A")])));
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert_eq!(tray.borrow().notices, [GONE]);
+        assert!(shows(&mut app, GONE));
+    }
+
+    #[test]
+    fn the_first_choice_ever_is_made_without_a_warning() {
+        let mut app = ready();
+        app.config.guild_id = None;
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("1", "Servidor A")])));
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert!(!shows(&mut app, GONE));
+    }
+
+    #[test]
+    fn the_selector_is_locked_while_streaming() {
+        let mut app = two_servers();
+        app.config.guild_id = Some("2".to_owned());
+        on_air(&mut app);
+        click(&mut app, "Servidor B");
+        assert!(!shows(&mut app, "Servidor A"), "a lista não abre no ar");
+        assert!(shows(&mut app, "Pare a transmissão para trocar de servidor."));
+        // O Keep saiu do servidor da live: a escolha só muda depois de parar.
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("1", "Servidor A")])));
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+        assert!(!shows(&mut app, GONE));
+        app.stop_stream();
+        app.stopped();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert!(shows(&mut app, GONE));
+    }
+
+    /// Envelhece a lista até a hora de consultar de novo.
+    fn age_guilds(app: &mut KeepApp) {
+        let old = Instant::now().checked_sub(Duration::from_secs(5 * 60)).unwrap();
+        app.guilds.as_mut().expect("há uma lista").0 = old;
+    }
+
+    /// A lista boa continua lá, contando como recém-consultada.
+    fn keeps_a_fresh_list(app: &KeepApp) -> bool {
+        matches!(&app.guilds, Some((at, Ok(_))) if at.elapsed() < Duration::from_secs(60))
+    }
+
+    #[test]
+    fn a_server_list_left_open_cannot_change_the_choice_of_a_live() {
+        let mut app = two_servers();
+        click(&mut app, "Servidor A");
+        let other = position(&mut app, "Servidor B");
+        let mouse = |pressed| eframe::egui::Event::PointerButton {
+            pos: other,
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&mut app, vec![eframe::egui::Event::PointerMoved(other)]);
+        draw(&mut app, vec![mouse(true)]);
+        // O atalho começa a transmissão com a lista aberta e o botão apertado.
+        on_air(&mut app);
+        draw(&mut app, vec![mouse(false)]);
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert!(!shows(&mut app, "Servidor B"), "a lista fecha");
+    }
+
+    #[test]
+    fn a_failed_periodic_refresh_keeps_the_good_list() {
+        let mut app = two_servers();
+        age_guilds(&mut app);
+        guilds_arrive(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(keeps_a_fresh_list(&app));
+        assert!(shows(&mut app, "Servidor A"));
+        assert!(!shows(&mut app, "Tentar de novo"));
+        assert!(app.guilds_request.is_none(), "espera o próximo intervalo");
+    }
+
+    #[test]
+    fn a_refresh_that_cannot_start_waits_for_the_next_interval() {
+        let mut app = app_without_tasks();
+        app.account = Some(Account::preview());
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        age_guilds(&mut app);
+        app.refresh_guilds(false);
+        assert!(keeps_a_fresh_list(&app));
+    }
+
+    #[test]
+    fn the_shortcut_asks_again_when_an_old_list_has_no_server() {
+        let mut app = ready();
+        set_guilds(&mut app, Vec::new());
+        from_the_tray(&mut app);
+        assert!(app.guilds_request.is_none(), "a lista é nova");
+        age_guilds(&mut app);
+        from_the_tray(&mut app);
+        assert!(app.guilds_request.is_some());
+        assert_eq!(app.error.as_deref(), Some(NO_SERVER));
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn without_servers_an_admin_is_offered_to_add_keep() {
+        let mut app = ready();
+        set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::None, true)]);
+        assert!(shows(&mut app, NO_SERVER));
+        assert!(shows(&mut app, "Adicionar Keep a um servidor"));
+        assert!(!shows(&mut app, ASK_AN_ADMIN));
+        click(&mut app, START);
+        assert!(started().is_empty(), "sem servidor não há onde transmitir");
+        assert!(matches!(app.stream, Stream::Idle));
+    }
+
+    #[test]
+    fn without_servers_a_member_is_told_to_ask_an_admin() {
+        let mut app = ready();
+        app.config.guild_id = Some("9".to_owned());
+        guilds_arrive(&mut app, Ok(guild_list(Vec::new())));
+        assert!(shows(&mut app, NO_SERVER));
+        assert!(shows(&mut app, ASK_AN_ADMIN));
+        assert!(!shows(&mut app, "Adicionar Keep a um servidor"));
+        assert_eq!(app.config.guild_id.as_deref(), Some("9"), "pode voltar depois");
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(NO_SERVER));
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+    }
+
+    #[test]
+    fn a_failed_server_list_can_be_asked_again_and_keeps_the_choice() {
+        let mut app = ready();
+        app.config.guild_id = Some("2".to_owned());
+        app.guilds = None;
+        guilds_arrive(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, "Sem rede"));
+        assert_eq!(app.config.guild_id.as_deref(), Some("2"));
+        assert!(app.guilds_request.is_none(), "não pede de novo sozinho logo em seguida");
+        click(&mut app, "Tentar de novo");
+        assert!(app.guilds_request.is_some());
+        // Sem a lista, vale a escolha salva.
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn the_server_list_is_asked_when_the_screen_needs_it_and_again_after_a_while() {
+        let mut app = ready();
+        shows(&mut app, "SERVIDOR");
+        assert!(app.guilds_request.is_none(), "a lista é nova");
+        app.guilds = None;
+        shows(&mut app, "SERVIDOR");
+        assert!(app.guilds_request.is_some());
+        app.guilds_request = None;
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        let old = Instant::now().checked_sub(Duration::from_secs(5 * 60)).unwrap();
+        app.guilds.as_mut().unwrap().0 = old;
+        shows(&mut app, "SERVIDOR");
+        assert!(app.guilds_request.is_some());
+    }
+
+    #[test]
+    fn the_shortcut_uses_the_saved_server_before_the_list_arrives() {
+        let mut app = ready();
+        app.guilds = None;
+        app.config.guild_id = Some("7".to_owned());
+        assert_eq!(app.start_guild().as_deref(), Some("7"));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+
+        let mut app = ready();
+        app.guilds = None;
+        app.config.guild_id = None;
+        from_the_tray(&mut app);
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(
+            app.error.as_deref(),
+            Some(
+                "Ainda não sei em qual servidor transmitir. Abra o Keep e confira a lista de \
+                 servidores."
+            )
+        );
+        assert!(app.guilds_request.is_some(), "aproveita para buscar a lista");
+    }
+
+    #[test]
+    fn a_server_list_from_a_previous_account_is_ignored() {
+        let mut app = ready();
+        app.guilds = None;
+        app.refresh_guilds(true);
+        let request = app.guilds_request.clone().unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Sair da conta");
+        assert!(app.guilds_request.is_none() && app.guilds.is_none());
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        sign_in(&mut app);
+        app.guilds = None;
+        app.refresh_guilds(true);
+        app.mailbox.post(Event::Guilds(request, Err(anyhow::anyhow!("antiga")), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.guilds.is_none());
+        assert!(app.guilds_request.is_some());
+    }
+
+    #[test]
+    fn an_expired_session_seen_by_the_server_list_signs_out() {
+        let mut app = ready();
+        guilds_arrive(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_none() && app.guilds.is_none());
+        assert_eq!(app.error.as_deref(), Some("Entre com o Discord novamente."));
+
+        // No ar, sair tiraria da tela o botão de parar.
+        let mut app = ready();
+        on_air(&mut app);
+        guilds_arrive(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_some());
+        assert!(shows(&mut app, STOP));
+        assert!(shows(&mut app, "Entre com o Discord novamente."));
+    }
+
+    const ADD: &str = "Adicionar Keep a um servidor";
+    const ADD_ITEM: &str = "+ Adicionar Keep a um servidor";
+    const AUTHORIZE: &str = "Autorize o bot no navegador e volte aqui.";
+    const SENT: &str =
+        "Pedido enviado. Você recebe uma mensagem no Discord quando o dono do Keep responder.";
+    const NOT_THERE: &str = "O bot ainda não entrou no servidor. Tente de novo.";
+    const INSTALL: &str = "https://discord.com/oauth2/authorize?client_id=100000000000000001&scope=bot+applications.commands&permissions=19456&guild_id=3&disable_guild_select=true";
+
+    thread_local! {
+        static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn addable(id: &str, name: &str) -> Guild {
+        Guild { install_url: Some(INSTALL.to_owned()), ..guild(id, name, KeepState::None, true) }
+    }
+
+    /// Um admin sem nenhum servidor com Keep, com o painel de adicionar aberto.
+    fn choosing(guilds: Vec<Guild>) -> KeepApp {
+        let mut app = ready();
+        app.system.open_url = |url| {
+            OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
+            Ok(())
+        };
+        OPENED.take();
+        set_guilds(&mut app, guilds);
+        click(&mut app, ADD);
+        app
+    }
+
+    fn waiting() -> KeepApp {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        click(&mut app, "Servidor C");
+        app
+    }
+
+    /// Desde quando se espera e o pedido em andamento.
+    fn wait_state(app: &KeepApp) -> (Instant, Option<Arc<AtomicBool>>) {
+        match &app.adding {
+            Some(Adding::Waiting { since, request, .. }) => (*since, request.clone()),
+            _ => panic!("esperava estar aguardando o bot"),
+        }
+    }
+
+    fn answer(app: &mut KeepApp, result: anyhow::Result<Guild>) {
+        let request = wait_state(app).1.expect("há um pedido em andamento");
+        let account = Box::new(app.account.clone().unwrap());
+        app.mailbox.post(Event::GuildRequested(request, "3".to_owned(), result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    fn after(app: &mut KeepApp, seconds: u64) {
+        let since = wait_state(app).0;
+        app.step_adding(since + Duration::from_secs(seconds));
+    }
+
+    fn not_there() -> anyhow::Result<Guild> {
+        Err(anyhow::anyhow!(NOT_THERE))
+    }
+
+    #[test]
+    fn adding_opens_the_install_page_of_the_chosen_server() {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        assert!(shows(&mut app, "ADICIONAR KEEP"));
+        assert!(OPENED.with_borrow(Vec::is_empty));
+        click(&mut app, "Servidor C");
+        assert_eq!(OPENED.take(), [INSTALL]);
+        assert!(shows(&mut app, AUTHORIZE));
+        assert!(started().is_empty(), "o primeiro pedido espera a pessoa autorizar");
+    }
+
+    #[test]
+    fn the_server_list_offers_to_add_keep_to_admins_only() {
+        let mut app = two_servers();
+        click(&mut app, "Servidor A");
+        click(&mut app, ADD_ITEM);
+        assert!(matches!(app.adding, Some(Adding::Choosing)));
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+
+        let mut app = ready();
+        click(&mut app, "Servidor A");
+        assert!(!shows(&mut app, ADD_ITEM));
+    }
+
+    #[test]
+    fn only_servers_where_keep_can_be_added_are_listed() {
+        let mut app = ready();
+        set_guilds(
+            &mut app,
+            vec![
+                // Com o bot fora, o endereço vem, mas repor o bot não é adicionar.
+                Guild { keep: KeepState::Approved, bot_missing: true, ..addable("1", "Aprovado") },
+                guild("2", "Bloqueado", KeepState::Blocked, true),
+                Guild { is_admin: false, ..addable("4", "Sem poder") },
+            ],
+        );
+        app.adding = Some(Adding::Choosing);
+        assert!(shows(&mut app, "Não há servidor seu para adicionar o Keep."));
+        for hidden in ["Aprovado", "Bloqueado", "Sem poder"] {
+            assert!(!shows(&mut app, hidden), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_pending_server_is_shown_without_a_button() {
+        let mut app = choosing(vec![guild("3", "Servidor C", KeepState::Pending, true)]);
+        assert!(shows(&mut app, "Servidor C"));
+        assert!(shows(&mut app, "Aguardando aprovação"));
+        assert!(!has_button(&mut app, "Servidor C"));
+        assert!(has_button(&mut app, "Cancelar"));
+    }
+
+    #[test]
+    fn waiting_retries_until_the_bot_arrives() {
+        let mut app = waiting();
+        after(&mut app, 4);
+        assert!(started().is_empty());
+        after(&mut app, 5);
+        assert_eq!(started(), ["request-guild"]);
+        after(&mut app, 11);
+        assert!(started().is_empty(), "um pedido por vez");
+        answer(&mut app, not_there());
+        assert!(wait_state(&app).1.is_none());
+        after(&mut app, 9);
+        assert!(started().is_empty());
+        after(&mut app, 10);
+        assert_eq!(started(), ["request-guild"]);
+        answer(&mut app, Ok(guild("3", "Servidor C", KeepState::Pending, true)));
+        assert!(app.adding.is_none());
+    }
+
+    #[test]
+    fn the_wait_wakes_the_window_for_the_next_try() {
+        let mut app = waiting();
+        let context = app.mailbox.context.clone();
+        let mut output = context.run_ui(RawInput::default(), |_| app.step_adding(Instant::now()));
+        let delay = output.viewport_output.remove(&ViewportId::ROOT).unwrap().repaint_delay;
+        output.textures_delta.clear();
+        assert!(delay <= Duration::from_secs(5), "{delay:?}");
+    }
+
+    #[test]
+    fn the_authorized_button_asks_right_away() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        assert_eq!(started(), ["request-guild"]);
+        click(&mut app, "Já autorizei");
+        assert!(started().is_empty(), "um pedido por vez");
+    }
+
+    #[test]
+    fn waiting_gives_up_after_two_minutes() {
+        let mut app = waiting();
+        let since = wait_state(&app).0;
+        app.step_adding(since + Duration::from_secs(120));
+        assert!(matches!(app.adding, Some(Adding::Failed { .. })));
+        assert!(started().is_empty());
+        assert!(shows(&mut app, NOT_THERE));
+        click(&mut app, "Tentar de novo");
+        assert_eq!(OPENED.take(), [INSTALL, INSTALL]);
+        assert!(wait_state(&app).0 > since);
+    }
+
+    #[test]
+    fn a_refused_request_shows_why_and_stops() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Err(anyhow::anyhow!("Este servidor não pode usar o Keep.")));
+        assert!(shows(&mut app, "Este servidor não pode usar o Keep."));
+        assert!(shows(&mut app, "Tentar de novo"));
+        started();
+        app.step_adding(Instant::now() + Duration::from_secs(60));
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn trying_again_without_an_install_page_asks_right_away() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Err(anyhow::anyhow!("Sem rede.")));
+        set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::Pending, true)]);
+        started();
+        OPENED.take();
+        click(&mut app, "Tentar de novo");
+        assert_eq!(started(), ["request-guild"]);
+        assert!(OPENED.with_borrow(Vec::is_empty));
+    }
+
+    #[test]
+    fn a_browser_that_does_not_open_is_reported() {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        app.system.open_url = |_| Err(anyhow::anyhow!("não foi possível abrir o navegador"));
+        click(&mut app, "Servidor C");
+        assert!(shows(&mut app, "Não foi possível abrir o navegador"));
+        assert!(matches!(app.adding, Some(Adding::Failed { .. })));
+    }
+
+    #[test]
+    fn a_sent_request_says_what_happens_next() {
+        let mut app = waiting();
+        let tray = add_tray(&mut app);
+        app.attentive = false;
+        // Uma consulta começada antes do pedido não o conhece.
+        app.refresh_guilds(true);
+        let older = app.guilds_request.clone().unwrap();
+        click(&mut app, "Já autorizei");
+        app.attentive = false;
+        answer(&mut app, Ok(guild("3", "Servidor C", KeepState::Pending, true)));
+        assert!(app.adding.is_none());
+        assert!(older.load(std::sync::atomic::Ordering::Acquire));
+        let newer = app.guilds_request.clone().expect("a lista é consultada de novo");
+        assert!(!Arc::ptr_eq(&older, &newer));
+        assert!(tray.borrow().notices.iter().any(|notice| notice == SENT));
+        assert!(shows(&mut app, SENT));
+    }
+
+    #[test]
+    fn an_already_approved_server_does_not_say_a_request_was_sent() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Ok(approved("3", "Servidor C")));
+        assert!(shows(&mut app, "O Keep já está liberado neste servidor."));
+        assert!(!shows(&mut app, SENT));
+    }
+
+    #[test]
+    fn cancel_leaves_every_step_and_drops_the_pending_request() {
+        let mut app = choosing(vec![addable("3", "Servidor C")]);
+        click(&mut app, "Cancelar");
+        assert!(app.adding.is_none());
+
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        let request = wait_state(&app).1.unwrap();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Cancelar");
+        assert!(app.adding.is_none());
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        // A resposta antiga não vale nem para uma nova espera do mesmo servidor.
+        click(&mut app, ADD);
+        click(&mut app, "Servidor C");
+        let result = Ok(approved("3", "Servidor C"));
+        app.mailbox.post(Event::GuildRequested(request, "3".to_owned(), result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(matches!(app.adding, Some(Adding::Waiting { .. })));
+
+        let since = wait_state(&app).0;
+        app.step_adding(since + Duration::from_secs(120));
+        click(&mut app, "Cancelar");
+        assert!(app.adding.is_none());
+    }
+
+    #[test]
+    fn signing_out_or_changing_account_stops_the_wait() {
+        for restore in [false, true] {
+            let mut app = waiting();
+            click(&mut app, "Já autorizei");
+            let request = wait_state(&app).1.unwrap();
+            if restore {
+                app.restore_account();
+            } else {
+                assert!(app.log_out());
+            }
+            assert!(app.adding.is_none());
+            assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn an_expired_session_seen_by_the_request_signs_out() {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_none() && app.adding.is_none());
+        assert_eq!(app.error.as_deref(), Some("Entre com o Discord novamente."));
+
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        on_air(&mut app);
+        answer(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_some());
+        assert!(shows(&mut app, "Entre com o Discord novamente."));
+    }
+
+    #[test]
+    fn a_request_that_cannot_start_says_so() {
+        let mut app = app_without_tasks();
+        app.account = Some(Account::preview());
+        set_guilds(&mut app, vec![addable("3", "Servidor C")]);
+        app.adding = Some(Adding::Choosing);
+        click(&mut app, "Servidor C");
+        click(&mut app, "Já autorizei");
+        assert!(shows(&mut app, "O Windows não conseguiu iniciar a tarefa. Tente de novo."));
+    }
+
+    fn fits_the_window(app: &mut KeepApp, label: &str) {
+        let found = spans(app, label);
+        assert!(!found.is_empty(), "{label} não está na tela");
+        for (left, right) in found {
+            assert!(left >= 0.0 && right <= SIZE.x, "{label}: de {left} a {right}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_server_name_stays_inside_the_window() {
+        // O Discord aceita 100 caracteres; sem espaços é o pior caso.
+        let long = "W".repeat(100);
+        let mut app = choosing(vec![addable("3", &long)]);
+        fits_the_window(&mut app, &long);
+        fits_the_window(&mut app, "Cancelar");
+        let pos = position(&mut app, &long);
+        draw(&mut app, vec![eframe::egui::Event::PointerMoved(pos)]);
+        // A dica espera o ponteiro parar; sem relógio de verdade, o tempo passa nos quadros.
+        for _ in 0..90 {
+            draw(&mut app, Vec::new());
+        }
+        assert_eq!(spans(&mut app, &long).len(), 2, "o botão e a dica com o nome inteiro");
+        fits_the_window(&mut app, &long);
+
+        // Com a dica aberta o nome está duas vezes na tela: clica no botão.
+        click_at(&mut app, pos);
+        draw(&mut app, vec![eframe::egui::Event::PointerGone]);
+        fits_the_window(&mut app, &long);
+        after(&mut app, 120);
+        fits_the_window(&mut app, &long);
+
+        set_guilds(&mut app, vec![guild("3", &long, KeepState::Pending, true)]);
+        app.adding = Some(Adding::Choosing);
+        fits_the_window(&mut app, &long);
+
+        app.adding = None;
+        set_guilds(&mut app, vec![Guild { is_admin: true, ..approved("1", &long) }]);
+        click(&mut app, &long);
+        fits_the_window(&mut app, &long);
+        fits_the_window(&mut app, ADD_ITEM);
+    }
+
+    fn sent_request() -> KeepApp {
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Ok(guild("3", "Servidor C", KeepState::Pending, true)));
+        app
+    }
+
+    #[test]
+    fn the_sent_notice_lasts_while_the_server_is_pending() {
+        let mut app = sent_request();
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        guilds_arrive(&mut app, Ok(guild_list(vec![pending])));
+        assert!(shows(&mut app, SENT));
+        guilds_arrive(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, SENT), "uma falha não diz nada sobre o pedido");
+        guilds_arrive(&mut app, Ok(guild_list(vec![approved("3", "Servidor C")])));
+        assert!(!shows(&mut app, SENT));
+
+        let mut app = sent_request();
+        guilds_arrive(&mut app, Ok(guild_list(Vec::new())));
+        assert!(!shows(&mut app, SENT), "recusado, o servidor pode nem vir na lista");
+    }
+
+    #[test]
+    fn the_already_approved_notice_leaves_when_a_stream_starts() {
+        const APPROVED: &str = "O Keep já está liberado neste servidor.";
+        let mut app = waiting();
+        click(&mut app, "Já autorizei");
+        answer(&mut app, Ok(approved("3", "Servidor C")));
+        let both = vec![approved("1", "Servidor A"), approved("3", "Servidor C")];
+        guilds_arrive(&mut app, Ok(guild_list(both)));
+        assert!(shows(&mut app, APPROVED));
+        started();
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+        assert!(!shows(&mut app, APPROVED));
+    }
+
+    #[test]
+    fn starting_a_stream_closes_the_choice_and_the_failure_but_not_the_wait() {
+        for failed in [false, true] {
+            let mut app = ready();
+            set_guilds(&mut app, vec![approved("1", "Servidor A"), addable("3", "Servidor C")]);
+            app.adding = Some(if failed {
+                Adding::Failed { guild_id: "3".to_owned(), message: NOT_THERE.to_owned() }
+            } else {
+                Adding::Choosing
+            });
+            click(&mut app, START);
+            assert_eq!(started(), ["start"]);
+            assert!(app.adding.is_none());
+            assert!(shows(&mut app, "SERVIDOR"));
+        }
+
+        let mut app = ready();
+        set_guilds(&mut app, vec![approved("1", "Servidor A"), addable("3", "Servidor C")]);
+        app.adding = Some(Adding::Choosing);
+        click(&mut app, "Servidor C");
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+        assert!(matches!(app.adding, Some(Adding::Waiting { .. })));
+    }
+
+    #[test]
+    fn the_wait_goes_on_without_drawing_the_window() {
+        let mut app = waiting();
+        app.hidden = true;
+        let Some(Adding::Waiting { since, .. }) = &mut app.adding else { panic!("esperando") };
+        *since = since.checked_sub(Duration::from_secs(5)).unwrap();
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(started(), ["request-guild"]);
+    }
+
+    #[test]
+    fn settings_no_longer_show_the_server_field() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        assert!(shows(&mut app, "CONFIGURAÇÕES"));
+        for gone in ["AVANÇADO", "Servidor Keep", "https://keep.invalid"] {
+            assert!(!shows(&mut app, gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn welcome_without_a_built_in_server_says_so() {
+        const MISSING: &str = "Esta cópia do Keep foi gerada sem servidor.";
+        let mut app = app_with_recorded_tasks();
+        assert!(!shows(&mut app, MISSING));
+        app.config.server_url.clear();
+        assert!(shows(&mut app, MISSING));
+        assert!(!shows(&mut app, "Configurar servidor"));
+        click(&mut app, "Entrar com Discord");
+        assert!(app.login.is_none() && app.error.is_none());
+        assert!(!started().contains(&"login".to_owned()));
     }
 
     #[test]
@@ -1540,6 +2281,1062 @@ mod controls {
         assert!(started().is_empty());
         assert!(matches!(app.stream, Stream::Live(_)));
     }
+
+    const OPTIONS: &str = "Opções do servidor";
+    const TOKEN_PAGE: &str = "Conectar Cloudflare";
+    const CONNECT: &str = "Conectar";
+    const REMOVE: &str = "Remover o Keep deste servidor";
+    const CONFIRM: &str = "Clique de novo para confirmar";
+
+    /// Um servidor liberado, escolhido, de que a conta de teste é admin.
+    fn mine(turn: TurnSource) -> Guild {
+        Guild { turn, ..guild("1", "Servidor A", KeepState::Approved, true) }
+    }
+
+    fn running(app: &KeepApp) -> Option<Op> {
+        let admin = app.guild_admin.as_ref().expect("a tela do servidor está aberta");
+        admin.running.as_ref().map(|(_, op)| op.clone())
+    }
+
+    fn admin_answers(app: &mut KeepApp, result: AdminResult) {
+        let admin = app.guild_admin.as_ref().expect("a tela do servidor está aberta");
+        let request = admin.running.as_ref().expect("há uma operação").0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        app.mailbox.post(Event::GuildAdmin(request, result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    fn channels() -> AdminResult {
+        let channel = |id: &str, name: &str| Channel { id: id.to_owned(), name: name.to_owned() };
+        AdminResult::Channels(Ok(vec![channel("10", "geral"), channel("20", "lives")]))
+    }
+
+    fn usage(shared_with: u32) -> AdminResult {
+        let usage = RelayUsage {
+            state: RelayState::Ok,
+            used_bytes: Some(20_000_000_000),
+            limit_bytes: 750_000_000_000,
+            window_days: 31,
+            owner: false,
+        };
+        let report = RelayReport {
+            state: RelayState::Ok,
+            days: 31,
+            total_bytes: 20_000_000_000,
+            unattributed_bytes: 0,
+            hosts: Vec::new(),
+        };
+        AdminResult::Usage(Ok((GuildUsage { usage, shared_with }, report)))
+    }
+
+    fn refused(code: &str, accounts: &[(&str, &str)]) -> AdminResult {
+        let accounts =
+            accounts.iter().map(|(id, name)| ((*id).to_owned(), (*name).to_owned())).collect();
+        AdminResult::Saved(Err(CloudflareRefused { code: code.to_owned(), accounts }.into()))
+    }
+
+    /// A tela do servidor recém-aberta pelo botão, antes de qualquer resposta.
+    fn opened_options(guild: Guild) -> KeepApp {
+        let mut app = ready();
+        app.system.open_url = |url| {
+            OPENED.with_borrow_mut(|opened| opened.push(url.to_owned()));
+            Ok(())
+        };
+        OPENED.take();
+        set_guilds(&mut app, vec![guild]);
+        click(&mut app, OPTIONS);
+        shows(&mut app, "STATUS");
+        app
+    }
+
+    /// A tela do servidor com os canais e, se houver conta própria, o consumo já lidos.
+    fn options_of(guild: Guild) -> KeepApp {
+        let own = guild.turn == TurnSource::Own;
+        let mut app = opened_options(guild);
+        admin_answers(&mut app, channels());
+        if own {
+            shows(&mut app, "CLOUDFLARE");
+            admin_answers(&mut app, usage(1));
+        }
+        started();
+        app
+    }
+
+    /// Se o campo do token ainda guarda o próprio histórico, com cópias do que teve.
+    fn field_remembers(app: &KeepApp) -> bool {
+        let id = eframe::egui::Id::unique("cloudflare-token");
+        TextEditState::load(&app.mailbox.context, id).is_some()
+    }
+
+    fn typed_token(app: &KeepApp) -> (&str, &str) {
+        let admin = app.guild_admin.as_ref().expect("a tela do servidor está aberta");
+        (&admin.token, &admin.held)
+    }
+
+    fn connecting(token: &str) -> KeepApp {
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, token);
+        click(&mut app, CONNECT);
+        app
+    }
+
+    #[test]
+    fn only_admins_see_the_configure_button() {
+        let mut app = ready();
+        assert!(!shows(&mut app, OPTIONS));
+        set_guilds(&mut app, vec![mine(TurnSource::None)]);
+        assert!(has_button(&mut app, OPTIONS));
+        click(&mut app, OPTIONS);
+        assert_eq!(app.screen, Screen::Guild);
+        assert!(shows(&mut app, "Liberado"));
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+    }
+
+    #[test]
+    fn the_relay_panel_is_the_owners_and_the_privacy_notice_is_everyones() {
+        let mut app = settings_of(true);
+        assert!(shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(shows(&mut app, "Aviso de privacidade"));
+
+        let mut app = settings_of(false);
+        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(shows(&mut app, "Aviso de privacidade"));
+    }
+
+    #[test]
+    fn the_settings_ask_for_the_usage_even_without_the_relay_panel() {
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        // Quem diz se a pessoa é o dono é essa consulta.
+        assert!(!shows(&mut app, "CLOUDFLARE TURN"));
+        assert!(app.usage_request.is_some());
+    }
+
+    #[test]
+    fn a_pending_server_is_named_while_there_is_nowhere_to_stream() {
+        let mut app = ready();
+        set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::Pending, true)]);
+        assert!(shows(&mut app, NO_SERVER));
+        assert!(shows(&mut app, "Aguardando aprovação: Servidor C"));
+
+        set_guilds(
+            &mut app,
+            vec![approved("1", "Servidor A"), guild("3", "Servidor C", KeepState::Pending, true)],
+        );
+        assert!(!shows(&mut app, "Aguardando aprovação: Servidor C"));
+    }
+
+    #[test]
+    fn the_empty_server_panel_can_ask_for_the_list_again() {
+        for is_admin in [true, false] {
+            let mut app = ready();
+            set_guilds(&mut app, vec![guild("3", "Servidor C", KeepState::None, is_admin)]);
+            assert!(has_button(&mut app, "Atualizar"));
+            assert!(app.guilds_request.is_none(), "a lista é recente");
+            click(&mut app, "Atualizar");
+            assert!(app.guilds_request.is_some());
+        }
+    }
+
+    #[test]
+    fn opening_the_add_panel_reads_the_list_again() {
+        let app = choosing(vec![addable("3", "Servidor C")]);
+        assert!(app.guilds_request.is_some());
+
+        let mut app = two_servers();
+        app.refresh_guilds(true);
+        let older = app.guilds_request.clone().unwrap();
+        click(&mut app, "Servidor A");
+        click(&mut app, ADD_ITEM);
+        let newer = app.guilds_request.clone().unwrap();
+        assert!(!Arc::ptr_eq(&older, &newer), "uma consulta anterior traria a lista antiga");
+    }
+
+    #[test]
+    fn removing_a_migrated_server_says_the_owners_relay_is_lost() {
+        const LOST: &str = "Este servidor usa a retransmissão do dono do Keep. Ao remover, ele a \
+                            perde para sempre: adicionar o Keep de novo não a devolve.";
+        let mut app = options_of(mine(TurnSource::Legacy));
+        assert!(!shows(&mut app, LOST));
+        let before = button_position(&mut app, REMOVE);
+        click(&mut app, REMOVE);
+        assert!(shows(&mut app, LOST));
+        assert_eq!(button_position(&mut app, CONFIRM).y, before.y, "o botão não sai do lugar");
+
+        let mut app = options_of(mine(TurnSource::None));
+        click(&mut app, REMOVE);
+        assert!(has_button(&mut app, CONFIRM));
+        assert!(!shows(&mut app, LOST));
+    }
+
+    #[test]
+    fn a_pending_server_waits_and_can_only_be_removed() {
+        let pending = guild("3", "Servidor C", KeepState::Pending, true);
+        let mut app = choosing(vec![pending]);
+        click(&mut app, OPTIONS);
+        assert!(shows(&mut app, "Aguardando aprovação"));
+        assert!(!shows(&mut app, "CANAL DE AVISO"));
+        assert!(!shows(&mut app, "CLOUDFLARE"));
+        assert!(has_button(&mut app, REMOVE));
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn the_channel_is_saved_from_the_list() {
+        let mut app = options_of(mine(TurnSource::None));
+        assert!(!is_enabled(&mut app, "Salvar"));
+        click(&mut app, "Escolha um canal");
+        click(&mut app, "#lives");
+        click(&mut app, "Salvar");
+        assert_eq!(running(&app), Some(Op::Announce("20".to_owned())));
+        assert_eq!(started(), ["guild-save"]);
+        assert!(!is_enabled(&mut app, "Salvar"), "uma operação por vez");
+        let saved = Guild { announce_channel_id: Some("20".to_owned()), ..mine(TurnSource::None) };
+        admin_answers(&mut app, AdminResult::Saved(Ok(saved)));
+        assert!(shows(&mut app, "Canal salvo. O bot mandou uma mensagem de teste lá."));
+        assert!(shows(&mut app, "#lives"));
+        let Some((_, Ok(list))) = &app.guilds else { panic!("sem lista") };
+        assert_eq!(list.guilds[0].announce_channel_id.as_deref(), Some("20"));
+    }
+
+    #[test]
+    fn connect_is_disabled_until_a_token_is_pasted() {
+        let mut app = options_of(mine(TurnSource::None));
+        assert!(!is_enabled(&mut app, CONNECT));
+        paste_token(&mut app, "   ");
+        assert!(!is_enabled(&mut app, CONNECT));
+        paste_token(&mut app, "abc");
+        assert!(is_enabled(&mut app, CONNECT));
+        click(&mut app, TOKEN_PAGE);
+        assert_eq!(OPENED.take(), ["https://keep.invalid/token"]);
+    }
+
+    #[test]
+    fn the_pasted_token_is_trimmed_and_cleared_after_sending() {
+        let mut app = connecting("  segredo-123 \n");
+        assert!(!field_remembers(&app), "o desfazer do campo guardaria o token");
+        assert_eq!(running(&app), Some(Op::Connect(None)));
+        assert_eq!(typed_token(&app), ("", "segredo-123"));
+        assert!(!texts(&mut app).iter().any(|text| text.contains("segredo")));
+
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        assert_eq!(typed_token(&app), ("", ""));
+
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, AdminResult::Saved(Err(anyhow::anyhow!("sem rede"))));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(shows(&mut app, "Sem rede"));
+    }
+
+    #[test]
+    fn choosing_an_account_resends_with_it() {
+        let mut app = connecting("segredo");
+        let accounts = [("a".repeat(32), "Primeira"), ("b".repeat(32), "Segunda")];
+        let accounts: Vec<(&str, &str)> =
+            accounts.iter().map(|(id, name)| (id.as_str(), *name)).collect();
+        admin_answers(&mut app, refused("choose-account", &accounts));
+        assert!(shows(&mut app, "Escolha a conta Cloudflare do servidor."));
+        assert_eq!(typed_token(&app), ("", "segredo"));
+        click(&mut app, "Primeira");
+        click(&mut app, "Segunda");
+        click(&mut app, CONNECT);
+        assert_eq!(running(&app), Some(Op::Connect(Some("b".repeat(32)))));
+        assert_eq!(typed_token(&app), ("", "segredo"));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(!shows(&mut app, "Escolha a conta Cloudflare do servidor."));
+    }
+
+    #[test]
+    fn an_account_that_was_not_listed_is_asked_by_its_id() {
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, refused("choose-account", &[]));
+        assert!(shows(&mut app, "ID da conta Cloudflare"));
+        assert!(!is_enabled(&mut app, CONNECT));
+        paste_account_id(&mut app, "123");
+        assert!(!is_enabled(&mut app, CONNECT));
+        let id = "0123456789abcdef0123456789ABCDEF";
+        app.guild_admin.as_mut().unwrap().account_id.clear();
+        paste_account_id(&mut app, &format!(" {id} "));
+        click(&mut app, CONNECT);
+        assert_eq!(running(&app), Some(Op::Connect(Some(id.to_owned()))));
+        admin_answers(&mut app, refused("missing-realtime", &[]));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(!shows(&mut app, "ID da conta Cloudflare"));
+    }
+
+    #[test]
+    fn giving_up_on_choosing_an_account_forgets_the_token() {
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, refused("choose-account", &[]));
+        click(&mut app, "Cancelar");
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(has_button(&mut app, TOKEN_PAGE));
+    }
+
+    #[test]
+    fn an_account_connected_by_someone_else_ends_the_choice_and_forgets_the_token() {
+        let mut app = connecting("segredo");
+        admin_answers(&mut app, refused("choose-account", &[]));
+        set_guilds(&mut app, vec![mine(TurnSource::Own)]);
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(typed_token(&app).1, "");
+    }
+
+    #[test]
+    fn leaving_the_screen_forgets_the_token() {
+        for leave in ["Voltar (Esc)", "Configurações", "Sair da conta", "Esc"] {
+            let mut app = options_of(mine(TurnSource::None));
+            paste_token(&mut app, "segredo");
+            assert!(field_remembers(&app));
+            match leave {
+                "Sair da conta" => {
+                    app.log_out();
+                }
+                "Esc" => {
+                    // Com o campo em edição, o primeiro Esc é dele.
+                    press(&mut app, Key::Escape, Modifiers::NONE);
+                    if app.guild_admin.is_some() {
+                        press(&mut app, Key::Escape, Modifiers::NONE);
+                    }
+                }
+                _ => click(&mut app, leave),
+            }
+            shows(&mut app, "STATUS");
+            assert!(app.guild_admin.is_none(), "{leave}");
+            assert!(!field_remembers(&app), "{leave}");
+        }
+    }
+
+    #[test]
+    fn a_missing_permission_is_explained() {
+        for (code, phrase) in [
+            ("missing-realtime", "O token não tem a permissão Realtime. Crie outro pelo botão."),
+            (
+                "missing-analytics",
+                "O token não tem a permissão Account Analytics. Crie outro pelo botão.",
+            ),
+        ] {
+            let mut app = connecting("segredo");
+            admin_answers(&mut app, refused(code, &[]));
+            assert!(shows(&mut app, phrase), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_shared_account_says_how_many_servers_use_it() {
+        let phrase = "Esta conta é usada por 3 servidores; o limite vale para todos.";
+        let mut app = opened_options(mine(TurnSource::Own));
+        admin_answers(&mut app, channels());
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(running(&app), Some(Op::Usage));
+        admin_answers(&mut app, usage(3));
+        assert!(shows(&mut app, phrase));
+        assert!(shows(&mut app, "20,0 GB usados de 750 GB nos últimos 31 dias"));
+        assert!(shows(&mut app, "TOTAL: 20,0 GB"));
+
+        let mut app = options_of(mine(TurnSource::Own));
+        assert!(!texts(&mut app).iter().any(|text| text.starts_with("Esta conta é usada")));
+    }
+
+    #[test]
+    fn usage_is_only_asked_for_an_own_account_and_only_once() {
+        let mut app = opened_options(mine(TurnSource::Own));
+        admin_answers(&mut app, channels());
+        shows(&mut app, "CLOUDFLARE");
+        admin_answers(&mut app, AdminResult::Usage(Err(anyhow::anyhow!("sem rede"))));
+        assert!(shows(&mut app, "Sem rede"));
+        assert_eq!(running(&app), None);
+        assert_eq!(started(), ["guild-channels", "guild-usage"]);
+        click(&mut app, "Tentar de novo");
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(started(), ["guild-usage"]);
+
+        for turn in [TurnSource::None, TurnSource::Legacy] {
+            let mut app = options_of(mine(turn));
+            shows(&mut app, "CLOUDFLARE");
+            assert_eq!(running(&app), None);
+            assert!(started().is_empty());
+        }
+        let mut app = options_of(mine(TurnSource::Legacy));
+        assert!(shows(&mut app, "Usa a retransmissão do dono do Keep."));
+    }
+
+    #[test]
+    fn the_limit_is_saved_and_the_account_can_be_disconnected() {
+        let mut app = options_of(mine(TurnSource::Own));
+        assert!(!is_enabled(&mut app, "Salvar limite"));
+        app.guild_admin.as_mut().unwrap().limit_gb = Some(500);
+        click(&mut app, "Salvar limite");
+        assert_eq!(running(&app), Some(Op::Limit(500)));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(running(&app), Some(Op::Usage), "o consumo é lido de novo");
+        admin_answers(&mut app, usage(1));
+        click(&mut app, "Desconectar");
+        assert_eq!(running(&app), Some(Op::Disconnect));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::None))));
+        assert!(has_button(&mut app, TOKEN_PAGE));
+    }
+
+    #[test]
+    fn removing_asks_for_confirmation() {
+        let mut app = options_of(mine(TurnSource::None));
+        click(&mut app, REMOVE);
+        assert!(started().is_empty());
+        assert_eq!(running(&app), None);
+        wait(&mut app, 1.0);
+        click(&mut app, CONFIRM);
+        assert_eq!(running(&app), Some(Op::Remove));
+        assert_eq!(started(), ["guild-remove"]);
+        app.guilds_request = None;
+        admin_answers(&mut app, AdminResult::Removed(Ok(())));
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+        assert!(app.guilds_request.is_some(), "a lista é consultada de novo");
+        assert!(app.streamable_guilds().is_empty());
+        assert!(app.config.guild_id.is_none(), "quem removeu não precisa de aviso");
+    }
+
+    #[test]
+    fn an_owner_only_refusal_is_shown() {
+        let phrase = "Só o dono do Keep pode fazer isso.";
+        let mut app = options_of(mine(TurnSource::Legacy));
+        click(&mut app, REMOVE);
+        wait(&mut app, 1.0);
+        click(&mut app, CONFIRM);
+        admin_answers(&mut app, AdminResult::Removed(Err(anyhow::anyhow!(phrase))));
+        assert_eq!(app.screen, Screen::Guild);
+        assert!(shows(&mut app, phrase));
+        assert!(has_button(&mut app, REMOVE), "a confirmação recomeça");
+    }
+
+    #[test]
+    fn a_server_without_the_bot_offers_to_add_it_again() {
+        let gone = Guild {
+            bot_missing: true,
+            install_url: Some(INSTALL.to_owned()),
+            ..mine(TurnSource::None)
+        };
+        let mut app = opened_options(gone);
+        assert!(shows(&mut app, "O bot saiu"));
+        click(&mut app, "Adicionar o bot de novo");
+        assert_eq!(OPENED.take(), [INSTALL]);
+        admin_answers(&mut app, AdminResult::Channels(Err(anyhow::anyhow!("sem o bot"))));
+        started();
+        click(&mut app, "Conferir de novo");
+        shows(&mut app, "STATUS");
+        assert_eq!(started(), ["guild-channels"]);
+        app.guilds_request = None;
+        admin_answers(&mut app, channels());
+        assert!(app.guilds_request.is_some(), "o bot voltou: a lista muda");
+    }
+
+    #[test]
+    fn late_answers_of_the_server_screen_are_discarded() {
+        let mut app = opened_options(mine(TurnSource::None));
+        let old = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Voltar (Esc)");
+        click(&mut app, OPTIONS);
+        shows(&mut app, "STATUS");
+        app.mailbox.post(Event::GuildAdmin(old, channels(), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.guild_admin.as_ref().unwrap().channels.is_none());
+        assert_eq!(running(&app), Some(Op::Channels));
+    }
+
+    #[test]
+    fn a_server_that_stops_being_mine_closes_its_screen() {
+        let mut app = options_of(mine(TurnSource::None));
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        shows(&mut app, "SERVIDOR");
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.guild_admin.is_none());
+    }
+
+    #[test]
+    fn an_expired_session_on_the_server_screen_keeps_the_stop_button() {
+        let mut app = options_of(mine(TurnSource::None));
+        on_air(&mut app);
+        assert!(shows(&mut app, STOP));
+        paste_token(&mut app, "segredo");
+        click(&mut app, CONNECT);
+        admin_answers(&mut app, AdminResult::Saved(Err(Unauthorized.into())));
+        assert!(app.account.is_some());
+        assert!(shows(&mut app, STOP));
+        assert!(shows(&mut app, "Entre com o Discord novamente."));
+        assert_eq!(typed_token(&app), ("", ""));
+
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, "segredo");
+        click(&mut app, CONNECT);
+        admin_answers(&mut app, AdminResult::Saved(Err(Unauthorized.into())));
+        assert!(app.account.is_none() && app.guild_admin.is_none());
+    }
+
+    /// Sai da tela com um pedido em andamento e entrega a resposta depois.
+    fn answer_after_leaving(mut app: KeepApp, result: AdminResult) -> KeepApp {
+        let request = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        click(&mut app, "Voltar (Esc)");
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        app.guilds_request = None;
+        app.mailbox.post(Event::GuildAdmin(request, result, account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        app
+    }
+
+    #[test]
+    fn an_answer_that_arrives_after_leaving_refreshes_the_server_list() {
+        for result in [
+            AdminResult::Saved(Ok(mine(TurnSource::Own))),
+            AdminResult::Saved(Err(anyhow::anyhow!("sem rede"))),
+            AdminResult::Removed(Ok(())),
+        ] {
+            let app = answer_after_leaving(connecting("segredo"), result);
+            assert!(app.guilds_request.is_some(), "a lista é consultada de novo");
+            assert!(app.guild_admin.is_none() && app.screen == Screen::Stream);
+            assert!(app.error.is_none());
+            // Quem aplica a mudança é a lista nova, não a resposta largada.
+            assert_eq!(app.streamable_guilds()[0].turn, TurnSource::None);
+        }
+        // Uma consulta que só lia não muda nada no servidor.
+        let app = answer_after_leaving(opened_options(mine(TurnSource::None)), channels());
+        assert!(app.guilds_request.is_none());
+    }
+
+    #[test]
+    fn an_answer_of_another_session_refreshes_nothing() {
+        let mut app = connecting("segredo");
+        let request = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        app.log_out();
+        app.mailbox.post(Event::GuildAdmin(request, AdminResult::Removed(Ok(())), account));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.guilds_request.is_none() && app.guilds.is_none());
+    }
+
+    #[test]
+    fn a_list_asked_before_a_correction_cannot_win() {
+        let gone = Guild { bot_missing: true, ..mine(TurnSource::None) };
+        let mut app = opened_options(gone);
+        let older = app.guilds_request.clone().expect("abrir a tela consulta a lista");
+        click(&mut app, "Conferir de novo");
+        assert!(older.load(std::sync::atomic::Ordering::Acquire));
+        let newer = app.guilds_request.clone().expect("uma consulta nova");
+        assert!(!Arc::ptr_eq(&older, &newer));
+
+        admin_answers(&mut app, AdminResult::Channels(Err(anyhow::anyhow!("sem o bot"))));
+        assert!(newer.load(std::sync::atomic::Ordering::Acquire));
+        assert!(app.guilds_request.as_ref().is_some_and(|last| !Arc::ptr_eq(&newer, last)));
+    }
+
+    #[test]
+    fn nothing_can_be_changed_while_an_operation_runs() {
+        let mut app = connecting("segredo");
+        assert!(!password_field_enabled(&mut app));
+        paste_token(&mut app, "outro");
+        assert_eq!(typed_token(&app).0, "");
+
+        let mut app = options_of(mine(TurnSource::None));
+        click(&mut app, "Escolha um canal");
+        click(&mut app, "#lives");
+        click(&mut app, "Salvar");
+        click(&mut app, "#lives");
+        assert!(!shows(&mut app, "#geral"), "a lista de canais não abre");
+
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, "Desconectar");
+        let left = slider_start(&mut app);
+        click_at(&mut app, left);
+        assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, None);
+    }
+
+    #[test]
+    fn the_account_cannot_be_changed_while_it_is_being_connected() {
+        let mut app = connecting("segredo");
+        let (first, second) = ("a".repeat(32), "b".repeat(32));
+        let accounts = [(first.as_str(), "Primeira"), (second.as_str(), "Segunda")];
+        admin_answers(&mut app, refused("choose-account", &accounts));
+        click(&mut app, CONNECT);
+        click(&mut app, "Primeira");
+        assert!(!shows(&mut app, "Segunda"), "a lista de contas não abre");
+    }
+
+    #[test]
+    fn connecting_leaves_nothing_in_the_token_field() {
+        let mut app = options_of(mine(TurnSource::None));
+        paste_token(&mut app, "segredo");
+        click(&mut app, CONNECT);
+        app.guild_admin.as_mut().unwrap().token = "sobra".to_owned();
+        shows(&mut app, "CLOUDFLARE");
+        assert!(field_remembers(&app));
+        admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::Own))));
+        assert_eq!(typed_token(&app), ("", ""));
+        assert!(!field_remembers(&app));
+    }
+
+    #[test]
+    fn usage_of_an_account_that_left_is_forgotten() {
+        let mut app = options_of(mine(TurnSource::Own));
+        app.guild_admin.as_mut().unwrap().limit_gb = Some(500);
+        set_guilds(&mut app, vec![mine(TurnSource::None)]);
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, None);
+        set_guilds(&mut app, vec![mine(TurnSource::Own)]);
+        shows(&mut app, "CLOUDFLARE");
+        assert_eq!(running(&app), Some(Op::Usage), "a conta nova é consultada");
+    }
+
+    #[test]
+    fn a_double_click_does_not_remove_the_server() {
+        let mut app = options_of(mine(TurnSource::None));
+        let button = button_position(&mut app, REMOVE);
+        click_at(&mut app, button);
+        let confirm = button_position(&mut app, CONFIRM);
+        click_at(&mut app, confirm);
+        assert_eq!(running(&app), None);
+        assert!(started().is_empty());
+        wait(&mut app, 1.0);
+        click_at(&mut app, confirm);
+        assert_eq!(running(&app), Some(Op::Remove));
+    }
+
+    #[test]
+    fn a_pending_server_without_the_bot_has_nothing_to_check() {
+        let pending = Guild {
+            bot_missing: true,
+            install_url: Some(INSTALL.to_owned()),
+            ..guild("3", "Servidor C", KeepState::Pending, true)
+        };
+        let mut app = choosing(vec![pending]);
+        click(&mut app, OPTIONS);
+        assert!(has_button(&mut app, "Adicionar o bot de novo"));
+        assert!(!has_button(&mut app, "Conferir de novo"));
+    }
+
+    #[test]
+    fn the_limit_goes_down_to_one_gigabyte() {
+        let mut app = options_of(mine(TurnSource::Own));
+        let left = slider_start(&mut app);
+        click_at(&mut app, left);
+        assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, Some(1));
+    }
+
+    #[test]
+    fn long_names_fit_the_server_screen() {
+        let long = "Servidor com um nome muito comprido ".repeat(3);
+        let channel = "canal-muito-comprido".repeat(5);
+        let guild = Guild {
+            name: long.clone(),
+            announce_channel_id: Some("10".to_owned()),
+            ..mine(TurnSource::None)
+        };
+        let mut app = opened_options(guild);
+        let found = vec![Channel { id: "10".to_owned(), name: channel.clone() }];
+        admin_answers(&mut app, AdminResult::Channels(Ok(found)));
+        for name in [long, format!("#{channel}")] {
+            let found = spans(&mut app, &name);
+            assert!(!found.is_empty(), "{name}");
+            assert!(
+                found.iter().all(|(left, right)| *left >= 0.0 && *right <= SIZE.x),
+                "{found:?}"
+            );
+        }
+        assert!(spans(&mut app, REMOVE).iter().all(|(_, right)| *right <= SIZE.x));
+    }
+
+    const OWNER_PANEL: &str = "SERVIDORES DO KEEP";
+    const APPROVE: &str = "Aprovar";
+    const REJECT: &str = "Recusar";
+    const BLOCK: &str = "Bloquear";
+    const UNBLOCK: &str = "Desbloquear";
+    const LEGACY_WARNING: &str = "Este servidor veio com a sua retransmissão. Bloquear tira esse \
+                                  direito para sempre: desbloquear não devolve.";
+
+    fn asked_by_someone(id: &str, name: &str) -> Guild {
+        Guild {
+            requested_by: Some("123456789012345678".to_owned()),
+            requested_at: Some(1_781_524_800_000),
+            ..guild(id, name, KeepState::Pending, false)
+        }
+    }
+
+    fn seen_as(id: &str, name: &str, keep: KeepState) -> Guild {
+        guild(id, name, keep, false)
+    }
+
+    /// As Configurações abertas por quem é, ou não, o dono do Keep.
+    fn settings_of(owner: bool) -> KeepApp {
+        let mut app = ready();
+        let usage = RelayUsage {
+            state: RelayState::Off,
+            used_bytes: None,
+            limit_bytes: 0,
+            window_days: 31,
+            owner,
+        };
+        app.usage = Some((Instant::now(), Ok(usage)));
+        app.screen = Screen::Settings;
+        started();
+        app
+    }
+
+    fn deliver(app: &mut KeepApp, event: Event) {
+        app.mailbox.post(event);
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+    }
+
+    fn owner_answers(app: &mut KeepApp, result: anyhow::Result<Vec<Guild>>) {
+        let request = app.owner.request.clone().expect("a consulta do dono começou");
+        let account = Box::new(app.account.clone().unwrap());
+        deliver(app, Event::OwnerGuilds(request, result, account));
+    }
+
+    fn decided(app: &mut KeepApp, result: anyhow::Result<Guild>) {
+        let request = app.owner.deciding.as_ref().expect("há uma decisão").0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        deliver(app, Event::Decided(request, result, account));
+    }
+
+    fn deciding(app: &KeepApp) -> Option<(&str, Decision)> {
+        app.owner.deciding.as_ref().map(|(_, id, decision)| (id.as_str(), *decision))
+    }
+
+    /// A área do dono já com a lista.
+    fn owner_area(guilds: Vec<Guild>) -> KeepApp {
+        let mut app = settings_of(true);
+        shows(&mut app, OWNER_PANEL);
+        owner_answers(&mut app, Ok(guilds));
+        started();
+        app
+    }
+
+    #[test]
+    fn a_new_list_between_the_clicks_starts_the_confirmation_over() {
+        let mut app = owner_area(vec![seen_as("5", "Servidor E", KeepState::Rejected)]);
+        click(&mut app, BLOCK);
+        app.owner.asked = false;
+        shows(&mut app, OWNER_PANEL);
+        owner_answers(&mut app, Ok(vec![seen_as("5", "Servidor E", KeepState::Approved)]));
+        assert!(has_button(&mut app, BLOCK));
+        assert!(!has_button(&mut app, CONFIRM));
+    }
+
+    #[test]
+    fn the_owner_sees_pending_servers_with_their_buttons() {
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        assert!(shows(&mut app, OWNER_PANEL));
+        assert!(shows(&mut app, "Pendentes"));
+        assert!(shows(&mut app, "Servidor E"));
+        let when = keep::shell::local_time(1_781_524_800_000).unwrap();
+        assert!(shows(&mut app, &format!("Pedido por 123456789012345678 em {when}")));
+        assert!(has_button(&mut app, APPROVE));
+        assert!(has_button(&mut app, REJECT));
+        assert!(!has_button(&mut app, BLOCK));
+    }
+
+    #[test]
+    fn others_do_not_see_the_owner_panel() {
+        let mut app = settings_of(false);
+        assert!(!shows(&mut app, OWNER_PANEL));
+        app.usage = Some((Instant::now(), Err("sem rede".to_owned())));
+        assert!(!shows(&mut app, OWNER_PANEL));
+        assert!(started().is_empty());
+        assert!(app.owner.request.is_none());
+    }
+
+    #[test]
+    fn the_owner_list_is_asked_once_each_time_the_settings_open() {
+        let mut app = settings_of(true);
+        assert!(shows(&mut app, "Consultando os servidores…"));
+        shows(&mut app, OWNER_PANEL);
+        assert_eq!(started(), ["owner-guilds"]);
+        owner_answers(&mut app, Ok(Vec::new()));
+        assert!(shows(&mut app, "Nenhum pedido pendente."));
+        assert!(started().is_empty());
+        click(&mut app, "Voltar (Esc)");
+        click(&mut app, "Configurações");
+        shows(&mut app, OWNER_PANEL);
+        assert_eq!(started(), ["owner-guilds"]);
+    }
+
+    #[test]
+    fn approved_rejected_and_blocked_servers_have_their_own_button() {
+        for (keep, title, label) in [
+            (KeepState::Approved, "Liberados", BLOCK),
+            (KeepState::Rejected, "Recusados", BLOCK),
+            (KeepState::Blocked, "Bloqueados", UNBLOCK),
+        ] {
+            let mut app = owner_area(vec![seen_as("5", "Servidor E", keep)]);
+            assert!(shows(&mut app, title), "{title}");
+            assert!(has_button(&mut app, label), "{title}");
+            assert!(!has_button(&mut app, APPROVE) && !has_button(&mut app, REJECT));
+        }
+        // Servidor configurado antes do cadastro pode não ter nome.
+        let mut app = owner_area(vec![seen_as("5", "", KeepState::Approved)]);
+        assert!(shows(&mut app, "Servidor 5"));
+    }
+
+    #[test]
+    fn approving_refreshes_the_list() {
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        app.owner.asked = false;
+        shows(&mut app, OWNER_PANEL);
+        let older_list = app.owner.request.clone().expect("uma consulta em andamento");
+        app.refresh_guilds(true);
+        let older_guilds = app.guilds_request.clone().expect("outra, da tela principal");
+        started();
+
+        click(&mut app, APPROVE);
+        assert_eq!(deciding(&app), Some(("5", Decision::Approve)));
+        assert_eq!(started(), ["owner-decide"]);
+        decided(&mut app, Ok(seen_as("5", "Servidor E", KeepState::Approved)));
+
+        assert!(older_list.load(std::sync::atomic::Ordering::Acquire));
+        assert!(older_guilds.load(std::sync::atomic::Ordering::Acquire));
+        assert!(app.owner.request.as_ref().is_some_and(|new| !Arc::ptr_eq(new, &older_list)));
+        assert!(app.guilds_request.as_ref().is_some_and(|new| !Arc::ptr_eq(new, &older_guilds)));
+        assert_eq!(started(), ["owner-guilds"]);
+        // Enquanto a lista nova não chega, vale a resposta da decisão.
+        assert!(shows(&mut app, "Liberados"));
+        assert!(!has_button(&mut app, APPROVE));
+
+        let account = Box::new(app.account.clone().unwrap());
+        let stale = vec![asked_by_someone("5", "Servidor E")];
+        deliver(&mut app, Event::OwnerGuilds(older_list, Ok(stale), account));
+        assert!(!has_button(&mut app, APPROVE), "a consulta antiga não vence");
+    }
+
+    #[test]
+    fn refusing_and_blocking_ask_for_a_second_click() {
+        for (keep, label, decision, warning) in [
+            (
+                KeepState::Pending,
+                REJECT,
+                Decision::Reject,
+                "O bot sai do servidor. Dá para pedir de novo depois de 7 dias.",
+            ),
+            (
+                KeepState::Approved,
+                BLOCK,
+                Decision::Block,
+                "O bot sai do servidor, que não pode pedir o Keep enquanto estiver bloqueado.",
+            ),
+            (
+                KeepState::Rejected,
+                BLOCK,
+                Decision::Block,
+                "O bot sai do servidor, que não pode pedir o Keep enquanto estiver bloqueado.",
+            ),
+        ] {
+            let mut app = owner_area(vec![seen_as("5", "Servidor E", keep)]);
+            let button = button_position(&mut app, label);
+            click_at(&mut app, button);
+            assert!(shows(&mut app, warning), "{label}");
+            // Um clique duplo no mesmo lugar não confirma.
+            assert_eq!(button_position(&mut app, CONFIRM).y, button.y);
+            let confirm = button_position(&mut app, CONFIRM);
+            click_at(&mut app, confirm);
+            assert_eq!(deciding(&app), None);
+            assert!(started().is_empty());
+            wait(&mut app, 1.0);
+            click_at(&mut app, confirm);
+            assert_eq!(deciding(&app), Some(("5", decision)));
+            assert_eq!(started(), ["owner-decide"]);
+        }
+    }
+
+    #[test]
+    fn blocking_a_server_on_my_relay_says_it_is_for_good() {
+        let legacy = Guild {
+            turn: TurnSource::Legacy,
+            legacy: true,
+            ..seen_as("5", "Meu", KeepState::Approved)
+        };
+        let mut app = owner_area(vec![legacy]);
+        assert!(!shows(&mut app, LEGACY_WARNING));
+        click(&mut app, BLOCK);
+        assert!(shows(&mut app, LEGACY_WARNING));
+        assert_eq!(deciding(&app), None);
+
+        let own = Guild { turn: TurnSource::Own, ..seen_as("5", "Outro", KeepState::Approved) };
+        let mut app = owner_area(vec![own]);
+        click(&mut app, BLOCK);
+        assert!(!shows(&mut app, LEGACY_WARNING));
+        assert!(shows(&mut app, "A conta Cloudflare dele é desconectada."));
+    }
+
+    #[test]
+    fn a_migrated_server_with_its_own_account_still_warns_about_my_relay() {
+        let moved = Guild {
+            turn: TurnSource::Own,
+            legacy: true,
+            ..seen_as("5", "Meu", KeepState::Approved)
+        };
+        let mut app = owner_area(vec![moved]);
+        click(&mut app, BLOCK);
+        assert!(shows(&mut app, LEGACY_WARNING));
+        assert!(shows(&mut app, "A conta Cloudflare dele é desconectada."));
+    }
+
+    /// Os botões de bloquear, armados ou não, de cima para baixo.
+    fn block_buttons(app: &mut KeepApp) -> Vec<eframe::egui::Pos2> {
+        let mut found = button_positions(app, BLOCK);
+        found.extend(button_positions(app, CONFIRM));
+        found.sort_by(|a, b| a.y.total_cmp(&b.y));
+        found
+    }
+
+    #[test]
+    fn arming_another_server_does_not_move_its_button() {
+        let mut app = owner_area(vec![
+            seen_as("4", "Servidor D", KeepState::Approved),
+            seen_as("5", "Servidor E", KeepState::Approved),
+            seen_as("6", "Servidor F", KeepState::Approved),
+        ]);
+        // Para baixo e de volta: o aviso que sai de um não pode puxar os de baixo.
+        for target in [0, 1, 2, 0, 2, 1] {
+            let before = block_buttons(&mut app);
+            click_at(&mut app, before[target]);
+            let after = block_buttons(&mut app);
+            for index in 0..=target {
+                assert_eq!(after[index].y, before[index].y, "servidor {target}, botão {index}");
+            }
+            assert_eq!(button_position(&mut app, CONFIRM).y, before[target].y);
+        }
+    }
+
+    #[test]
+    fn leaving_the_settings_forgets_why_a_decision_failed() {
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        click(&mut app, APPROVE);
+        decided(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, "Sem rede"));
+        click(&mut app, "Voltar (Esc)");
+        click(&mut app, "Configurações");
+        assert!(!shows(&mut app, "Sem rede"));
+    }
+
+    #[test]
+    fn leaving_the_settings_forgets_the_confirmation() {
+        let mut app = owner_area(vec![seen_as("5", "Servidor E", KeepState::Approved)]);
+        click(&mut app, BLOCK);
+        click(&mut app, "Voltar (Esc)");
+        click(&mut app, "Configurações");
+        assert!(has_button(&mut app, BLOCK));
+        assert!(!has_button(&mut app, CONFIRM));
+    }
+
+    #[test]
+    fn unblocking_is_one_click_and_one_decision_at_a_time() {
+        let mut app = owner_area(vec![
+            asked_by_someone("4", "Servidor D"),
+            seen_as("5", "Servidor E", KeepState::Blocked),
+        ]);
+        click(&mut app, UNBLOCK);
+        assert_eq!(deciding(&app), Some(("5", Decision::Unblock)));
+        for label in [APPROVE, REJECT, UNBLOCK] {
+            assert!(!is_enabled(&mut app, label), "{label}");
+        }
+        click(&mut app, APPROVE);
+        assert_eq!(deciding(&app), Some(("5", Decision::Unblock)));
+        assert_eq!(started(), ["owner-decide"]);
+        decided(&mut app, Ok(seen_as("5", "Servidor E", KeepState::Rejected)));
+        assert!(shows(&mut app, "Recusados"));
+        assert!(is_enabled(&mut app, APPROVE));
+    }
+
+    #[test]
+    fn a_failed_decision_is_shown_and_the_lists_are_asked_again() {
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        app.guilds_request = None;
+        click(&mut app, APPROVE);
+        decided(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, "Sem rede"));
+        assert!(app.owner.request.is_some() && app.guilds_request.is_some());
+        assert!(is_enabled(&mut app, APPROVE));
+        // A lista nova não apaga o motivo.
+        owner_answers(&mut app, Ok(vec![asked_by_someone("5", "Servidor E")]));
+        assert!(shows(&mut app, "Sem rede"));
+    }
+
+    #[test]
+    fn a_decision_that_came_too_late_says_nothing_changed() {
+        let changed = "Este servidor já tinha mudado de situação.";
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        click(&mut app, APPROVE);
+        decided(&mut app, Ok(seen_as("5", "Servidor E", KeepState::Rejected)));
+        assert!(shows(&mut app, changed));
+    }
+
+    #[test]
+    fn a_failed_owner_list_can_be_asked_again() {
+        let mut app = settings_of(true);
+        shows(&mut app, OWNER_PANEL);
+        owner_answers(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, "Sem rede"));
+        started();
+        click(&mut app, "Tentar de novo");
+        shows(&mut app, OWNER_PANEL);
+        assert_eq!(started(), ["owner-guilds"]);
+
+        // Com uma lista boa, uma falha só acrescenta o motivo.
+        owner_answers(&mut app, Ok(vec![asked_by_someone("5", "Servidor E")]));
+        click(&mut app, "Consultar os servidores de novo");
+        owner_answers(&mut app, Err(anyhow::anyhow!("caiu")));
+        assert!(shows(&mut app, "Caiu"));
+        assert!(has_button(&mut app, APPROVE));
+    }
+
+    #[test]
+    fn owner_answers_of_another_session_are_discarded() {
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        click(&mut app, APPROVE);
+        let request = app.owner.deciding.as_ref().unwrap().0.clone();
+        let account = Box::new(app.account.clone().unwrap());
+        app.log_out();
+        assert!(request.load(std::sync::atomic::Ordering::Acquire));
+        assert!(app.owner_guilds.is_none() && app.owner.deciding.is_none());
+        let guild = seen_as("5", "Servidor E", KeepState::Approved);
+        deliver(&mut app, Event::Decided(request, Ok(guild), account));
+        assert!(app.owner_guilds.is_none() && app.guilds_request.is_none());
+        assert!(app.owner.request.is_none());
+    }
+
+    #[test]
+    fn an_expired_session_in_the_owner_area_keeps_the_stop_button() {
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        on_air(&mut app);
+        click(&mut app, APPROVE);
+        decided(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_some());
+        assert!(shows(&mut app, STOP));
+        assert!(shows(&mut app, "Entre com o Discord novamente."));
+
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        click(&mut app, APPROVE);
+        decided(&mut app, Err(Unauthorized.into()));
+        assert!(app.account.is_none() && app.owner_guilds.is_none());
+    }
+
+    #[test]
+    fn long_names_fit_the_owner_panel() {
+        let long = "Servidor com um nome muito comprido ".repeat(3);
+        let mut app = owner_area(vec![asked_by_someone("5", &long)]);
+        let found = spans(&mut app, &long);
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|(left, right)| *left >= 0.0 && *right <= SIZE.x), "{found:?}");
+        assert!(spans(&mut app, REJECT).iter().all(|(_, right)| *right <= SIZE.x));
+    }
 }
 
 /// Um redesenho de `persist`: o que seria gravado agora, sem tocar no disco.
@@ -1649,6 +3446,7 @@ fn live_with_photo(index: usize) -> keep::lives::Live {
         avatar_url: Some(format!("https://cdn.discordapp.com/{}.png", index % 150)),
         url: String::new(),
         viewers: 0,
+        guild_id: None,
     }
 }
 

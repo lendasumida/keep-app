@@ -201,6 +201,11 @@ impl KeepApp {
             ));
             ui.add_space(14.0);
 
+            if self.relogin_notice {
+                ui.colored_label(YELLOW, "Entre de novo para ver seus servidores.");
+                ui.add_space(8.0);
+            }
+
             if self.login.is_some() {
                 ui.spinner();
                 ui.label(body_text("Conclua o login no navegador.", 13.5, TEXT_PRIMARY));
@@ -244,36 +249,25 @@ impl KeepApp {
                     self.log_in();
                 }
                 ui.add_space(6.0);
-                ui.label(body_text("O Keep só lê o seu nome e a sua foto.", 12.5, TEXT_MUTED));
+                ui.label(body_text(
+                    "O Keep lê o seu nome, a sua foto e a lista dos seus servidores.",
+                    12.5,
+                    TEXT_MUTED,
+                ));
                 if ready && ui.link("Aviso de privacidade").clicked() {
                     self.open_privacy();
                 }
                 if !ready {
-                    ui.colored_label(
-                        YELLOW,
-                        "Primeiro informe o servidor em Configurações, em Avançado.",
-                    );
-                    if pixel_button(
-                        ui,
-                        &self.assets,
-                        Some(PixelIcon::Gear),
-                        "Configurar servidor",
-                        SURFACE_ELEVATED,
-                        INK,
-                        vec2(190.0, 32.0),
-                    )
-                    .clicked()
-                    {
-                        self.screen = Screen::Settings;
-                    }
+                    ui.colored_label(RED, "Esta cópia do Keep foi gerada sem servidor.");
                 }
             }
         });
     }
 
     pub(super) fn stream_screen(&mut self, ui: &mut Ui) {
-        // Na ordem em que se confere antes de entrar no ar: o que aparece, o que se ouve e,
-        // por último, a qualidade, que quase ninguém precisa mexer.
+        // Na ordem em que se confere antes de entrar no ar: onde, o que aparece, o que se
+        // ouve e, por último, a qualidade, que quase ninguém precisa mexer.
+        self.guild_section(ui);
         self.source_section(ui);
         self.audio_section(ui);
         self.quality_section(ui);
@@ -720,7 +714,7 @@ impl KeepApp {
             _ => {
                 let warning = self.selected_window_warning();
                 let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
-                let ready = self.source.is_some() && !blocked;
+                let ready = self.source.is_some() && !blocked && self.start_guild().is_some();
                 if let Some(StartWarning::Blocked(text) | StartWarning::NoPictureYet(text)) =
                     warning
                 {
