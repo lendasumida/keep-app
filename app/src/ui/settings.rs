@@ -138,7 +138,15 @@ impl KeepApp {
                     );
                 });
             });
-            // Fora do bloqueio da bandeja: o tamanho vale em qualquer computador.
+            // Fora do bloqueio da bandeja: os sons e o tamanho valem em qualquer computador.
+            ui.horizontal(|ui| {
+                pixel_switch(ui, &mut self.config.sounds, "Sons da transmissão", ACCENT_GLOW);
+                help(
+                    ui,
+                    "Um som curto avisa que a live abriu, fechou ou falhou, mesmo com o Keep \
+                     escondido.",
+                );
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(body_text("Tamanho da interface", 13.0, TEXT_SECONDARY));

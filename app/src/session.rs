@@ -157,6 +157,12 @@ impl Session {
         }
     }
 
+    /// Muda a fase de uma transmissão inventada, como a sala faria.
+    #[cfg(debug_assertions)]
+    pub fn set_inert_phase(&self, phase: Phase) {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).phase = phase;
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

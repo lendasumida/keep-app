@@ -138,6 +138,8 @@ pub struct Config {
     pub hotkey_keys: Hotkey,
     /// Minimizar tira a janela da barra de tarefas; o ícone da bandeja continua.
     pub minimize_to_tray: bool,
+    /// Um som curto avisa que a transmissão abriu, fechou ou falhou.
+    pub sounds: bool,
     /// Mostra a transmissão na lista de lives de quem está no mesmo servidor do Discord.
     pub list_me: bool,
     /// O bot avisa no canal do Discord quando a transmissão começa.
@@ -168,6 +170,7 @@ impl Default for Config {
             hotkey: true,
             hotkey_keys: Hotkey::default(),
             minimize_to_tray: false,
+            sounds: true,
             list_me: true,
             announce: true,
             ui_scale: 100,

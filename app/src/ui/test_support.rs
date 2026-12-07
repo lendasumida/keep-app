@@ -21,6 +21,7 @@ use keep::{
     lives::Watcher,
     presence::Presence,
     server::{Guild, GuildList, KeepState, Server, TurnSource},
+    sound::Sound,
     tray,
     video::sources::{Source, SourceId},
 };
@@ -30,6 +31,8 @@ use super::{KeepApp, Mailbox, System, Task, TrayControl, assets::PixelAssets};
 thread_local! {
     /// Nomes das tarefas pedidas neste teste.
     static TASKS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Os sons pedidos neste teste.
+    static PLAYED: RefCell<Vec<Sound>> = const { RefCell::new(Vec::new()) };
     /// As janelas que o Windows inventado lista.
     static WINDOWS: RefCell<Vec<Source>> = const { RefCell::new(Vec::new()) };
     static MONITORS: RefCell<Option<Vec<Source>>> = const { RefCell::new(None) };
@@ -88,6 +91,7 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
         finish_account: || {},
         // Nada de gravar no config.toml de verdade.
         save_config: |_| Ok(()),
+        play: |sound| PLAYED.with_borrow_mut(|played| played.push(sound)),
     };
     app
 }
@@ -107,6 +111,11 @@ pub(super) fn started() -> Vec<String> {
 /// Quantas consultas da lista de servidores começaram; `started` não as conta.
 pub(super) fn guild_queries() -> usize {
     TASKS.take().iter().filter(|name| *name == "guilds").count()
+}
+
+/// Os sons pedidos desde a última pergunta.
+pub(super) fn played() -> Vec<Sound> {
+    PLAYED.take()
 }
 
 pub(super) fn monitor() -> Source {
@@ -198,6 +207,8 @@ pub(super) struct TrayLog {
     pub states: Vec<tray::State>,
     pub hotkeys: Vec<Option<Hotkey>>,
     pub notices: Vec<String>,
+    /// Se cada um dos avisos veio sem o som do Windows.
+    pub quiet: Vec<bool>,
     /// Outro programa já usa a combinação.
     pub taken: bool,
 }
@@ -215,8 +226,10 @@ impl TrayControl for FakeTray {
         !log.taken
     }
 
-    fn notify(&self, text: &str) {
-        self.0.borrow_mut().notices.push(text.to_owned());
+    fn notify(&self, text: &str, silent: bool) {
+        let mut log = self.0.borrow_mut();
+        log.notices.push(text.to_owned());
+        log.quiet.push(silent);
     }
 }
 
@@ -382,6 +395,13 @@ pub(super) fn button_positions(app: &mut KeepApp, label: &str) -> Vec<egui::Pos2
 pub(super) fn button_position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| {
         node.role() == accesskit::Role::Button && name(node) == Some(label)
+    })
+}
+
+/// A chave liga e desliga chamada `label`.
+pub(super) fn switch_position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
+    position_of(app, label, |node| {
+        node.role() == accesskit::Role::CheckBox && node.label() == Some(label)
     })
 }
 

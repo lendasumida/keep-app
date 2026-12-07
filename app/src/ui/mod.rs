@@ -59,6 +59,7 @@ use keep::{
     presence::{Activity, Presence},
     server::{Guild, GuildList, RelayReport, RelayUsage, Server, Unauthorized},
     session::{Options, Phase, Session},
+    sound::{self, Sound},
     tray::{self, Tray},
     update::{self, Release},
     video::{
@@ -121,7 +122,8 @@ trait TrayControl {
     fn set_state(&self, state: tray::State);
     /// `false` quando outro programa já usa a combinação.
     fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool;
-    fn notify(&self, text: &str);
+    /// `silent` tira o som do Windows, quando o Keep já toca o dele.
+    fn notify(&self, text: &str, silent: bool);
 }
 
 impl TrayControl for Tray {
@@ -133,8 +135,8 @@ impl TrayControl for Tray {
         Tray::set_hotkey(self, hotkey)
     }
 
-    fn notify(&self, text: &str) {
-        Tray::notify(self, text);
+    fn notify(&self, text: &str, silent: bool) {
+        Tray::notify(self, text, silent);
     }
 }
 
@@ -157,6 +159,7 @@ struct System {
     forget_account: fn() -> Result<()>,
     finish_account: fn(),
     save_config: fn(&Config) -> Result<()>,
+    play: fn(Sound),
 }
 
 impl System {
@@ -175,6 +178,7 @@ impl System {
         forget_account: Account::forget,
         finish_account: Account::finish_process,
         save_config: Config::save,
+        play: sound::play,
     };
 }
 
@@ -226,6 +230,8 @@ pub struct KeepApp {
     /// Janela minimizada ou só na bandeja.
     away: bool,
     stream: Stream,
+    /// O som de abertura desta transmissão já tocou: ela entrou no ar.
+    announced_live: bool,
     /// Instante do encerramento recente para o mascote exibir a reação correspondente.
     last_stream_ended: Option<Instant>,
     error: Option<String>,
@@ -418,6 +424,7 @@ impl KeepApp {
             apps_wanted: Arc::default(),
             away: false,
             stream: Stream::Idle,
+            announced_live: false,
             last_stream_ended: None,
             error: None,
             link_copied: false,
@@ -571,15 +578,43 @@ impl KeepApp {
 
     /// Aviso do Windows, só quando a pessoa não está olhando para o Keep.
     fn notify(&self, text: &str) {
+        self.notify_with(text, false);
+    }
+
+    /// Como [`Self::notify`], para o início, o fim e as falhas da transmissão, em que o
+    /// som é o do Keep.
+    fn notify_stream(&self, text: &str) {
+        self.notify_with(text, self.config.sounds);
+    }
+
+    fn notify_with(&self, text: &str, silent: bool) {
         if !self.attentive
             && let Some(tray) = &self.tray
         {
-            tray.notify(text);
+            tray.notify(text, silent);
         }
     }
 
     fn fail(&mut self, message: String) {
         self.notify(&message);
+        self.error = Some(message);
+    }
+
+    /// Quem está fechando o Keep não precisa ouvir nada.
+    fn play(&self, sound: Sound) {
+        if self.config.sounds && self.closing.is_none() {
+            (self.system.play)(sound);
+        }
+    }
+
+    /// A transmissão não abriu ou caiu.
+    fn fail_stream(&mut self, message: String) {
+        self.play(Sound::Failed);
+        self.report_stream_failure(message);
+    }
+
+    fn report_stream_failure(&mut self, message: String) {
+        self.notify_stream(&message);
         self.error = Some(message);
     }
 
@@ -592,11 +627,11 @@ impl KeepApp {
             Stream::Live(_) => self.stop_stream(),
             Stream::Idle => {
                 if self.account.is_none() {
-                    self.fail("Abra o Keep e entre com o Discord primeiro.".into());
+                    self.fail_stream("Abra o Keep e entre com o Discord primeiro.".into());
                     return;
                 }
                 if let Err(reason) = self.check_start_source(false) {
-                    self.fail(reason);
+                    self.fail_stream(reason);
                     return;
                 }
                 self.start_stream();
@@ -713,14 +748,14 @@ impl KeepApp {
         let server = match self.server() {
             Ok(server) => server,
             Err(error) => {
-                self.error = Some(capitalize(&error.to_string()));
+                self.fail_stream(capitalize(&error.to_string()));
                 return;
             }
         };
         let guild_id = match self.guild_to_stream() {
             Ok(id) => id,
             Err(reason) => {
-                self.fail(reason.into());
+                self.fail_stream(reason.into());
                 return;
             }
         };
@@ -755,7 +790,7 @@ impl KeepApp {
         });
         if !started {
             self.stream = Stream::Idle;
-            self.fail(TASK_FAILED.into());
+            self.fail_stream(TASK_FAILED.into());
         }
     }
 
@@ -786,11 +821,16 @@ impl KeepApp {
         self.stream = Stream::Idle;
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
+        // Só de uma transmissão que entrou no ar; e depois de a captura terminar, para
+        // quem assistia não ouvir.
+        if std::mem::take(&mut self.announced_live) {
+            self.play(Sound::Closed);
+        }
         // Se parou sozinha, o motivo já foi avisado; e uma queda não é "encerrada com
         // sucesso" para o mascote.
         if self.error.is_none() {
             self.last_stream_ended = Some(Instant::now());
-            self.notify("Transmissão encerrada.");
+            self.notify_stream("Transmissão encerrada.");
         }
     }
 
@@ -1034,19 +1074,22 @@ impl KeepApp {
                             self.live_stretch = self.config.stretch;
                             self.rejected_seen = 0;
                             self.stream = Stream::Live(session);
-                            self.notify("Transmissão iniciada. O link foi copiado.");
+                            self.announced_live = false;
+                            self.notify_stream("Transmissão iniciada. O link foi copiado.");
                         }
                         Err(error) => {
                             log::error!("a transmissão não iniciou: {error:#}");
                             self.stream = Stream::Idle;
                             // A janela escolhida durante a preparação pode ter sido fechada.
                             self.refresh_sources();
+                            // Antes de sair da conta, que pode interromper o resto.
+                            self.play(Sound::Failed);
                             if error.downcast_ref::<Unauthorized>().is_some() && !self.log_out() {
                                 continue;
                             }
                             // Quem está fechando não precisa saber que não iniciou.
                             if self.closing.is_none() {
-                                self.fail(capitalize(&describe(&error)));
+                                self.report_stream_failure(capitalize(&describe(&error)));
                             }
                         }
                     }
@@ -1094,16 +1137,23 @@ impl KeepApp {
                 }
             }
         }
-        let ended = match &self.stream {
-            Stream::Live(session) => match session.phase() {
-                Phase::Ended(reason) => Some(reason),
-                _ => None,
-            },
+        let phase = match &self.stream {
+            Stream::Live(session) => Some(session.phase()),
             _ => None,
         };
-        if let Some(reason) = ended {
-            self.fail(reason);
-            self.stop_stream();
+        match phase {
+            Some(Phase::Ended(reason)) => {
+                // Quem caiu ouve a falha, e não também o som de encerramento.
+                self.announced_live = false;
+                self.fail_stream(reason);
+                self.stop_stream();
+            }
+            // Só se reconecta quem já esteve no ar.
+            Some(Phase::Live | Phase::Reconnecting) if !self.announced_live => {
+                self.announced_live = true;
+                self.play(Sound::Opened);
+            }
+            _ => {}
         }
         self.sync_choice();
         self.settle_guild();
