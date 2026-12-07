@@ -71,6 +71,9 @@ pub const FOCUS: Color32 = Color32::from_rgb(91, 224, 255);
 /// Botão-chave ligado: o fundo e o realce de cima.
 pub const CHIP_ON: Color32 = Color32::from_rgb(31, 58, 53);
 pub const CHIP_ON_LIGHT: Color32 = Color32::from_rgb(47, 106, 88);
+/// A faixa ao vivo do rodapé e o LED dela aceso.
+pub const LIVE_STRIP: Color32 = Color32::from_rgb(42, 21, 32);
+pub const LIVE_LED: Color32 = Color32::from_rgb(255, 148, 164);
 pub const GAP_SM: f32 = 8.0;
 pub const PIXEL_RADIUS: u8 = 2;
 

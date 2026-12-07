@@ -10,10 +10,10 @@ use eframe::egui::{
 use super::assets::{PixelAssets, PixelIcon};
 pub use super::theme::{
     ACCENT, ACCENT_DARK, ACCENT_GLOW, BACKGROUND, BORDER_STEEL, CHIP_ON, CHIP_ON_LIGHT, COPPER,
-    COPPER_LIGHT, FOCUS, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK,
-    SIDEBAR, SURFACE, SURFACE_ELEVATED, SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, YELLOW, body_font, body_text, mono_font, pixel_font, pixel_heading, pixel_text,
-    strong_font, theme,
+    COPPER_LIGHT, FOCUS, GREEN, GREEN_DARK, INK, LIVE_LED, LIVE_STRIP, PIXEL_RADIUS, PIXEL_SHADOW,
+    RED, RED_DARK, SIDEBAR, SURFACE, SURFACE_ELEVATED, SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, mono_font, pixel_font,
+    pixel_heading, pixel_text, strong_font, theme,
 };
 
 const ICON_BUTTON: f32 = 30.0;

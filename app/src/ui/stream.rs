@@ -9,7 +9,7 @@ use std::{
 
 use eframe::egui::{
     self, Align, Align2, Color32, ComboBox, CornerRadius, Layout, Rect, RichText, ScrollArea,
-    Sense, Ui,
+    Sense, Shape, Ui,
     collapsing_header::{CollapsingState, paint_default_icon},
     pos2, vec2,
 };
@@ -25,13 +25,14 @@ use super::{
     screen_notice,
     sidebar::PHOTO,
     status_color,
+    view::FOOTER_MARGIN,
     widgets::{
-        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, RED,
-        RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-        YELLOW, body_font, body_text, broadcast_button, cancel_button, focus_ring, heading, help,
-        mono_font, paint_pixel_box, paint_sprite, pixel_avatar, pixel_button, pixel_fader,
-        pixel_font, pixel_icon_button, pixel_segmented, pixel_text, pixel_toggle, section,
-        segmented_vu_meter, toggle_chip, watching,
+        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, GREEN, GREEN_DARK, INK, LIVE_LED,
+        LIVE_STRIP, PIXEL_RADIUS, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
+        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
+        cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite,
+        pixel_avatar, pixel_button, pixel_fader, pixel_font, pixel_icon_button, pixel_segmented,
+        pixel_text, pixel_toggle, section, segmented_vu_meter, toggle_chip, watching,
     },
     window_label,
 };
@@ -285,6 +286,8 @@ impl KeepApp {
     pub(super) fn quality_section(&mut self, ui: &mut Ui) {
         let id = ui.make_persistent_id("quality");
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        // No ar, o resumo dá lugar ao que está sendo enviado.
+        let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
         ui.add_space(2.0);
         ui.scope(|ui| {
             let row = ui
@@ -299,10 +302,28 @@ impl KeepApp {
                     });
                     ui.horizontal(|ui| {
                         ui.add_space(12.0 + ui.spacing().item_spacing.x);
-                        let sum = RichText::new(summary(&self.config))
-                            .font(mono_font(12.0))
-                            .color(TEXT_SECONDARY);
-                        ui.add(egui::Label::new(sum).truncate().selectable(false));
+                        let text =
+                            sent.as_ref().map_or_else(|| summary(&self.config), live_summary);
+                        let text = RichText::new(text).font(mono_font(12.0)).color(TEXT_SECONDARY);
+                        // O selo vem depois dos números; eles é que cortam.
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - 40.0).max(0.0));
+                            let line = ui.add(egui::Label::new(text).truncate().selectable(false));
+                            if let Some(status) = &sent
+                                && !status.video.encoder.is_empty()
+                            {
+                                line.on_hover_text(&status.video.encoder);
+                            }
+                        });
+                        if let Some(status) = &sent {
+                            let (tag, color) = if status.video.hardware {
+                                ("GPU", GREEN)
+                            } else {
+                                ("CPU", YELLOW)
+                            };
+                            let tag = pixel_text(tag, 9.0, color).background_color(INK);
+                            ui.add(egui::Label::new(tag).selectable(false));
+                        }
                     });
                 })
                 .response
@@ -528,45 +549,32 @@ impl KeepApp {
     }
 
     pub(super) fn controls(&mut self, ui: &mut Ui) {
-        let status = match &self.stream {
-            Stream::Live(session) => {
-                Some((session.status(), session.link.clone(), session.started))
-            }
-            _ => None,
-        };
-        #[cfg(debug_assertions)]
-        let preview_status = self.preview_live.then(|| {
-            (
-                preview_live_status(),
-                "https://keep.gg/s/preview".to_owned(),
-                now_secs().saturating_sub(254),
-            )
-        });
-        #[cfg(not(debug_assertions))]
-        let preview_status: Option<(Status, String, u64)> = None;
-
-        if let Some((status, link, started)) = status.or(preview_status) {
+        if let Some((status, link, started)) = self.live_view() {
             self.live_status(ui, &status, &link, started);
-            ui.add_space(6.0);
-            if broadcast_button(
-                ui,
-                &self.assets,
-                PixelIcon::Stop,
-                "Parar transmissão",
-                None,
-                RED,
-                RED_DARK,
-                RED,
-                self.attentive,
-            )
-            .clicked()
-            {
-                #[cfg(debug_assertions)]
+            let row = vec2(ui.available_width(), 54.0);
+            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+                self.account_photo(ui, true);
+                let hotkey_text = self.hotkey_text();
+                if broadcast_button(
+                    ui,
+                    &self.assets,
+                    PixelIcon::Stop,
+                    "Parar transmissão",
+                    hotkey_text.as_deref(),
+                    RED,
+                    RED_DARK,
+                    RED,
+                    self.attentive,
+                )
+                .clicked()
                 {
-                    self.preview_live = false;
+                    #[cfg(debug_assertions)]
+                    {
+                        self.preview_live = false;
+                    }
+                    self.stop_stream();
                 }
-                self.stop_stream();
-            }
+            });
             return;
         }
         match self.stream {
@@ -689,62 +697,40 @@ impl KeepApp {
             _ => (YELLOW, "Conectando…"),
         };
 
-        // HUD superior: LED pulsante, estado em texto, tempo no ar e espectadores.
+        // A faixa encosta nas bordas do rodapé; o fundo é pintado depois de medir.
+        let sides = ui.max_rect().x_range().expand(FOOTER_MARGIN.leftf());
+        let top = ui.cursor().top() - FOOTER_MARGIN.topf();
+        let background = ui.painter().add(Shape::Noop);
+
+        // LED, estado, tempo no ar e quem assiste.
         ui.horizontal(|ui| {
             let (led_rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            // Pisca só nos quadros que já acontecem.
             let pulse = (ui.ctx().input(|i| i.time) * 2.5).sin() > 0.0;
             ui.painter().rect_filled(led_rect, CornerRadius::ZERO, INK);
-            let led_inner = if pulse && status.phase == Phase::Live {
-                Color32::from_rgb(255, 148, 164)
-            } else {
-                phase_color
-            };
-            ui.painter().rect_filled(led_rect.shrink(1.5), CornerRadius::ZERO, led_inner);
+            let led_inner =
+                if pulse && status.phase == Phase::Live { LIVE_LED } else { phase_color };
+            ui.painter().rect_filled(led_rect.shrink(2.0), CornerRadius::ZERO, led_inner);
 
-            ui.label(pixel_text(phase_text, 14.0, phase_color));
-            ui.label(
-                RichText::new(format_elapsed(started, now_secs()))
-                    .font(mono_font(12.5))
-                    .color(TEXT_PRIMARY),
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
-                if status.phase == Phase::Live {
-                    let people = ui.label(body_text(
-                        audience(status.viewers.len(), status.connected),
-                        12.5,
-                        TEXT_SECONDARY,
-                    ));
-                    if !status.viewers.is_empty() {
-                        people.on_hover_text(status.viewers.join("\n"));
-                    }
+            let phase = pixel_text(phase_text, 14.0, phase_color);
+            ui.add(egui::Label::new(phase).selectable(false));
+            let elapsed = RichText::new(format_elapsed(started, now_secs()))
+                .font(mono_font(14.0))
+                .color(TEXT_PRIMARY);
+            ui.add(egui::Label::new(elapsed).selectable(false));
+            // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
+            if status.phase == Phase::Live {
+                let text = format!("· {}", audience(status.viewers.len(), status.connected));
+                let text = body_text(text, 13.0, TEXT_SECONDARY);
+                let people = ui.add(egui::Label::new(text).truncate().selectable(false));
+                if !status.viewers.is_empty() {
+                    people.on_hover_text(status.viewers.join("\n"));
                 }
-            });
-        });
-
-        // Medidor de áudio segmentado em LEDs pixelados
-        let level = status.audio_level.clamp(0.0, 1.0).sqrt();
-        let active_audio = self.config.audio.volume > 0
-            && (self.config.audio.microphone || self.config.audio.mode != AudioMode::Off);
-        segmented_vu_meter(ui, level, active_audio);
-
-        // Linha técnica (resolução · fps · bitrate · GPU/CPU · copiar link)
-        ui.horizontal(|ui| {
-            let details = ui.label(
-                RichText::new(quality_line(status)).font(mono_font(12.0)).color(TEXT_SECONDARY),
-            );
-            if !status.video.encoder.is_empty() {
-                details.on_hover_text(&status.video.encoder);
-            }
-            if status.video.width > 0 {
-                let hw_tag = if status.video.hardware { "GPU" } else { "CPU" };
-                let hw_color = if status.video.hardware { GREEN } else { YELLOW };
-                ui.label(pixel_text(hw_tag, 11.5, hw_color));
             }
         });
-        // Em outra linha: na janela mais estreita, os dados e o botão não cabem juntos.
-        ui.horizontal(|ui| {
+
+        let row = vec2(ui.available_width(), 24.0);
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
             // O botão mantém nome e posição; o aviso de cópia aparece ao lado.
             let fill = if self.link_copied { GREEN_DARK } else { SURFACE_ELEVATED };
             if pixel_button(
@@ -754,7 +740,7 @@ impl KeepApp {
                 "Copiar link",
                 fill,
                 INK,
-                vec2(106.0, 26.0),
+                vec2(106.0, 24.0),
             )
             .clicked()
             {
@@ -764,8 +750,16 @@ impl KeepApp {
             if self.link_copied {
                 ui.label(body_text("Link copiado", 12.0, GREEN));
             }
+            let level = status.audio_level.clamp(0.0, 1.0).sqrt();
+            let active_audio = self.config.audio.volume > 0
+                && (self.config.audio.microphone || self.config.audio.mode != AudioMode::Off);
+            segmented_vu_meter(ui, level, active_audio);
         });
+        ui.add_space(4.0);
 
+        let strip = Rect::from_x_y_ranges(sides, top..=ui.cursor().top());
+        ui.painter().set(background, live_strip(strip));
+        ui.add_space(4.0);
         let warnings = live_warnings(status);
         if let Some((worst, others)) = warnings.split_first() {
             ui.colored_label(YELLOW, *worst);
@@ -781,6 +775,21 @@ impl KeepApp {
         }
     }
 
+    /// A transmissão no ar (ou a prévia dela): estado, link e início.
+    fn live_view(&self) -> Option<(Status, String, u64)> {
+        #[cfg(debug_assertions)]
+        if self.preview_live {
+            let started = now_secs().saturating_sub(254);
+            return Some((preview_live_status(), "https://keep.gg/s/preview".to_owned(), started));
+        }
+        match &self.stream {
+            Stream::Live(session) => {
+                Some((session.status(), session.link.clone(), session.started))
+            }
+            _ => None,
+        }
+    }
+
     fn is_live_or_preview(&self) -> bool {
         #[cfg(debug_assertions)]
         if self.preview_live {
@@ -788,6 +797,27 @@ impl KeepApp {
         }
         matches!(self.stream, Stream::Live(_))
     }
+}
+
+/// O fundo da faixa ao vivo: vermelho-escuro pontilhado, com um filete em cima.
+fn live_strip(rect: Rect) -> Shape {
+    let mut mesh = egui::Mesh::default();
+    mesh.add_colored_rect(rect, LIVE_STRIP);
+    let dot = RED.gamma_multiply(0.18);
+    let mut y = rect.top() + 2.0;
+    while y < rect.bottom() - 2.0 {
+        let mut x = rect.left() + 2.0;
+        while x < rect.right() {
+            mesh.add_colored_rect(Rect::from_min_size(pos2(x, y), vec2(1.0, 1.0)), dot);
+            x += 4.0;
+        }
+        y += 4.0;
+    }
+    let line = Rect::from_min_size(rect.min, vec2(rect.width(), 2.0));
+    mesh.add_colored_rect(line, RED);
+    let base = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max);
+    mesh.add_colored_rect(base, INK);
+    Shape::mesh(mesh)
 }
 
 /// Em que parte da lista de apps um programa aparece.
@@ -1071,7 +1101,8 @@ fn mode_help(mode: AudioMode) -> &'static str {
 /// Quantos assistem e, se alguém ainda não recebe o vídeo, quantos.
 fn audience(viewers: usize, connected: u32) -> String {
     match viewers.saturating_sub(connected as usize) {
-        0 => watching(viewers),
+        0 if viewers == 0 => watching(viewers),
+        0 => format!("{viewers} assistindo"),
         waiting => format!("{viewers} na sala · {waiting} ainda sem vídeo"),
     }
 }
@@ -1102,8 +1133,8 @@ fn more_warnings(extra: usize) -> Option<String> {
     }
 }
 
-/// Tamanho, fluidez e limite do vídeo.
-fn quality_line(status: &Status) -> String {
+/// Tamanho, fluidez e limite do vídeo que está sendo enviado.
+fn live_summary(status: &Status) -> String {
     let video = &status.video;
     let sent = format!("{:.1}", status.bitrate_kbps as f32 / 1000.0).replace('.', ",");
     format!("{}×{} · {} fps · {sent} Mbps", video.width, video.height, video.fps)
@@ -1325,10 +1356,10 @@ mod tests {
     #[test]
     fn says_who_is_still_without_video() {
         assert_eq!(audience(0, 0), "ninguém assistindo");
-        assert_eq!(audience(2, 2), "2 pessoas assistindo");
+        assert_eq!(audience(2, 2), "2 assistindo");
         assert_eq!(audience(2, 1), "2 na sala · 1 ainda sem vídeo");
         assert_eq!(audience(3, 0), "3 na sala · 3 ainda sem vídeo");
-        assert_eq!(audience(1, 2), "1 pessoa assistindo");
+        assert_eq!(audience(1, 2), "1 assistindo");
     }
 
     #[test]
@@ -1366,7 +1397,7 @@ mod tests {
         status.video.height = 1080;
         status.video.fps = 60;
         status.video.encoder = "NVIDIA H.264 Encoder MFT".to_owned();
-        assert_eq!(quality_line(&status), "1920×1080 · 60 fps · 7,9 Mbps");
+        assert_eq!(live_summary(&status), "1920×1080 · 60 fps · 7,9 Mbps");
     }
 
     #[test]

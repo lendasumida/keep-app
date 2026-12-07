@@ -711,6 +711,45 @@ mod controls {
         assert!(right <= 440.0 - 14.0, "{right}");
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_air_the_live_strip_sits_right_above_the_stop_button() {
+        let mut app = ready();
+        app.preview_live = true;
+        let audio = position(&mut app, "ÁUDIO, WASAPI").y;
+        let live = position(&mut app, "AO VIVO").y;
+        let copy = position(&mut app, "Copiar link").y;
+        let stop = position(&mut app, STOP).y;
+        assert!(audio < live && live < copy && copy < stop, "{audio} {live} {copy} {stop}");
+        assert!(shows(&mut app, "· 3 assistindo"));
+        assert!(shows(&mut app, "Conta"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_air_the_numbers_move_under_quality() {
+        let mut app = ready();
+        app.preview_live = true;
+        let quality = position(&mut app, "QUALIDADE").y;
+        let numbers = position(&mut app, "1920×1080 · 60 fps · 7,9 Mbps").y;
+        let audio = position(&mut app, "ÁUDIO, WASAPI").y;
+        assert!(numbers > quality && numbers < audio);
+        assert!(shows(&mut app, "GPU"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn on_air_the_footer_stays_inside_the_smallest_window() {
+        let mut app = ready();
+        app.preview_live = true;
+        app.link_copied = true;
+        app.hotkey = Some((Some(Hotkey::default()), true));
+        for label in ["Copiar link", "Parar transmissão (Ctrl+Shift+F9)", "· 3 assistindo"] {
+            let (left, right) = spans_at_width(&mut app, label, 440.0)[0];
+            assert!(left >= 68.0 && right <= 440.0 - 14.0, "{label}: {left}..{right}");
+        }
+    }
+
     #[test]
     fn the_screen_reads_server_then_screen_then_audio() {
         let mut app = ready();
