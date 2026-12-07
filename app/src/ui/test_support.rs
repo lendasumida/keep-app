@@ -244,9 +244,24 @@ pub(super) const SIZE: egui::Vec2 = egui::vec2(480.0, 1600.0);
 
 /// Desenha um quadro inteiro da janela, entregando `events`.
 pub(super) fn draw(app: &mut KeepApp, events: Vec<egui::Event>) -> egui::FullOutput {
+    draw_sized(app, events, SIZE)
+}
+
+/// Como [`draw`] sem eventos, numa janela de outra largura. A largura vale só para este
+/// quadro: quem mede depois deve usar [`spans_at_width`].
+pub(super) fn draw_at_width(app: &mut KeepApp, width: f32) -> egui::FullOutput {
+    draw_sized(app, Vec::new(), egui::vec2(width, SIZE.y))
+}
+
+/// Como [`draw`], numa janela de qualquer tamanho.
+pub(super) fn draw_sized(
+    app: &mut KeepApp,
+    events: Vec<egui::Event>,
+    size: egui::Vec2,
+) -> egui::FullOutput {
     let context = app.mailbox.context.clone();
     context.enable_accesskit();
-    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE));
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
     let input = egui::RawInput { events, screen_rect, focused: true, ..Default::default() };
     let mut output = context.run_ui(input, |ui| app.draw(ui));
     output.textures_delta.clear();
@@ -351,6 +366,35 @@ pub(super) fn spans(app: &mut KeepApp, label: &str) -> Vec<(f32, f32)> {
         .filter_map(accesskit::Node::bounds)
         .map(|bounds| (bounds.x0 as f32, bounds.x1 as f32))
         .collect()
+}
+
+/// Os retângulos de tudo o que se chama `label`, numa janela do tamanho `size`.
+pub(super) fn rects_at(app: &mut KeepApp, label: &str, size: egui::Vec2) -> Vec<egui::Rect> {
+    for _ in 0..3 {
+        draw_sized(app, Vec::new(), size);
+    }
+    let output = draw_sized(app, Vec::new(), size);
+    let update = output.platform_output.accesskit_update.expect("árvore para leitores de tela");
+    update
+        .nodes
+        .iter()
+        .filter(|(_, node)| name(node) == Some(label))
+        .filter_map(|(_, node)| node.bounds())
+        .map(|b| {
+            egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            )
+        })
+        .collect()
+}
+
+/// Como [`spans`], numa janela de outra largura.
+pub(super) fn spans_at_width(app: &mut KeepApp, label: &str, width: f32) -> Vec<(f32, f32)> {
+    for _ in 0..3 {
+        draw_at_width(app, width);
+    }
+    rects_at(app, label, egui::vec2(width, SIZE.y)).iter().map(|r| (r.left(), r.right())).collect()
 }
 
 /// Cada grupo de opções à vista, com o nome do grupo e os das opções.

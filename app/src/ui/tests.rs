@@ -604,12 +604,13 @@ mod controls {
     };
 
     use eframe::egui::{
-        Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
+        self, Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
         text_edit::TextEditState,
     };
     use keep::{
         account::{Account, Restored},
-        config::{Config, SavedSource},
+        audio::sessions::AudioApp,
+        config::{AudioMode, Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
         server::{
@@ -661,6 +662,106 @@ mod controls {
         let audio = position(&mut app, "MESA DE ÁUDIO, WASAPI").y;
         assert!(video < capture && capture < quality && quality < audio);
         assert!(!texts(&mut app).iter().any(|text| text.starts_with("Proporção")));
+    }
+
+    fn app_entry(exe: &str, playing: bool) -> AudioApp {
+        AudioApp { exe: exe.to_owned(), playing }
+    }
+
+    #[test]
+    fn the_volume_and_microphone_rows_stay_put_in_every_audio_mode() {
+        let mut app = ready();
+        let in_apps = position(&mut app, "Volume da transmissão").y;
+        let mic_apps = position(&mut app, "Incluir meu microfone").y;
+        for mode in [AudioMode::System, AudioMode::SystemExcept, AudioMode::Off] {
+            app.config.audio.mode = mode;
+            assert_eq!(position(&mut app, "Volume da transmissão").y, in_apps, "{mode:?}");
+            assert_eq!(position(&mut app, "Incluir meu microfone").y, mic_apps, "{mode:?}");
+        }
+        assert!(mic_apps > in_apps, "o microfone fica na linha de baixo");
+    }
+
+    #[test]
+    fn with_no_apps_the_list_explains_and_the_volume_is_still_there() {
+        let mut app = ready();
+        app.apps.clear();
+        app.config.audio.apps.clear();
+        assert!(shows(&mut app, "Os programas aparecem aqui quando usam o som."));
+        assert!(shows(&mut app, "Volume da transmissão"));
+    }
+
+    #[test]
+    fn a_long_app_name_is_shortened_and_stays_inside_the_window() {
+        let long = format!("{}.exe", "programa-com-nome-enorme-".repeat(4));
+        let mut app = ready();
+        app.apps = vec![app_entry(&long, true)];
+        let name = AudioApp::display_name(&long);
+        let (left, right) = spans_at_width(&mut app, &name, 440.0)[0];
+        assert!(left >= 0.0 && right <= 440.0 - 14.0, "{left}..{right}");
+    }
+
+    #[test]
+    fn the_volume_and_microphone_rows_are_in_sight_without_scrolling() {
+        // Com o topo e os painéis de hoje não cabe em 760; apertar quando eles saírem.
+        let size = egui::vec2(500.0, 860.0);
+        let mut app = ready();
+        app.apps = (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect();
+        for marked in [false, true] {
+            if marked {
+                app.config.audio.apps.insert("app00.exe".into());
+            }
+            for mode in [AudioMode::Apps, AudioMode::System, AudioMode::SystemExcept] {
+                app.config.audio.mode = mode;
+                let mic = rects_at(&mut app, "Incluir meu microfone", size)[0];
+                let footer = rects_at(&mut app, "Avisar no chat do Discord", size)[0];
+                assert!(mic.bottom() <= footer.top(), "{mode:?}: {mic:?} sob {footer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn in_the_smallest_window_the_app_list_keeps_a_usable_height() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = ready();
+        app.apps = (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect();
+        let first = rects_at(&mut app, "App00", size)[0];
+        let volume = rects_at(&mut app, "Volume da transmissão", size)[0];
+        assert!(volume.top() - first.top() >= 100.0, "{first:?} {volume:?}");
+    }
+
+    #[test]
+    fn scrolling_the_smallest_window_does_not_stretch_the_app_list() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = ready();
+        let height = |app: &mut KeepApp| {
+            let heading = rects_at(app, "MESA DE \u{c1}UDIO, WASAPI", size)[0];
+            rects_at(app, "Volume da transmiss\u{e3}o", size)[0].top() - heading.top()
+        };
+        let before = height(&mut app);
+        let over_the_page = egui::pos2(250.0, 200.0);
+        draw_sized(&mut app, vec![egui::Event::PointerMoved(over_the_page)], size);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -2000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::default(),
+        };
+        draw_sized(&mut app, vec![wheel], size);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        assert_eq!(height(&mut app), before);
+    }
+
+    #[test]
+    fn marking_an_app_in_the_list_keeps_it_in_the_selection() {
+        let mut app = ready();
+        app.apps = vec![app_entry("jogo.exe", true)];
+        click(&mut app, "Jogo");
+        assert!(app.config.audio.apps.contains("jogo.exe"));
+        click(&mut app, "Jogo");
+        assert!(app.config.audio.apps.is_empty());
     }
 
     #[test]

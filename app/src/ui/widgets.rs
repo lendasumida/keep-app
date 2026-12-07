@@ -469,45 +469,8 @@ pub fn pixel_switch(
     active_color: Color32,
 ) -> Response {
     ui.horizontal(|ui| {
-        let (switch_rect, response) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *checked, label)
-        });
-        if response.clicked() {
-            *checked = !*checked;
-        }
+        let response = pixel_toggle(ui, checked, label, active_color);
         let enabled = ui.is_enabled();
-        let housing_fill = if !enabled {
-            SURFACE_SUNKEN
-        } else if *checked {
-            active_color.gamma_multiply(0.32)
-        } else {
-            SURFACE_SUNKEN
-        };
-        let border = if response.hovered() && enabled { ACCENT_GLOW } else { INK };
-        paint_pixel_box(ui, switch_rect, housing_fill, border, None, None, None);
-
-        let knob_x = if *checked { switch_rect.right() - 15.0 } else { switch_rect.left() + 3.0 };
-        let knob_rect =
-            Rect::from_min_size(pos2(knob_x, switch_rect.top() + 3.0), vec2(12.0, 12.0));
-        let knob_color = if !enabled {
-            BORDER_STEEL
-        } else if *checked {
-            active_color
-        } else {
-            TEXT_MUTED
-        };
-        paint_pixel_box(
-            ui,
-            knob_rect,
-            knob_color,
-            INK,
-            Some(TEXT_PRIMARY.gamma_multiply(0.45)),
-            None,
-            None,
-        );
-        focus_ring(ui, &response, switch_rect, CornerRadius::same(PIXEL_RADIUS));
-
         let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
         let text_response =
             // Clicável, mas sem foco próprio: o interruptor é um só ponto do Tab.
@@ -518,6 +481,53 @@ pub fn pixel_switch(
         response | text_response
     })
     .inner
+}
+
+/// Só o interruptor, sem texto ao lado; `label` é o nome dele para leitores de tela.
+pub fn pixel_toggle(
+    ui: &mut Ui,
+    checked: &mut bool,
+    label: &str,
+    active_color: Color32,
+) -> Response {
+    let (switch_rect, response) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *checked, label)
+    });
+    if response.clicked() {
+        *checked = !*checked;
+    }
+    let enabled = ui.is_enabled();
+    let housing_fill = if !enabled {
+        SURFACE_SUNKEN
+    } else if *checked {
+        active_color.gamma_multiply(0.32)
+    } else {
+        SURFACE_SUNKEN
+    };
+    let border = if response.hovered() && enabled { ACCENT_GLOW } else { INK };
+    paint_pixel_box(ui, switch_rect, housing_fill, border, None, None, None);
+
+    let knob_x = if *checked { switch_rect.right() - 15.0 } else { switch_rect.left() + 3.0 };
+    let knob_rect = Rect::from_min_size(pos2(knob_x, switch_rect.top() + 3.0), vec2(12.0, 12.0));
+    let knob_color = if !enabled {
+        BORDER_STEEL
+    } else if *checked {
+        active_color
+    } else {
+        TEXT_MUTED
+    };
+    paint_pixel_box(
+        ui,
+        knob_rect,
+        knob_color,
+        INK,
+        Some(TEXT_PRIMARY.gamma_multiply(0.45)),
+        None,
+        None,
+    );
+    focus_ring(ui, &response, switch_rect, CornerRadius::same(PIXEL_RADIUS));
+    response
 }
 
 /// Banco de teclas segmentado em pixel art (ex.: `720p | 1080p | Original`).
