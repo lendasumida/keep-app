@@ -58,8 +58,18 @@ impl KeepApp {
             mailbox.post(Event::Guilds(pending, result, Box::new(account)));
         }) {
             self.guilds_request = Some(request);
-        } else if !matches!(self.guilds, Some((_, Ok(_)))) {
-            self.guilds = Some((Instant::now(), Err(TASK_FAILED.to_owned())));
+        } else {
+            self.guilds_failed(TASK_FAILED.to_owned());
+        }
+    }
+
+    /// Uma lista boa continua valendo até o próximo intervalo; sem ela, o erro aparece.
+    fn guilds_failed(&mut self, error: String) {
+        if let Some((at, Ok(_))) = &mut self.guilds {
+            log::warn!("lista de servidores não atualizada: {error}");
+            *at = Instant::now();
+        } else {
+            self.guilds = Some((Instant::now(), Err(error)));
         }
     }
 
@@ -80,20 +90,22 @@ impl KeepApp {
             return;
         }
         current.adopt(account);
-        match result {
+        let error = match result {
+            Ok(list) => {
+                self.guilds = Some((Instant::now(), Ok(list)));
+                return;
+            }
+            Err(error) => error,
+        };
+        let expired = error.downcast_ref::<Unauthorized>().is_some();
+        let message = capitalize(&format!("{error:#}"));
+        if !expired {
+            self.guilds_failed(message);
+        } else if !matches!(self.stream, Stream::Idle) {
             // No ar a conta fica: sair tiraria da tela o botão de parar.
-            Err(error)
-                if error.downcast_ref::<Unauthorized>().is_some()
-                    && matches!(self.stream, Stream::Idle) =>
-            {
-                if self.log_out() {
-                    self.fail(capitalize(&format!("{error:#}")));
-                }
-            }
-            result => {
-                let result = result.map_err(|error| capitalize(&format!("{error:#}")));
-                self.guilds = Some((Instant::now(), result));
-            }
+            self.guilds = Some((Instant::now(), Err(message)));
+        } else if self.log_out() {
+            self.fail(message);
         }
     }
 
@@ -159,6 +171,8 @@ impl KeepApp {
             return Ok(id);
         }
         if matches!(self.guilds, Some((_, Ok(_)))) {
+            // Na bandeja ninguém desenha o painel, que é quem renova a lista.
+            self.refresh_guilds(false);
             return Err(NO_SERVER);
         }
         self.refresh_guilds(true);
@@ -234,6 +248,11 @@ impl KeepApp {
                 .truncate()
                 .selected_text(name)
                 .show_ui(ui, |ui| {
+                    // A lista aberta é outra área, que não se desabilita com o seletor.
+                    if !idle {
+                        ui.close();
+                        return;
+                    }
                     for guild in self.streamable_guilds() {
                         let selected = current.as_ref() == Some(&guild.id);
                         // Dois servidores podem ter o mesmo nome.
@@ -245,7 +264,7 @@ impl KeepApp {
                     }
                 });
         });
-        if let Some(id) = chosen {
+        if let Some(id) = chosen.filter(|_| idle) {
             self.config.guild_id = Some(id);
             self.guild_notice = None;
         }

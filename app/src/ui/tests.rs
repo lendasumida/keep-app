@@ -1125,6 +1125,71 @@ mod controls {
         assert!(shows(&mut app, GONE));
     }
 
+    /// Envelhece a lista até a hora de consultar de novo.
+    fn age_guilds(app: &mut KeepApp) {
+        let old = Instant::now().checked_sub(Duration::from_secs(5 * 60)).unwrap();
+        app.guilds.as_mut().expect("há uma lista").0 = old;
+    }
+
+    /// A lista boa continua lá, contando como recém-consultada.
+    fn keeps_a_fresh_list(app: &KeepApp) -> bool {
+        matches!(&app.guilds, Some((at, Ok(_))) if at.elapsed() < Duration::from_secs(60))
+    }
+
+    #[test]
+    fn a_server_list_left_open_cannot_change_the_choice_of_a_live() {
+        let mut app = two_servers();
+        click(&mut app, "Servidor A");
+        let other = position(&mut app, "Servidor B");
+        let mouse = |pressed| eframe::egui::Event::PointerButton {
+            pos: other,
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(&mut app, vec![eframe::egui::Event::PointerMoved(other)]);
+        draw(&mut app, vec![mouse(true)]);
+        // O atalho começa a transmissão com a lista aberta e o botão apertado.
+        on_air(&mut app);
+        draw(&mut app, vec![mouse(false)]);
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert!(!shows(&mut app, "Servidor B"), "a lista fecha");
+    }
+
+    #[test]
+    fn a_failed_periodic_refresh_keeps_the_good_list() {
+        let mut app = two_servers();
+        age_guilds(&mut app);
+        guilds_arrive(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(keeps_a_fresh_list(&app));
+        assert!(shows(&mut app, "Servidor A"));
+        assert!(!shows(&mut app, "Tentar de novo"));
+        assert!(app.guilds_request.is_none(), "espera o próximo intervalo");
+    }
+
+    #[test]
+    fn a_refresh_that_cannot_start_waits_for_the_next_interval() {
+        let mut app = app_without_tasks();
+        app.account = Some(Account::preview());
+        set_guilds(&mut app, vec![approved("1", "Servidor A")]);
+        age_guilds(&mut app);
+        app.refresh_guilds(false);
+        assert!(keeps_a_fresh_list(&app));
+    }
+
+    #[test]
+    fn the_shortcut_asks_again_when_an_old_list_has_no_server() {
+        let mut app = ready();
+        set_guilds(&mut app, Vec::new());
+        from_the_tray(&mut app);
+        assert!(app.guilds_request.is_none(), "a lista é nova");
+        age_guilds(&mut app);
+        from_the_tray(&mut app);
+        assert!(app.guilds_request.is_some());
+        assert_eq!(app.error.as_deref(), Some(NO_SERVER));
+        assert!(started().is_empty());
+    }
+
     #[test]
     fn without_servers_an_admin_is_offered_to_add_keep() {
         let mut app = ready();
