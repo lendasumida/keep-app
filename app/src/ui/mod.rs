@@ -15,6 +15,7 @@ mod sidebar;
 mod stream;
 mod tasks;
 mod theme;
+mod transition;
 mod updates;
 mod view;
 mod widgets;
@@ -33,6 +34,7 @@ use owner::OwnerArea;
 #[cfg(test)]
 use tasks::Task;
 use tasks::{Event, Mailbox, start_thread};
+use transition::Transition;
 use updates::{PREPARE_FAILED, check_failed_text};
 
 use std::{
@@ -211,6 +213,10 @@ pub struct KeepApp {
     system: System,
     events: mpsc::Receiver<Event>,
     screen: Screen,
+    /// Presente enquanto uma tela se dissolve na outra.
+    transition: Option<Transition>,
+    /// Os efeitos de animação do Windows: desligados, a troca é seca.
+    animations: bool,
     config: Config,
     saved: Config,
     /// A foto do rodapé foi clicada: as Configurações abrem na conta.
@@ -334,6 +340,17 @@ pub struct KeepApp {
 }
 
 impl KeepApp {
+    /// Troca de tela na hora; com as animações ligadas, a anterior se dissolve na nova.
+    fn go_to(&mut self, screen: Screen, now: f64) {
+        if self.screen == screen {
+            return;
+        }
+        let from = std::mem::replace(&mut self.screen, screen);
+        if self.animations {
+            self.transition = Some(Transition { from, started: now });
+        }
+    }
+
     /// O aviso fica no site do servidor configurado.
     fn open_privacy(&mut self) {
         let opened = self
@@ -376,6 +393,7 @@ impl KeepApp {
         let assets = Arc::new(assets::PixelAssets::load(&cc.egui_ctx));
         let mut app = Self::blank(mailbox, events, Config::load(), assets);
         app.frame_handle = frame_handle;
+        app.animations = transition::animations_enabled();
         #[cfg(debug_assertions)]
         {
             app.preview = preview::Preview::from_env();
@@ -428,6 +446,8 @@ impl KeepApp {
             system: System::WINDOWS,
             events,
             screen: Screen::Stream,
+            transition: None,
+            animations: false,
             show_account: false,
             saved: config.clone(),
             server_cache: RefCell::new(None),

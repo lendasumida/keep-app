@@ -20,13 +20,16 @@ impl KeepApp {
         if self.restarting || self.closing.is_some() {
             ui.disable();
         }
+        let now = ui.input(|i| i.time);
+        // A área toda da janela, onde os blocos da transição são pintados.
+        let area = ui.max_rect();
         // Antes de tudo: as teclas apertadas agora são do novo atalho.
         self.capture_hotkey(ui);
         if self.screen != Screen::Stream && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Com uma lista aberta ou um campo em edição, o Esc é deles.
             let busy = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
             if !busy {
-                self.screen = Screen::Stream;
+                self.go_to(Screen::Stream, now);
             }
         }
         let header_frame =
@@ -39,8 +42,22 @@ impl KeepApp {
         // O Esc acima só marca a saída; quem apaga o que a tela guardava é isto.
         self.close_guild_admin_if_away();
 
+        // Até a metade da transição, a tela à vista ainda é a anterior, e não aceita
+        // cliques nem teclas.
+        let mut shown = self.screen;
+        if let Some(transition) = &self.transition {
+            match super::transition::progress(transition, now) {
+                Some(progress) if !super::transition::shows_destination(progress) => {
+                    shown = transition.from;
+                    ui.visuals_mut().disabled_alpha = 1.0;
+                    ui.disable();
+                }
+                Some(_) => {}
+                None => self.transition = None,
+            }
+        }
         // As outras telas cobrem a janela: sem a barra lateral e sem o rodapé.
-        match self.screen {
+        match shown {
             Screen::Stream => {
                 // Antes das outras áreas, para ocupar a altura toda.
                 self.sidebar(ui);
@@ -69,20 +86,29 @@ impl KeepApp {
         let body =
             egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(14, 12));
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
-            ScrollArea::vertical().id_salt(self.screen).auto_shrink(false).show(ui, |ui| {
+            ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 self.messages(ui);
-                match self.screen {
+                match shown {
                     Screen::Stream if signed_in => self.stream_screen(ui),
                     Screen::Stream => self.welcome(ui),
                     Screen::Settings => self.settings_screen(ui),
-                    Screen::Guild => self.guild_screen(ui),
+                    // Ao sair, o que a tela do servidor guardava já foi apagado.
+                    Screen::Guild if self.guild_admin.is_some() => self.guild_screen(ui),
+                    Screen::Guild => {}
                 }
             });
         });
         // A barra lateral e o rodapé podem ter trocado de tela neste quadro.
         self.close_guild_admin_if_away();
         self.leave_owner_area_if_away();
+        if let Some(transition) = &self.transition
+            && let Some(progress) = super::transition::progress(transition, now)
+        {
+            let seed = transition.started.to_bits();
+            super::transition::paint(&super::frame::overlay(ui), area, progress, seed);
+            ui.ctx().request_repaint();
+        }
         // Por último, para ficar por cima de tudo: a borda da janela.
         let focused = ui.input(|i| i.viewport().focused != Some(false));
         super::frame::paint_border(ui, focused);

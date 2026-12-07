@@ -77,12 +77,16 @@ pub(super) fn colorref(color: Color32) -> u32 {
     u32::from(color.r()) | u32::from(color.g()) << 8 | u32::from(color.b()) << 16
 }
 
+/// A camada por cima da janela. O que for pintado antes da borda fica por baixo dela.
+pub(super) fn overlay(ui: &egui::Ui) -> egui::Painter {
+    ui.ctx()
+        .layer_painter(LayerId::new(Order::Foreground, ui.make_persistent_id("keep-window-frame")))
+}
+
 /// Borda interna da janela por cima de tudo, igual nas duas versões do Windows.
 pub(super) fn paint_border(ui: &egui::Ui, focused: bool) {
-    let ctx = ui.ctx();
-    let rect = ctx.content_rect();
-    let painter = ctx
-        .layer_painter(LayerId::new(Order::Foreground, ui.make_persistent_id("keep-window-frame")));
+    let rect = ui.ctx().content_rect();
+    let painter = overlay(ui);
     let (_, _, color) = colors(focused);
     painter.rect_stroke(rect, 0.0, Stroke::new(3.0, INK), StrokeKind::Inside);
     painter.rect_stroke(rect.shrink(1.5), 0.0, Stroke::new(1.5, color), StrokeKind::Inside);

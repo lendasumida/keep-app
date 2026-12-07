@@ -61,7 +61,7 @@ impl KeepApp {
             if pixel_icon_button(ui, &self.assets, PixelIcon::Gear, "Configurações", false)
                 .clicked()
             {
-                self.screen = Screen::Settings;
+                self.go_to(Screen::Settings, ui.input(|i| i.time));
             }
         });
 
@@ -657,7 +657,7 @@ impl KeepApp {
         focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.on_hover_text("Conta").clicked() {
-            self.screen = Screen::Settings;
+            self.go_to(Screen::Settings, ui.input(|i| i.time));
             self.show_account = true;
         }
     }

@@ -165,7 +165,7 @@ impl KeepApp {
         self.close_guild_admin();
         self.leave_for_stream();
         self.guild_admin = Some(GuildAdmin { guild_id, ..GuildAdmin::default() });
-        self.screen = Screen::Guild;
+        self.go_to(Screen::Guild, self.mailbox.context.input(|i| i.time));
         // A situação mostrada é a de agora, não a de minutos atrás.
         self.reload_guilds();
     }
@@ -182,7 +182,7 @@ impl KeepApp {
             self.forget_token_field();
         }
         if self.screen == Screen::Guild {
-            self.screen = Screen::Stream;
+            self.go_to(Screen::Stream, self.mailbox.context.input(|i| i.time));
         }
     }
 

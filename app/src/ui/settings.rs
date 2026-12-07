@@ -25,7 +25,7 @@ use super::{
 impl KeepApp {
     pub(super) fn settings_header(&mut self, ui: &mut Ui) {
         if self.screen_header(ui, "CONFIGURAÇÕES", false) {
-            self.screen = Screen::Stream;
+            self.go_to(Screen::Stream, ui.input(|i| i.time));
         }
     }
 

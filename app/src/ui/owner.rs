@@ -260,7 +260,10 @@ impl KeepApp {
     /// A linha dos servidores, dentro da parte do dono. A lista é pedida com ela fechada,
     /// para o resumo contar os pedidos.
     pub(super) fn owner_settings(&mut self, ui: &mut Ui) {
-        self.refresh_owner_guilds();
+        // De saída, as Configurações ainda são desenhadas por um instante: nada é pedido.
+        if self.screen == Screen::Settings {
+            self.refresh_owner_guilds();
+        }
         let pending = match &self.owner_guilds {
             Some(Ok(guilds)) => {
                 guilds.iter().filter(|guild| guild.keep == KeepState::Pending).count()

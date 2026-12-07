@@ -1038,6 +1038,52 @@ mod controls {
     }
 
     #[test]
+    fn opening_the_settings_dissolves_and_lands_on_them() {
+        let mut app = ready();
+        app.animations = true;
+        click(&mut app, "Configurações");
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(app.transition.is_some());
+        wait(&mut app, 0.5);
+        assert!(app.transition.is_none());
+        assert!(shows(&mut app, "CONTA"));
+    }
+
+    #[test]
+    fn esc_goes_back_with_the_same_transition() {
+        let mut app = ready();
+        app.animations = true;
+        click(&mut app, "Configurações");
+        wait(&mut app, 0.5);
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.transition.is_some());
+    }
+
+    #[test]
+    fn a_click_in_the_first_half_does_not_reach_the_screen_that_is_leaving() {
+        let mut app = ready();
+        let chip = position(&mut app, "Avisar no chat");
+        let before = app.config.announce;
+        app.animations = true;
+        click(&mut app, "Configurações");
+        click_at(&mut app, chip);
+        assert_eq!(app.config.announce, before);
+        wait(&mut app, 0.5);
+        assert!(app.transition.is_none());
+        assert_eq!(app.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn leaving_with_the_transition_does_not_ask_the_owner_list_again() {
+        let mut app = owner_area(Vec::new());
+        app.animations = true;
+        click(&mut app, "Voltar (Esc)");
+        wait(&mut app, 0.5);
+        assert!(started().is_empty());
+    }
+
+    #[test]
     fn the_settings_open_and_close_with_the_buttons_and_esc() {
         let mut app = ready();
         click(&mut app, "Configurações");
