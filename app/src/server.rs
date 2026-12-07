@@ -222,6 +222,10 @@ pub struct Guild {
     /// Em milissegundos desde 1970; só na área do dono.
     #[serde(default)]
     pub requested_at: Option<u64>,
+    /// Veio das variáveis do ambiente e usa o direito à retransmissão do dono, mesmo com
+    /// conta própria ligada; só na área do dono.
+    #[serde(default)]
+    pub legacy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

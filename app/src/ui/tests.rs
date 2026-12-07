@@ -2881,6 +2881,8 @@ mod controls {
     const REJECT: &str = "Recusar";
     const BLOCK: &str = "Bloquear";
     const UNBLOCK: &str = "Desbloquear";
+    const LEGACY_WARNING: &str = "Este servidor veio com a sua retransmissão. Bloquear tira esse \
+                                  direito para sempre: desbloquear não devolve.";
 
     fn asked_by_someone(id: &str, name: &str) -> Guild {
         Guild {
@@ -3078,20 +3080,73 @@ mod controls {
 
     #[test]
     fn blocking_a_server_on_my_relay_says_it_is_for_good() {
-        let warning = "Este servidor usa a sua retransmissão. Bloquear a desliga dele para \
-                       sempre: desbloquear não devolve.";
-        let legacy = Guild { turn: TurnSource::Legacy, ..seen_as("5", "Meu", KeepState::Approved) };
+        let legacy = Guild {
+            turn: TurnSource::Legacy,
+            legacy: true,
+            ..seen_as("5", "Meu", KeepState::Approved)
+        };
         let mut app = owner_area(vec![legacy]);
-        assert!(!shows(&mut app, warning));
+        assert!(!shows(&mut app, LEGACY_WARNING));
         click(&mut app, BLOCK);
-        assert!(shows(&mut app, warning));
+        assert!(shows(&mut app, LEGACY_WARNING));
         assert_eq!(deciding(&app), None);
 
         let own = Guild { turn: TurnSource::Own, ..seen_as("5", "Outro", KeepState::Approved) };
         let mut app = owner_area(vec![own]);
         click(&mut app, BLOCK);
-        assert!(!shows(&mut app, warning));
+        assert!(!shows(&mut app, LEGACY_WARNING));
         assert!(shows(&mut app, "A conta Cloudflare dele é desconectada."));
+    }
+
+    #[test]
+    fn a_migrated_server_with_its_own_account_still_warns_about_my_relay() {
+        let moved = Guild {
+            turn: TurnSource::Own,
+            legacy: true,
+            ..seen_as("5", "Meu", KeepState::Approved)
+        };
+        let mut app = owner_area(vec![moved]);
+        click(&mut app, BLOCK);
+        assert!(shows(&mut app, LEGACY_WARNING));
+        assert!(shows(&mut app, "A conta Cloudflare dele é desconectada."));
+    }
+
+    /// Os botões de bloquear, armados ou não, de cima para baixo.
+    fn block_buttons(app: &mut KeepApp) -> Vec<eframe::egui::Pos2> {
+        let mut found = button_positions(app, BLOCK);
+        found.extend(button_positions(app, CONFIRM));
+        found.sort_by(|a, b| a.y.total_cmp(&b.y));
+        found
+    }
+
+    #[test]
+    fn arming_another_server_does_not_move_its_button() {
+        let mut app = owner_area(vec![
+            seen_as("4", "Servidor D", KeepState::Approved),
+            seen_as("5", "Servidor E", KeepState::Approved),
+            seen_as("6", "Servidor F", KeepState::Approved),
+        ]);
+        // Para baixo e de volta: o aviso que sai de um não pode puxar os de baixo.
+        for target in [0, 1, 2, 0, 2, 1] {
+            let before = block_buttons(&mut app);
+            click_at(&mut app, before[target]);
+            let after = block_buttons(&mut app);
+            for index in 0..=target {
+                assert_eq!(after[index].y, before[index].y, "servidor {target}, botão {index}");
+            }
+            assert_eq!(button_position(&mut app, CONFIRM).y, before[target].y);
+        }
+    }
+
+    #[test]
+    fn leaving_the_settings_forgets_why_a_decision_failed() {
+        let mut app = owner_area(vec![asked_by_someone("5", "Servidor E")]);
+        click(&mut app, APPROVE);
+        decided(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, "Sem rede"));
+        click(&mut app, "Voltar (Esc)");
+        click(&mut app, "Configurações");
+        assert!(!shows(&mut app, "Sem rede"));
     }
 
     #[test]

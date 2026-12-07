@@ -157,6 +157,7 @@ pub(super) fn guild(id: &str, name: &str, keep: KeepState, is_admin: bool) -> Gu
         install_url: None,
         requested_by: None,
         requested_at: None,
+        legacy: false,
     }
 }
 
@@ -359,6 +360,18 @@ pub(super) fn radio_groups(app: &mut KeepApp) -> Vec<(String, Vec<String>)> {
 /// Onde está o único controle chamado `label`.
 pub(super) fn position(app: &mut KeepApp, label: &str) -> egui::Pos2 {
     position_of(app, label, |node| name(node) == Some(label))
+}
+
+/// Os centros de todos os botões chamados `label`, de cima para baixo.
+pub(super) fn button_positions(app: &mut KeepApp, label: &str) -> Vec<egui::Pos2> {
+    let mut found: Vec<_> = nodes(app)
+        .iter()
+        .filter(|node| node.role() == accesskit::Role::Button && name(node) == Some(label))
+        .filter_map(accesskit::Node::bounds)
+        .map(|b| egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .collect();
+    found.sort_by(|a, b| a.y.total_cmp(&b.y));
+    found
 }
 
 pub(super) fn button_position(app: &mut KeepApp, label: &str) -> egui::Pos2 {

@@ -30,10 +30,15 @@ const MOVED_ON: &str = "Este servidor já tinha mudado de situação.";
 const REJECT_WARNING: &str = "O bot sai do servidor. Dá para pedir de novo depois de 7 dias.";
 const BLOCK_WARNING: &str =
     "O bot sai do servidor, que não pode pedir o Keep enquanto estiver bloqueado.";
-const LEGACY_WARNING: &str = "Este servidor usa a sua retransmissão. Bloquear a desliga dele para \
-                              sempre: desbloquear não devolve.";
+const LEGACY_WARNING: &str = "Este servidor veio com a sua retransmissão. Bloquear tira esse \
+                              direito para sempre: desbloquear não devolve.";
 const OWN_WARNING: &str = "A conta Cloudflare dele é desconectada.";
 const AFTER_UNBLOCK: &str = "Desbloqueado, o servidor pode pedir o Keep de novo depois de 7 dias.";
+
+/// O botão apertado: o servidor e a decisão.
+type Pressed = (String, Decision);
+/// A altura do aviso de um servidor.
+type Warned = (String, f32);
 
 /// O que a área do dono tem em andamento. A lista fica em `KeepApp::owner_guilds`.
 #[derive(Default)]
@@ -45,6 +50,9 @@ pub(super) struct OwnerArea {
     pub(super) deciding: Option<(Arc<AtomicBool>, String, Decision)>,
     /// A decisão que espera o segundo clique, e desde quando.
     confirm: Option<(String, Decision, f64)>,
+    /// A altura do aviso de cada servidor que já o mostrou. O espaço continua reservado
+    /// quando a confirmação passa a outro, para os botões dele não saírem do lugar.
+    warned: Vec<Warned>,
     list_error: Option<String>,
     /// Por que a última decisão não valeu, e de qual servidor ela era.
     decision_error: Option<(String, String)>,
@@ -122,6 +130,7 @@ impl KeepApp {
                 self.owner.list_error = None;
                 // A situação pode ter mudado entre um clique e o outro.
                 self.owner.confirm = None;
+                self.owner.warned.clear();
                 self.owner_guilds = Some(Ok(guilds));
             }
             Err(error) => {
@@ -237,12 +246,14 @@ impl KeepApp {
         self.owner_guilds = None;
     }
 
-    /// Fora das Configurações, a próxima abertura consulta de novo e nenhuma confirmação
-    /// fica armada.
+    /// Fora das Configurações, a próxima abertura consulta de novo, sem confirmação armada
+    /// nem a recusa da última decisão.
     pub(super) fn leave_owner_area_if_away(&mut self) {
         if self.screen != Screen::Settings {
             self.owner.asked = false;
             self.owner.confirm = None;
+            self.owner.warned.clear();
+            self.owner.decision_error = None;
         }
     }
 
@@ -253,7 +264,7 @@ impl KeepApp {
         }
         self.refresh_owner_guilds();
         let assets = Arc::clone(&self.assets);
-        let (mut refresh, mut click) = (false, None);
+        let (mut refresh, mut click, mut warned) = (false, None, None);
         pixel_panel(ui, &assets, Some(PixelIcon::Discord), "SERVIDORES DO KEEP", None, |ui| {
             ui.horizontal(|ui| {
                 ui.label(body_text("Quem pode usar o seu Keep", 13.0, TEXT_SECONDARY));
@@ -277,9 +288,15 @@ impl KeepApp {
                     ui.colored_label(YELLOW, error);
                     refresh |= button(ui, &assets, "Tentar de novo");
                 }
-                Some(Ok(guilds)) => click = groups(ui, &assets, guilds, &self.owner),
+                Some(Ok(guilds)) => {
+                    (click, warned) = groups(ui, &assets, guilds, &self.owner);
+                }
             }
         });
+        if let Some((id, height)) = warned {
+            self.owner.warned.retain(|(other, _)| *other != id);
+            self.owner.warned.push((id, height));
+        }
         if refresh {
             // Sem lista, volta a "Consultando" em vez de deixar o erro antigo.
             if matches!(self.owner_guilds, Some(Err(_))) {
@@ -311,20 +328,20 @@ impl KeepApp {
     }
 }
 
-/// Os servidores por situação; devolve o botão apertado.
+/// Os servidores por situação; devolve o botão apertado e a altura do aviso à mostra.
 fn groups(
     ui: &mut Ui,
     assets: &PixelAssets,
     guilds: &[Guild],
     area: &OwnerArea,
-) -> Option<(String, Decision)> {
+) -> (Option<Pressed>, Option<Warned>) {
     // A recusa de um servidor que saiu da lista não pode sumir junto.
     if let Some((id, error)) = &area.decision_error
         && !guilds.iter().any(|guild| guild.id == *id)
     {
         ui.colored_label(YELLOW, error);
     }
-    let mut click = None;
+    let (mut click, mut warned) = (None, None);
     for (state, title) in [
         (KeepState::Pending, "Pendentes"),
         (KeepState::Approved, "Liberados"),
@@ -347,16 +364,25 @@ fn groups(
         for guild in found {
             // Dois servidores podem ter o mesmo nome, e todos têm os mesmos botões.
             ui.push_id(&guild.id, |ui| {
-                if let Some(decision) = server(ui, assets, guild, area) {
+                let (decision, height) = server(ui, assets, guild, area);
+                if let Some(decision) = decision {
                     click = Some((guild.id.clone(), decision));
+                }
+                if let Some(height) = height {
+                    warned = Some((guild.id.clone(), height));
                 }
             });
         }
     }
-    click
+    (click, warned)
 }
 
-fn server(ui: &mut Ui, assets: &PixelAssets, guild: &Guild, area: &OwnerArea) -> Option<Decision> {
+fn server(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    guild: &Guild,
+    area: &OwnerArea,
+) -> (Option<Decision>, Option<f32>) {
     // Um servidor configurado antes do cadastro pode ainda não ter nome.
     let name =
         if guild.name.is_empty() { format!("Servidor {}", guild.id) } else { guild.name.clone() };
@@ -387,27 +413,34 @@ fn server(ui: &mut Ui, assets: &PixelAssets, guild: &Guild, area: &OwnerArea) ->
         });
     });
     // Abaixo dos botões, para eles não saírem do lugar entre um clique e o outro.
-    if armed == Some(Decision::Reject) {
-        ui.colored_label(YELLOW, REJECT_WARNING);
-    }
-    if armed == Some(Decision::Block) {
-        ui.colored_label(YELLOW, BLOCK_WARNING);
-        match guild.turn {
-            TurnSource::Legacy => {
-                ui.colored_label(YELLOW, LEGACY_WARNING);
-            }
-            TurnSource::Own => {
-                ui.colored_label(YELLOW, OWN_WARNING);
-            }
-            TurnSource::None => {}
-        }
+    let mut height = None;
+    if let Some(decision) = armed {
+        let shown = ui.scope(|ui| warning(ui, guild, decision));
+        height = Some(shown.response.rect.height());
+    } else if let Some((_, reserved)) = area.warned.iter().find(|(id, _)| *id == guild.id) {
+        ui.allocate_space(vec2(0.0, *reserved));
     }
     if let Some((id, error)) = &area.decision_error
         && *id == guild.id
     {
         ui.colored_label(YELLOW, error);
     }
-    clicked
+    (clicked, height)
+}
+
+/// O que se perde ao confirmar.
+fn warning(ui: &mut Ui, guild: &Guild, decision: Decision) {
+    if decision == Decision::Reject {
+        ui.colored_label(YELLOW, REJECT_WARNING);
+        return;
+    }
+    ui.colored_label(YELLOW, BLOCK_WARNING);
+    if guild.legacy {
+        ui.colored_label(YELLOW, LEGACY_WARNING);
+    }
+    if guild.turn == TurnSource::Own {
+        ui.colored_label(YELLOW, OWN_WARNING);
+    }
 }
 
 /// Quem pediu (só o id é conhecido) e quando.

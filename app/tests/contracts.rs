@@ -391,6 +391,7 @@ fn the_guild_calls_follow_the_examples() {
     let owned = server.owner_guilds(token).unwrap();
     expect(&asked, "GET /api/app/owner/guilds", &none);
     assert_eq!((owned[0].is_admin, owned[0].requested_at), (false, None));
+    assert_eq!((owned[0].legacy, owned[1].legacy), (true, false));
     assert_eq!(owned[1].keep, KeepState::Pending);
     assert_eq!(
         owned[1].requested_by.as_deref(),

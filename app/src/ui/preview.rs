@@ -23,6 +23,7 @@ pub fn guilds() -> GuildList {
         install_url: None,
         requested_by: None,
         requested_at: None,
+        legacy: false,
     };
     GuildList { guilds: vec![guild], cloudflare_token_url: String::new() }
 }

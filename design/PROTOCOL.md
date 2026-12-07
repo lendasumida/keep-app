@@ -111,7 +111,10 @@ pessoa, a resposta é `401 login-required`. Não há modo antigo para elas.
   e o servidor continuar aprovado.
 - `ownerGuilds`: todos os servidores cadastrados, com os campos acima sem `isAdmin`
   (`installUrl` sempre `null`), mais `requestedBy` e `requestedAt` (milissegundos desde
-  1970), `null` nos servidores configurados antes do cadastro, cujo `name` pode vir vazio.
+  1970), `null` nos servidores configurados antes do cadastro, cujo `name` pode vir vazio, e
+  `legacy`: o servidor veio das variáveis do ambiente e ainda tem direito à retransmissão do
+  dono, mesmo com uma conta própria ligada (`turn` `own`). Bloquear tira esse direito para
+  sempre.
 
 As ações de admin conferem o cargo com uma leitura de no máximo 60 segundos.
 

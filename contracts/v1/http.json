@@ -167,7 +167,8 @@
         "turn": "legacy",
         "installUrl": null,
         "requestedBy": null,
-        "requestedAt": null
+        "requestedAt": null,
+        "legacy": true
       },
       {
         "id": "300000000000000004",
@@ -179,7 +180,8 @@
         "turn": "none",
         "installUrl": null,
         "requestedBy": "200000000000000002",
-        "requestedAt": 1790000000000
+        "requestedAt": 1790000000000,
+        "legacy": false
       }
     ]
   },
@@ -194,7 +196,8 @@
       "turn": "none",
       "installUrl": null,
       "requestedBy": "200000000000000002",
-      "requestedAt": 1790000000000
+      "requestedAt": 1790000000000,
+      "legacy": false
     }
   },
   "error": {
