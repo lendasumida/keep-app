@@ -13,3 +13,5 @@ Task 8: implemented (bb14c7c)
 Task 9: implemented (58b5872)
 Task 1: implemented (0e27592)
 Task 10: implemented (58d61c6)
+Final: fixed canto da barra de titulo (f1a8b17); transicao (053cb0e). Falta: prova manual na janela real; merge.
+Final: minor (deferred): item de lista aberta na borda de 5px tambem redimensiona; interface a 90% no minimo reabre com 440; selo AO VIVO aparece em Preparando/Encerrando.
