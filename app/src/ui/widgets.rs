@@ -3,17 +3,16 @@
 use std::{ops::RangeInclusive, time::Duration};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Mesh, Popup, Rect, Response, RichText, Sense, Shape,
-    Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, Popup, Pos2, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2,
 };
 
 use super::assets::{PixelAssets, PixelIcon};
 pub use super::theme::{
-    ACCENT, ACCENT_DARK, ACCENT_GLOW, BACKGROUND, BORDER_STEEL, BROWN, COPPER, COPPER_LIGHT, FOCUS,
-    GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SIDEBAR, SURFACE,
-    SURFACE_ELEVATED, SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    YELLOW, body_font, body_text, mono_font, pixel_font, pixel_heading, pixel_text, strong_font,
-    theme,
+    ACCENT, ACCENT_DARK, ACCENT_GLOW, BACKGROUND, BORDER_STEEL, COPPER, COPPER_LIGHT, FOCUS, GREEN,
+    GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SIDEBAR, SURFACE, SURFACE_ELEVATED,
+    SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font,
+    body_text, mono_font, pixel_font, pixel_heading, pixel_text, strong_font, theme,
 };
 
 const ICON_BUTTON: f32 = 30.0;
@@ -25,7 +24,44 @@ pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, corner: CornerRadius
     }
 }
 
-/// Pinta um bloco com contorno preto, sombra em bloco e realce superior pixelado.
+/// Retângulo cheio com os cantos em degrau de 2 px.
+fn paint_step_fill(ui: &Ui, rect: Rect, color: Color32) {
+    // Três faixas sem sobreposição, para cores translúcidas não escurecerem no meio.
+    for part in [
+        Rect::from_min_max(rect.min + vec2(2.0, 0.0), pos2(rect.right() - 2.0, rect.top() + 2.0)),
+        rect.shrink2(vec2(0.0, 2.0)),
+        Rect::from_min_max(pos2(rect.left() + 2.0, rect.bottom() - 2.0), rect.max - vec2(2.0, 0.0)),
+    ] {
+        ui.painter().rect_filled(part, CornerRadius::ZERO, color);
+    }
+}
+
+/// Bloco com cantos em degrau de 2 px, contorno de 2 px e realce de 1 px em cima.
+pub fn paint_step_box(
+    ui: &Ui,
+    rect: Rect,
+    fill: Color32,
+    border: Color32,
+    highlight: Option<Color32>,
+) {
+    let painter = ui.painter();
+    let inner = rect.shrink(2.0);
+    painter.rect_filled(inner, CornerRadius::ZERO, fill);
+    if let Some(highlight) = highlight {
+        let line = Rect::from_min_size(inner.min, vec2(inner.width(), 1.0));
+        painter.rect_filled(line, CornerRadius::ZERO, highlight);
+    }
+    for edge in [
+        Rect::from_min_max(pos2(inner.left(), rect.top()), pos2(inner.right(), inner.top())),
+        Rect::from_min_max(pos2(inner.left(), inner.bottom()), pos2(inner.right(), rect.bottom())),
+        Rect::from_min_max(pos2(rect.left(), inner.top()), pos2(inner.left(), inner.bottom())),
+        Rect::from_min_max(pos2(inner.right(), inner.top()), pos2(rect.right(), inner.bottom())),
+    ] {
+        painter.rect_filled(edge, CornerRadius::ZERO, border);
+    }
+}
+
+/// [`paint_step_box`] com sombra em bloco e rebites nos cantos, para quem os pede.
 pub fn paint_pixel_box(
     ui: &Ui,
     rect: Rect,
@@ -35,22 +71,10 @@ pub fn paint_pixel_box(
     shadow: Option<Color32>,
     corner_rivet: Option<Color32>,
 ) {
-    let painter = ui.painter();
-    if let Some(shadow_color) = shadow {
-        painter.rect_filled(
-            rect.translate(vec2(2.0, 2.0)),
-            CornerRadius::same(PIXEL_RADIUS),
-            shadow_color,
-        );
+    if let Some(color) = shadow {
+        paint_step_fill(ui, rect.translate(vec2(2.0, 2.0)), color);
     }
-    painter.rect_filled(rect, CornerRadius::same(PIXEL_RADIUS), fill);
-    if let Some(highlight) = top_highlight {
-        let inset = rect.shrink(1.0);
-        painter.line_segment(
-            [pos2(inset.left(), inset.top()), pos2(inset.right(), inset.top())],
-            Stroke::new(1.0, highlight),
-        );
-    }
+    paint_step_box(ui, rect, fill, border, top_highlight);
     if let Some(rivet) = corner_rivet {
         let s = 2.0;
         let inner = rect.shrink(3.0);
@@ -60,36 +84,21 @@ pub fn paint_pixel_box(
             pos2(inner.left(), inner.bottom() - s),
             pos2(inner.right() - s, inner.bottom() - s),
         ] {
-            painter.rect_filled(Rect::from_min_size(pos, vec2(s, s)), CornerRadius::ZERO, rivet);
+            ui.painter().rect_filled(
+                Rect::from_min_size(pos, vec2(s, s)),
+                CornerRadius::ZERO,
+                rivet,
+            );
         }
     }
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(PIXEL_RADIUS),
-        Stroke::new(1.5, border),
-        StrokeKind::Inside,
-    );
-}
-
-/// Repete o padrão de dithering 8×8 sobre `rect` usando uma única malha texturizada.
-pub fn paint_dither_rect(ui: &Ui, rect: Rect, tile: &TextureHandle) {
-    let size = tile.size_vec2();
-    if size.x <= 0.0 || size.y <= 0.0 {
-        return;
-    }
-    let uv =
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(rect.width() / size.x, rect.height() / size.y));
-    let mut mesh = Mesh::with_texture(tile.id());
-    mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
-    ui.painter().add(Shape::mesh(mesh));
 }
 
 pub fn paint_sprite(ui: &Ui, rect: Rect, texture: &TextureHandle, tint: Color32) {
     egui::Image::new(texture).tint(tint).paint_at(ui, rect);
 }
-
-/// Bloco com moldura pixelada, sombra e cabeçalho em dithering.
-pub fn pixel_panel<R>(
+/// Seção sem caixa: ícone, título, selo e uma régua tracejada até a direita; o conteúdo
+/// vem logo abaixo.
+pub fn section<R>(
     ui: &mut Ui,
     assets: &PixelAssets,
     icon: Option<PixelIcon>,
@@ -98,111 +107,65 @@ pub fn pixel_panel<R>(
     content: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let available = ui.available_width();
-    let frame = egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.5, INK))
-        .corner_radius(CornerRadius::same(PIXEL_RADIUS))
-        .shadow(egui::Shadow { offset: [2, 2], blur: 0, spread: 0, color: PIXEL_SHADOW })
-        .inner_margin(egui::Margin::ZERO);
+    ui.vertical(|ui| {
+        ui.set_width(available);
+        let spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 7.0;
+        let (rect, header) = ui.allocate_exact_size(vec2(available, 16.0), Sense::hover());
+        ui.spacing_mut().item_spacing.y = spacing;
+        // O título e o selo são desenhados à mão; sem isto, leitores de tela não os veem.
+        header.widget_info(|| {
+            let name = match badge {
+                Some((badge_text, _)) => format!("{title}, {badge_text}"),
+                None => title.to_owned(),
+            };
+            egui::WidgetInfo::labeled(egui::Role::Heading, true, name)
+        });
 
-    frame
-        .show(ui, |ui| {
-            ui.set_width(available);
-            // Faixa de cabeçalho com dithering sutil e detalhe em cobre
-            let (header_rect, header) =
-                ui.allocate_exact_size(vec2(available, 30.0), Sense::hover());
-            // O título e o selo são desenhados à mão; sem isto, leitores de tela não os veem.
-            header.widget_info(|| {
-                let name = match badge {
-                    Some((badge_text, _)) => format!("{title}, {badge_text}"),
-                    None => title.to_owned(),
-                };
-                egui::WidgetInfo::labeled(egui::Role::Heading, true, name)
-            });
-            ui.painter().rect_filled(header_rect, CornerRadius::ZERO, SURFACE_HEADER);
-            paint_dither_rect(ui, header_rect, &assets.dither_tile);
-            ui.painter().line_segment(
-                [
-                    pos2(header_rect.left() + 1.0, header_rect.top() + 1.0),
-                    pos2(header_rect.right() - 1.0, header_rect.top() + 1.0),
-                ],
-                Stroke::new(1.0, BORDER_STEEL),
+        let mut x = rect.left();
+        if let Some(icon_kind) = icon {
+            let icon_rect = Rect::from_min_size(rect.min, vec2(16.0, 16.0));
+            paint_sprite(ui, icon_rect, assets.icon(icon_kind), Color32::WHITE);
+            x += 23.0;
+        }
+        let drawn = ui.painter().text(
+            pos2(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            pixel_font(11.0),
+            TEXT_SECONDARY,
+        );
+        x = drawn.right() + 7.0;
+        if let Some((badge_text, color)) = badge {
+            let galley = ui.painter().layout_no_wrap(badge_text.to_owned(), pixel_font(9.0), color);
+            let tag = Rect::from_min_size(
+                pos2(x, rect.center().y - 7.0),
+                vec2(galley.size().x + 10.0, 14.0),
             );
-            ui.painter().line_segment(
-                [
-                    pos2(header_rect.left(), header_rect.bottom()),
-                    pos2(header_rect.right(), header_rect.bottom()),
-                ],
-                Stroke::new(1.5, INK),
+            ui.painter().rect_filled(tag, CornerRadius::ZERO, INK);
+            ui.painter().galley(
+                pos2(tag.left() + 5.0, tag.center().y - galley.size().y / 2.0),
+                galley,
+                color,
             );
-            // Pequenos rebites em cobre e marrom sombreado nos cantos do cabeçalho
-            for rx in [header_rect.left() + 4.0, header_rect.right() - 6.0] {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(pos2(rx + 1.0, header_rect.center().y), vec2(2.0, 2.0)),
-                    CornerRadius::ZERO,
-                    BROWN,
-                );
-                ui.painter().rect_filled(
-                    Rect::from_min_size(pos2(rx, header_rect.center().y - 1.0), vec2(2.0, 2.0)),
-                    CornerRadius::ZERO,
-                    COPPER,
-                );
-            }
+            x = tag.right() + 7.0;
+        }
+        paint_dashed_rule(ui, pos2(x, rect.center().y - 1.0), rect.right());
 
-            let mut text_x = header_rect.left() + 10.0;
-            if let Some(icon_kind) = icon {
-                let icon_rect = Rect::from_center_size(
-                    pos2(text_x + 8.0, header_rect.center().y),
-                    vec2(16.0, 16.0),
-                );
-                paint_sprite(ui, icon_rect, assets.icon(icon_kind), Color32::WHITE);
-                text_x += 24.0;
-            }
-            ui.painter().text(
-                pos2(text_x, header_rect.center().y),
-                Align2::LEFT_CENTER,
-                title,
-                pixel_font(14.0),
-                TEXT_PRIMARY,
-            );
-            if let Some((badge_text, badge_color)) = badge {
-                let galley = ui.painter().layout_no_wrap(
-                    badge_text.to_owned(),
-                    pixel_font(11.0),
-                    badge_color,
-                );
-                let pill_w = galley.size().x + 12.0;
-                let pill_rect = Rect::from_min_size(
-                    pos2(header_rect.right() - 12.0 - pill_w, header_rect.center().y - 9.0),
-                    vec2(pill_w, 18.0),
-                );
-                paint_pixel_box(
-                    ui,
-                    pill_rect,
-                    SURFACE_SUNKEN,
-                    badge_color.gamma_multiply(0.7),
-                    None,
-                    None,
-                    None,
-                );
-                ui.painter().galley(
-                    pos2(pill_rect.left() + 6.0, pill_rect.center().y - galley.size().y / 2.0),
-                    galley,
-                    badge_color,
-                );
-            }
-
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    content(ui)
-                })
-                .inner
-        })
-        .inner
+        content(ui)
+    })
+    .inner
 }
 
+/// Régua tracejada de 2 px: traços de 4 px com 4 px de espaço, de `from` até `to_x`.
+pub fn paint_dashed_rule(ui: &Ui, from: Pos2, to_x: f32) {
+    let mut x = from.x;
+    while x < to_x {
+        let dash = Rect::from_min_max(pos2(x, from.y), pos2((x + 4.0).min(to_x), from.y + 2.0));
+        ui.painter().rect_filled(dash, CornerRadius::ZERO, BORDER_STEEL);
+        x += 8.0;
+    }
+}
 pub fn heading(title: &str) -> RichText {
     pixel_heading(title)
 }
@@ -281,11 +244,7 @@ fn button(
 
     let draw_rect = if pressed { rect.translate(vec2(0.0, 2.0)) } else { rect };
     if enabled && !pressed {
-        ui.painter().rect_filled(
-            rect.translate(vec2(0.0, 2.0)),
-            CornerRadius::same(PIXEL_RADIUS),
-            PIXEL_SHADOW,
-        );
+        paint_step_fill(ui, rect.translate(vec2(0.0, 2.0)), PIXEL_SHADOW);
         let ledge = Rect::from_min_max(
             pos2(rect.left() + 1.0, rect.bottom() - 3.0),
             pos2(rect.right() - 1.0, rect.bottom()),
@@ -367,11 +326,7 @@ pub fn broadcast_button(
 
     let body = if pressed { rect.translate(vec2(0.0, 2.0)) } else { rect };
     if enabled && !pressed {
-        ui.painter().rect_filled(
-            rect.translate(vec2(2.0, 3.0)),
-            CornerRadius::same(PIXEL_RADIUS),
-            PIXEL_SHADOW,
-        );
+        paint_step_fill(ui, rect.translate(vec2(2.0, 3.0)), PIXEL_SHADOW);
         let under = Rect::from_min_max(
             pos2(rect.left() + 1.0, rect.bottom() - 4.0),
             pos2(rect.right() - 1.0, rect.bottom()),
@@ -730,11 +685,11 @@ pub fn pixel_fader(
 
     let frac = ((*value as f32 - min) / (max - min).max(1.0)).clamp(0.0, 1.0);
     let fill_color = if unity_mark.is_some_and(|u| *value > u) { YELLOW } else { ACCENT };
-    let fill_w = (track_rect.width() - 2.0) * frac;
+    let fill_w = (track_rect.width() - 4.0) * frac;
     if fill_w > 1.0 {
         let fill_rect = Rect::from_min_size(
-            pos2(track_rect.left() + 1.0, track_rect.top() + 1.0),
-            vec2(fill_w, track_rect.height() - 2.0),
+            track_rect.min + vec2(2.0, 2.0),
+            vec2(fill_w, track_rect.height() - 4.0),
         );
         ui.painter().rect_filled(fill_rect, CornerRadius::ZERO, fill_color);
     }
@@ -932,6 +887,7 @@ pub fn watching(count: usize) -> String {
 pub(in crate::ui) mod tests {
     use super::super::theme::fallback_font;
     use super::*;
+    use eframe::egui::Shape;
 
     /// Um quadro sem janela, com os nomes para leitores de tela, apertando `keys`.
     pub(in crate::ui) fn frame(

@@ -8,7 +8,7 @@ use super::{
     widgets::{
         BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, SURFACE,
         SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text,
-        paint_dither_rect, paint_sprite, pixel_button, pixel_font, pixel_text,
+        paint_sprite, pixel_button, pixel_font, pixel_text,
     },
 };
 
@@ -42,14 +42,10 @@ impl KeepApp {
         self.sidebar(ui);
         match self.screen {
             Screen::Stream if signed_in => {
-                egui::Panel::top("header").frame(header_frame).show_separator_line(false).show(
-                    ui,
-                    |ui| {
-                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
-                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
-                        self.header(ui);
-                    },
-                );
+                egui::Panel::top("header")
+                    .frame(header_frame)
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.header(ui));
             }
             Screen::Stream => {}
             Screen::Settings => {
@@ -57,8 +53,6 @@ impl KeepApp {
                     .frame(header_frame)
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
-                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
                         self.settings_header(ui);
                     });
             }
@@ -67,8 +61,6 @@ impl KeepApp {
                     .frame(header_frame)
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        let rect = ui.max_rect().expand2(vec2(14.0, 10.0));
-                        paint_dither_rect(ui, rect, &self.assets.dither_tile);
                         self.guild_header(ui);
                     });
             }

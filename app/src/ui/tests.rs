@@ -654,16 +654,16 @@ mod controls {
     }
 
     #[test]
-    fn the_quality_row_sits_inside_the_video_source() {
+    fn the_screen_reads_server_then_screen_then_audio() {
         let mut app = ready();
-        let video = position(&mut app, "FONTE DE VÍDEO, MONITOR").y;
-        let capture = position(&mut app, "Padrão").y;
-        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · 8 Mbps").y;
-        let audio = position(&mut app, "MESA DE ÁUDIO, WASAPI").y;
-        assert!(video < capture && capture < quality && quality < audio);
+        let server = position(&mut app, "SERVIDOR").y;
+        let screen = position(&mut app, "TELA, MONITOR").y;
+        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps").y;
+        let audio = position(&mut app, "ÁUDIO, WASAPI").y;
+        assert!(server < screen && screen < quality && quality < audio);
+        assert!(!shows(&mut app, "MESA DE ÁUDIO, WASAPI"));
         assert!(!texts(&mut app).iter().any(|text| text.starts_with("Proporção")));
     }
-
     fn app_entry(exe: &str, playing: bool) -> AudioApp {
         AudioApp { exe: exe.to_owned(), playing }
     }
@@ -734,7 +734,7 @@ mod controls {
         let size = egui::vec2(440.0, 560.0);
         let mut app = ready();
         let height = |app: &mut KeepApp| {
-            let heading = rects_at(app, "MESA DE \u{c1}UDIO, WASAPI", size)[0];
+            let heading = rects_at(app, "\u{c1}UDIO, WASAPI", size)[0];
             rects_at(app, "Volume da transmiss\u{e3}o", size)[0].top() - heading.top()
         };
         let before = height(&mut app);
@@ -832,7 +832,7 @@ mod controls {
         }
         // Foi para o topo, em MARCADOS: precisa continuar à vista, abaixo do seletor.
         let moved = rects_at(&mut app, "App29", size)[0];
-        let heading = rects_at(&mut app, "MESA DE ÁUDIO, WASAPI", size)[0];
+        let heading = rects_at(&mut app, "ÁUDIO, WASAPI", size)[0];
         assert!(moved.top() > heading.bottom() && moved.top() < bottom.top(), "{moved:?}");
     }
 

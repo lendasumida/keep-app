@@ -16,8 +16,8 @@ use super::{
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, FOCUS, GREEN, INK, PIXEL_RADIUS,
         RED, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW,
-        body_text, help, mono_font, paint_pixel_box, pixel_button, pixel_icon_button, pixel_panel,
-        pixel_segmented, pixel_switch, pixel_text, segmented_progress_bar, shorten,
+        body_text, help, mono_font, paint_pixel_box, pixel_button, pixel_icon_button,
+        pixel_segmented, pixel_switch, pixel_text, section, segmented_progress_bar, shorten,
     },
 };
 
@@ -59,7 +59,7 @@ impl KeepApp {
     }
 
     fn discord_settings(&mut self, ui: &mut Ui) {
-        pixel_panel(ui, &self.assets, Some(PixelIcon::Discord), "DISCORD", None, |ui| {
+        section(ui, &self.assets, Some(PixelIcon::Discord), "DISCORD", None, |ui| {
             ui.horizontal(|ui| {
                 pixel_switch(
                     ui,
@@ -107,7 +107,7 @@ impl KeepApp {
 
     fn window_settings(&mut self, ui: &mut Ui) {
         let assets = Arc::clone(&self.assets);
-        pixel_panel(ui, &assets, Some(PixelIcon::Hotkey), "ATALHO E JANELA", None, |ui| {
+        section(ui, &assets, Some(PixelIcon::Hotkey), "ATALHO E JANELA", None, |ui| {
             ui.add_enabled_ui(self.tray.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     pixel_switch(
@@ -248,7 +248,7 @@ impl KeepApp {
             return;
         }
         let assets = Arc::clone(&self.assets);
-        pixel_panel(ui, &assets, Some(PixelIcon::Cloud), "CLOUDFLARE TURN", None, |ui| {
+        section(ui, &assets, Some(PixelIcon::Cloud), "CLOUDFLARE TURN", None, |ui| {
             ui.horizontal(|ui| {
                 ui.label(body_text("Franquia de retransmissão", 13.0, TEXT_SECONDARY));
                 help(
@@ -285,7 +285,7 @@ impl KeepApp {
             return;
         }
         let mut changed = false;
-        pixel_panel(ui, &self.assets, Some(PixelIcon::Broadcast), "CONSUMO POR LIVE", None, |ui| {
+        section(ui, &self.assets, Some(PixelIcon::Broadcast), "CONSUMO POR LIVE", None, |ui| {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(self.usage_request.is_none(), |ui| {
                     changed |= pixel_segmented(
@@ -322,61 +322,54 @@ impl KeepApp {
     fn about_settings(&mut self, ui: &mut Ui) {
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
         let assets = Arc::clone(&self.assets);
-        pixel_panel(
-            ui,
-            &assets,
-            Some(PixelIcon::Update),
-            "SOBRE",
-            Some((ver, ACCENT_GLOW)),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let check_clicked = ui
-                        .add_enabled_ui(!self.update_busy, |ui| {
-                            pixel_button(
-                                ui,
-                                &self.assets,
-                                Some(PixelIcon::Update),
-                                "Verificar atualizações",
-                                ACCENT,
-                                ACCENT_DARK,
-                                vec2(176.0, 30.0),
-                            )
-                            .clicked()
-                        })
-                        .inner;
-                    if check_clicked {
-                        self.check_update();
-                    }
-                    if pixel_button(
-                        ui,
-                        &self.assets,
-                        None,
-                        "Licenças",
-                        SURFACE_ELEVATED,
-                        INK,
-                        vec2(92.0, 30.0),
-                    )
-                    .clicked()
-                    {
-                        self.open_licenses();
-                    }
-                });
-                if !self.update_status.is_empty() {
-                    ui.label(body_text(&self.update_status, 12.5, TEXT_SECONDARY));
+        section(ui, &assets, Some(PixelIcon::Update), "SOBRE", Some((ver, ACCENT_GLOW)), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let check_clicked = ui
+                    .add_enabled_ui(!self.update_busy, |ui| {
+                        pixel_button(
+                            ui,
+                            &self.assets,
+                            Some(PixelIcon::Update),
+                            "Verificar atualizações",
+                            ACCENT,
+                            ACCENT_DARK,
+                            vec2(176.0, 30.0),
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                if check_clicked {
+                    self.check_update();
                 }
-                ui.separator();
-                ui.label(body_text(
-                    "O consumo de cada live fica ligado a quem transmitiu por até 32 dias.",
-                    12.0,
-                    TEXT_MUTED,
-                ));
-                if ui.link("Aviso de privacidade").clicked() {
-                    self.open_privacy();
+                if pixel_button(
+                    ui,
+                    &self.assets,
+                    None,
+                    "Licenças",
+                    SURFACE_ELEVATED,
+                    INK,
+                    vec2(92.0, 30.0),
+                )
+                .clicked()
+                {
+                    self.open_licenses();
                 }
-                ui.separator();
-                self.storage(ui);
-            },
-        );
+            });
+            if !self.update_status.is_empty() {
+                ui.label(body_text(&self.update_status, 12.5, TEXT_SECONDARY));
+            }
+            ui.separator();
+            ui.label(body_text(
+                "O consumo de cada live fica ligado a quem transmitiu por até 32 dias.",
+                12.0,
+                TEXT_MUTED,
+            ));
+            if ui.link("Aviso de privacidade").clicked() {
+                self.open_privacy();
+            }
+            ui.separator();
+            self.storage(ui);
+        });
     }
 
     /// Onde o Keep grava os arquivos dele e quanto eles ocupam.

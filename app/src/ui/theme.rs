@@ -34,8 +34,6 @@ pub const ACCENT_DARK: Color32 = Color32::from_rgb(45, 53, 138);
 
 /// Cobre do chapéu e detalhes ornamentais (`#BD7A48`).
 pub const COPPER: Color32 = Color32::from_rgb(189, 122, 72);
-/// Marrom sombreado do chapéu e chanfros em cobre (`#955530`).
-pub const BROWN: Color32 = Color32::from_rgb(149, 85, 48);
 /// Realce claro de cobre (`#E6A873`).
 pub const COPPER_LIGHT: Color32 = Color32::from_rgb(230, 168, 115);
 
@@ -142,8 +140,8 @@ pub fn theme(context: &egui::Context) {
         style.visuals.selection.bg_fill = ACCENT;
         style.visuals.selection.stroke = Stroke::new(1.0, TEXT_PRIMARY);
 
-        style.visuals.window_corner_radius = CornerRadius::same(PIXEL_RADIUS);
-        style.visuals.menu_corner_radius = CornerRadius::same(PIXEL_RADIUS);
+        style.visuals.window_corner_radius = CornerRadius::ZERO;
+        style.visuals.menu_corner_radius = CornerRadius::ZERO;
         style.visuals.window_stroke = Stroke::new(1.5, BORDER_STEEL);
 
         let widgets = &mut style.visuals.widgets;
@@ -151,31 +149,31 @@ pub fn theme(context: &egui::Context) {
         widgets.noninteractive.weak_bg_fill = SURFACE_SUNKEN;
         widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_STEEL);
         widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-        widgets.noninteractive.corner_radius = CornerRadius::same(PIXEL_RADIUS);
+        widgets.noninteractive.corner_radius = CornerRadius::ZERO;
 
         widgets.inactive.bg_fill = SURFACE_ELEVATED;
         widgets.inactive.weak_bg_fill = SURFACE_ELEVATED;
-        widgets.inactive.bg_stroke = Stroke::new(1.0, INK);
+        widgets.inactive.bg_stroke = Stroke::new(2.0, INK);
         widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-        widgets.inactive.corner_radius = CornerRadius::same(PIXEL_RADIUS);
+        widgets.inactive.corner_radius = CornerRadius::ZERO;
 
         widgets.hovered.bg_fill = Color32::from_rgb(48, 54, 82);
         widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 54, 82);
         widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_GLOW);
         widgets.hovered.fg_stroke = Stroke::new(1.2, TEXT_PRIMARY);
-        widgets.hovered.corner_radius = CornerRadius::same(PIXEL_RADIUS);
+        widgets.hovered.corner_radius = CornerRadius::ZERO;
 
         widgets.active.bg_fill = ACCENT;
         widgets.active.weak_bg_fill = ACCENT_DARK;
         widgets.active.bg_stroke = Stroke::new(1.5, ACCENT_GLOW);
         widgets.active.fg_stroke = Stroke::new(1.5, TEXT_PRIMARY);
-        widgets.active.corner_radius = CornerRadius::same(PIXEL_RADIUS);
+        widgets.active.corner_radius = CornerRadius::ZERO;
 
         widgets.open.bg_fill = SURFACE_ELEVATED;
         widgets.open.weak_bg_fill = SURFACE_ELEVATED;
         widgets.open.bg_stroke = Stroke::new(1.5, ACCENT_GLOW);
         widgets.open.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-        widgets.open.corner_radius = CornerRadius::same(PIXEL_RADIUS);
+        widgets.open.corner_radius = CornerRadius::ZERO;
     });
 }
 

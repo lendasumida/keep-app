@@ -28,8 +28,8 @@ use super::{
         PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
         TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
         cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite,
-        pixel_avatar, pixel_button, pixel_fader, pixel_font, pixel_icon_button, pixel_panel,
-        pixel_segmented, pixel_switch, pixel_text, pixel_toggle, segmented_vu_meter, watching,
+        pixel_avatar, pixel_button, pixel_fader, pixel_font, pixel_icon_button, pixel_segmented,
+        pixel_switch, pixel_text, pixel_toggle, section, segmented_vu_meter, watching,
     },
     window_label,
 };
@@ -38,8 +38,8 @@ use super::{
 const APPS_MIN_HEIGHT: f32 = 120.0;
 /// Altura das linhas de volume e microfone.
 const AUDIO_ROW: f32 = 26.0;
-/// O que o painel ainda ocupa abaixo delas: margem, borda e a folga do recorte da rolagem.
-const PANEL_BOTTOM: f32 = 16.0;
+/// O que sobra abaixo delas: a folga do recorte da rolagem.
+const AUDIO_BOTTOM: f32 = 4.0;
 const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
 
 /// Escala inteira da logo: até 2 pixels físicos por pixel da textura, reduzindo só quando
@@ -288,7 +288,7 @@ impl KeepApp {
             (PixelIcon::Monitor, ("SELECIONE", TEXT_MUTED))
         };
 
-        pixel_panel(ui, &assets, Some(icon), "FONTE DE VÍDEO", Some(badge), |ui| {
+        section(ui, &assets, Some(icon), "TELA", Some(badge), |ui| {
             self.shown_source = self.selected_source().cloned();
             let previous = self.source;
             let mut refresh = false;
@@ -404,22 +404,24 @@ impl KeepApp {
     pub(super) fn quality_section(&mut self, ui: &mut Ui) {
         let id = ui.make_persistent_id("quality");
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        ui.separator();
+        ui.add_space(2.0);
         ui.scope(|ui| {
             let row = ui
                 .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal(|ui| {
                         let (area, icon) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
                         let icon = icon.with_new_rect(area.shrink2(vec2(1.0, 4.0)));
                         paint_default_icon(ui, state.openness(ui.ctx()), &icon);
                         ui.add(egui::Label::new(heading("QUALIDADE")).selectable(false));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let sum = RichText::new(summary(&self.config))
-                                .font(mono_font(12.0))
-                                .color(TEXT_SECONDARY);
-                            ui.add(egui::Label::new(sum).truncate().selectable(false));
-                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0 + ui.spacing().item_spacing.x);
+                        let sum = RichText::new(summary(&self.config))
+                            .font(mono_font(12.0))
+                            .color(TEXT_SECONDARY);
+                        ui.add(egui::Label::new(sum).truncate().selectable(false));
                     });
                 })
                 .response
@@ -518,7 +520,10 @@ impl KeepApp {
         };
         let badge = if per_app { ("WASAPI", GREEN) } else { ("SISTEMA", YELLOW) };
 
-        pixel_panel(ui, &self.assets, Some(mode_icon), "MESA DE ÁUDIO", Some(badge), |ui| {
+        // O som fica um pouco mais afastado do que se vê.
+        ui.add_space(8.0);
+
+        section(ui, &self.assets, Some(mode_icon), "ÁUDIO", Some(badge), |ui| {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 30.0).max(60.0);
                 ui.scope(|ui| {
@@ -555,7 +560,7 @@ impl KeepApp {
             // Os modos dividem a mesma área elástica: o que vem depois dela não muda de
             // lugar ao trocar o modo.
             let spacing = ui.spacing().item_spacing.y;
-            let below = 2.0 * (AUDIO_ROW + spacing) + PANEL_BOTTOM;
+            let below = 2.0 * (AUDIO_ROW + spacing) + AUDIO_BOTTOM;
             let height = (visible_bottom - ui.cursor().top() - below).max(APPS_MIN_HEIGHT);
             let (area, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -1200,7 +1205,7 @@ fn parse_megabits(text: &str) -> Option<f64> {
 /// O que a linha "Qualidade" mostra fechada.
 fn summary(config: &Config) -> String {
     let mut text = format!(
-        "{} · {} fps · {}",
+        "{} · {} fps · até {}",
         config.resolution.label(),
         config.fps,
         megabits(config.max_bitrate_kbps as f32 / 1000.0)
@@ -1387,7 +1392,7 @@ mod tests {
         let focused = frame(&context, &[], |ui| app.quality_section(ui));
         assert!(has_ring(&focused));
         let names = labels(&focused);
-        let name = "Qualidade: 1080p · 60 fps · 8 Mbps".to_owned();
+        let name = "Qualidade: 1080p · 60 fps · até 8 Mbps".to_owned();
         assert!(names.contains(&name), "{names:?}");
         assert!(!names.contains(&"Resolução".to_owned()), "já estava aberta");
 
@@ -1449,11 +1454,11 @@ mod tests {
     #[test]
     fn summarizes_the_quality() {
         let mut config = Config { max_bitrate_kbps: 8_000, fps: 60, ..Config::default() };
-        assert_eq!(summary(&config), "1080p · 60 fps · 8 Mbps");
+        assert_eq!(summary(&config), "1080p · 60 fps · até 8 Mbps");
         config.resolution = Resolution::Source;
         config.fps = 30;
         config.max_bitrate_kbps = 7_500;
         config.stretch = true;
-        assert_eq!(summary(&config), "Original · 30 fps · 7,5 Mbps · esticada");
+        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps · esticada");
     }
 }

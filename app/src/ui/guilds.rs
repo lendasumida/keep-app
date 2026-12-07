@@ -24,7 +24,7 @@ use super::{
     capitalize,
     widgets::{
         INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        cancel_button, pixel_button, pixel_button_truncated, pixel_panel,
+        cancel_button, pixel_button, pixel_button_truncated, section,
     },
 };
 
@@ -451,7 +451,7 @@ impl KeepApp {
         self.settle_guild();
         let assets = Arc::clone(&self.assets);
         let title = if self.adding.is_some() { "ADICIONAR KEEP" } else { "SERVIDOR" };
-        pixel_panel(ui, &assets, Some(PixelIcon::Discord), title, None, |ui| {
+        section(ui, &assets, Some(PixelIcon::Discord), title, None, |ui| {
             if self.adding.is_some() {
                 self.adding_steps(ui);
                 return;

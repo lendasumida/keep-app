@@ -1,11 +1,9 @@
-//! Cache centralizada de sprites em pixel art, padrões de dithering e logotipo oficial.
+//! Cache centralizada de sprites em pixel art e logotipo oficial.
 //! Todas as texturas pixel art usam filtragem `NEAREST` para manter bordas nítidas.
 
 use std::collections::HashMap;
 
-use eframe::egui::{
-    self, Color32, ColorImage, TextureFilter, TextureHandle, TextureOptions, TextureWrapMode,
-};
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PixelIcon {
@@ -50,7 +48,6 @@ pub enum MascotState {
 
 pub struct PixelAssets {
     pub logo: TextureHandle,
-    pub dither_tile: TextureHandle,
     icons: HashMap<PixelIcon, TextureHandle>,
     mascot: HashMap<(MascotState, u8), TextureHandle>,
 }
@@ -61,17 +58,6 @@ impl PixelAssets {
             "pixel-logo",
             decode_png(include_bytes!("../../assets/pixel/logo.png")),
             TextureOptions::NEAREST,
-        );
-
-        let dither_tile = context.load_texture(
-            "pixel-dither",
-            build_dither_tile(),
-            TextureOptions {
-                magnification: TextureFilter::Nearest,
-                minification: TextureFilter::Nearest,
-                wrap_mode: TextureWrapMode::Repeat,
-                mipmap_mode: None,
-            },
         );
 
         let mut icons = HashMap::with_capacity(26);
@@ -260,7 +246,7 @@ impl PixelAssets {
             );
         }
 
-        Self { logo, dither_tile, icons, mascot }
+        Self { logo, icons, mascot }
     }
 
     pub fn icon(&self, kind: PixelIcon) -> &TextureHandle {
@@ -276,18 +262,4 @@ fn decode_png(bytes: &[u8]) -> ColorImage {
     let image = image::load_from_memory(bytes).expect("sprite pixelado embutido").to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     ColorImage::from_rgba_unmultiplied(size, &image)
-}
-
-/// Textura sutil de dithering `8×8` em azul-aço transparente para cabeçalhos e painéis.
-fn build_dither_tile() -> ColorImage {
-    const SIDE: usize = 8;
-    let mut pixels = vec![Color32::TRANSPARENT; SIDE * SIDE];
-    for y in 0..SIDE {
-        for x in 0..SIDE {
-            if (x + y) % 2 == 0 {
-                pixels[y * SIDE + x] = Color32::from_rgba_unmultiplied(120, 133, 245, 11);
-            }
-        }
-    }
-    ColorImage::new([SIDE, SIDE], pixels)
 }
