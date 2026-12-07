@@ -29,7 +29,7 @@ tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 toml = "1"
 ureq = { version = "3.5", default-features = false, features = ["json", "native-tls"] }
 webrtc = "0.17.3"
-windows-core = "0.62"
+windows-core = "0.101"
 # A mesma do eframe: só para desligar a sombra da janela sem barra (veja `ui/frame.rs`).
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
@@ -38,7 +38,7 @@ flate2 = "1"
 winresource = "0.1"
 
 [dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = [
     "Foundation",
     "Graphics",
