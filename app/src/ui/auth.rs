@@ -7,7 +7,7 @@ use std::sync::{
 
 use anyhow::{Result, anyhow};
 use eframe::egui;
-use keep::account::{self, Account};
+use keep::account::{self, Restored};
 
 use super::{Event, KeepApp, Screen, TASK_FAILED, capitalize, sidebar};
 
@@ -48,7 +48,22 @@ impl KeepApp {
         self.avatar = None;
         self.usage = None;
         self.report = None;
-        self.account = self.server().ok().and_then(|server| Account::load(&server));
+        let restored = match self.server() {
+            Ok(server) => (self.system.restore_account)(&server),
+            Err(_) => Restored::None,
+        };
+        self.account = match restored {
+            Restored::Signed(account) => {
+                self.relogin_notice = false;
+                Some(account)
+            }
+            Restored::Outdated => {
+                self.relogin_notice = true;
+                None
+            }
+            // O aviso continua até a pessoa entrar: o arquivo antigo já não existe.
+            Restored::None => None,
+        };
         self.fetch_avatar();
         // Listar as janelas só faz sentido para quem já pode transmitir.
         if self.account.is_some() {

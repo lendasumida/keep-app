@@ -552,6 +552,7 @@ mod controls {
         Key, Modifiers, RawInput, ViewportCommand, ViewportEvent, ViewportId, pos2,
     };
     use keep::{
+        account::{Account, Restored},
         config::{Config, SavedSource},
         hotkey::Hotkey,
         presence::{Activity, Presence},
@@ -816,6 +817,27 @@ mod controls {
         assert!(FORGOTTEN.get());
         assert!(app.account.is_none());
         assert!(shows(&mut app, "Entrar com Discord"));
+    }
+
+    #[test]
+    fn an_outdated_session_asks_to_sign_in_again() {
+        const NOTICE: &str = "Entre de novo para ver seus servidores.";
+        let mut app = app_with_recorded_tasks();
+        assert!(!shows(&mut app, NOTICE));
+        app.system.restore_account = |_| Restored::Outdated;
+        app.system.save_account = |_| Ok(());
+        app.restore_account();
+        assert!(shows(&mut app, NOTICE));
+        assert!(shows(&mut app, "Entrar com Discord"));
+        assert!(app.error.is_none());
+
+        let attempt = Arc::<AtomicBool>::default();
+        app.login = Some(attempt.clone());
+        app.mailbox.post(Event::Login(attempt, Ok(Account::preview())));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(app.account.is_some());
+        assert!(!app.relogin_notice);
     }
 
     #[test]

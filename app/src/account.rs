@@ -1,4 +1,4 @@
-//! Login com o Discord (somente nome e foto) e guarda da sessão.
+//! Login com o Discord (nome, foto e lista de servidores) e guarda da sessão.
 
 use std::{
     fs,
@@ -25,6 +25,8 @@ use crate::{
     shell,
 };
 
+/// O que o login pede ao Discord: quem é a pessoa e em quais servidores ela está.
+pub const SCOPES: &str = "identify guilds";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
@@ -51,6 +53,13 @@ impl SessionState {
     fn advance(&mut self) {
         self.generation += 1;
         self.renewal = None;
+    }
+
+    /// Encerra a geração atual e apaga a sessão salva, agora ou na próxima chance.
+    fn forget(&mut self, file: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
+        self.advance();
+        self.forget_pending = true;
+        self.flush(file)
     }
 
     fn persist_pending(&mut self, file: impl FnOnce() -> Result<PathBuf>) -> Result<()> {
@@ -91,10 +100,21 @@ pub struct Account {
     /// deste campo, ou sem validade informada, usam a margem fixa de uma hora.
     #[serde(default)]
     refresh_at: Option<u64>,
+    /// O que o login pediu. Obrigatório: sem ele, a sessão é anterior à lista de
+    /// servidores e a pessoa precisa entrar de novo.
+    scopes: String,
     /// Só vale dentro deste processo, inclusive nas cópias entregues às tarefas.
     #[serde(skip)]
     session_generation: u64,
     pub user: User,
+}
+
+/// O que se encontrou ao procurar a sessão salva.
+pub enum Restored {
+    Signed(Account),
+    /// Havia uma sessão sem a lista de servidores; ela foi apagada.
+    Outdated,
+    None,
 }
 
 /// Quanto antes do fim renovar: uma hora, mas nunca mais que metade da validade, para um
@@ -120,6 +140,7 @@ impl Account {
             refresh_token: tokens.refresh_token.or(previous_refresh),
             expires_at,
             refresh_at,
+            scopes: SCOPES.to_owned(),
             session_generation,
             user: tokens.user,
         }
@@ -134,6 +155,7 @@ impl Account {
             refresh_token: None,
             expires_at: 0,
             refresh_at: None,
+            scopes: SCOPES.to_owned(),
             session_generation: 0,
             user: User { id: "0".into(), name: "Prévia".into(), avatar_url: None },
         }
@@ -148,6 +170,7 @@ impl Account {
             refresh_token: None,
             expires_at: now() + 24 * 60 * 60,
             refresh_at: None,
+            scopes: SCOPES.to_owned(),
             session_generation: 0,
             user: User { id: "42".into(), name: "Ana".into(), avatar_url: None },
         }
@@ -160,33 +183,72 @@ impl Account {
 
     /// Sessão deste servidor, em memória após uma renovação ou salva no disco.
     pub fn load(server: &Server) -> Option<Self> {
-        Self::load_in(server, &SESSION, path)
+        match Self::restore(server) {
+            Restored::Signed(account) => Some(account),
+            Restored::Outdated | Restored::None => None,
+        }
     }
 
-    fn load_in(
+    /// Como `load`, dizendo se uma sessão antiga demais acabou de ser descartada.
+    pub fn restore(server: &Server) -> Restored {
+        Self::restore_in(server, &SESSION, path)
+    }
+
+    fn restore_in(
         server: &Server,
         session: &Mutex<SessionState>,
         file: impl FnOnce() -> Result<PathBuf>,
-    ) -> Option<Self> {
-        let current = session.lock().unwrap_or_else(|e| e.into_inner());
+    ) -> Restored {
+        let mut current = session.lock().unwrap_or_else(|e| e.into_inner());
         if current.forget_pending {
-            return None;
+            return Restored::None;
         }
         if let Some(renewal) = &current.renewal {
-            return (renewal.account.server == server.url()).then(|| renewal.account.clone());
+            return if renewal.account.server == server.url() {
+                Restored::Signed(renewal.account.clone())
+            } else {
+                Restored::None
+            };
         }
-        Self::load_from(server, &file().ok()?, current.generation)
+        let Ok(file) = file() else {
+            return Restored::None;
+        };
+        match Self::read_saved(server, &file) {
+            Some(mut account) if account.has_the_servers() => {
+                account.session_generation = current.generation;
+                Restored::Signed(account)
+            }
+            Some(_) => {
+                if let Err(error) = current.forget(|| Ok(file)) {
+                    log::warn!("a sessão antiga não foi removida: {error:#}");
+                }
+                Restored::Outdated
+            }
+            None => Restored::None,
+        }
     }
 
     fn load_from(server: &Server, path: &Path, session_generation: u64) -> Option<Self> {
+        let mut account = Self::read_saved(server, path).filter(Self::has_the_servers)?;
+        account.session_generation = session_generation;
+        Some(account)
+    }
+
+    /// A sessão deste servidor como está no disco, mesmo as anteriores a `scopes`.
+    fn read_saved(server: &Server, path: &Path) -> Option<Self> {
         if signed_out_marker(path).try_exists().ok()? {
             return None;
         }
         let sealed = fs::read(path).ok()?;
         let plain = dpapi::unprotect(&sealed).ok()?;
-        let mut account: Self = serde_json::from_slice(&plain).ok()?;
-        account.session_generation = session_generation;
+        let mut saved: serde_json::Value = serde_json::from_slice(&plain).ok()?;
+        saved.as_object_mut()?.entry("scopes").or_insert_with(|| "".into());
+        let account: Self = serde_json::from_value(saved).ok()?;
         (account.server == server.url()).then_some(account)
+    }
+
+    fn has_the_servers(&self) -> bool {
+        self.scopes.split_whitespace().any(|scope| scope == "guilds")
     }
 
     /// Grava um login novo e invalida as tarefas que ainda usam a conta anterior.
@@ -218,10 +280,7 @@ impl Account {
         session: &Mutex<SessionState>,
         file: impl FnOnce() -> Result<PathBuf>,
     ) -> Result<()> {
-        let mut current = session.lock().unwrap_or_else(|e| e.into_inner());
-        current.advance();
-        current.forget_pending = true;
-        current.flush(file)
+        session.lock().unwrap_or_else(|e| e.into_inner()).forget(file)
     }
 
     /// Última tentativa de salvar antes de liberar a instância do Keep.
@@ -426,17 +485,22 @@ pub fn login(server: &Server, cancel: &AtomicBool) -> Result<Account> {
 
     let state = Alphanumeric.sample_string(&mut rand::rng(), 32);
     let verifier = Alphanumeric.sample_string(&mut rand::rng(), 64);
-    let url = format!(
-        "https://discord.com/oauth2/authorize?response_type=code&scope=identify&client_id={}&redirect_uri={}&state={state}&code_challenge={}&code_challenge_method=S256",
-        encode(&settings.client_id),
-        encode(&settings.redirect_uri),
-        challenge(&verifier),
-    );
+    let url = authorize_url(&settings.client_id, &settings.redirect_uri, &state, &verifier);
     shell::open_url(&url)?;
 
     let code = wait_for_code(&listener, &state, cancel)?;
     // Quem chamou grava a sessão, depois de conferir que o login não foi cancelado.
     Ok(Account::from_tokens(server, server.exchange_code(&code, &verifier)?, None, generation))
+}
+
+fn authorize_url(client_id: &str, redirect_uri: &str, state: &str, verifier: &str) -> String {
+    format!(
+        "https://discord.com/oauth2/authorize?response_type=code&scope={}&client_id={}&redirect_uri={}&state={state}&code_challenge={}&code_challenge_method=S256",
+        encode(SCOPES),
+        encode(client_id),
+        encode(redirect_uri),
+        challenge(verifier),
+    )
 }
 
 /// Só endereços do próprio computador são aceitos como retorno.
@@ -565,6 +629,69 @@ mod tests {
     }
 
     #[test]
+    fn the_login_asks_for_the_servers() {
+        let url = authorize_url("123", "http://127.0.0.1:53682/callback", "estado", "verificador");
+        assert!(url.contains("&scope=identify%20guilds&"), "{url}");
+        assert!(url.contains("&state=estado&"), "{url}");
+        assert!(url.contains(&format!("&code_challenge={}&", challenge("verificador"))), "{url}");
+        shell::validate_url(&url).unwrap();
+    }
+
+    #[test]
+    fn a_session_without_the_servers_scope_is_outdated() {
+        let dir = test_dir("session-without-scope");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        let other = Server::new("https://outro.invalid").unwrap();
+        let current = Account::signed_in_for_test(&server, "antigo");
+        let seal = |scopes: Option<&str>| {
+            let mut saved = serde_json::to_value(&current).unwrap();
+            match scopes {
+                Some(scopes) => saved["scopes"] = scopes.into(),
+                None => assert!(saved.as_object_mut().unwrap().remove("scopes").is_some()),
+            }
+            let sealed = dpapi::protect(&serde_json::to_vec(&saved).unwrap()).unwrap();
+            fs::write(&file, sealed).unwrap();
+        };
+        for scopes in [None, Some("identify")] {
+            let session = Mutex::new(SessionState::new());
+            let restore = |server| Account::restore_in(server, &session, || Ok(file.clone()));
+            seal(scopes);
+            // A sessão de outro servidor não é desta conta: fica onde está.
+            assert!(matches!(restore(&other), Restored::None));
+            assert!(file.is_file());
+            assert!(Account::load_from(&server, &file, 0).is_none());
+            assert!(matches!(restore(&server), Restored::Outdated), "{scopes:?}");
+            assert!(!file.exists(), "a sessão antiga continuou no disco");
+            assert!(matches!(restore(&server), Restored::None));
+        }
+        // Um arquivo que não é uma sessão não pede novo login.
+        fs::write(&file, dpapi::protect(b"{}").unwrap()).unwrap();
+        let session = Mutex::new(SessionState::new());
+        let restored = Account::restore_in(&server, &session, || Ok(file.clone()));
+        assert!(matches!(restored, Restored::None));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_session_round_trips_with_its_scopes() {
+        let dir = test_dir("session-with-scope");
+        let file = dir.join("session.bin");
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = Account::from_tokens(&server, tokens_valid_for(86_400), None, 0);
+        account.save_new_in(&file, &session).unwrap();
+        let Restored::Signed(saved) = Account::restore_in(&server, &session, || Ok(file.clone()))
+        else {
+            panic!("a sessão nova não voltou");
+        };
+        assert!(saved.same_session(&account));
+        assert_eq!(saved.scopes, SCOPES);
+        assert!(file.is_file());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn matches_the_pkce_reference_vector() {
         // RFC 7636, apêndice B.
         assert_eq!(
@@ -619,7 +746,8 @@ mod tests {
         let error = Account::forget_in(&session, || bail!("pasta indisponível"));
         assert!(error.is_err());
         assert!(account.current_session(&session).is_err());
-        assert!(Account::load_in(&server, &session, || Ok(file.clone())).is_none());
+        let restored = Account::restore_in(&server, &session, || Ok(file.clone()));
+        assert!(matches!(restored, Restored::None));
         assert!(file.is_file());
         let handoff = Account::handoff_in(
             &session,
@@ -824,6 +952,7 @@ mod tests {
         assert!(saved.same_session(&account));
         assert_eq!(saved.access_token, "renovado");
         assert_eq!(saved.refresh_token.as_deref(), Some("renovar-de-novo"));
+        assert_eq!(saved.scopes, SCOPES, "a renovação perdeu a lista de servidores");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -41,7 +41,7 @@ use std::{
 use anyhow::Result;
 use eframe::egui;
 use keep::{
-    account::Account,
+    account::{Account, Restored},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
     config::Config,
     hotkey::Hotkey,
@@ -141,6 +141,8 @@ struct System {
     watch_lives: fn(Server, Account, Mailbox, (String, String)) -> Result<lives::Watcher>,
     open_url: fn(&str) -> Result<()>,
     start_presence: fn(Server) -> Presence,
+    restore_account: fn(&Server) -> Restored,
+    save_account: fn(&mut Account) -> Result<()>,
     forget_account: fn() -> Result<()>,
     finish_account: fn(),
     save_config: fn(&Config) -> Result<()>,
@@ -157,6 +159,8 @@ impl System {
         watch_lives: sidebar::watch_lives,
         open_url: keep::shell::open_url,
         start_presence: Presence::start,
+        restore_account: Account::restore,
+        save_account: Account::save,
         forget_account: Account::forget,
         finish_account: Account::finish_process,
         save_config: Config::save,
@@ -180,6 +184,8 @@ pub struct KeepApp {
     save_warning: bool,
     server_input: String,
     account: Option<Account>,
+    /// A sessão salva era antiga demais: a tela de entrada explica por quê.
+    relogin_notice: bool,
     avatar: Option<egui::TextureHandle>,
     /// Cache de texturas pixel art e logotipo oficial.
     assets: Arc<assets::PixelAssets>,
@@ -370,6 +376,7 @@ impl KeepApp {
             selection: Arc::new(Mutex::new(config.audio.clone())),
             config,
             account: None,
+            relogin_notice: false,
             avatar: None,
             assets,
             login: None,
@@ -907,8 +914,10 @@ impl KeepApp {
                     }
                 }
                 Event::Login(attempt, result) => {
-                    match finish_login(&mut self.login, &attempt, result, Account::save) {
+                    let save = self.system.save_account;
+                    match finish_login(&mut self.login, &attempt, result, save) {
                         Some(Ok(account)) => {
+                            self.relogin_notice = false;
                             self.account = Some(account);
                             self.fetch_avatar();
                             self.refresh_sources();

@@ -201,6 +201,11 @@ impl KeepApp {
             ));
             ui.add_space(14.0);
 
+            if self.relogin_notice {
+                ui.colored_label(YELLOW, "Entre de novo para ver seus servidores.");
+                ui.add_space(8.0);
+            }
+
             if self.login.is_some() {
                 ui.spinner();
                 ui.label(body_text("Conclua o login no navegador.", 13.5, TEXT_PRIMARY));

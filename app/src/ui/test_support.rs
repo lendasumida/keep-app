@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, accesskit};
 use keep::{
-    account::Account,
+    account::{Account, Restored},
     config::Config,
     hotkey::Hotkey,
     lives::Watcher,
@@ -80,6 +80,9 @@ fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> Keep
         watch_lives: no_lives,
         open_url: |_| Ok(()),
         start_presence: |_| Presence::inert(mpsc::channel().0),
+        // A sessão de verdade nunca é lida, gravada nem apagada.
+        restore_account: |_| Restored::None,
+        save_account: |_| Ok(()),
         forget_account: || Ok(()),
         finish_account: || {},
         // Nada de gravar no config.toml de verdade.
