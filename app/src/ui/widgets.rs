@@ -9,10 +9,11 @@ use eframe::egui::{
 
 use super::assets::{PixelAssets, PixelIcon};
 pub use super::theme::{
-    ACCENT, ACCENT_DARK, ACCENT_GLOW, BACKGROUND, BORDER_STEEL, COPPER, COPPER_LIGHT, FOCUS, GREEN,
-    GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SIDEBAR, SURFACE, SURFACE_ELEVATED,
-    SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font,
-    body_text, mono_font, pixel_font, pixel_heading, pixel_text, strong_font, theme,
+    ACCENT, ACCENT_DARK, ACCENT_GLOW, BACKGROUND, BORDER_STEEL, CHIP_ON, CHIP_ON_LIGHT, COPPER,
+    COPPER_LIGHT, FOCUS, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK,
+    SIDEBAR, SURFACE, SURFACE_ELEVATED, SURFACE_HEADER, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, YELLOW, body_font, body_text, mono_font, pixel_font, pixel_heading, pixel_text,
+    strong_font, theme,
 };
 
 const ICON_BUTTON: f32 = 30.0;
@@ -295,7 +296,7 @@ pub fn broadcast_button(
     spark_color: Color32,
     animate_spark: bool,
 ) -> Response {
-    let size = vec2(ui.available_width(), 48.0);
+    let size = vec2(ui.available_width(), BROADCAST_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     let label = match shortcut {
@@ -347,13 +348,20 @@ pub fn broadcast_button(
 
     let text_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
     // O nome para leitores de tela fica em caixa normal; só o desenho vai em maiúsculas.
-    let galley = ui.painter().layout_no_wrap(text.to_uppercase(), pixel_font(16.0), text_color);
-    let icon_rect_w = 24.0;
-    let gap = 10.0;
-    let total_w = icon_rect_w + gap + galley.size().x;
-    let icon_x = (body.center().x - total_w / 2.0).max(body.left() + 14.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_uppercase(),
+        pixel_font(BROADCAST_TITLE),
+        text_color,
+    );
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width(body.width() - 20.0 - BROADCAST_ICON_SPACE);
+    let title = ui.painter().layout_job(job);
+    let elided = title.elided;
 
-    let icon_rect = Rect::from_center_size(pos2(icon_x + 12.0, body.center().y), vec2(24.0, 24.0));
+    // Ícone e coluna (título e teclinhas) são centralizados juntos.
+    let total_w = broadcast_content_width(ui, text, shortcut).min(body.width() - 20.0);
+    let left = (body.center().x - total_w / 2.0).round();
+    let icon_rect = Rect::from_center_size(pos2(left + 12.0, body.center().y), vec2(24.0, 24.0));
     paint_sprite(
         ui,
         icon_rect,
@@ -361,43 +369,109 @@ pub fn broadcast_button(
         if enabled { Color32::WHITE } else { TEXT_MUTED },
     );
 
-    ui.painter().galley(
-        pos2(icon_x + icon_rect_w + gap, body.center().y - galley.size().y / 2.0),
-        galley,
-        text_color,
-    );
-
+    let x = left + BROADCAST_ICON_SPACE;
+    let keys_h = if shortcut.is_some() { KEY_HEIGHT + 2.0 } else { 0.0 };
+    let top = (body.center().y - (title.size().y + keys_h) / 2.0).round();
+    let below = top + title.size().y + 2.0;
+    ui.painter().galley(pos2(x, top), title, text_color);
     if let Some(keys) = shortcut {
-        let key_galley =
-            ui.painter().layout_no_wrap(keys.to_owned(), mono_font(11.0), TEXT_SECONDARY);
-        let pill_w = key_galley.size().x + 10.0;
-        let pill_rect = Rect::from_min_size(
-            pos2(body.right() - 10.0 - pill_w, body.center().y - 9.0),
-            vec2(pill_w, 18.0),
-        );
-        if pill_rect.left() > icon_x + total_w + 8.0 {
-            ui.painter().rect_filled(
-                pill_rect,
-                CornerRadius::same(PIXEL_RADIUS),
-                Color32::from_rgba_unmultiplied(12, 13, 22, 165),
-            );
-            ui.painter().rect_stroke(
-                pill_rect,
-                CornerRadius::same(PIXEL_RADIUS),
-                Stroke::new(1.0, BORDER_STEEL),
-                StrokeKind::Inside,
-            );
-            ui.painter().galley(
-                pos2(pill_rect.left() + 5.0, pill_rect.center().y - key_galley.size().y / 2.0),
-                key_galley,
-                TEXT_SECONDARY,
-            );
-        }
+        paint_keys(ui, pos2(x, below), keys, text_color);
     }
 
+    let response = if elided { response.on_hover_text(text) } else { response };
     if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
 
+const BROADCAST_HEIGHT: f32 = 54.0;
+const BROADCAST_TITLE: f32 = 15.0;
+/// O ícone de 24 px e o espaço até o texto.
+const BROADCAST_ICON_SPACE: f32 = 34.0;
+const KEY_HEIGHT: f32 = 13.0;
+const KEY_FONT: f32 = 8.0;
+const KEY_PADDING: f32 = 4.0;
+const KEY_GAP: f32 = 3.0;
+
+/// As teclas de um atalho como `Ctrl+Shift+F9`, uma a uma.
+pub fn shortcut_keys(text: &str) -> Vec<&str> {
+    text.split('+').collect()
+}
+
+fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), pixel_font(size), TEXT_PRIMARY).size().x
+}
+
+/// A largura do bloco do botão grande: o ícone e o que for maior, o título ou as teclas.
+pub fn broadcast_content_width(ui: &Ui, text: &str, shortcut: Option<&str>) -> f32 {
+    let title = text_width(ui, &text.to_uppercase(), BROADCAST_TITLE);
+    let keys = shortcut.map_or(0.0, |shortcut| {
+        let keys = shortcut_keys(shortcut);
+        let caps: f32 = keys
+            .iter()
+            .map(|key| text_width(ui, &key.to_uppercase(), KEY_FONT) + 2.0 * KEY_PADDING)
+            .sum();
+        let joins = keys.len().saturating_sub(1) as f32;
+        caps + joins * (text_width(ui, "+", KEY_FONT) + 2.0 * KEY_GAP)
+    });
+    BROADCAST_ICON_SPACE + title.max(keys)
+}
+
+/// Teclinhas com "+" entre elas, a partir do canto superior esquerdo.
+fn paint_keys(ui: &Ui, from: Pos2, shortcut: &str, color: Color32) {
+    let painter = ui.painter();
+    let shade = Color32::from_black_alpha(90);
+    let mut x = from.x;
+    for (index, key) in shortcut_keys(shortcut).into_iter().enumerate() {
+        if index > 0 {
+            let plus = painter.text(
+                pos2(x + KEY_GAP, from.y + KEY_HEIGHT / 2.0),
+                Align2::LEFT_CENTER,
+                "+",
+                pixel_font(KEY_FONT),
+                color.gamma_multiply(0.55),
+            );
+            x = plus.right() + KEY_GAP;
+        }
+        let galley = painter.layout_no_wrap(key.to_uppercase(), pixel_font(KEY_FONT), color);
+        let cap = Rect::from_min_size(
+            pos2(x, from.y),
+            vec2(galley.size().x + 2.0 * KEY_PADDING, KEY_HEIGHT),
+        );
+        painter.rect_filled(cap, CornerRadius::ZERO, shade);
+        let ledge = Rect::from_min_max(pos2(cap.left(), cap.bottom() - 2.0), cap.max);
+        painter.rect_filled(ledge, CornerRadius::ZERO, shade);
+        let at = pos2(cap.left() + KEY_PADDING, cap.center().y - galley.size().y / 2.0 - 0.5);
+        painter.galley(at, galley, color);
+        x = cap.right();
+    }
+}
+
+/// Botão-chave pequeno, com um LED verde aceso quando está ligado.
+pub fn toggle_chip(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(label.to_uppercase(), pixel_font(9.0), TEXT_PRIMARY);
+    let size = vec2(galley.size().x + 32.0, 22.0);
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, label));
+    let (fill, highlight, color) = if *on {
+        (CHIP_ON, CHIP_ON_LIGHT, TEXT_PRIMARY)
+    } else {
+        (SURFACE_ELEVATED, BORDER_STEEL, TEXT_SECONDARY)
+    };
+    let border = if response.hovered() && enabled { ACCENT_GLOW } else { INK };
+    paint_pixel_box(ui, rect, fill, border, Some(highlight), Some(PIXEL_SHADOW), None);
+    let at = pos2(rect.left() + 9.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley_with_override_text_color(at, galley, color);
+    let led = Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), vec2(8.0, 8.0));
+    ui.painter().rect_filled(led, CornerRadius::ZERO, INK);
+    let light = if *on { GREEN } else { BORDER_STEEL };
+    ui.painter().rect_filled(led.shrink(1.0), CornerRadius::ZERO, light);
+    focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+    if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
+}
 fn paint_perimeter_spark(ui: &Ui, rect: Rect, phase: f32, color: Color32) {
     let p = phase.rem_euclid(1.0);
     let w = rect.width();

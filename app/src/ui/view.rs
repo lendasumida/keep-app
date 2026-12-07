@@ -12,6 +12,9 @@ use super::{
     },
 };
 
+/// A faixa ao vivo avança sobre estas margens para encostar nas bordas do rodapé.
+pub(super) const FOOTER_MARGIN: egui::Margin = egui::Margin::symmetric(14, 12);
+
 impl KeepApp {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
         if self.restarting || self.closing.is_some() {
@@ -33,7 +36,7 @@ impl KeepApp {
         let footer_frame = egui::Frame::new()
             .fill(SURFACE)
             .stroke(Stroke::new(1.5, INK))
-            .inner_margin(egui::Margin::symmetric(14, 10));
+            .inner_margin(FOOTER_MARGIN);
         let signed_in = self.account.is_some();
         // O Esc acima só marca a saída; quem apaga o que a tela guardava é isto.
         self.close_guild_admin_if_away();

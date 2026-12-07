@@ -67,7 +67,11 @@ impl KeepApp {
         let assets = Arc::clone(&self.assets);
         let idle = matches!(self.stream, Stream::Idle);
         let ring = if idle { ACCENT } else { GREEN };
+        let show = std::mem::take(&mut self.show_account);
         let leave = section(ui, &assets, None, "CONTA", None, |ui| {
+            if show {
+                ui.scroll_to_cursor(Some(egui::Align::Max));
+            }
             ui.horizontal(|ui| {
                 let (photo, _) = ui.allocate_exact_size(vec2(42.0, 42.0), egui::Sense::hover());
                 let initial: String =

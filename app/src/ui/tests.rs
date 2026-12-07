@@ -625,7 +625,9 @@ mod controls {
 
     use crate::ui::{
         Adding, AdminResult, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Op, Screen, Stream,
-        VOLUME_SETTLE, test_support::*,
+        VOLUME_SETTLE,
+        test_support::*,
+        widgets::{broadcast_content_width, shortcut_keys, theme},
     };
 
     const START: &str = "Iniciar transmissão";
@@ -651,6 +653,62 @@ mod controls {
         app.mailbox.post(Event::Tray(Command::Toggle));
         let context = app.mailbox.context.clone();
         app.receive(&context);
+    }
+
+    #[test]
+    fn the_shortcut_is_split_into_keys() {
+        assert_eq!(shortcut_keys("Ctrl+Shift+F9"), ["Ctrl", "Shift", "F9"]);
+        assert_eq!(shortcut_keys("F9"), ["F9"]);
+    }
+
+    #[test]
+    fn the_start_button_fits_a_long_shortcut_at_the_minimum_width() {
+        // Janela de 440: o botão tem a largura menos a barra lateral (68) e as margens (28).
+        let ctx = egui::Context::default();
+        theme(&ctx);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let button = 440.0 - 68.0 - 28.0;
+            for keys in [Some("Ctrl+Alt+Shift+F12"), None] {
+                let width = broadcast_content_width(ui, "Iniciar transmissão", keys);
+                assert!(width <= button - 24.0, "{keys:?}: {width}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_footer_shows_who_is_signed_in_with_the_chat_toggle_on_the_same_line() {
+        let mut app = ready();
+        app.hotkey = Some((Some(Hotkey::default()), true));
+        let name = position(&mut app, "Prévia");
+        let chip = position(&mut app, "Avisar no chat");
+        assert!((name.y - chip.y).abs() < 2.0, "{name:?} {chip:?}");
+        assert!(position(&mut app, "EM ESPERA").y > name.y);
+        assert!(position(&mut app, "Iniciar transmissão (Ctrl+Shift+F9)").y > chip.y);
+    }
+
+    #[test]
+    fn the_chat_toggle_turns_the_announcement_on_and_off() {
+        let mut app = ready();
+        let before = app.config.announce;
+        click(&mut app, "Avisar no chat");
+        assert_eq!(app.config.announce, !before);
+    }
+
+    #[test]
+    fn clicking_the_photo_opens_the_account_settings() {
+        let mut app = ready();
+        click(&mut app, "Conta");
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(shows(&mut app, "CONTA"));
+    }
+
+    #[test]
+    fn a_long_name_is_shortened_and_the_toggle_stays_inside_at_440() {
+        let mut app = ready();
+        app.account.as_mut().unwrap().user.name = "Um nome de usuário muito comprido demais".into();
+        let (_, right) = spans_at_width(&mut app, "Avisar no chat", 440.0)[0];
+        assert!(right <= 440.0 - 14.0, "{right}");
     }
 
     #[test]
@@ -712,7 +770,7 @@ mod controls {
             for mode in [AudioMode::Apps, AudioMode::System, AudioMode::SystemExcept] {
                 app.config.audio.mode = mode;
                 let mic = rects_at(&mut app, "Incluir meu microfone", size)[0];
-                let footer = rects_at(&mut app, "Avisar no chat do Discord", size)[0];
+                let footer = rects_at(&mut app, "Conta", size)[0];
                 assert!(mic.bottom() <= footer.top(), "{mode:?}: {mic:?} sob {footer:?}");
             }
         }

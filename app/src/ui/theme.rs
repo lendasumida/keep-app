@@ -68,6 +68,9 @@ pub const FOCUS: Color32 = Color32::from_rgb(91, 224, 255);
 // Escalas de espaçamento e bordas
 // ---------------------------------------------------------------------------
 
+/// Botão-chave ligado: o fundo e o realce de cima.
+pub const CHIP_ON: Color32 = Color32::from_rgb(31, 58, 53);
+pub const CHIP_ON_LIGHT: Color32 = Color32::from_rgb(47, 106, 88);
 pub const GAP_SM: f32 = 8.0;
 pub const PIXEL_RADIUS: u8 = 2;
 

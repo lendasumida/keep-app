@@ -22,7 +22,7 @@ use super::{
 };
 
 const WIDTH: f32 = 68.0;
-const PHOTO: f32 = 42.0;
+pub(super) const PHOTO: f32 = 42.0;
 /// Janela fora de vista por esse tempo fecha a conexão: ninguém está olhando a lista.
 const HIDDEN_LIMIT: Duration = Duration::from_secs(300);
 

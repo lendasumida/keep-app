@@ -110,7 +110,6 @@ pub(super) enum Mood {
     Ended,
 }
 
-#[expect(dead_code, reason = "a cor do estado é do rodapé com a pessoa")]
 pub(super) fn status_color(mood: Mood) -> egui::Color32 {
     match mood {
         Mood::Live | Mood::Update => widgets::GREEN,
@@ -214,6 +213,8 @@ pub struct KeepApp {
     screen: Screen,
     config: Config,
     saved: Config,
+    /// A foto do rodapé foi clicada: as Configurações abrem na conta.
+    show_account: bool,
     /// O último servidor usado e o endereço dele: as chamadas reaproveitam as conexões.
     server_cache: RefCell<Option<(String, Server)>>,
     /// Quando a gravação das configurações falhou pela última vez.
@@ -427,6 +428,7 @@ impl KeepApp {
             system: System::WINDOWS,
             events,
             screen: Screen::Stream,
+            show_account: false,
             saved: config.clone(),
             server_cache: RefCell::new(None),
             save_failed: None,

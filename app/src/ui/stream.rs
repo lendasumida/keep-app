@@ -23,13 +23,15 @@ use super::{
     KeepApp, Screen, StartWarning, Stream,
     assets::{PixelAssets, PixelIcon},
     screen_notice,
+    sidebar::PHOTO,
+    status_color,
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, RED,
         RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
         YELLOW, body_font, body_text, broadcast_button, cancel_button, focus_ring, heading, help,
-        mono_font, paint_pixel_box, paint_sprite, pixel_button, pixel_fader, pixel_font,
-        pixel_icon_button, pixel_segmented, pixel_switch, pixel_text, pixel_toggle, section,
-        segmented_vu_meter, watching,
+        mono_font, paint_pixel_box, paint_sprite, pixel_avatar, pixel_button, pixel_fader,
+        pixel_font, pixel_icon_button, pixel_segmented, pixel_text, pixel_toggle, section,
+        segmented_vu_meter, toggle_chip, watching,
     },
     window_label,
 };
@@ -569,6 +571,7 @@ impl KeepApp {
         }
         match self.stream {
             Stream::Starting | Stream::Stopping => {
+                self.account_row(ui);
                 ui.vertical_centered(|ui| {
                     ui.spinner();
                     let msg = if matches!(self.stream, Stream::Starting) && self.closing.is_none() {
@@ -580,6 +583,7 @@ impl KeepApp {
                 });
             }
             _ => {
+                self.account_row(ui);
                 let warning = self.selected_window_warning();
                 let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
                 let ready = self.source.is_some() && !blocked && self.start_guild().is_some();
@@ -588,21 +592,8 @@ impl KeepApp {
                 {
                     ui.colored_label(YELLOW, text);
                 }
-                ui.horizontal(|ui| {
-                    let (d_rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    paint_sprite(ui, d_rect, self.assets.icon(PixelIcon::Discord), Color32::WHITE);
-                    pixel_switch(
-                        ui,
-                        &mut self.config.announce,
-                        "Avisar no chat do Discord",
-                        ACCENT_GLOW,
-                    );
-                });
-                ui.add_space(4.0);
-                let hotkey_text = match self.hotkey {
-                    Some((Some(keys), true)) => Some(keys.to_string()),
-                    _ => None,
-                };
+                ui.add_space(2.0);
+                let hotkey_text = self.hotkey_text();
                 let clicked = ui
                     .add_enabled_ui(ready, |ui| {
                         broadcast_button(
@@ -628,6 +619,67 @@ impl KeepApp {
                 }
             }
         }
+    }
+
+    /// O atalho em uso, para as teclinhas do botão grande.
+    fn hotkey_text(&self) -> Option<String> {
+        match self.hotkey {
+            Some((Some(keys), true)) => Some(keys.to_string()),
+            _ => None,
+        }
+    }
+
+    /// A foto da conta, com o LED do estado; clicar abre a conta nas Configurações.
+    fn account_photo(&mut self, ui: &mut Ui, live: bool) {
+        let Some(account) = &self.account else {
+            return;
+        };
+        let initial: String =
+            account.user.name.chars().take(1).flat_map(char::to_uppercase).collect();
+        let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, PHOTO), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Conta")
+        });
+        let ring = if live { GREEN } else { ACCENT_GLOW };
+        pixel_avatar(ui, rect, self.avatar.as_ref(), &initial, ring, ACCENT);
+        let led = Rect::from_min_size(rect.max - vec2(9.0, 9.0), vec2(12.0, 12.0));
+        ui.painter().rect_filled(led, CornerRadius::ZERO, INK);
+        let light = if live { RED } else { TEXT_MUTED };
+        ui.painter().rect_filled(led.shrink(2.0), CornerRadius::ZERO, light);
+        focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.on_hover_text("Conta").clicked() {
+            self.screen = Screen::Settings;
+            self.show_account = true;
+        }
+    }
+
+    /// Quem está conectado, o aviso no chat e o estado do Keep.
+    fn account_row(&mut self, ui: &mut Ui) {
+        let Some(name) = self.account.as_ref().map(|account| account.user.name.clone()) else {
+            return;
+        };
+        let (mood, state) = self.status();
+        let color = status_color(mood);
+        ui.horizontal_top(|ui| {
+            self.account_photo(ui, false);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                let line = vec2(ui.available_width(), 22.0);
+                ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+                    toggle_chip(ui, &mut self.config.announce, "Avisar no chat");
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let name = body_text(&name, 16.0, TEXT_PRIMARY);
+                        ui.add(egui::Label::new(name).truncate().selectable(false));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+                    ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
+                    ui.add(egui::Label::new(pixel_text(state, 10.0, color)).selectable(false));
+                });
+            });
+        });
     }
 
     fn live_status(&mut self, ui: &mut Ui, status: &Status, link: &str, started: u64) {
