@@ -24,11 +24,11 @@ use super::{
     screen_notice,
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, GREEN_DARK, INK,
-        PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SURFACE, SURFACE_ELEVATED, SURFACE_SUNKEN,
-        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
-        focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite, pixel_avatar,
-        pixel_button, pixel_fader, pixel_icon_button, pixel_panel, pixel_segmented, pixel_switch,
-        pixel_text, segmented_vu_meter, watching,
+        PIXEL_RADIUS, PIXEL_SHADOW, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
+        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button, focus_ring,
+        heading, help, mono_font, paint_pixel_box, paint_sprite, pixel_avatar, pixel_button,
+        pixel_fader, pixel_icon_button, pixel_panel, pixel_segmented, pixel_switch, pixel_text,
+        segmented_vu_meter, watching,
     },
     window_label,
 };
@@ -265,12 +265,11 @@ impl KeepApp {
     }
 
     pub(super) fn stream_screen(&mut self, ui: &mut Ui) {
-        // Na ordem em que se confere antes de entrar no ar: onde, o que aparece, o que se
-        // ouve e, por último, a qualidade, que quase ninguém precisa mexer.
+        // Na ordem em que se confere antes de entrar no ar: onde, o que aparece (com a
+        // qualidade, que quase ninguém precisa mexer) e o que se ouve.
         self.guild_section(ui);
         self.source_section(ui);
         self.audio_section(ui);
-        self.quality_section(ui);
     }
 
     fn source_section(&mut self, ui: &mut Ui) {
@@ -392,18 +391,12 @@ impl KeepApp {
                     ));
                 }
             }
-            ui.horizontal(|ui| {
-                let aspect_tag = if self.config.stretch {
-                    "Proporção: Esticada (16:9)"
-                } else {
-                    "Proporção: Original"
-                };
-                ui.label(body_text(aspect_tag, 12.0, TEXT_MUTED));
-                // A troca durante a live só vale depois que a captura a confirma.
-                if matches!(self.stream, Stream::Live(_)) && !self.source_choices.is_empty() {
-                    ui.label(body_text("· Confirmando a troca…", 12.0, YELLOW));
-                }
-            });
+            // O resumo da qualidade já diz se a imagem está esticada.
+            self.quality_section(ui);
+            // A troca durante a live só vale depois que a captura a confirma.
+            if matches!(self.stream, Stream::Live(_)) && !self.source_choices.is_empty() {
+                ui.label(body_text("Confirmando a troca de tela…", 12.0, YELLOW));
+            }
             if matches!(self.stream, Stream::Idle)
                 && let Some(saved) = self.missing_source()
             {
@@ -412,48 +405,40 @@ impl KeepApp {
         });
     }
 
-    /// Uma linha com o resumo; clicar mostra as opções.
+    /// Uma linha com o resumo, dentro da fonte de vídeo; clicar mostra as opções.
     pub(super) fn quality_section(&mut self, ui: &mut Ui) {
         let id = ui.make_persistent_id("quality");
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        let available = ui.available_width();
-        egui::Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.5, INK))
-            .corner_radius(CornerRadius::same(PIXEL_RADIUS))
-            .shadow(egui::Shadow { offset: [2, 2], blur: 0, spread: 0, color: PIXEL_SHADOW })
-            .inner_margin(egui::Margin::symmetric(12, 9))
-            .show(ui, |ui| {
-                ui.set_width(available - 24.0);
-                let row = ui
-                    .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let (area, icon) =
-                                ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
-                            let icon = icon.with_new_rect(area.shrink2(vec2(1.0, 4.0)));
-                            paint_default_icon(ui, state.openness(ui.ctx()), &icon);
-                            ui.add(egui::Label::new(heading("QUALIDADE")).selectable(false));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let sum = RichText::new(summary(&self.config))
-                                    .font(mono_font(12.0))
-                                    .color(TEXT_SECONDARY);
-                                ui.add(egui::Label::new(sum).truncate().selectable(false));
-                            });
+        ui.separator();
+        ui.scope(|ui| {
+            let row = ui
+                .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (area, icon) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
+                        let icon = icon.with_new_rect(area.shrink2(vec2(1.0, 4.0)));
+                        paint_default_icon(ui, state.openness(ui.ctx()), &icon);
+                        ui.add(egui::Label::new(heading("QUALIDADE")).selectable(false));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let sum = RichText::new(summary(&self.config))
+                                .font(mono_font(12.0))
+                                .color(TEXT_SECONDARY);
+                            ui.add(egui::Label::new(sum).truncate().selectable(false));
                         });
-                    })
-                    .response
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                row.widget_info(|| {
-                    let name = format!("Qualidade: {}", summary(&self.config));
-                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
-                });
-                focus_ring(ui, &row, row.rect, CornerRadius::same(PIXEL_RADIUS));
-                if row.clicked() {
-                    state.toggle(ui);
-                }
-                state.show_body_unindented(ui, |ui| self.quality_options(ui));
+                    });
+                })
+                .response
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            row.widget_info(|| {
+                let name = format!("Qualidade: {}", summary(&self.config));
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
             });
+            focus_ring(ui, &row, row.rect, CornerRadius::same(PIXEL_RADIUS));
+            if row.clicked() {
+                state.toggle(ui);
+            }
+            state.show_body_unindented(ui, |ui| self.quality_options(ui));
+        });
         state.store(ui.ctx());
     }
 

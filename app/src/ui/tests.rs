@@ -598,6 +598,17 @@ mod controls {
     }
 
     #[test]
+    fn the_quality_row_sits_inside_the_video_source() {
+        let mut app = ready();
+        let video = position(&mut app, "FONTE DE VÍDEO, MONITOR").y;
+        let capture = position(&mut app, "Padrão").y;
+        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · 8 Mbps").y;
+        let audio = position(&mut app, "MESA DE ÁUDIO, WASAPI").y;
+        assert!(video < capture && capture < quality && quality < audio);
+        assert!(!texts(&mut app).iter().any(|text| text.starts_with("Proporção")));
+    }
+
+    #[test]
     fn the_start_button_starts_once_and_gives_way_to_the_wait() {
         let mut app = ready();
         let button = position(&mut app, START);
