@@ -37,7 +37,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 
 **Imagem**
 - Monitor ou janela, em 720p, 1080p ou original, a 30 ou 60 fps. Dá para trocar de tela durante a transmissão. Janelas minimizadas aparecem na lista; até você restaurá-las, quem assiste vê uma tela preta.
-- Ao compartilhar um monitor, experimente **Tela → Captura do monitor → Compatibilidade** se o método padrão afetar o jogo. Esse modo usa DXGI e não desenha a borda amarela da captura padrão. Ele precisa que o monitor esteja ligado à placa de vídeo usada pelo Keep.
+- A captura do monitor é escolhida automaticamente: no Windows 10, o Keep usa o modo Compatibilidade (DXGI), sem a borda amarela; no Windows 11, o Padrão. Se compartilhar o monitor afetar o jogo, troque em **Configurações → Tela → Captura do monitor**. A Compatibilidade precisa que o monitor esteja ligado à placa de vídeo usada pelo Keep; no Automático, quando ela não abre ao iniciar a transmissão ou ao trocar de tela, o Keep usa o Padrão.
 - **Esticada (16:9)** para jogos em 4:3 ou 5:4: quem assiste vê a tela cheia, como quem joga.
 - Codificação pela placa de vídeo (NVIDIA, AMD ou Intel). Sem ela, usa o processador em até 720p30.
 

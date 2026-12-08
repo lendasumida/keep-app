@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Ui, vec2};
 use keep::{
-    config::UI_SCALES,
+    config::{MonitorCapture, UI_SCALES},
     hotkey::Hotkey,
     server::{RelayReport, RelayState, RelayUsage},
     shell,
+    video::capture::automatic_method,
 };
 
 use super::{
@@ -70,6 +71,7 @@ impl KeepApp {
         self.discord_settings(ui);
         self.hotkey_settings(ui);
         self.window_settings(ui);
+        self.capture_settings(ui);
         if self.account.is_some() {
             self.keep_owner_settings(ui);
         }
@@ -256,6 +258,50 @@ impl KeepApp {
             let options: Vec<(u32, &str)> =
                 sizes.iter().map(|(scale, label)| (*scale, label.as_str())).collect();
             pixel_segmented(ui, "Tamanho da interface", &mut self.config.ui_scale, &options);
+        });
+    }
+
+    /// Como o monitor é capturado. Janelas têm um método só.
+    fn capture_settings(&mut self, ui: &mut Ui) {
+        let assets = Arc::clone(&self.assets);
+        let idle = matches!(self.stream, Stream::Idle);
+        section(ui, &assets, Some(PixelIcon::Monitor), "TELA", None, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(body_text("Captura do monitor", 13.0, TEXT_SECONDARY));
+                help(
+                    ui,
+                    "No Automático, o Keep escolhe pelo seu Windows. Mude só se compartilhar \
+                     o monitor afetar o jogo ou a imagem não aparecer.",
+                );
+            });
+            ui.add_enabled_ui(idle, |ui| {
+                pixel_segmented(
+                    ui,
+                    "Captura do monitor",
+                    &mut self.config.monitor_capture,
+                    &[
+                        (MonitorCapture::Auto, "Automático"),
+                        (MonitorCapture::Standard, "Padrão"),
+                        (MonitorCapture::Compatibility, "Compatibilidade"),
+                    ],
+                );
+            });
+            let automatic = match automatic_method() {
+                MonitorCapture::Compatibility => "Compatibilidade (ou Padrão, se ela não abrir)",
+                _ => "Padrão",
+            };
+            ui.label(body_text(
+                format!("Neste PC o automático usa: {automatic}"),
+                12.0,
+                TEXT_MUTED,
+            ));
+            if !idle {
+                ui.label(body_text(
+                    "Pare a transmissão para mudar o método de captura.",
+                    12.0,
+                    TEXT_MUTED,
+                ));
+            }
         });
     }
 

@@ -4,14 +4,14 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use anyhow::{Context, Result, ensure};
 use windows::{
-    Foundation::{TimeSpan, TypedEventHandler},
+    Foundation::{Metadata::ApiInformation, TimeSpan, TypedEventHandler},
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -31,7 +31,7 @@ use windows::{
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
     },
-    core::{Interface, factory},
+    core::{Interface, factory, h},
 };
 
 use super::{
@@ -100,11 +100,68 @@ pub enum Grabber {
     Test(TestPattern),
 }
 
-fn desktop_monitor(method: MonitorCapture, source: SourceId) -> Option<isize> {
-    match (method, source) {
-        (MonitorCapture::Compatibility, SourceId::Monitor(monitor)) => Some(monitor),
-        _ => None,
+/// Se a captura padrão consegue dispensar a borda amarela. O Windows 10 não consegue.
+fn border_can_be_disabled() -> bool {
+    static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
+        ApiInformation::IsPropertyPresent(
+            h!("Windows.Graphics.Capture.GraphicsCaptureSession"),
+            h!("IsBorderRequired"),
+        )
+        // Sem resposta, fica a captura padrão.
+        .unwrap_or(true)
+    });
+    *SUPPORTED
+}
+
+/// O método que o Automático usa para monitores neste computador.
+pub fn automatic_method() -> MonitorCapture {
+    if border_can_be_disabled() { MonitorCapture::Standard } else { MonitorCapture::Compatibility }
+}
+
+/// Se a fonte deve abrir pelo DXGI, e o que fazer quando ele não abre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopPlan {
+    No,
+    /// Pedido pela pessoa: a falha aparece, sem trocar de método.
+    Required(isize),
+    /// Escolhido pelo Automático: a falha leva à captura padrão.
+    Preferred(isize),
+}
+
+fn desktop_plan(
+    method: MonitorCapture,
+    source: SourceId,
+    border_can_be_disabled: bool,
+) -> DesktopPlan {
+    let SourceId::Monitor(monitor) = source else {
+        return DesktopPlan::No;
+    };
+    match method {
+        MonitorCapture::Compatibility => DesktopPlan::Required(monitor),
+        MonitorCapture::Auto if !border_can_be_disabled => DesktopPlan::Preferred(monitor),
+        MonitorCapture::Auto | MonitorCapture::Standard => DesktopPlan::No,
     }
+}
+
+fn open_with_fallback<T>(
+    plan: DesktopPlan,
+    desktop: impl FnOnce(isize) -> Result<T>,
+    standard: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match plan {
+        DesktopPlan::No => standard(),
+        DesktopPlan::Required(monitor) => desktop(monitor),
+        DesktopPlan::Preferred(monitor) => desktop(monitor).or_else(|error| {
+            log::warn!("Compatibilidade indisponível; usando a captura padrão: {error:#}");
+            standard()
+        }),
+    }
+}
+
+/// O método ao recriar a captura depois de perder o dispositivo. Quem estava em
+/// Compatibilidade continua nela: uma falha passageira não pode trazer a borda de volta.
+pub(super) fn rebuild_method(configured: MonitorCapture, was_desktop: bool) -> MonitorCapture {
+    if was_desktop { MonitorCapture::Compatibility } else { configured }
 }
 
 impl Grabber {
@@ -118,15 +175,19 @@ impl Grabber {
         expected: Option<&Source>,
         method: MonitorCapture,
     ) -> Result<Self> {
-        if let Some(monitor) = desktop_monitor(method, source) {
-            return Ok(Self::Desktop(Rc::new(RefCell::new(DesktopCapture::new(
-                gpu, monitor, expected,
-            )?))));
-        }
-        Ok(match source {
-            SourceId::TestPattern => Self::Test(TestPattern::new(gpu)?),
-            other => Self::Screen(Box::new(ScreenCapture::new(gpu, other, expected)?)),
-        })
+        open_with_fallback(
+            desktop_plan(method, source, border_can_be_disabled()),
+            |monitor| {
+                let desktop = DesktopCapture::new(gpu, monitor, expected)?;
+                Ok(Self::Desktop(Rc::new(RefCell::new(desktop))))
+            },
+            || {
+                Ok(match source {
+                    SourceId::TestPattern => Self::Test(TestPattern::new(gpu)?),
+                    other => Self::Screen(Box::new(ScreenCapture::new(gpu, other, expected)?)),
+                })
+            },
+        )
     }
 
     pub(crate) fn reopen(&self, gpu: &Gpu) -> Result<Self> {
@@ -340,10 +401,48 @@ fn compatibility_applies_only_to_monitors() {
     use crate::config::MonitorCapture;
 
     let compatibility = MonitorCapture::Compatibility;
-    assert_eq!(desktop_monitor(compatibility, SourceId::Monitor(1)), Some(1));
-    assert_eq!(desktop_monitor(compatibility, SourceId::Window(1)), None);
-    assert_eq!(desktop_monitor(compatibility, SourceId::TestPattern), None);
-    assert_eq!(desktop_monitor(MonitorCapture::Standard, SourceId::Monitor(1)), None);
+    for border in [false, true] {
+        let plan = |method, source| desktop_plan(method, source, border);
+        assert_eq!(plan(compatibility, SourceId::Monitor(1)), DesktopPlan::Required(1));
+        assert_eq!(plan(compatibility, SourceId::Window(1)), DesktopPlan::No);
+        assert_eq!(plan(compatibility, SourceId::TestPattern), DesktopPlan::No);
+        assert_eq!(plan(MonitorCapture::Standard, SourceId::Monitor(1)), DesktopPlan::No);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_uses_compatibility_only_where_the_border_cannot_be_turned_off() {
+    let monitor = SourceId::Monitor(1);
+    let auto = MonitorCapture::Auto;
+    assert_eq!(desktop_plan(auto, monitor, false), DesktopPlan::Preferred(1));
+    assert_eq!(desktop_plan(auto, monitor, true), DesktopPlan::No);
+    assert_eq!(desktop_plan(auto, SourceId::Window(1), false), DesktopPlan::No);
+    assert_eq!(desktop_plan(auto, SourceId::TestPattern, false), DesktopPlan::No);
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_automatic_choice_falls_back_to_the_standard_capture() {
+    use anyhow::bail;
+    let open = |plan| {
+        open_with_fallback(plan, |_| -> Result<&str> { bail!("sem saída") }, || Ok("padrão"))
+    };
+    assert_eq!(open(DesktopPlan::Preferred(1)).unwrap(), "padrão");
+    assert!(open(DesktopPlan::Required(1)).is_err());
+    assert_eq!(open(DesktopPlan::No).unwrap(), "padrão");
+    let desktop = open_with_fallback(DesktopPlan::Preferred(1), |_| Ok("dxgi"), || Ok("padrão"));
+    assert_eq!(desktop.unwrap(), "dxgi");
+}
+
+#[cfg(test)]
+#[test]
+fn a_lost_compatibility_stream_comes_back_in_compatibility() {
+    use MonitorCapture::{Auto, Compatibility, Standard};
+    assert_eq!(rebuild_method(Auto, true), Compatibility);
+    assert_eq!(rebuild_method(Auto, false), Auto);
+    assert_eq!(rebuild_method(Standard, false), Standard);
+    assert_eq!(rebuild_method(Compatibility, true), Compatibility);
 }
 
 #[cfg(test)]
