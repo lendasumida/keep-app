@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use keep::{
     audio::sessions::AudioApp,
-    config::{AudioMode, AudioSelection, Config, MAX_VOLUME, MonitorCapture, Resolution},
+    config::{AudioMode, AudioSelection, Config, MAX_VOLUME, Resolution},
     session::{Phase, Status},
 };
 
@@ -236,37 +236,6 @@ impl KeepApp {
             }
             if refresh {
                 self.refresh_sources();
-            }
-            if self.monitors.iter().any(|monitor| Some(monitor.id) == self.source) {
-                let idle = matches!(self.stream, Stream::Idle);
-                ui.label(body_text("Captura do monitor", 13.0, TEXT_SECONDARY));
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(idle, |ui| {
-                        let methods = [
-                            (MonitorCapture::Standard, "Padrão"),
-                            (MonitorCapture::Compatibility, "Compatibilidade"),
-                        ];
-                        pixel_segmented(
-                            ui,
-                            "Captura do monitor",
-                            &mut self.config.monitor_capture,
-                            &methods,
-                        );
-                    });
-                    help(
-                        ui,
-                        "Experimente Compatibilidade se compartilhar o monitor afetar o jogo. \
-                         Esse modo não usa a borda de captura do Windows. A escolha só vale \
-                         para monitores e pode ser alterada com a transmissão parada.",
-                    );
-                });
-                if !idle {
-                    ui.label(body_text(
-                        "Pare a transmissão para mudar o método de captura.",
-                        12.0,
-                        TEXT_MUTED,
-                    ));
-                }
             }
             // O resumo da qualidade já diz se a imagem está esticada.
             self.quality_section(ui);

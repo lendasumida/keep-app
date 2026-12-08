@@ -39,7 +39,7 @@ const RECOVERY_FRAME_WAIT: Duration = Duration::from_secs(2);
 const RECOVERY_ATTEMPTS: u8 = 3;
 const FIRST_FRAME_WAIT_MS: u32 = 250;
 const OPEN_ERROR: &str =
-    "não foi possível capturar este monitor em Compatibilidade; tente o modo Padrão";
+    "não foi possível capturar este monitor em Compatibilidade; escolha Padrão nas Configurações";
 
 pub(super) fn device_lost(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Error>().is_some_and(|error| {
@@ -64,7 +64,9 @@ pub(super) struct MonitorRecoveryExhausted;
 
 impl fmt::Display for MonitorRecoveryExhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a captura do monitor não retomou em Compatibilidade; tente o modo Padrão")
+        f.write_str(
+            "a captura do monitor não retomou em Compatibilidade; escolha Padrão nas Configurações",
+        )
     }
 }
 
@@ -162,7 +164,7 @@ impl DesktopCapture {
         };
         ensure!(
             target.id == id && target.has_same_monitor_identity(&sources::monitors()),
-            "não foi possível confirmar a identidade do monitor; confira a tela ou use o modo Padrão"
+            "não foi possível confirmar a identidade do monitor; confira a tela ou escolha Padrão nas Configurações"
         );
         let output = Output::open(gpu, monitor).context(OPEN_ERROR)?;
         let first =

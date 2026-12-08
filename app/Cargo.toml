@@ -41,6 +41,7 @@ winresource = "0.1"
 version = "0.62"
 features = [
     "Foundation",
+    "Foundation_Metadata",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",

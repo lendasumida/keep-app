@@ -18,7 +18,7 @@ use windows::Win32::{
 
 use super::{
     black::BlackWatch,
-    capture::Grabber,
+    capture::{Grabber, rebuild_method},
     convert::Converter,
     desktop::{MonitorRecoveryExhausted, device_lost},
     encoder::{self, Encoder, Format, Packet},
@@ -713,6 +713,7 @@ fn run(
     // `None` só enquanto o dispositivo perdido é recriado.
     let mut slot = Some(stage);
     let mut lost = String::new();
+    let mut lost_desktop = false;
 
     while !stop.load(Ordering::Acquire) {
         if slot.is_none() {
@@ -731,7 +732,7 @@ fn run(
                     &fresh,
                     on_air.source,
                     on_air.expected.as_ref(),
-                    settings.monitor_capture,
+                    rebuild_method(settings.monitor_capture, lost_desktop),
                 )?;
                 let new_stage = Stage::new(
                     &fresh,
@@ -881,6 +882,7 @@ fn run(
                     // reabertura: ela segura a duplicação DXGI, e o DXGI não admite duas da
                     // mesma saída. O laço recria no começo da próxima volta.
                     lost = format!("{error:#}");
+                    lost_desktop = stage.grabber.is_desktop();
                     slot = None;
                     continue;
                 }

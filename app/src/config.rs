@@ -21,7 +21,9 @@ const INVALID_NAME: &str = "config.invalid.toml";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorCapture {
+    /// O Keep escolhe pelo que o Windows oferece (veja `video::capture::automatic_method`).
     #[default]
+    Auto,
     Standard,
     Compatibility,
 }
@@ -122,7 +124,11 @@ pub struct Config {
     pub guild_id: Option<String>,
     pub resolution: Resolution,
     pub fps: u32,
+    #[serde(rename = "capture_method")]
     pub monitor_capture: MonitorCapture,
+    /// A chave das versões anteriores: só é lida, e some em [`Config::sanitize`].
+    #[serde(rename = "monitor_capture", skip_serializing)]
+    pub legacy_capture: Option<MonitorCapture>,
     /// Teto do vídeo por espectador.
     pub max_bitrate_kbps: u32,
     pub audio: AudioSelection,
@@ -170,6 +176,7 @@ impl Default for Config {
             resolution: Resolution::default(),
             fps: 60,
             monitor_capture: MonitorCapture::default(),
+            legacy_capture: None,
             max_bitrate_kbps: 8_000,
             audio: AudioSelection::default(),
             stretch: false,
@@ -225,6 +232,12 @@ impl Config {
     }
 
     fn sanitize(&mut self) {
+        // O "standard" antigo era gravado mesmo sem escolha; só a Compatibilidade foi pedida.
+        if self.legacy_capture.take() == Some(MonitorCapture::Compatibility)
+            && self.monitor_capture == MonitorCapture::Auto
+        {
+            self.monitor_capture = MonitorCapture::Compatibility;
+        }
         self.fps = if self.fps <= 30 { 30 } else { 60 };
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, 20_000);
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
@@ -582,6 +595,32 @@ mod tests {
     }
 
     #[test]
+    fn the_capture_method_saved_by_older_versions_is_carried_over() {
+        let root = fresh_dir("capture-method");
+        let path = root.join("config.toml");
+        let load = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Config::load_from(&path)
+        };
+        // "standard" era gravado mesmo sem ninguém escolher.
+        let old = load("monitor_capture = \"standard\"");
+        assert_eq!(old.monitor_capture, MonitorCapture::Auto);
+        let chosen = load("monitor_capture = \"compatibility\"");
+        assert_eq!(
+            chosen,
+            Config { monitor_capture: MonitorCapture::Compatibility, ..Default::default() }
+        );
+        // A escolha nova vale mais que a chave antiga.
+        let newer = load("capture_method = \"standard\"\nmonitor_capture = \"compatibility\"");
+        assert_eq!(newer.monitor_capture, MonitorCapture::Standard);
+        // Só a chave nova é gravada: uma versão antiga não recusa o arquivo.
+        let text = toml::to_string_pretty(&chosen).unwrap();
+        assert!(text.contains("capture_method = \"compatibility\""), "{text}");
+        assert!(!text.contains("monitor_capture"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn an_invalid_shortcut_keeps_the_other_settings() {
         let saved: Config = toml::from_str("hotkey_keys = \"Ctrl+Alt+F8\"\nfps = 30").unwrap();
         assert_eq!(saved.hotkey_keys.to_string(), "Ctrl+Alt+F8");
@@ -596,7 +635,7 @@ mod tests {
         assert_eq!(config.fps, 60);
         assert_eq!(config.max_bitrate_kbps, 1_500);
         assert_eq!(config.resolution, Resolution::P1080);
-        assert_eq!(config.monitor_capture, MonitorCapture::Standard);
+        assert_eq!(config.monitor_capture, MonitorCapture::Auto);
         assert_eq!(config.audio.volume, 100);
         // Quem atualiza continua com o aviso ligado.
         assert!(config.announce);

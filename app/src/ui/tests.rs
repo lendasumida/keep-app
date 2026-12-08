@@ -1829,17 +1829,22 @@ mod controls {
     }
 
     #[test]
-    fn the_monitor_capture_preference_can_be_selected_without_changing_the_source() {
+    fn the_monitor_capture_preference_lives_in_the_settings() {
         use keep::config::MonitorCapture;
 
         let mut app = ready();
         assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert_eq!(app.config.monitor_capture, MonitorCapture::Auto);
+        assert!(!shows(&mut app, "Captura do monitor"));
+        assert!(!shows(&mut app, "Compatibilidade"));
+
+        click(&mut app, "Configurações");
+        assert!(texts(&mut app).iter().any(|t| t.starts_with("Neste PC o automático usa: ")));
         click(&mut app, "Compatibilidade");
         assert_eq!(app.config.monitor_capture, MonitorCapture::Compatibility);
+        click(&mut app, "Automático");
+        assert_eq!(app.config.monitor_capture, MonitorCapture::Auto);
         assert_eq!(app.source, Some(SourceId::Monitor(1)));
-
-        let mut app = with_the_game(false, false);
-        assert!(!shows(&mut app, "Compatibilidade"));
     }
 
     #[test]
@@ -1856,7 +1861,6 @@ mod controls {
         let groups = radio_groups(&mut app);
         // As duas opções "Original" se distinguem pelo grupo.
         for expected in [
-            group("Captura do monitor", &["Padrão", "Compatibilidade"]),
             group("Resolução", &["720p", "1080p", "Original"]),
             group("Fluidez", &["30 fps", "60 fps"]),
             group("Imagem", &["Original", "Esticada (16:9)"]),
@@ -1868,7 +1872,13 @@ mod controls {
         let groups = radio_groups(&mut app);
         let sizes = keep::config::UI_SCALES.map(|scale| format!("{scale}%"));
         let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
-        assert_eq!(groups, [group("Tamanho da interface", &sizes)]);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        for expected in [
+            group("Tamanho da interface", &sizes),
+            group("Captura do monitor", &["Automático", "Padrão", "Compatibilidade"]),
+        ] {
+            assert!(groups.contains(&expected), "{expected:?} em {groups:?}");
+        }
     }
 
     const NO_SERVER: &str = "Você ainda não está em nenhum servidor com Keep.";
@@ -2682,10 +2692,10 @@ mod controls {
         let mut app = ready();
         app.config.monitor_capture = MonitorCapture::Compatibility;
         on_air(&mut app);
+        click(&mut app, "Configurações");
         click(&mut app, "Padrão");
         assert_eq!(app.config.monitor_capture, MonitorCapture::Compatibility);
-        // O botão de parar continua à mão, e escolher o método não o tira da tela.
-        assert!(shows(&mut app, STOP));
+        assert!(shows(&mut app, "Pare a transmissão para mudar o método de captura."));
     }
 
     #[test]
