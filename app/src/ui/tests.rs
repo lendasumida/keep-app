@@ -1182,15 +1182,105 @@ mod controls {
     }
 
     #[test]
-    fn the_settings_cover_the_window_without_the_rail_or_the_footer() {
+    fn the_settings_keep_the_rail_but_not_the_footer_or_the_server_bar() {
         let mut app = ready();
         click(&mut app, "Configurações");
-        assert!(!has_button(&mut app, "Central de Transmissão"));
+        assert!(has_button(&mut app, "Central de Transmissão"));
+        assert!(has_button(&mut app, "Configurações"));
         assert!(!shows(&mut app, START));
+        assert!(!shows(&mut app, "Servidor A"), "a barra do servidor é da tela inicial");
+        // O cabeçalho é uma barra de largura toda, por cima da barra lateral, com a seta na
+        // coluna das fotos.
+        let back = rects_at(&mut app, "Voltar (Esc)", SIZE)[0];
+        assert_eq!(back.center().x, 36.0, "{back:?}");
+        let home = rects_at(&mut app, "Central de Transmissão", SIZE)[0];
+        assert!(back.bottom() < home.top(), "{back:?} {home:?}");
         let about = concat!("SOBRE, v", env!("CARGO_PKG_VERSION"));
         let order = ["CONTA", "DISCORD", "ATALHO", "JANELA E SONS", about]
             .map(|title| position(&mut app, title).y);
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
+        click(&mut app, "Central de Transmissão");
+        assert_eq!(app.screen, Screen::Stream);
+    }
+
+    #[test]
+    fn a_long_shortcut_does_not_run_under_the_restore_button() {
+        let mut app = ready();
+        add_tray(&mut app);
+        app.config.hotkey = true;
+        app.config.hotkey_keys = "Ctrl+Shift+PageDown".parse().unwrap();
+        click(&mut app, "Configurações");
+        let size = eframe::egui::vec2(440.0, SIZE.y);
+        let label = format!("Teclas do atalho: {}", app.config.hotkey_keys);
+        let keys = rects_at(&mut app, &label, size)[0];
+        let restore = rects_at(&mut app, "Restaurar", size)[0];
+        assert!(!keys.intersects(restore), "{keys:?} {restore:?}");
+        assert!(restore.right() <= 440.0, "{restore:?}");
+    }
+
+    #[test]
+    fn the_settings_text_starts_where_the_stream_screen_text_does() {
+        let mut app = ready();
+        let stream = rects_at(&mut app, "TELA, MONITOR", SIZE)[0];
+        click(&mut app, "Configurações");
+        let settings = rects_at(&mut app, "CONTA", SIZE)[0];
+        assert_eq!((settings.left(), settings.right()), (stream.left(), stream.right()));
+    }
+
+    #[test]
+    fn the_settings_button_opens_and_closes_the_settings() {
+        let mut app = ready();
+        click(&mut app, "Configurações");
+        assert_eq!(app.screen, Screen::Settings);
+        click(&mut app, "Configurações");
+        assert_eq!(app.screen, Screen::Stream);
+    }
+
+    #[test]
+    fn the_settings_button_is_announced_as_selected_while_in_them() {
+        let mut app = ready();
+        assert_eq!(settings_button_toggled(&mut app), Some(false));
+        click(&mut app, "Configurações");
+        assert_eq!(settings_button_toggled(&mut app), Some(true));
+    }
+
+    fn settings_button_toggled(app: &mut KeepApp) -> Option<bool> {
+        for _ in 0..3 {
+            draw(app, Vec::new());
+        }
+        let output = draw(app, Vec::new());
+        let update = output.platform_output.accesskit_update.expect("árvore para leitores de tela");
+        let button = update.nodes.iter().find(|(_, node)| node.label() == Some("Configurações"));
+        let toggled = button.expect("o botão").1.toggled();
+        toggled.map(|state| state == eframe::egui::accesskit::Toggled::True)
+    }
+
+    #[test]
+    fn the_restore_button_below_the_keys_still_restores() {
+        let mut app = ready();
+        add_tray(&mut app);
+        app.config.hotkey = true;
+        app.config.hotkey_keys = "Ctrl+Shift+PageDown".parse().unwrap();
+        click(&mut app, "Configurações");
+        let size = eframe::egui::vec2(440.0, SIZE.y);
+        let at = rects_at(&mut app, "Restaurar", size)[0].center();
+        let button = |pressed| eframe::egui::Event::PointerButton {
+            pos: at,
+            button: eframe::egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw_sized(&mut app, vec![eframe::egui::Event::PointerMoved(at)], size);
+        draw_sized(&mut app, vec![button(true)], size);
+        draw_sized(&mut app, vec![button(false)], size);
+        assert_eq!(app.config.hotkey_keys, Hotkey::default());
+    }
+
+    #[test]
+    fn the_settings_button_is_as_big_as_the_avatars() {
+        let mut app = ready();
+        let button = rects_at(&mut app, "Configurações", SIZE)[0];
+        assert_eq!((button.width(), button.height()), (42.0, 42.0));
     }
 
     #[test]
@@ -2173,8 +2263,18 @@ mod controls {
         let mut app = ready();
         let bar = rects_at(&mut app, "Servidor A", SIZE)[0];
         assert!(bar.left() < 1.0, "a barra começa na borda, sobre a barra lateral: {bar:?}");
+        assert!(bar.right() > SIZE.x - 1.0, "o seletor vai até o fim: {bar:?}");
         assert!(bar.bottom() < position(&mut app, "TELA, MONITOR").y);
         assert!(!shows(&mut app, "SERVIDOR"), "o título antigo saiu do conteúdo");
+    }
+
+    #[test]
+    fn the_server_bar_of_an_admin_also_goes_to_the_end() {
+        let mut app = ready();
+        let mine = guild("1", "Servidor A", KeepState::Approved, true);
+        set_guilds(&mut app, vec![mine]);
+        let bar = rects_at(&mut app, "Servidor A", SIZE)[0];
+        assert!(bar.right() > SIZE.x - 1.0, "{bar:?}");
     }
 
     #[test]
@@ -3532,10 +3632,22 @@ mod controls {
             Ok(())
         };
         OPENED.take();
+        let name = guild.name.clone();
         set_guilds(&mut app, vec![guild]);
-        click(&mut app, OPTIONS);
+        open_options(&mut app, &name);
         shows(&mut app, "STATUS");
         app
+    }
+
+    /// A engrenagem de um servidor na lista da barra.
+    fn gear_of(name: &str) -> String {
+        format!("{OPTIONS}: {name}")
+    }
+
+    /// Abre a lista pela barra e clica na engrenagem do servidor.
+    fn open_options(app: &mut KeepApp, name: &str) {
+        click(app, name);
+        click(app, &gear_of(name));
     }
 
     /// A tela do servidor com os canais e, se houver conta própria, o consumo já lidos.
@@ -3571,12 +3683,102 @@ mod controls {
     }
 
     #[test]
+    fn each_server_of_an_admin_has_its_own_gear_without_changing_the_choice() {
+        let mut app = ready();
+        let other = guild("2", "Servidor B", KeepState::Approved, true);
+        set_guilds(&mut app, vec![mine(TurnSource::None), other]);
+        click(&mut app, "Servidor A");
+        assert!(has_button(&mut app, &gear_of("Servidor A")));
+        click(&mut app, &gear_of("Servidor B"));
+        assert_eq!(app.screen, Screen::Guild);
+        assert!(shows(&mut app, "Servidor B"), "são as opções do servidor B");
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn on_air_the_list_still_reaches_the_options_but_does_not_switch() {
+        let mut app = ready();
+        let other = guild("2", "Servidor B", KeepState::Approved, true);
+        set_guilds(&mut app, vec![mine(TurnSource::None), other]);
+        on_air(&mut app);
+        click(&mut app, "Servidor A");
+        click(&mut app, "Servidor B");
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+        assert!(!shows(&mut app, "+ Adicionar Keep a um servidor"));
+        // O clique na linha, que no ar não troca nada, fecha a lista.
+        assert!(!shows(&mut app, &gear_of("Servidor B")));
+        click(&mut app, "Servidor A");
+        click(&mut app, &gear_of("Servidor B"));
+        assert_eq!(app.screen, Screen::Guild);
+    }
+
+    #[test]
+    fn a_gear_reached_by_keyboard_is_brought_into_view_and_opens_the_options() {
+        let mut app = ready();
+        let servers = (1..=14)
+            .map(|n| guild(&n.to_string(), &format!("Servidor {n:02}"), KeepState::Approved, true));
+        set_guilds(&mut app, servers.collect());
+        app.config.guild_id = Some("1".to_owned());
+        click(&mut app, "Servidor 01");
+        let last = gear_of("Servidor 12");
+        focus(&mut app, &last);
+        wait(&mut app, 1.0);
+        let named = rects_at(&mut app, "Servidor 01", SIZE);
+        // A linha da lista tem o mesmo nome; a barra é a que começa na borda.
+        let bar = *named.iter().find(|rect| rect.left() < 1.0).expect("a barra");
+        let gear = rects_at(&mut app, &last, SIZE)[0];
+        assert!(gear.top() > bar.bottom() && gear.bottom() < bar.bottom() + 320.0, "{gear:?}");
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Guild);
+        assert_eq!(app.config.guild_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn on_air_the_bar_of_an_admin_says_the_options_are_there() {
+        let mut app = ready();
+        set_guilds(&mut app, vec![mine(TurnSource::None)]);
+        on_air(&mut app);
+        let bar = position(&mut app, "Servidor A");
+        draw(&mut app, vec![eframe::egui::Event::PointerMoved(bar)]);
+        wait(&mut app, 1.0);
+        assert!(shows(
+            &mut app,
+            "Pare a transmissão para trocar de servidor. Clique para as opções do servidor."
+        ));
+    }
+
+    #[test]
+    fn opening_the_options_by_keyboard_closes_the_list_at_once() {
+        let mut app = ready();
+        set_guilds(&mut app, vec![mine(TurnSource::None)]);
+        app.animations = true;
+        click(&mut app, "Servidor A");
+        focus(&mut app, &gear_of("Servidor A"));
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.transition.is_some());
+        assert!(!shows(&mut app, &gear_of("Servidor A")));
+    }
+
+    #[test]
+    fn while_adding_keep_the_gears_of_the_list_still_work() {
+        let mut app = ready();
+        set_guilds(&mut app, vec![mine(TurnSource::None), addable("3", "Servidor C")]);
+        app.adding = Some(Adding::Choosing);
+        open_options(&mut app, "Servidor A");
+        assert_eq!(app.screen, Screen::Guild);
+    }
+
+    #[test]
     fn only_admins_see_the_configure_button() {
         let mut app = ready();
-        assert!(!shows(&mut app, OPTIONS));
+        click(&mut app, "Servidor A");
+        let named = texts(&mut app).iter().filter(|text| *text == "Servidor A").count();
+        assert_eq!(named, 2, "a lista abriu: o nome está na barra e na linha");
+        assert!(!shows(&mut app, &gear_of("Servidor A")));
+        press(&mut app, Key::Escape, Modifiers::NONE);
         set_guilds(&mut app, vec![mine(TurnSource::None)]);
-        assert!(has_button(&mut app, OPTIONS));
-        click(&mut app, OPTIONS);
+        assert!(!shows(&mut app, &gear_of("Servidor A")), "só dentro da lista");
+        open_options(&mut app, "Servidor A");
         assert_eq!(app.screen, Screen::Guild);
         assert!(shows(&mut app, "Liberado"));
         press(&mut app, Key::Escape, Modifiers::NONE);
@@ -4006,7 +4208,7 @@ mod controls {
         let old = app.guild_admin.as_ref().unwrap().running.as_ref().unwrap().0.clone();
         let account = Box::new(app.account.clone().unwrap());
         click(&mut app, "Voltar (Esc)");
-        click(&mut app, OPTIONS);
+        open_options(&mut app, "Servidor A");
         shows(&mut app, "STATUS");
         app.mailbox.post(Event::GuildAdmin(old, channels(), account));
         let context = app.mailbox.context.clone();

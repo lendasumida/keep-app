@@ -1,5 +1,5 @@
 //! A barra do servidor, no topo da tela principal: a foto e o nome de onde se transmite, a
-//! lista para trocar e a engrenagem das opções.
+//! lista para trocar, onde cada servidor de um admin tem a engrenagem das opções.
 
 use eframe::egui::{
     self, Align2, CornerRadius, Popup, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle,
@@ -12,20 +12,22 @@ use super::{
     view::FOOTER_MARGIN,
     widgets::{
         ACCENT, ACCENT_GLOW, BORDER_STEEL, COPPER_LIGHT, INK, PIXEL_RADIUS, PIXEL_SHADOW,
-        SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_font, focus_ring,
-        paint_pixel_box, pixel_font,
+        SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_font, body_text,
+        focus_ring, paint_pixel_box, pixel_font,
     },
 };
 
-const HEIGHT: f32 = 58.0;
+pub(super) const HEIGHT: f32 = 58.0;
 /// O centro da coluna de avatares da barra lateral, logo abaixo.
-const PHOTO_CENTER: f32 = 36.0;
+pub(super) const PHOTO_CENTER: f32 = 36.0;
 const PHOTO: f32 = 44.0;
 /// Onde o nome começa: a largura da barra lateral mais a margem do conteúdo.
-const NAME_LEFT: f32 = 68.0 + FOOTER_MARGIN.left as f32;
-const GEAR: f32 = 42.0;
+pub(super) const NAME_LEFT: f32 = 68.0 + FOOTER_MARGIN.left as f32;
+const GEAR: f32 = 32.0;
 const ROW: f32 = 38.0;
 const LOCKED: &str = "Pare a transmissão para trocar de servidor.";
+const LOCKED_ADMIN: &str =
+    "Pare a transmissão para trocar de servidor. Clique para as opções do servidor.";
 
 /// A engrenagem em blocos de 2 px, para não borrar ao ampliar; `o` é o miolo de cobre.
 const GEAR_PIXELS: [&str; 12] = [
@@ -84,12 +86,10 @@ impl KeepApp {
         let idle = idle && !self.preview_live;
 
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
-        // Enquanto se adiciona o Keep, o painel de baixo tem as próprias opções.
-        let gear = current.as_ref().is_some_and(|guild| guild.admin) && self.adding.is_none();
-        let side = f32::from(FOOTER_MARGIN.right);
-        let gear_space = if gear { side + GEAR + 10.0 } else { 0.0 };
-        let pick = Rect::from_min_max(rect.min, pos2(rect.right() - gear_space, rect.bottom()));
-        let mark = pos2(pick.right() - if gear { 20.0 } else { side + 6.0 }, rect.center().y);
+        let mark = pos2(rect.right() - f32::from(FOOTER_MARGIN.right) - 6.0, rect.center().y);
+        // No ar a lista só abre para quem tem opções a alcançar por ela.
+        let options = list.iter().any(|guild| guild.admin);
+        let opens = idle || options;
 
         // Sem lista não há o que escolher: a barra só diz em que pé está.
         let pickable = !list.is_empty() || !idle;
@@ -101,18 +101,18 @@ impl KeepApp {
             (None, Some((_, Ok(_)))) => ("Nenhum servidor com Keep".to_owned(), TEXT_SECONDARY),
         };
         let sense = if pickable { Sense::click() } else { Sense::hover() };
-        let response = ui.interact(pick, ui.scope_id().with("server"), sense);
+        let response = ui.interact(rect, ui.scope_id().with("server"), sense);
         if pickable {
             response.widget_info(|| {
-                WidgetInfo::labeled(egui::Role::ComboBox, idle && ui.is_enabled(), &title)
+                WidgetInfo::labeled(egui::Role::ComboBox, opens && ui.is_enabled(), &title)
             });
         } else {
             response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, &title));
         }
         let popup = Popup::default_response_id(&response);
-        let open = idle && Popup::is_id_open(ui.ctx(), popup);
-        if pickable && idle && (response.hovered() || open) {
-            ui.painter().rect_filled(pick, CornerRadius::ZERO, SURFACE_ELEVATED);
+        let open = opens && Popup::is_id_open(ui.ctx(), popup);
+        if pickable && opens && (response.hovered() || open) {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, SURFACE_ELEVATED);
         }
 
         let photo = Rect::from_center_size(
@@ -131,40 +131,40 @@ impl KeepApp {
         let galley = ui.painter().layout_job(job);
         let elided = galley.elided;
         ui.painter().galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, color);
-        focus_ring(ui, &response, pick.shrink(2.0), CornerRadius::same(PIXEL_RADIUS));
+        focus_ring(ui, &response, rect.shrink(2.0), CornerRadius::same(PIXEL_RADIUS));
 
         // A lista é outra área, que não se desabilita com a janela.
         if !ui.is_enabled() {
             Popup::close_id(ui.ctx(), popup);
         }
+        let current_id = current.as_ref().map(|guild| guild.id.as_str());
+        let width = rect.width() - 16.0;
         if !idle {
             paint_lock(ui, mark);
-            // Uma lista aberta quando a live começou não pode reabrir depois dela.
-            Popup::close_id(ui.ctx(), popup);
-            response.on_hover_text(LOCKED);
+            if options {
+                self.server_list(&response, width, &list, current_id, false);
+            } else {
+                // Uma lista aberta quando a live começou não pode reabrir depois dela.
+                Popup::close_id(ui.ctx(), popup);
+            }
+            let response = if options {
+                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                response
+            };
+            if !open {
+                response.on_hover_text(if options { LOCKED_ADMIN } else { LOCKED });
+            }
         } else if pickable {
             ui.painter().add(egui::Shape::convex_polygon(
                 vec![mark + vec2(-5.0, -3.0), mark + vec2(5.0, -3.0), mark + vec2(0.0, 3.0)],
                 TEXT_PRIMARY,
                 Stroke::NONE,
             ));
-            let current_id = current.as_ref().map(|guild| guild.id.as_str());
-            self.server_list(&response, pick.width() - 16.0, &list, current_id);
+            self.server_list(&response, width, &list, current_id, true);
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             if elided && !open {
                 response.on_hover_text(title);
-            }
-        }
-
-        if gear {
-            let area = Rect::from_center_size(
-                pos2(rect.right() - side - GEAR / 2.0, rect.center().y),
-                vec2(GEAR, GEAR),
-            );
-            if gear_button(ui, area).clicked()
-                && let Some(guild) = current
-            {
-                self.open_guild_admin(guild.id);
             }
         }
     }
@@ -176,16 +176,28 @@ impl KeepApp {
         }
     }
 
-    fn server_list(&mut self, bar: &Response, width: f32, list: &[Entry], current: Option<&str>) {
+    /// A lista aberta pela barra. Sem `switching` (no ar), só as engrenagens respondem.
+    fn server_list(
+        &mut self,
+        bar: &Response,
+        width: f32,
+        list: &[Entry],
+        current: Option<&str>,
+        switching: bool,
+    ) {
         // Com um pedido em andamento, escolher outro o abandonaria.
-        let admin = self.adding.is_none()
+        let admin = switching
+            && self.adding.is_none()
             && matches!(
                 &self.guilds,
                 Some((_, Ok(found))) if found.guilds.iter().any(|guild| guild.is_admin)
             );
-        let (mut chosen, mut add) = (None, false);
+        let (mut chosen, mut options, mut add) = (None, None, false);
         Popup::menu(bar).width(width).show(|ui| {
             ui.set_width(width);
+            if !switching {
+                ui.label(body_text(LOCKED, 12.0, TEXT_MUTED));
+            }
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for guild in list {
@@ -193,8 +205,10 @@ impl KeepApp {
                     // Dois servidores podem ter o mesmo nome.
                     ui.push_id(&guild.id, |ui| {
                         let icon = self.server_texture(guild.icon.as_deref());
-                        if server_row(ui, guild, icon, selected) {
-                            chosen = Some(guild.id.clone());
+                        match server_row(ui, guild, icon, selected, switching) {
+                            Some(Picked::Server) => chosen = Some(guild.id.clone()),
+                            Some(Picked::Options) => options = Some(guild.id.clone()),
+                            None => {}
                         }
                     });
                 }
@@ -211,6 +225,11 @@ impl KeepApp {
         }
         if add {
             self.start_adding();
+        }
+        if let Some(id) = options {
+            // Pelo teclado a lista não fecha sozinha antes de a tela trocar.
+            Popup::close_id(&bar.ctx, Popup::default_response_id(bar));
+            self.open_guild_admin(id);
         }
     }
 }
@@ -236,13 +255,27 @@ fn server_photo(ui: &Ui, rect: Rect, icon: Option<&TextureHandle>, initials: &st
     }
 }
 
-/// Uma linha da lista. `true` quando clicada.
-fn server_row(ui: &mut Ui, guild: &Entry, icon: Option<&TextureHandle>, selected: bool) -> bool {
-    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+/// O que foi clicado numa linha da lista.
+enum Picked {
+    Server,
+    Options,
+}
+
+/// Uma linha da lista: o servidor e, para um admin dele, a engrenagem das opções.
+fn server_row(
+    ui: &mut Ui,
+    guild: &Entry,
+    icon: Option<&TextureHandle>,
+    selected: bool,
+    switching: bool,
+) -> Option<Picked> {
+    let sense = if switching { Sense::click() } else { Sense::hover() };
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), sense);
     response.widget_info(|| {
-        WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &guild.name)
+        let enabled = switching && ui.is_enabled();
+        WidgetInfo::selected(egui::Role::Button, enabled, selected, &guild.name)
     });
-    if selected || response.hovered() {
+    if selected || (switching && response.hovered()) {
         let fill = if selected { ACCENT } else { SURFACE_ELEVATED };
         ui.painter().rect_filled(row, CornerRadius::same(PIXEL_RADIUS), fill);
     }
@@ -251,11 +284,13 @@ fn server_row(ui: &mut Ui, guild: &Entry, icon: Option<&TextureHandle>, selected
     let left = row.left() + 46.0;
     let mut job =
         egui::text::LayoutJob::simple_singleline(guild.name.clone(), body_font(14.0), TEXT_PRIMARY);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(row.right() - 8.0 - left);
+    let right = row.right() - if guild.admin { GEAR + 14.0 } else { 8.0 };
+    job.wrap = egui::text::TextWrapping::truncate_at_width(right - left);
     let galley = ui.painter().layout_job(job);
     let elided = galley.elided;
     ui.painter().galley(pos2(left, row.center().y - galley.size().y / 2.0), galley, TEXT_PRIMARY);
     focus_ring(ui, &response, row, CornerRadius::same(PIXEL_RADIUS));
+    reveal_focus(ui, &response);
     let clicked = response.clicked();
     if elided {
         response.on_hover_ui(|ui| {
@@ -263,7 +298,31 @@ fn server_row(ui: &mut Ui, guild: &Entry, icon: Option<&TextureHandle>, selected
             ui.label(&guild.name);
         });
     }
-    clicked
+    // Depois da linha: o clique na engrenagem é dela, e não troca de servidor.
+    if guild.admin {
+        let center = pos2(row.right() - GEAR / 2.0 - 4.0, row.center().y);
+        let area = Rect::from_center_size(center, vec2(GEAR, GEAR));
+        let gear = gear_button(ui, area, &guild.name);
+        reveal_focus(ui, &gear);
+        if gear.clicked() {
+            return Some(Picked::Options);
+        }
+    }
+    clicked.then_some(Picked::Server)
+}
+
+/// Rola a lista até o que acabou de receber o foco do teclado. As setas resolvem o foco no
+/// fim do quadro, depois de `gained_focus`: por isso a comparação com o anterior.
+fn reveal_focus(ui: &Ui, response: &Response) {
+    if !response.has_focus() {
+        return;
+    }
+    let key = egui::Id::unique("server-list-focus");
+    let last = ui.data(|data| data.get_temp::<egui::Id>(key));
+    if last != Some(response.id) || response.gained_focus() {
+        response.scroll_to_me(None);
+        ui.data_mut(|data| data.insert_temp(key, response.id));
+    }
 }
 
 /// Cadeado de pixels: não dá para trocar de servidor no ar.
@@ -276,9 +335,13 @@ fn paint_lock(ui: &Ui, center: egui::Pos2) {
 }
 
 /// O botão em relevo das opções do servidor; afunda enquanto apertado.
-fn gear_button(ui: &mut Ui, area: Rect) -> Response {
+fn gear_button(ui: &mut Ui, area: Rect, server: &str) -> Response {
     let response = ui.interact(area, ui.scope_id().with("options"), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), OPTIONS));
+    response.widget_info(|| {
+        // Uma engrenagem por servidor: o nome diz de qual é.
+        let name = format!("{OPTIONS}: {server}");
+        WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
+    });
     let hot = response.hovered() || response.has_focus();
     let pressed = response.is_pointer_button_down_on();
     let face = area.translate(vec2(0.0, if pressed { 2.0 } else { 0.0 }));

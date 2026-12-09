@@ -13,7 +13,8 @@ use keep::{
 
 use super::{
     KeepApp, Screen, Stream,
-    assets::PixelIcon,
+    assets::{PixelAssets, PixelIcon},
+    server_bar,
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, COPPER, COPPER_LIGHT, FOCUS, GREEN, INK, KEY_HEIGHT,
         LIVE_LED, PIXEL_RADIUS, RED, RED_DARK, SECTION_GAP, SURFACE_ELEVATED, SURFACE_SUNKEN,
@@ -25,23 +26,35 @@ use super::{
 };
 impl KeepApp {
     pub(super) fn settings_header(&mut self, ui: &mut Ui) {
-        if self.screen_header(ui, "CONFIGURAÇÕES", false) {
+        if self.screen_header(ui, "CONFIGURAÇÕES", false, true) {
             self.go_to(Screen::Stream, ui.input(|i| i.time));
         }
     }
 
-    /// O cabeçalho das telas que cobrem a janela: voltar, título, o selo de quem está no ar
-    /// e a dica do Esc. `true` quando a pessoa pede para voltar.
-    pub(super) fn screen_header(&mut self, ui: &mut Ui, title: &str, busy: bool) -> bool {
+    /// O cabeçalho das telas sem rodapé: voltar, título, o selo de quem está no ar e a dica
+    /// do Esc. Em `bar`, nas medidas da barra do servidor. `true` quando a pessoa pede para
+    /// voltar.
+    pub(super) fn screen_header(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        busy: bool,
+        bar: bool,
+    ) -> bool {
         // Sem o rodapé, o selo é o que lembra que a transmissão continua.
         let live = !matches!(self.stream, Stream::Idle);
         #[cfg(debug_assertions)]
         let live = live || self.preview_live;
         let mut back = false;
         ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
-            back = pixel_icon_button(ui, &self.assets, PixelIcon::Back, "Voltar (Esc)", false)
-                .clicked();
+            ui.set_min_height(if bar { server_bar::HEIGHT } else { 30.0 });
+            let arrow = pixel_icon_button(ui, &self.assets, PixelIcon::Back, "Voltar (Esc)", false);
+            back = arrow.clicked();
+            if bar {
+                // O título começa onde começa o nome do servidor na tela inicial.
+                let after = arrow.rect.right() + ui.spacing().item_spacing.x;
+                ui.add_space(server_bar::NAME_LEFT - after);
+            }
             ui.label(RichText::new(title).font(pixel_font(15.0)).color(TEXT_PRIMARY));
             if live {
                 back |= live_pill(ui).clicked();
@@ -309,8 +322,10 @@ impl KeepApp {
     fn hotkey_picker(&mut self, ui: &mut Ui) {
         let keys = self.config.hotkey_keys;
         ui.add_enabled_ui(self.config.hotkey, |ui| {
+            // Com uma combinação comprida numa janela estreita, o botão desce uma linha.
+            let (mut restore, mut below) = (false, false);
             ui.horizontal(|ui| {
-                ui.add_space(40.0);
+                ui.add_space(KEYS_INDENT);
                 let response = hotkey_field(ui, &keys.to_string(), self.capturing);
                 if response.clicked() {
                     self.capturing = !self.capturing;
@@ -319,23 +334,24 @@ impl KeepApp {
                 if self.capturing {
                     ui.label(body_text("Esc cancela", 12.0, FOCUS));
                 } else if keys != Hotkey::default() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pixel_button(
-                            ui,
-                            &self.assets,
-                            None,
-                            "Restaurar",
-                            SURFACE_ELEVATED,
-                            INK,
-                            vec2(88.0, 26.0),
-                        )
-                        .clicked()
-                        {
-                            self.config.hotkey_keys = Hotkey::default();
-                        }
-                    });
+                    if ui.available_width() < RESTORE_WIDTH {
+                        below = true;
+                    } else {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            restore = restore_button(ui, &self.assets);
+                        });
+                    }
                 }
             });
+            if below {
+                ui.horizontal(|ui| {
+                    ui.add_space(KEYS_INDENT);
+                    restore = restore_button(ui, &self.assets);
+                });
+            }
+            if restore {
+                self.config.hotkey_keys = Hotkey::default();
+            }
         });
         if self.capturing {
             if let Some(problem) = self.capture_problem {
@@ -565,6 +581,15 @@ fn live_pill(ui: &mut Ui) -> egui::Response {
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Voltar para a transmissão")
+}
+
+/// O recuo das teclas do atalho, sob o texto da chave.
+const KEYS_INDENT: f32 = 40.0;
+const RESTORE_WIDTH: f32 = 88.0;
+
+fn restore_button(ui: &mut Ui, assets: &PixelAssets) -> bool {
+    let size = vec2(RESTORE_WIDTH, 26.0);
+    pixel_button(ui, assets, None, "Restaurar", SURFACE_ELEVATED, INK, size).clicked()
 }
 
 /// O campo do atalho: as teclas como as do botão grande, ou o pedido da nova combinação.
