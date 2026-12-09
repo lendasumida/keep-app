@@ -10,6 +10,7 @@ mod guilds;
 mod owner;
 #[cfg(debug_assertions)]
 mod preview;
+mod server_bar;
 mod settings;
 mod sidebar;
 mod stream;
@@ -222,6 +223,8 @@ pub struct KeepApp {
     saved: Config,
     /// A foto do rodapé foi clicada: as Configurações abrem na conta.
     show_account: bool,
+    /// Rolar até o pedido do Keep, aberto pela barra de cima com a tela rolada.
+    show_adding: bool,
     /// O último servidor usado e o endereço dele: as chamadas reaproveitam as conexões.
     server_cache: RefCell<Option<(String, Server)>>,
     /// Quando a gravação das configurações falhou pela última vez.
@@ -456,6 +459,7 @@ impl KeepApp {
             transition: None,
             animations: false,
             show_account: false,
+            show_adding: false,
             saved: config.clone(),
             server_cache: RefCell::new(None),
             save_failed: None,

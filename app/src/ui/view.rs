@@ -13,7 +13,7 @@ use super::{
 };
 
 /// A faixa ao vivo avança sobre estas margens para encostar nas bordas do rodapé.
-pub(super) const FOOTER_MARGIN: egui::Margin = egui::Margin::symmetric(14, 12);
+pub(super) const FOOTER_MARGIN: egui::Margin = egui::Margin::symmetric(22, 12);
 
 impl KeepApp {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
@@ -61,7 +61,15 @@ impl KeepApp {
         // As outras telas cobrem a janela: sem a barra lateral e sem o rodapé.
         match shown {
             Screen::Stream => {
-                // Antes das outras áreas, para ocupar a altura toda.
+                // A barra do servidor vem primeiro, para ocupar a largura toda.
+                if signed_in {
+                    let bar = egui::Panel::top("server-bar")
+                        .frame(egui::Frame::new().fill(SURFACE))
+                        .show_separator_line(false)
+                        .show(ui, |ui| self.server_bar(ui));
+                    underline(ui, bar.response.rect);
+                }
+                // Antes das outras áreas, para ocupar a altura que sobra.
                 self.sidebar(ui);
                 if signed_in {
                     egui::Panel::bottom("controls")
@@ -72,7 +80,13 @@ impl KeepApp {
             }
             Screen::Settings => {
                 let header = egui::Panel::top("settings-header")
-                    .frame(header_frame)
+                    // A seta e o título ficam mais à esquerda que o conteúdo; o ESC, alinhado a ele.
+                    .frame(header_frame.inner_margin(egui::Margin {
+                        left: 14,
+                        right: 36,
+                        top: 10,
+                        bottom: 10,
+                    }))
                     .show_separator_line(false)
                     .show(ui, |ui| self.settings_header(ui));
                 underline(ui, header.response.rect);
@@ -85,8 +99,13 @@ impl KeepApp {
                 underline(ui, header.response.rect);
             }
         }
+        let side = match shown {
+            Screen::Stream => FOOTER_MARGIN.left,
+            Screen::Settings => 36,
+            Screen::Guild => 14,
+        };
         let body =
-            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(14, 12));
+            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(side, 12));
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
             ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;

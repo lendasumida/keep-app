@@ -142,9 +142,10 @@ impl KeepApp {
     }
 
     pub(super) fn stream_screen(&mut self, ui: &mut Ui) {
-        // Na ordem em que se confere antes de entrar no ar: onde, o que aparece (com a
-        // qualidade, que quase ninguém precisa mexer) e o que se ouve.
-        self.guild_section(ui);
+        // Na ordem em que se confere antes de entrar no ar: onde (a barra de cima; aqui só
+        // o que ela não comporta), o que aparece (com a qualidade, que quase ninguém precisa
+        // mexer) e o que se ouve.
+        self.guild_panel(ui);
         self.source_section(ui);
         self.audio_section(ui);
     }
@@ -390,9 +391,6 @@ impl KeepApp {
             AudioMode::Off => PixelIcon::AudioOff,
         };
         let badge = if per_app { ("WASAPI", GREEN) } else { ("SISTEMA", YELLOW) };
-
-        // O som fica um pouco mais afastado do que se vê.
-        ui.add_space(8.0);
 
         section(ui, &self.assets, Some(mode_icon), "ÁUDIO", Some(badge), |ui| {
             ui.horizontal(|ui| {

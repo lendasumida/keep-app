@@ -1,5 +1,5 @@
 //! Os servidores do Discord: a lista, onde transmitir, adicionar o Keep a um deles e o
-//! painel da tela principal.
+//! que a tela principal diz sobre isso.
 
 use std::{
     collections::BTreeSet,
@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::Result;
-use eframe::egui::{self, ComboBox, Ui, vec2};
+use eframe::egui::{Align, Ui, vec2};
 use keep::{
     account::Account,
     lives::Live,
@@ -23,8 +23,8 @@ use super::{
     assets::{PixelAssets, PixelIcon},
     capitalize,
     widgets::{
-        INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        cancel_button, pixel_button, pixel_button_truncated, section,
+        INK, SECTION_GAP, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW,
+        body_text, cancel_button, pixel_button, pixel_button_truncated, section,
     },
 };
 
@@ -35,8 +35,8 @@ const PENDING_REFRESH: Duration = Duration::from_secs(20);
 const NO_SERVER: &str = "Você ainda não está em nenhum servidor com Keep.";
 const UNKNOWN_SERVER: &str =
     "Ainda não sei em qual servidor transmitir. Abra o Keep e confira a lista de servidores.";
-const ADD_KEEP: &str = "Adicionar Keep a um servidor";
-const OPTIONS: &str = "Opções do servidor";
+pub(super) const ADD_KEEP: &str = "Adicionar Keep a um servidor";
+pub(super) const OPTIONS: &str = "Opções do servidor";
 const REQUEST_SENT: &str =
     "Pedido enviado. Você recebe uma mensagem no Discord quando o dono do Keep responder.";
 const ALREADY_APPROVED: &str = "O Keep já está liberado neste servidor.";
@@ -220,7 +220,8 @@ impl KeepApp {
         }
     }
 
-    fn start_adding(&mut self) {
+    pub(super) fn start_adding(&mut self) {
+        self.show_adding = true;
         self.guild_notice = None;
         self.adding = Some(Adding::Choosing);
         // Um servidor ou um cargo recém-ganho pode faltar na lista guardada.
@@ -445,20 +446,32 @@ impl KeepApp {
         guilds.iter().find(|guild| guild.id == id).map(|guild| guild.name.clone())
     }
 
-    /// Em qual servidor transmitir, ou o pedido do Keep para mais um.
-    pub(super) fn guild_section(&mut self, ui: &mut Ui) {
-        self.refresh_guilds(false);
-        self.settle_guild();
+    /// O que a barra do servidor não comporta: o pedido do Keep, a falta de servidor, um
+    /// erro ou um aviso. Sem nada a dizer, não ocupa espaço.
+    pub(super) fn guild_panel(&mut self, ui: &mut Ui) {
         let assets = Arc::clone(&self.assets);
-        let title = if self.adding.is_some() { "ADICIONAR KEEP" } else { "SERVIDOR" };
-        section(ui, &assets, Some(PixelIcon::Discord), title, None, |ui| {
-            if self.adding.is_some() {
-                self.adding_steps(ui);
-                return;
+        if self.adding.is_some() {
+            let show = std::mem::take(&mut self.show_adding);
+            let steps = ui.scope(|ui| {
+                section(ui, &assets, Some(PixelIcon::Discord), "ADICIONAR KEEP", None, |ui| {
+                    self.adding_steps(ui);
+                });
+            });
+            if show {
+                steps.response.scroll_to_me(Some(Align::TOP));
             }
-            let (mut add, mut options, mut reload) = (false, false, false);
+            return;
+        }
+        let empty = self.streamable_guilds().is_empty();
+        let failed = matches!(self.guilds, Some((_, Err(_))));
+        let nothing = matches!(self.guilds, Some((_, Ok(_)))) && empty;
+        if !failed && !nothing && self.guild_notice.is_none() {
+            return;
+        }
+        let (mut add, mut reload) = (false, false);
+        ui.vertical(|ui| {
             match &self.guilds {
-                Some((_, Ok(list))) if self.streamable_guilds().is_empty() => {
+                Some((_, Ok(list))) if empty => {
                     let admin = list.guilds.iter().any(|guild| guild.is_admin);
                     ui.label(body_text(NO_SERVER, 13.0, TEXT_PRIMARY));
                     for guild in list.guilds.iter().filter(|guild| guild.keep == KeepState::Pending)
@@ -478,38 +491,28 @@ impl KeepApp {
                         reload = small_button(ui, &assets, Some(PixelIcon::Refresh), "Atualizar");
                     }
                 }
-                Some((_, Ok(_))) => {
-                    self.guild_picker(ui);
-                    if self.current_guild().is_some_and(|guild| guild.is_admin) {
-                        options = small_button(ui, &assets, Some(PixelIcon::Gear), OPTIONS);
-                    }
-                }
                 Some((_, Err(error))) => {
                     ui.colored_label(YELLOW, error);
                     if self.guilds_request.is_some() {
                         ui.spinner();
-                    } else if small_button(ui, &assets, Some(PixelIcon::Refresh), "Tentar de novo")
-                    {
-                        self.refresh_guilds(true);
+                    } else {
+                        reload =
+                            small_button(ui, &assets, Some(PixelIcon::Refresh), "Tentar de novo");
                     }
                 }
-                None => {
-                    ui.label(body_text("Consultando os servidores…", 12.5, TEXT_MUTED));
-                }
-            }
-            if add {
-                self.start_adding();
-            }
-            if reload {
-                self.refresh_guilds(true);
-            }
-            if options && let Some(id) = self.current_guild().map(|guild| guild.id.clone()) {
-                self.open_guild_admin(id);
+                _ => {}
             }
             if let Some(notice) = &self.guild_notice {
                 ui.colored_label(YELLOW, notice.text());
             }
         });
+        ui.add_space(SECTION_GAP);
+        if add {
+            self.start_adding();
+        }
+        if reload {
+            self.refresh_guilds(true);
+        }
     }
 
     /// O conteúdo do painel enquanto o Keep está sendo adicionado.
@@ -589,73 +592,12 @@ impl KeepApp {
             self.open_guild_admin(id);
         }
     }
-
-    fn guild_picker(&mut self, ui: &mut Ui) {
-        let idle = matches!(self.stream, Stream::Idle);
-        let current = self.current_guild().map(|guild| guild.id.clone());
-        let name = self
-            .current_guild()
-            .map_or_else(|| "Servidor indisponível".to_owned(), |guild| guild.name.clone());
-        let mut chosen = None;
-        let mut add = false;
-        let admin =
-            matches!(&self.guilds, Some((_, Ok(list))) if list.guilds.iter().any(|g| g.is_admin));
-        ui.add_enabled_ui(idle, |ui| {
-            let width = ui.available_width();
-            ui.set_max_width(width);
-            ComboBox::from_id_salt("guild")
-                .width(width)
-                .height(340.0)
-                .truncate()
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    // A lista aberta é outra área, que não se desabilita com o seletor.
-                    if !idle {
-                        ui.close();
-                        return;
-                    }
-                    // Sem limite, um nome comprido alargaria a lista para fora da janela.
-                    ui.set_max_width(width);
-                    for guild in self.streamable_guilds() {
-                        let selected = current.as_ref() == Some(&guild.id);
-                        // Dois servidores podem ter o mesmo nome.
-                        ui.push_id(&guild.id, |ui| {
-                            let item = egui::Button::selectable(selected, &guild.name).truncate();
-                            if ui.add(item).on_hover_ui(|ui| full_name(ui, &guild.name)).clicked() {
-                                chosen = Some(guild.id.clone());
-                            }
-                        });
-                    }
-                    if admin {
-                        ui.separator();
-                        let item = format!("+ {ADD_KEEP}");
-                        add = ui.add(egui::Button::selectable(false, item)).clicked();
-                    }
-                });
-        });
-        if let Some(id) = chosen.filter(|_| idle) {
-            self.config.guild_id = Some(id);
-            self.guild_notice = None;
-        }
-        if add && idle {
-            self.start_adding();
-        }
-        if !idle {
-            ui.label(body_text("Pare a transmissão para trocar de servidor.", 12.0, TEXT_MUTED));
-        }
-    }
 }
 
 /// Os botões do painel do servidor.
 fn small_button(ui: &mut Ui, assets: &PixelAssets, icon: Option<PixelIcon>, text: &str) -> bool {
     let size = vec2(150.0, 28.0);
     pixel_button(ui, assets, icon, text, SURFACE_ELEVATED, INK, size).clicked()
-}
-
-/// A dica de um item da lista, estreita o bastante para a janela.
-fn full_name(ui: &mut Ui, name: &str) {
-    ui.set_max_width(280.0);
-    ui.label(name);
 }
 
 /// O botão de um servidor, cujo nome pode ter até 100 caracteres.

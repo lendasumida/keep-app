@@ -16,9 +16,9 @@ use super::{
     assets::PixelIcon,
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, COPPER, COPPER_LIGHT, FOCUS, GREEN, INK, KEY_HEIGHT,
-        LIVE_LED, PIXEL_RADIUS, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
-        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text, focus_ring, fold_row, help, keys_width,
-        mono_font, paint_keys, paint_step_box, pixel_avatar, pixel_button, pixel_font,
+        LIVE_LED, PIXEL_RADIUS, RED, RED_DARK, SECTION_GAP, SURFACE_ELEVATED, SURFACE_SUNKEN,
+        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text, focus_ring, fold_row, help,
+        keys_width, mono_font, paint_keys, paint_step_box, pixel_avatar, pixel_button, pixel_font,
         pixel_icon_button, pixel_segmented, pixel_switch, pixel_text, section,
         segmented_progress_bar, shorten,
     },
@@ -96,7 +96,7 @@ impl KeepApp {
             });
         });
         let rect = block.response.rect;
-        let line = egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height()));
+        let line = egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height() - SECTION_GAP));
         ui.painter().rect_filled(line, CornerRadius::ZERO, COPPER);
     }
 
