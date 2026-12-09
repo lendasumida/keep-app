@@ -8,6 +8,10 @@ O pacote só é aplicado após validar `update.json` com `update.sig` (Ed25519) 
 o SHA-256 do pacote. A chave pública é fixada no build, não baixada do servidor.
 Essa assinatura protege o atualizador; não é Authenticode e não remove o SmartScreen.
 
+A consulta lê para onde `github.com/<dono>/<repositório>/releases/latest` redireciona, sem
+usar a API do GitHub. **Renomear ou transferir o repositório interrompe a atualização
+automática** de quem já usa o Keep: o endereço fixado no build deixa de bater.
+
 ## Quem já publica o Keep: mudar a chave de lugar
 
 A chave continua **a mesma**. **Não** execute `keygen` nem mude

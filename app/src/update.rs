@@ -14,7 +14,7 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const REPOSITORY: Option<&str> = option_env!("KEEP_GITHUB_REPOSITORY");
@@ -27,16 +27,16 @@ const STAGE: &str = ".keep-update";
 /// Argumento com que a versão nova é aberta; ela confirma criando o arquivo indicado.
 const ACK_FLAG: &str = "--keep-update-ack";
 const START_TIMEOUT: Duration = Duration::from_secs(45);
+const INCOMPLETE: &str = "a Release ainda não contém todos os arquivos de atualização";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Asset {
     pub name: String,
     pub browser_download_url: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Release {
-    #[serde(rename = "tag_name")]
     pub version: String,
     pub assets: Vec<Asset>,
 }
@@ -57,31 +57,31 @@ pub fn check() -> Result<Option<Release>> {
     let repository = REPOSITORY
         .filter(|r| !r.is_empty())
         .context("este build local não consulta atualizações")?;
-    let mut response = https_agent_with_timeout(Duration::from_secs(15))
-        .get(format!("https://api.github.com/repos/{repository}/releases/latest"))
-        .header("Accept", "application/vnd.github+json")
+    // A página de Releases, e não a API: a API aceita só 60 consultas por hora sem login,
+    // por IP, e cada abertura do app gastava uma. O redirecionamento leva à tag mais nova
+    // sem passar por esse limite.
+    let response = https_agent_with_timeout(Duration::from_secs(15))
+        .get(format!("https://github.com/{repository}/releases/latest"))
+        .config()
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
         .call()?;
     let header = |name: &str| {
         response.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned)
     };
-    let (remaining, reset, retry_after) =
-        (header("x-ratelimit-remaining"), header("x-ratelimit-reset"), header("retry-after"));
-    let status = response.status().as_u16();
-    let body = response.body_mut().read_to_string()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let release = read_check_response(
-        status,
-        remaining.as_deref(),
-        reset.as_deref(),
+    let (location, retry_after) = (header("location"), header("retry-after"));
+    let release = read_latest_response(
+        response.status().as_u16(),
+        location.as_deref(),
         retry_after.as_deref(),
-        &body,
-        now,
+        repository,
     )?;
     Ok(is_newer(release.version.trim_start_matches('v'), env!("CARGO_PKG_VERSION"))
         .then_some(release))
 }
 
-/// A API do GitHub recusou a consulta por excesso de pedidos (sem login: 60 por hora).
+/// O GitHub recusou a consulta por excesso de pedidos.
 #[derive(Debug)]
 pub struct RateLimited {
     /// Quanto falta para poder consultar de novo, quando o GitHub informa.
@@ -96,30 +96,54 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
-/// Decide o que a resposta da consulta significa. Sem rede, para poder ser testada.
-/// O agente não trata o status como erro, então ele precisa ser conferido aqui.
-fn read_check_response(
+/// Decide o que a resposta de `github.com/{repository}/releases/latest` significa. Sem
+/// rede, para poder ser testada. O redirecionamento aponta para `releases/tag/{versão}`;
+/// os arquivos da atualização saem dessa mesma tag. O agente não trata o status como
+/// erro, então ele precisa ser conferido aqui.
+fn read_latest_response(
     status: u16,
-    remaining: Option<&str>,
-    reset: Option<&str>,
+    location: Option<&str>,
     retry_after: Option<&str>,
-    body: &str,
-    now_unix: u64,
+    repository: &str,
 ) -> Result<Release> {
-    if (200..300).contains(&status) {
-        return serde_json::from_str(body).context("resposta inesperada do GitHub");
+    if (300..400).contains(&status) {
+        if location == Some(&format!("https://github.com/{repository}/releases")) {
+            bail!("nenhuma versão publicada");
+        }
+        let prefix = format!("https://github.com/{repository}/releases/tag/");
+        let tag = location.and_then(|to| to.strip_prefix(&prefix));
+        return match tag {
+            Some(tag) if plain_part(tag) => {
+                Ok(Release { version: tag.to_owned(), assets: release_assets(repository, tag) })
+            }
+            _ => bail!("resposta inesperada do GitHub"),
+        };
     }
-    let exhausted = remaining.is_some_and(|value| value.trim() == "0");
-    // Um 429 é sempre pedido de espera; o 403 também serve para outras recusas, então só
-    // vale como limite com a prova (limite zerado ou espera informada).
-    if status == 429 || (status == 403 && (exhausted || retry_after.is_some())) {
-        let seconds = |value: Option<&str>| value.and_then(|v| v.trim().parse::<u64>().ok());
-        let wait = seconds(retry_after)
-            .or_else(|| seconds(reset).map(|at| at.saturating_sub(now_unix)))
-            .map(Duration::from_secs);
+    // Um 429 é sempre pedido de espera; um 403 só vale como limite quando traz a espera.
+    if status == 429 || (status == 403 && retry_after.is_some()) {
+        let wait = retry_after.and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_secs);
         return Err(RateLimited { wait }.into());
     }
     bail!("o GitHub respondeu com o código {status}")
+}
+
+/// Os arquivos da atualização, nos endereços de download da tag. Se algum faltar na
+/// Release, o download é que recusa.
+fn release_assets(repository: &str, version: &str) -> Vec<Asset> {
+    [PACKAGE, "update.json", "update.sig"]
+        .into_iter()
+        .map(|name| Asset {
+            name: name.into(),
+            browser_download_url: format!(
+                "https://github.com/{repository}/releases/download/{version}/{name}"
+            ),
+        })
+        .collect()
+}
+
+/// Um pedaço de endereço sem barras, consultas nem âncoras.
+fn plain_part(text: &str) -> bool {
+    !text.is_empty() && !text.contains(['/', '\\', '?', '#'])
 }
 
 fn is_newer(candidate: &str, current: &str) -> bool {
@@ -134,17 +158,15 @@ fn is_newer(candidate: &str, current: &str) -> bool {
 /// O endereço do arquivo `name` na Release `version`, e nenhum outro: nada de texto a mais
 /// (consulta, caminho) depois do nome.
 fn valid_asset_url(repository: &str, version: &str, name: &str, url: &str) -> bool {
-    let plain = |text: &str| !text.is_empty() && !text.contains(['/', '\\', '?', '#']);
     !repository.is_empty()
-        && plain(version)
-        && plain(name)
+        && plain_part(version)
+        && plain_part(name)
         && url == format!("https://github.com/{repository}/releases/download/{version}/{name}")
 }
 
 fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a Asset> {
     let mut matches = release.assets.iter().filter(|a| a.name == name);
-    let result =
-        matches.next().context("a Release ainda não contém todos os arquivos de atualização")?;
+    let result = matches.next().context(INCOMPLETE)?;
     ensure!(matches.next().is_none(), "arquivo duplicado na Release");
     let repository = REPOSITORY.context("repositório não configurado")?;
     ensure!(
@@ -207,6 +229,7 @@ fn receive(
         .timeout_per_read(Some(deadlines.idle))
         .build()
         .call()?;
+    ensure!(response.status().as_u16() != 404, INCOMPLETE);
     ensure!(response.status().is_success(), "o servidor recusou o download");
     let mut reader = response.body_mut().as_reader().take(limit + 1);
     let mut result = Vec::new();
@@ -459,72 +482,86 @@ pub fn finish_startup() {
 mod tests {
     use super::*;
 
-    const RELEASE: &str = r#"{"tag_name":"v9.9.9","assets":[]}"#;
-    const LIMIT_BODY: &str = r#"{"message":"API rate limit exceeded for 1.2.3.4. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.)","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}"#;
-    const NOW: u64 = 1_700_000_000;
+    const REPO: &str = "dono/keep";
 
     fn wait_of(error: &anyhow::Error) -> Option<Option<Duration>> {
         error.downcast_ref::<RateLimited>().map(|limited| limited.wait)
     }
 
     #[test]
-    fn a_successful_response_gives_the_release() {
-        let release = read_check_response(200, Some("59"), None, None, RELEASE, NOW).unwrap();
-        assert_eq!(release.version, "v9.9.9", "200 com Release válida");
-        assert!(is_newer(release.version.trim_start_matches('v'), "0.1.0"), "versão mais nova");
-        assert!(!is_newer(release.version.trim_start_matches('v'), "9.9.9"), "mesma versão");
+    fn the_latest_redirect_gives_the_tag_and_its_three_files() {
+        let location = "https://github.com/dono/keep/releases/tag/v9.9.9";
+        let release = read_latest_response(302, Some(location), None, REPO).unwrap();
+        assert_eq!(release.version, "v9.9.9");
+        let names: Vec<_> = release.assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, [PACKAGE, "update.json", "update.sig"]);
+        for asset in &release.assets {
+            assert!(
+                valid_asset_url(REPO, &release.version, &asset.name, &asset.browser_download_url),
+                "{}",
+                asset.browser_download_url
+            );
+        }
     }
 
     #[test]
-    fn the_github_rate_limit_body_becomes_rate_limited_with_the_wait() {
-        let reset = (NOW + 549).to_string();
-        let error =
-            read_check_response(403, Some("0"), Some(&reset), None, LIMIT_BODY, NOW).unwrap_err();
-        assert_eq!(wait_of(&error), Some(Some(Duration::from_secs(549))), "403 com limite zerado");
+    fn a_redirect_to_another_repository_or_odd_tag_is_refused() {
+        for bad in [
+            "https://github.com/outro/keep/releases/tag/v9.9.9",
+            "https://github.com/dono/keep/releases/tag/v1/../x",
+            "https://github.com/dono/keep/releases/tag/v9.9.9?x=1",
+            "https://github.com/dono/keep/releases/tag/",
+            "/dono/keep/releases/tag/v9.9.9",
+        ] {
+            let error = read_latest_response(302, Some(bad), None, REPO).unwrap_err();
+            assert!(error.to_string().contains("resposta inesperada"), "{bad}: {error}");
+        }
+        assert!(read_latest_response(302, None, None, REPO).is_err(), "sem Location");
     }
 
     #[test]
-    fn a_rate_limit_without_reset_has_no_wait() {
-        let error = read_check_response(403, Some("0"), None, None, LIMIT_BODY, NOW).unwrap_err();
-        assert_eq!(wait_of(&error), Some(None), "403 com limite zerado e sem reset");
-    }
-
-    #[test]
-    fn retry_after_wins_over_the_reset_time() {
-        let reset = (NOW + 549).to_string();
-        let error =
-            read_check_response(429, None, Some(&reset), Some("30"), LIMIT_BODY, NOW).unwrap_err();
+    fn a_429_is_a_rate_limit_with_the_retry_after_wait() {
+        let error = read_latest_response(429, None, Some("30"), REPO).unwrap_err();
         assert_eq!(wait_of(&error), Some(Some(Duration::from_secs(30))), "429 com retry-after");
+        let error = read_latest_response(429, None, None, REPO).unwrap_err();
+        assert_eq!(wait_of(&error), Some(None), "429 sem espera informada");
     }
 
     #[test]
-    fn a_reset_in_the_past_waits_zero() {
-        let reset = (NOW - 5).to_string();
-        let error =
-            read_check_response(403, Some("0"), Some(&reset), None, LIMIT_BODY, NOW).unwrap_err();
-        assert_eq!(wait_of(&error), Some(Some(Duration::ZERO)), "reset já passou");
-    }
-
-    #[test]
-    fn another_403_is_not_a_rate_limit() {
-        let error = read_check_response(403, Some("12"), None, None, LIMIT_BODY, NOW).unwrap_err();
-        assert!(wait_of(&error).is_none(), "403 com limite sobrando não é limitação");
+    fn a_403_without_a_wait_is_not_a_rate_limit() {
+        let error = read_latest_response(403, None, None, REPO).unwrap_err();
+        assert!(wait_of(&error).is_none(), "403 sem espera não é limitação");
         assert!(error.to_string().contains("403"), "mensagem: {error}");
     }
 
     #[test]
-    fn other_statuses_report_the_code() {
-        let error = read_check_response(404, None, None, None, "{}", NOW).unwrap_err();
-        assert!(wait_of(&error).is_none(), "404 não é limitação");
-        assert!(error.to_string().contains("404"), "mensagem: {error}");
+    fn a_repository_without_a_release_says_so() {
+        // Sem versão publicada, o GitHub redireciona para a lista vazia.
+        let list = "https://github.com/dono/keep/releases";
+        let error = read_latest_response(302, Some(list), None, REPO).unwrap_err();
+        assert!(error.to_string().contains("nenhuma versão publicada"), "{error}");
     }
 
     #[test]
-    fn a_successful_body_that_is_not_a_release_is_unexpected() {
-        let error = read_check_response(200, Some("59"), None, None, r#"{"message":"x"}"#, NOW)
-            .unwrap_err();
-        assert!(error.to_string().contains("resposta inesperada do GitHub"), "mensagem: {error}");
-        assert!(format!("{error:#}").contains("tag_name"), "o detalhe do serde fica na cadeia");
+    fn a_file_missing_from_the_release_is_explained() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/update.sig", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        });
+        let asset = Asset { name: "update.sig".into(), browser_download_url: url };
+        let error = receive(&plain_agent(), &asset, SHORT, 1024, |_| {}).unwrap_err();
+        assert!(error.to_string().contains("ainda não contém todos os arquivos"), "{error}");
+    }
+
+    #[test]
+    fn other_statuses_report_the_code() {
+        // Um repositório que não existe responde 404.
+        let error = read_latest_response(404, None, None, REPO).unwrap_err();
+        assert!(wait_of(&error).is_none(), "404 não é limitação");
+        assert!(error.to_string().contains("404"), "mensagem: {error}");
     }
 
     #[test]
@@ -545,15 +582,6 @@ mod tests {
         assert!(!valid_asset_url("", "v1.2.3", "update.json", ok));
         assert!(!valid_asset_url("dono/keep", "v1/../2", "update.json", ok));
         assert!(!valid_asset_url("dono/keep", "v1.2.3", "a/b", ok));
-    }
-
-    #[test]
-    fn a_429_is_a_rate_limit_even_without_headers() {
-        let error = read_check_response(429, None, None, None, "", NOW).unwrap_err();
-        assert_eq!(wait_of(&error), Some(None));
-        // O 403 continua precisando de prova: limite zerado ou espera informada.
-        let error = read_check_response(403, None, None, None, LIMIT_BODY, NOW).unwrap_err();
-        assert!(wait_of(&error).is_none());
     }
 
     #[test]
