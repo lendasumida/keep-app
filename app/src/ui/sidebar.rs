@@ -266,8 +266,13 @@ impl KeepApp {
         let lives = std::mem::take(&mut self.live_list.lives);
         let now = Instant::now();
         let mut focused = None;
-        let wanted = wanted_photos(&lives);
-        self.keep_photos(&wanted);
+        // Os ícones dos servidores primeiro: a barra de cima está sempre à vista.
+        let mut wanted = self.server_icons();
+        wanted.extend(wanted_photos(&lives));
+        // Sem lives é a queda passageira da conexão: as fotos ficam para a volta.
+        if !lives.is_empty() {
+            self.keep_photos(&wanted);
+        }
         for url in &wanted {
             self.fetch_photo(url, now);
         }

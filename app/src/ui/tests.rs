@@ -888,11 +888,11 @@ mod controls {
 
     #[test]
     fn the_start_button_fits_a_long_shortcut_at_the_minimum_width() {
-        // Janela de 440: o botão tem a largura menos a barra lateral (68) e as margens (28).
+        // Janela de 440: o botão tem a largura menos a barra lateral (68) e as margens (44).
         let ctx = egui::Context::default();
         theme(&ctx);
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            let button = 440.0 - 68.0 - 28.0;
+            let button = 440.0 - 68.0 - 44.0;
             for keys in [Some("Ctrl+Alt+Shift+F12"), None] {
                 let width = broadcast_content_width(ui, "Iniciar transmissão", keys);
                 assert!(width <= button - 24.0, "{keys:?}: {width}");
@@ -933,7 +933,7 @@ mod controls {
         let mut app = ready();
         app.account.as_mut().unwrap().user.name = "Um nome de usuário muito comprido demais".into();
         let (_, right) = spans_at_width(&mut app, "Avisar no chat", 440.0)[0];
-        assert!(right <= 440.0 - 14.0, "{right}");
+        assert!(right <= 440.0 - 22.0, "{right}");
     }
 
     #[cfg(debug_assertions)]
@@ -971,14 +971,14 @@ mod controls {
         app.hotkey = Some((Some(Hotkey::default()), true));
         for label in ["Copiar link", "Parar transmissão (Ctrl+Shift+F9)", "·  3  assistindo"] {
             let (left, right) = spans_at_width(&mut app, label, 440.0)[0];
-            assert!(left >= 68.0 && right <= 440.0 - 14.0, "{label}: {left}..{right}");
+            assert!(left >= 68.0 && right <= 440.0 - 22.0, "{label}: {left}..{right}");
         }
     }
 
     #[test]
     fn the_screen_reads_server_then_screen_then_audio() {
         let mut app = ready();
-        let server = position(&mut app, "SERVIDOR").y;
+        let server = position(&mut app, "Servidor A").y;
         let screen = position(&mut app, "TELA, MONITOR").y;
         let quality = position(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps").y;
         let audio = position(&mut app, "ÁUDIO, WASAPI").y;
@@ -1019,7 +1019,7 @@ mod controls {
         app.apps = vec![app_entry(&long, true)];
         let name = AudioApp::display_name(&long);
         let (left, right) = spans_at_width(&mut app, &name, 440.0)[0];
-        assert!(left >= 0.0 && right <= 440.0 - 14.0, "{left}..{right}");
+        assert!(left >= 0.0 && right <= 440.0 - 22.0, "{left}..{right}");
     }
 
     #[test]
@@ -1911,7 +1911,6 @@ mod controls {
     #[test]
     fn the_stream_screen_offers_the_approved_servers() {
         let mut app = two_servers();
-        assert!(shows(&mut app, "SERVIDOR"));
         assert!(!shows(&mut app, "Servidor B"));
         click(&mut app, "Servidor A");
         assert!(shows(&mut app, "Servidor B"));
@@ -1958,6 +1957,10 @@ mod controls {
         on_air(&mut app);
         click(&mut app, "Servidor B");
         assert!(!shows(&mut app, "Servidor A"), "a lista não abre no ar");
+        // A explicação é a dica da barra, com o mouse parado em cima.
+        let bar = position(&mut app, "Servidor B");
+        draw(&mut app, vec![eframe::egui::Event::PointerMoved(bar)]);
+        wait(&mut app, 1.0);
         assert!(shows(&mut app, "Pare a transmissão para trocar de servidor."));
         // O Keep saiu do servidor da live: a escolha só muda depois de parar.
         guilds_arrive(&mut app, Ok(guild_list(vec![approved("1", "Servidor A")])));
@@ -2082,17 +2085,110 @@ mod controls {
     #[test]
     fn the_server_list_is_asked_when_the_screen_needs_it_and_again_after_a_while() {
         let mut app = ready();
-        shows(&mut app, "SERVIDOR");
+        texts(&mut app);
         assert!(app.guilds_request.is_none(), "a lista é nova");
         app.guilds = None;
-        shows(&mut app, "SERVIDOR");
+        texts(&mut app);
         assert!(app.guilds_request.is_some());
         app.guilds_request = None;
         set_guilds(&mut app, vec![approved("1", "Servidor A")]);
         let old = Instant::now().checked_sub(Duration::from_secs(5 * 60)).unwrap();
         app.guilds.as_mut().unwrap().0 = old;
-        shows(&mut app, "SERVIDOR");
+        texts(&mut app);
         assert!(app.guilds_request.is_some());
+    }
+
+    #[test]
+    fn a_dropped_live_list_keeps_the_photos_even_with_a_server_icon() {
+        const ICON: &str = "https://cdn.discordapp.com/icons/1/a.png?size=128";
+        const FACE: &str = "https://cdn.discordapp.com/7.png";
+        let mut app = ready();
+        let with_icon = Guild { icon_url: Some(ICON.to_owned()), ..approved("1", "Servidor A") };
+        set_guilds(&mut app, vec![with_icon]);
+        app.live_list.lives = vec![super::live_with_photo(7)];
+        let later = Instant::now() + Duration::from_secs(600);
+        app.photos.insert(FACE.to_owned(), crate::ui::Photo::RetryAt(later));
+        texts(&mut app);
+        // A conexão cai: a lista de lives fica vazia por um instante.
+        app.live_list.lives.clear();
+        texts(&mut app);
+        assert!(app.photos.contains_key(FACE));
+    }
+
+    #[test]
+    fn the_server_list_does_not_replace_a_request_in_progress() {
+        let mut app = ready();
+        let mine = guild("1", "Servidor A", KeepState::Approved, true);
+        set_guilds(&mut app, vec![mine, addable("3", "Servidor C")]);
+        app.system.open_url = |_| Ok(());
+        app.adding = Some(Adding::Choosing);
+        click(&mut app, "Servidor C");
+        click(&mut app, "Servidor A");
+        assert!(!shows(&mut app, ADD_ITEM));
+        wait_state(&app);
+    }
+
+    #[test]
+    fn adding_from_the_bar_brings_the_steps_into_view() {
+        let size = eframe::egui::vec2(480.0, 520.0);
+        let mut app = ready();
+        let mine = guild("1", "Servidor A", KeepState::Approved, true);
+        set_guilds(&mut app, vec![mine, addable("3", "Servidor C")]);
+        let bar = rects_at(&mut app, "Servidor A", size)[0];
+        let wheel = eframe::egui::Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Point,
+            delta: eframe::egui::vec2(0.0, -2000.0),
+            source: eframe::egui::MouseWheelSource::Wheel,
+            phase: eframe::egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        let over =
+            eframe::egui::Event::PointerMoved(eframe::egui::pos2(300.0, bar.bottom() + 40.0));
+        draw_sized(&mut app, vec![over, wheel], size);
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        assert!(rects_at(&mut app, "TELA, MONITOR", size)[0].top() < bar.bottom(), "rolou");
+        app.start_adding();
+        for _ in 0..60 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        let heading = rects_at(&mut app, "ADICIONAR KEEP", size)[0];
+        assert!(heading.top() >= bar.bottom() && heading.bottom() <= size.y, "{heading:?}");
+    }
+
+    #[test]
+    fn without_a_server_to_choose_the_bar_says_why() {
+        let mut app = ready();
+        app.guilds = None;
+        assert!(shows(&mut app, "Consultando os servidores…"));
+        app.guilds = Some((Instant::now(), Err("Sem rede".to_owned())));
+        assert!(shows(&mut app, "Servidores indisponíveis"));
+        set_guilds(&mut app, Vec::new());
+        assert!(shows(&mut app, "Nenhum servidor com Keep"));
+    }
+
+    #[test]
+    fn the_server_bar_spans_the_window_above_the_live_list() {
+        let mut app = ready();
+        let bar = rects_at(&mut app, "Servidor A", SIZE)[0];
+        assert!(bar.left() < 1.0, "a barra começa na borda, sobre a barra lateral: {bar:?}");
+        assert!(bar.bottom() < position(&mut app, "TELA, MONITOR").y);
+        assert!(!shows(&mut app, "SERVIDOR"), "o título antigo saiu do conteúdo");
+    }
+
+    #[test]
+    fn the_server_icons_are_downloaded_and_kept_with_the_live_photos() {
+        const ICON: &str = "https://cdn.discordapp.com/icons/1/a.png?size=128";
+        let mut app = ready();
+        let with_icon = Guild { icon_url: Some(ICON.to_owned()), ..approved("1", "Servidor A") };
+        set_guilds(&mut app, vec![with_icon]);
+        texts(&mut app);
+        assert!(app.photos.contains_key(ICON), "o ícone é pedido");
+        // Uma live com foto não pode tirar o ícone do servidor.
+        app.live_list.lives = vec![super::live_with_photo(7)];
+        texts(&mut app);
+        assert!(app.photos.contains_key(ICON), "o ícone fica");
     }
 
     #[test]
@@ -2255,9 +2351,11 @@ mod controls {
         );
         app.adding = Some(Adding::Choosing);
         assert!(shows(&mut app, "Não há servidor seu para adicionar o Keep."));
-        for hidden in ["Aprovado", "Bloqueado", "Sem poder"] {
+        for hidden in ["Bloqueado", "Sem poder"] {
             assert!(!shows(&mut app, hidden), "{hidden}");
         }
+        // O aprovado aparece só na barra de cima, não entre os que se pode adicionar.
+        assert_eq!(texts(&mut app).iter().filter(|text| *text == "Aprovado").count(), 1);
     }
 
     #[test]
@@ -2565,7 +2663,7 @@ mod controls {
             click(&mut app, START);
             assert_eq!(started(), ["start"]);
             assert!(app.adding.is_none());
-            assert!(shows(&mut app, "SERVIDOR"));
+            assert!(!shows(&mut app, "ADICIONAR KEEP"));
         }
 
         let mut app = ready();
@@ -3921,7 +4019,7 @@ mod controls {
     fn a_server_that_stops_being_mine_closes_its_screen() {
         let mut app = options_of(mine(TurnSource::None));
         set_guilds(&mut app, vec![approved("1", "Servidor A")]);
-        shows(&mut app, "SERVIDOR");
+        texts(&mut app);
         assert_eq!(app.screen, Screen::Stream);
         assert!(app.guild_admin.is_none());
     }

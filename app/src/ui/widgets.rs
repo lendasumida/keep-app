@@ -97,6 +97,9 @@ pub fn paint_pixel_box(
 pub fn paint_sprite(ui: &Ui, rect: Rect, texture: &TextureHandle, tint: Color32) {
     egui::Image::new(texture).tint(tint).paint_at(ui, rect);
 }
+/// Respiro depois de cada seção, somado ao espaçamento normal entre os itens.
+pub const SECTION_GAP: f32 = 20.0;
+
 /// Seção sem caixa: ícone, título, selo e uma régua tracejada até a direita; o conteúdo
 /// vem logo abaixo.
 pub fn section<R>(
@@ -108,11 +111,11 @@ pub fn section<R>(
     content: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let available = ui.available_width();
-    ui.vertical(|ui| {
+    let result = ui.vertical(|ui| {
         ui.set_width(available);
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 7.0;
-        let (rect, header) = ui.allocate_exact_size(vec2(available, 16.0), Sense::hover());
+        let (rect, header) = ui.allocate_exact_size(vec2(available, 18.0), Sense::hover());
         ui.spacing_mut().item_spacing.y = spacing;
         // O título e o selo são desenhados à mão; sem isto, leitores de tela não os veem.
         header.widget_info(|| {
@@ -125,7 +128,8 @@ pub fn section<R>(
 
         let mut x = rect.left();
         if let Some(icon_kind) = icon {
-            let icon_rect = Rect::from_min_size(rect.min, vec2(16.0, 16.0));
+            let icon_rect =
+                Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), vec2(16.0, 16.0));
             paint_sprite(ui, icon_rect, assets.icon(icon_kind), Color32::WHITE);
             x += 23.0;
         }
@@ -133,7 +137,7 @@ pub fn section<R>(
             pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            pixel_font(11.0),
+            pixel_font(15.0),
             TEXT_SECONDARY,
         );
         x = drawn.right() + 7.0;
@@ -154,8 +158,9 @@ pub fn section<R>(
         paint_dashed_rule(ui, pos2(x, rect.center().y - 1.0), rect.right());
 
         content(ui)
-    })
-    .inner
+    });
+    ui.add_space(SECTION_GAP);
+    result.inner
 }
 
 /// Régua tracejada de 2 px: traços de 4 px com 4 px de espaço, de `from` até `to_x`.
