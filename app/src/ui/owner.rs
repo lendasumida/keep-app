@@ -390,6 +390,10 @@ fn groups(
     (click, warned)
 }
 
+/// Menos que isto, o botão de confirmar cairia para a linha de baixo, fugindo do clique:
+/// os botões ficam um embaixo do outro.
+const SIDE_BY_SIDE: f32 = 400.0;
+
 fn server(
     ui: &mut Ui,
     assets: &PixelAssets,
@@ -415,7 +419,8 @@ fn server(
     let armed = area.confirm.as_ref().filter(|(id, ..)| *id == guild.id).map(|(_, what, _)| *what);
     let mut clicked = None;
     ui.add_enabled_ui(area.deciding.is_none(), |ui| {
-        ui.horizontal_wrapped(|ui| {
+        let stacked = ui.available_width() < SIDE_BY_SIDE;
+        let mut buttons = |ui: &mut Ui| {
             for (decision, label) in decisions {
                 let confirming = armed == Some(*decision);
                 let text = if confirming { "Clique de novo para confirmar" } else { label };
@@ -423,7 +428,12 @@ fn server(
                     clicked = Some(*decision);
                 }
             }
-        });
+        };
+        if stacked {
+            ui.vertical(&mut buttons);
+        } else {
+            ui.horizontal_wrapped(&mut buttons);
+        }
     });
     // Abaixo dos botões, para eles não saírem do lugar entre um clique e o outro.
     let mut height = None;

@@ -15,9 +15,9 @@ use super::{
     Event, KeepApp, Mailbox, PHOTO_LIMIT, Photo, Screen,
     assets::{PixelAssets, PixelIcon},
     widgets::{
-        ACCENT, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, INK, PIXEL_RADIUS, RED, SIDEBAR, SURFACE,
-        SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, YELLOW, focus_ring,
-        paint_pixel_box, paint_sprite, pixel_avatar, pixel_font, strong_font, watching,
+        ACCENT, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED,
+        SIDEBAR, SURFACE, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, YELLOW,
+        focus_ring, paint_pixel_box, paint_sprite, pixel_avatar, pixel_font, strong_font, watching,
     },
 };
 
@@ -161,7 +161,7 @@ impl KeepApp {
                 paint_copper_divider(ui);
 
                 // Reserva espaço inferior para o botão de configurações e LED de conexão.
-                let footer_reserve = 56.0;
+                let footer_reserve = 64.0;
                 let list_h = (ui.available_height() - footer_reserve).max(80.0);
                 ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
                     egui::ScrollArea::vertical()
@@ -216,36 +216,27 @@ impl KeepApp {
 
     fn rail_settings_button(&mut self, ui: &mut Ui) {
         let active = self.screen == Screen::Settings;
-        let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, 36.0), Sense::click());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Configurações"));
+        let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, PHOTO), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, active, "Configurações")
+        });
         let hovered = response.hovered();
         if active || hovered {
             paint_left_indicator(ui, rect, if active { 22.0 } else { 12.0 }, COPPER);
         }
-        let bg = if active {
-            SURFACE_ELEVATED
-        } else if hovered {
-            SURFACE
-        } else {
-            SURFACE_SUNKEN
-        };
-        let border = if active {
-            COPPER
-        } else if hovered {
-            ACCENT_GLOW
-        } else {
-            INK
-        };
-        paint_pixel_box(ui, rect, bg, border, Some(BORDER_STEEL), None, None);
-        let icon_rect = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
-        paint_sprite(ui, icon_rect, self.assets.icon(PixelIcon::Gear), Color32::WHITE);
+        let fill = if active || hovered { ACCENT } else { SURFACE_ELEVATED };
+        let border = if active { COPPER } else { INK };
+        let light = if active || hovered { ACCENT_GLOW } else { BORDER_STEEL };
+        paint_pixel_box(ui, rect, fill, border, Some(light), Some(PIXEL_SHADOW), None);
+        paint_dog(ui, rect.center());
         focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
 
         let resp =
             response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Configurações");
         if resp.clicked() {
-            self.go_to(Screen::Settings, ui.input(|i| i.time));
+            // Já nelas, o mesmo botão volta para a transmissão.
+            let next = if active { Screen::Stream } else { Screen::Settings };
+            self.go_to(next, ui.input(|i| i.time));
         }
     }
 
@@ -387,6 +378,53 @@ pub(super) fn watch_lives(
             renewals.post(Event::Renewed(Box::new(account)));
         },
     )
+}
+
+/// O mascote de costas, em blocos de 2 px: `K` contorno, `T`, `S` e `L` o pelo, `H` e `h` o
+/// chapéu, `R` o lenço.
+const DOG: [&str; 18] = [
+    "......KKKKKK......",
+    ".....KhhHHHHK.....",
+    ".....KKKKKKKK.....",
+    "..KKKKHHHHHHKKKK..",
+    "..KhhhhHHHHHHHHK..",
+    "...KKKKKKKKKKKK...",
+    "...KSKTTTTTTKSK...",
+    ".....KRRRRRRK.....",
+    "....KTTRRRRTTK....",
+    "...KTTTTRRTTTTK...",
+    "..KTTTTKLLKTTTTK..",
+    ".KTTTTTKLTKTTTTTK.",
+    ".KTTLLLTKKTLLLTTK.",
+    ".KTLLLLLSSLLLLLTK.",
+    ".KSTLLLTSSTLLLTSK.",
+    "..KSSTTSKKSTTSSK..",
+    "..KTTTK....KTTTK..",
+    "..KKKKK....KKKKK..",
+];
+
+fn paint_dog(ui: &Ui, center: egui::Pos2) {
+    let origin = center - vec2(18.0, 18.0);
+    for (y, row) in DOG.iter().enumerate() {
+        for (x, cell) in row.chars().enumerate() {
+            let color = match cell {
+                'K' => INK,
+                'T' => Color32::from_rgb(232, 178, 108),
+                'S' => COPPER,
+                'L' => Color32::from_rgb(250, 228, 192),
+                'H' => Color32::from_rgb(160, 96, 58),
+                'h' => Color32::from_rgb(214, 148, 98),
+                'R' => Color32::from_rgb(168, 38, 54),
+                _ => continue,
+            };
+            let at = origin + vec2(x as f32 * 2.0, y as f32 * 2.0);
+            ui.painter().rect_filled(
+                Rect::from_min_size(at, vec2(2.0, 2.0)),
+                CornerRadius::ZERO,
+                color,
+            );
+        }
+    }
 }
 
 fn paint_left_indicator(ui: &Ui, item_rect: Rect, height: f32, color: Color32) {

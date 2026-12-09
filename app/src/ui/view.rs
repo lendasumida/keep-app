@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, ScrollArea, Strok
 use super::{
     KeepApp, SAVE_FAILED, Screen, Stream,
     assets::PixelIcon,
+    server_bar,
     widgets::{
         BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, SURFACE,
         SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text, paint_sprite,
@@ -58,7 +59,8 @@ impl KeepApp {
                 None => self.transition = None,
             }
         }
-        // As outras telas cobrem a janela: sem a barra lateral e sem o rodapé.
+        // As Configurações mantêm a barra lateral; só a tela do servidor cobre a janela.
+        // Nenhuma das duas tem o rodapé.
         match shown {
             Screen::Stream => {
                 // A barra do servidor vem primeiro, para ocupar a largura toda.
@@ -79,17 +81,20 @@ impl KeepApp {
                 }
             }
             Screen::Settings => {
+                // Uma barra como a do servidor: de largura toda, antes da barra lateral. A
+                // seta, de 30, fica no meio da coluna das fotos.
+                let margin = egui::Margin {
+                    left: (server_bar::PHOTO_CENTER - 15.0) as i8,
+                    right: FOOTER_MARGIN.right,
+                    top: 0,
+                    bottom: 0,
+                };
                 let header = egui::Panel::top("settings-header")
-                    // A seta e o título ficam mais à esquerda que o conteúdo; o ESC, alinhado a ele.
-                    .frame(header_frame.inner_margin(egui::Margin {
-                        left: 14,
-                        right: 36,
-                        top: 10,
-                        bottom: 10,
-                    }))
+                    .frame(egui::Frame::new().fill(SURFACE).inner_margin(margin))
                     .show_separator_line(false)
                     .show(ui, |ui| self.settings_header(ui));
                 underline(ui, header.response.rect);
+                self.sidebar(ui);
             }
             Screen::Guild => {
                 let header = egui::Panel::top("guild-header")
@@ -100,8 +105,7 @@ impl KeepApp {
             }
         }
         let side = match shown {
-            Screen::Stream => FOOTER_MARGIN.left,
-            Screen::Settings => 36,
+            Screen::Stream | Screen::Settings => FOOTER_MARGIN.left,
             Screen::Guild => 14,
         };
         let body =

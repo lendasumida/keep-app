@@ -556,7 +556,7 @@ impl KeepApp {
 
     pub(super) fn guild_header(&mut self, ui: &mut Ui) {
         let busy = self.guild_admin.as_ref().is_some_and(|admin| admin.running.is_some());
-        if self.screen_header(ui, "OPÇÕES DO SERVIDOR", busy) {
+        if self.screen_header(ui, "OPÇÕES DO SERVIDOR", busy, false) {
             self.close_guild_admin();
         }
     }
