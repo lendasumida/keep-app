@@ -150,6 +150,16 @@ impl KeepApp {
         self.audio_section(ui);
     }
 
+    fn vps_password_field(&mut self, ui: &mut Ui) {
+        ui.label(body_text("Senha da live (opcional)", 13.0, TEXT_PRIMARY));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.vps_room_password)
+                .password(true)
+                .char_limit(128)
+                .hint_text("Sem senha, qualquer pessoa com o link pode assistir"),
+        );
+    }
+
     fn source_section(&mut self, ui: &mut Ui) {
         let assets = Arc::clone(&self.assets);
         let selected = self.source;
@@ -567,6 +577,28 @@ impl KeepApp {
                 {
                     ui.colored_label(YELLOW, text);
                 }
+                if self.vps_selected() {
+                    let free = self.vps_availability == Some(true);
+                    ui.horizontal(|ui| {
+                        // Uma VPS ocupada bloqueia a ativação, mas permite voltar ao P2P.
+                        ui.add_enabled_ui(free || self.vps_mode, |ui| {
+                            toggle_chip(ui, &mut self.vps_mode, "Modo VPS");
+                        });
+                        let status = match self.vps_availability {
+                            Some(true) => None,
+                            Some(false) => Some("VPS em uso"),
+                            None if self.vps_check_pending => Some("Consultando a VPS…"),
+                            None => Some("VPS indisponível"),
+                        };
+                        if let Some(status) = status {
+                            ui.label(body_text(status, 12.5, TEXT_MUTED));
+                        }
+                    });
+                    if self.vps_mode {
+                        ui.add_enabled_ui(free, |ui| self.vps_password_field(ui));
+                    }
+                }
+                let ready = ready && (!self.vps_mode || self.vps_availability == Some(true));
                 ui.add_space(2.0);
                 let hotkey_text = self.hotkey_text();
                 let clicked = ui
@@ -686,7 +718,7 @@ impl KeepApp {
                 .color(TEXT_PRIMARY);
             ui.add(egui::Label::new(elapsed).selectable(false));
             // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
-            if status.phase == Phase::Live {
+            if status.phase == Phase::Live && !link.starts_with(keep::whip::ORIGIN) {
                 // O espaço desta fonte é estreito demais ao lado dos algarismos: vão dois.
                 let text = format!("· {}", audience(status.viewers.len(), status.connected))
                     .replace(' ', "  ");

@@ -89,7 +89,7 @@ const ABS_SEND_TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-se
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 
 #[derive(Default)]
-struct Reports {
+pub(crate) struct Reports {
     /// Última estimativa de banda (REMB) deste navegador.
     estimate_kbps: Option<u32>,
     /// Estimativa que acabou de cair, ainda não tratada.
@@ -98,6 +98,18 @@ struct Reports {
 }
 
 impl Reports {
+    pub(crate) fn collect(&mut self, feedback: &mut Feedback) {
+        if let Some(kbps) = self.backoff_kbps.take() {
+            feedback.backoff_kbps =
+                Some(feedback.backoff_kbps.map_or(kbps, |current| current.min(kbps)));
+        }
+        if let Some((loss, at)) = self.loss
+            && at.elapsed() < FEEDBACK_TTL
+        {
+            feedback.loss = feedback.loss.max(loss);
+        }
+    }
+
     /// A estimativa nunca passa muito do que o navegador recebe: com a tela parada ela é
     /// baixa sem haver problema, e sobe devagar. Só uma queda indica congestionamento.
     fn estimate(&mut self, kbps: u32) {
@@ -134,7 +146,7 @@ impl Drop for Peer {
 
 /// Garante que tarefas ainda sem dono parem se a conexão falhar antes de elas serem
 /// entregues ao `Peer`.
-struct FeedbackTasks(Vec<tokio::task::JoinHandle<()>>);
+pub(crate) struct FeedbackTasks(pub(crate) Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for FeedbackTasks {
     fn drop(&mut self) {
@@ -219,42 +231,12 @@ impl Host {
         outgoing: mpsc::UnboundedSender<Value>,
         keyframe_wanted: Arc<AtomicBool>,
     ) -> Result<Arc<Self>> {
-        let mut media = MediaEngine::default();
-        media.register_codec(
-            RTCRtpCodecParameters {
-                capability: opus_capability(),
-                payload_type: 111,
-                ..Default::default()
-            },
-            RTPCodecType::Audio,
-        )?;
-        media.register_codec(
-            RTCRtpCodecParameters {
-                capability: h264_capability(),
-                payload_type: 102,
-                ..Default::default()
-            },
-            RTPCodecType::Video,
-        )?;
-        for kind in [RTPCodecType::Audio, RTPCodecType::Video] {
-            media.register_header_extension(
-                RTCRtpHeaderExtensionCapability { uri: ABS_SEND_TIME.to_owned() },
-                kind,
-                None,
-            )?;
-        }
-        // Sem transport-cc de propósito: assim o navegador estima a banda e envia REMB.
-        let registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media));
-        let api =
-            APIBuilder::new().with_media_engine(media).with_interceptor_registry(registry).build();
-
-        let track = |capability, id: &str| {
-            Arc::new(TrackLocalStaticSample::new(capability, id.to_owned(), "keep".to_owned()))
-        };
+        let api = media_api()?;
+        let (video, audio) = sample_tracks();
         Ok(Arc::new(Self {
             api,
-            video: track(h264_capability(), "video"),
-            audio: track(opus_capability(), "audio"),
+            video,
+            audio,
             server,
             room_id,
             room_token,
@@ -269,25 +251,73 @@ impl Host {
 
     /// `time` é o instante da captura: os intervalos entre quadros variam.
     pub async fn send_video(&self, data: Vec<u8>, time: Duration) {
-        let advance = {
-            let ticks = (time.as_micros() * 9 / 100) as u64;
-            let mut clock = self.video_clock.lock().unwrap_or_else(|e| e.into_inner());
-            let advance = clock.map_or(0, |last| ticks.saturating_sub(last));
-            *clock = Some(clock.map_or(ticks, |last| last.max(ticks)));
-            advance
-        };
-        // O empacotador só avança o relógio depois de cada amostra. Uma amostra vazia, que
-        // não gera pacote, leva o relógio até o instante deste quadro.
-        if advance > 0 {
-            send(&self.video, Vec::new(), video_span(advance)).await;
-        }
-        send(&self.video, data, Duration::ZERO).await;
+        send_video_sample(&self.video, &self.video_clock, data, time).await;
     }
 
     pub async fn send_audio(&self, data: Vec<u8>, duration: Duration) {
         send(&self.audio, data, duration).await;
     }
+}
 
+pub(crate) fn media_api() -> Result<API> {
+    let mut media = MediaEngine::default();
+    media.register_codec(
+        RTCRtpCodecParameters {
+            capability: opus_capability(),
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+    media.register_codec(
+        RTCRtpCodecParameters {
+            capability: h264_capability(),
+            payload_type: 102,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )?;
+    for kind in [RTPCodecType::Audio, RTPCodecType::Video] {
+        media.register_header_extension(
+            RTCRtpHeaderExtensionCapability { uri: ABS_SEND_TIME.to_owned() },
+            kind,
+            None,
+        )?;
+    }
+    // Sem transport-cc de propósito: assim o navegador estima a banda e envia REMB.
+    let registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media));
+    Ok(APIBuilder::new().with_media_engine(media).with_interceptor_registry(registry).build())
+}
+
+pub(crate) fn sample_tracks() -> (Arc<TrackLocalStaticSample>, Arc<TrackLocalStaticSample>) {
+    let track = |capability, id: &str| {
+        Arc::new(TrackLocalStaticSample::new(capability, id.to_owned(), "keep".to_owned()))
+    };
+    (track(h264_capability(), "video"), track(opus_capability(), "audio"))
+}
+
+pub(crate) async fn send_video_sample(
+    track: &TrackLocalStaticSample,
+    clock: &Mutex<Option<u64>>,
+    data: Vec<u8>,
+    time: Duration,
+) {
+    let advance = {
+        let ticks = (time.as_micros() * 9 / 100) as u64;
+        let mut clock = clock.lock().unwrap_or_else(|e| e.into_inner());
+        let advance = clock.map_or(0, |last| ticks.saturating_sub(last));
+        *clock = Some(clock.map_or(ticks, |last| last.max(ticks)));
+        advance
+    };
+    // O empacotador só avança o relógio depois de cada amostra. Uma amostra vazia, que
+    // não gera pacote, leva o relógio até o instante deste quadro.
+    if advance > 0 {
+        send(track, Vec::new(), video_span(advance)).await;
+    }
+    send(track, data, Duration::ZERO).await;
+}
+
+impl Host {
     /// Cria (ou recria) a conexão de um espectador e envia a oferta.
     pub fn offer_to(self: &Arc<Self>, viewer: String) {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
@@ -556,15 +586,7 @@ impl Host {
         let mut feedback = Feedback { viewers: peers.len() as u32, ..Default::default() };
         for peer in peers.values() {
             let mut reports = peer.reports.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(kbps) = reports.backoff_kbps.take() {
-                feedback.backoff_kbps =
-                    Some(feedback.backoff_kbps.map_or(kbps, |current| current.min(kbps)));
-            }
-            if let Some((loss, at)) = reports.loss
-                && at.elapsed() < FEEDBACK_TTL
-            {
-                feedback.loss = feedback.loss.max(loss);
-            }
+            reports.collect(&mut feedback);
         }
         feedback
     }
@@ -606,7 +628,7 @@ fn video_span(ticks: u64) -> Duration {
     Duration::from_secs_f64((ticks.min(u64::from(u32::MAX / 2)) as f64 + 0.5) / 90_000.0)
 }
 
-async fn send(track: &TrackLocalStaticSample, data: Vec<u8>, duration: Duration) {
+pub(crate) async fn send(track: &TrackLocalStaticSample, data: Vec<u8>, duration: Duration) {
     let sample = Sample { data: Bytes::from(data), duration, ..Default::default() };
     let sent_at = HeaderExtension::AbsSendTime(AbsSendTimeExtension::new(SystemTime::now()));
     if let Err(error) = track.write_sample_with_extensions(&sample, &[sent_at]).await {
@@ -681,7 +703,7 @@ fn close_later(pc: Option<Arc<RTCPeerConnection>>) {
 }
 
 /// Lê o RTCP de um envio até a conexão fechar.
-async fn read_feedback(
+pub(crate) async fn read_feedback(
     sender: Arc<RTCRtpSender>,
     reports: Arc<Mutex<Reports>>,
     keyframe_wanted: Arc<AtomicBool>,

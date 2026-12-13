@@ -333,7 +333,7 @@ pub struct Server {
 /// Agente da API do Keep. Não segue redirecionamentos: o pedido leva credenciais (o
 /// token de acesso e o `x-peek-token`) que não podem ir para outro endereço, e o
 /// servidor do Keep não precisa redirecionar chamadas de API.
-fn api_agent(https_only: bool, timeout: Duration) -> Agent {
+pub(crate) fn api_agent(https_only: bool, timeout: Duration) -> Agent {
     Agent::config_builder()
         .tls_config(
             TlsConfig::builder()
@@ -416,6 +416,16 @@ impl Server {
     /// Os servidores da pessoa e a situação do Keep em cada um.
     pub fn guilds(&self, access_token: &str) -> Result<GuildList> {
         self.get(access_token, "/api/app/guilds")
+    }
+
+    pub fn announce_vps(&self, access_token: &str, room: &crate::whip::VpsRoom) -> Result<()> {
+        read::<serde_json::Value>(
+            self.agent
+                .post(format!("{}/api/app/vps/announce", self.base))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .send_json(room.announcement()),
+        )?;
+        Ok(())
     }
 
     /// Um admin pede o Keep num servidor onde o bot já entrou.

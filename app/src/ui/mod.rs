@@ -236,6 +236,11 @@ pub struct KeepApp {
     /// O aviso dessa falha, separado para não esconder nem ser escondido por outro erro.
     save_warning: bool,
     account: Option<Account>,
+    vps_room_password: String,
+    vps_mode: bool,
+    vps_availability: Option<bool>,
+    vps_checked_at: Option<Instant>,
+    vps_check_pending: bool,
     /// A sessão salva era antiga demais: a tela de entrada explica por quê.
     relogin_notice: bool,
     avatar: Option<egui::TextureHandle>,
@@ -469,6 +474,11 @@ impl KeepApp {
             selection: Arc::new(Mutex::new(config.audio.clone())),
             config,
             account: None,
+            vps_room_password: String::new(),
+            vps_mode: false,
+            vps_availability: None,
+            vps_checked_at: None,
+            vps_check_pending: false,
             relogin_notice: false,
             avatar: None,
             assets,
@@ -806,6 +816,10 @@ impl KeepApp {
     }
 
     fn start_stream(&mut self) {
+        if self.vps_mode {
+            self.start_vps();
+            return;
+        }
         let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
             return;
         };
@@ -830,20 +844,7 @@ impl KeepApp {
         self.source_choices.clear();
         self.stream = Stream::Starting;
         let (listed, announce) = (self.config.list_me, self.config.announce);
-        let options = Options {
-            server: server.clone(),
-            video: VideoSettings {
-                resolution: self.config.resolution,
-                fps: self.config.fps,
-                monitor_capture: self.config.monitor_capture,
-                stretch: self.config.stretch,
-                force_software: false,
-            },
-            source,
-            expected_source: self.selected_source().cloned(),
-            max_bitrate_kbps: self.config.max_bitrate_kbps,
-            audio: self.selection.clone(),
-        };
+        let options = self.stream_options(server.clone(), source);
         let started = self.mailbox.spawn("start", move |mailbox| {
             // Renova a sessão antes de preparar a captura.
             let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
@@ -855,6 +856,104 @@ impl KeepApp {
         if !started {
             self.stream = Stream::Idle;
             self.fail_stream(TASK_FAILED.into());
+        }
+    }
+
+    fn stream_options(&self, server: Server, source: SourceId) -> Options {
+        Options {
+            server,
+            video: VideoSettings {
+                resolution: self.config.resolution,
+                fps: self.config.fps,
+                monitor_capture: self.config.monitor_capture,
+                stretch: self.config.stretch,
+                force_software: false,
+            },
+            source,
+            expected_source: self.selected_source().cloned(),
+            max_bitrate_kbps: self.config.max_bitrate_kbps,
+            audio: self.selection.clone(),
+        }
+    }
+
+    fn vps_selected(&self) -> bool {
+        self.account.is_some() && self.start_guild().as_deref() == Some(keep::whip::GUILD_ID)
+    }
+
+    fn check_vps_availability(&mut self, context: &egui::Context) {
+        let selected = self.vps_selected();
+        if !selected || !matches!(self.stream, Stream::Idle) {
+            self.vps_availability = None;
+            self.vps_checked_at = None;
+            if !selected {
+                self.vps_mode = false;
+                self.vps_room_password.clear();
+            }
+            return;
+        }
+        if !self.vps_check_pending
+            && self.vps_checked_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(8))
+        {
+            self.vps_checked_at = Some(Instant::now());
+            self.vps_check_pending = self.mailbox.spawn("vps-status", |mailbox| {
+                mailbox.post(Event::VpsAvailability(keep::whip::VpsRoom::available().ok()));
+            });
+        }
+        context.request_repaint_after(Duration::from_secs(8));
+    }
+
+    fn start_vps(&mut self) {
+        if !self.vps_selected() || self.vps_availability != Some(true) {
+            self.fail_stream("A VPS está indisponível. Desative o modo VPS para usar P2P.".into());
+            return;
+        }
+        let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
+            return;
+        };
+        let server = match self.server() {
+            Ok(server) => server,
+            Err(error) => {
+                self.fail_stream(capitalize(&error.to_string()));
+                return;
+            }
+        };
+        let password = self.vps_room_password.clone();
+        let options = self.stream_options(server.clone(), source);
+        self.leave_for_stream();
+        self.error = None;
+        self.last_stream_ended = None;
+        self.link_copied = false;
+        self.source_choices.clear();
+        self.stream = Stream::Starting;
+        let started = self.mailbox.spawn("start-vps", move |mailbox| {
+            let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
+                Session::start_vps(options, || keep::whip::VpsRoom::create(&token, &password))
+                    .map(Box::new)
+            });
+            mailbox.post(Event::Started(result, Box::new(account)));
+        });
+        if !started {
+            self.stream = Stream::Idle;
+            self.fail_stream(TASK_FAILED.into());
+        }
+    }
+
+    fn announce_vps(&mut self) {
+        if !self.config.announce {
+            return;
+        }
+        let Stream::Live(session) = &self.stream else { return };
+        let Some(room) = session.vps_room.clone() else { return };
+        let (Some(mut account), Ok(server)) = (self.account.clone(), self.server()) else { return };
+        let link = session.link.clone();
+        if !self.mailbox.spawn("vps-announce", move |mailbox| {
+            let result = account
+                .access_token(&server)
+                .map(str::to_owned)
+                .and_then(|token| server.announce_vps(&token, &room));
+            mailbox.post(Event::VpsAnnounced(link, result, Box::new(account)));
+        }) {
+            self.fail("A live está no ar. Não foi possível avisar no Discord.".into());
         }
     }
 
@@ -1022,6 +1121,23 @@ impl KeepApp {
     fn receive(&mut self, context: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::VpsAvailability(available) => {
+                    self.vps_check_pending = false;
+                    if self.vps_selected() && matches!(self.stream, Stream::Idle) {
+                        self.vps_availability = available;
+                    }
+                }
+                Event::VpsAnnounced(link, result, account) => {
+                    if let Some(current) = &mut self.account {
+                        current.adopt(*account);
+                    }
+                    if let Err(error) = result
+                        && matches!(&self.stream, Stream::Live(session) if session.link == link)
+                    {
+                        log::warn!("aviso da VPS no Discord: {error:#}");
+                        self.fail("A live está no ar. Não foi possível avisar no Discord.".into());
+                    }
+                }
                 Event::PerAppSupport(supported) => self.per_app = supported,
                 Event::Apps(apps) => {
                     self.apps = apps;
@@ -1159,9 +1275,15 @@ impl KeepApp {
                             session.set_stretch(self.config.stretch);
                             self.live_stretch = self.config.stretch;
                             self.rejected_seen = 0;
+                            let vps = session.vps_room.is_some();
                             self.stream = Stream::Live(session);
                             self.announced_live = false;
-                            self.notify_stream("Transmissão iniciada. O link foi copiado.");
+                            if vps {
+                                self.vps_room_password.clear();
+                                self.notify_stream("Conectando à VPS. O link foi copiado.");
+                            } else {
+                                self.notify_stream("Transmissão iniciada. O link foi copiado.");
+                            }
                         }
                         Err(error) => {
                             log::error!("a transmissão não iniciou: {error:#}");
@@ -1238,6 +1360,7 @@ impl KeepApp {
             Some(Phase::Live | Phase::Reconnecting) if !self.announced_live => {
                 self.announced_live = true;
                 self.play(Sound::Opened);
+                self.announce_vps();
             }
             _ => {}
         }
@@ -1248,6 +1371,7 @@ impl KeepApp {
         // Aqui, e não no desenho: a pessoa está no navegador, talvez com o Keep escondido.
         self.step_adding(Instant::now());
         self.step_guilds(Instant::now());
+        self.check_vps_availability(context);
         self.sync_presence();
         self.sync_tray();
         self.sync_lives(self.away);

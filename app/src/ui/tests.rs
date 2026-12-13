@@ -642,6 +642,44 @@ mod controls {
         app
     }
 
+    #[test]
+    fn vps_requires_the_selected_guild_and_a_free_slot() {
+        let mut app = ready();
+        let vps = keep::whip::GUILD_ID;
+        let toggle = "Modo VPS";
+        let password = "Senha da live (opcional)";
+        set_guilds(
+            &mut app,
+            vec![approved("1", "Servidor A"), approved(vps, "Havaiana com Prego")],
+        );
+        app.vps_availability = Some(true);
+        assert!(has_button(&mut app, START));
+        assert!(!shows(&mut app, toggle));
+        assert!(!shows(&mut app, password));
+
+        app.config.guild_id = Some(vps.to_owned());
+        app.vps_availability = Some(false);
+        assert!(has_button(&mut app, START));
+        assert!(shows(&mut app, "VPS em uso"));
+        assert!(shows(&mut app, toggle));
+        click(&mut app, toggle);
+        assert!(!app.vps_mode);
+        assert!(!shows(&mut app, password));
+
+        app.vps_availability = Some(true);
+        assert!(has_button(&mut app, START));
+        assert!(!shows(&mut app, password));
+        click(&mut app, toggle);
+        assert!(app.vps_mode);
+        assert!(shows(&mut app, password));
+
+        app.vps_availability = Some(false);
+        assert!(!is_enabled(&mut app, START));
+        click(&mut app, toggle);
+        assert!(!app.vps_mode);
+        assert!(!shows(&mut app, password));
+    }
+
     fn on_air(app: &mut KeepApp) {
         app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
     }
