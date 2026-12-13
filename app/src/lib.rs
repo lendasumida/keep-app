@@ -19,3 +19,4 @@ pub mod sound;
 pub mod tray;
 pub mod update;
 pub mod video;
+pub mod whip;
