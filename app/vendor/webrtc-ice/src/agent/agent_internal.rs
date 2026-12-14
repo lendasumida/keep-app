@@ -4,6 +4,7 @@ use arc_swap::ArcSwapOption;
 use util::sync::Mutex as SyncMutex;
 
 use super::agent_transport::*;
+use super::local_checks::LocalChecks;
 use super::*;
 use crate::candidate::candidate_base::CandidateBaseConfig;
 use crate::candidate::candidate_peer_reflexive::CandidatePeerReflexiveConfig;
@@ -61,6 +62,7 @@ pub struct AgentInternal {
     // the nominated pair (the selector, consent checks and I/O keep using it).
     pub(crate) reported_pair: ArcSwapOption<CandidatePair>,
     pub(crate) remote_generation: AtomicU64,
+    local_checks: SyncMutex<LocalChecks>,
 
     // LRU of outbound Binding request Transaction IDs
     pub(crate) pending_binding_requests: Mutex<Vec<BindingRequest>>,
@@ -161,6 +163,7 @@ impl AgentInternal {
             remote_candidates: Mutex::new(HashMap::new()),
             reported_pair: ArcSwapOption::empty(),
             remote_generation: AtomicU64::new(0),
+            local_checks: SyncMutex::new(LocalChecks::default()),
 
             // LRU of outbound Binding request Transaction IDs
             pending_binding_requests: Mutex::new(vec![]),
@@ -351,9 +354,10 @@ impl AgentInternal {
             if let Some(pair) = &p {
                 pair.nominated.store(true, Ordering::SeqCst);
             }
+            self.reported_pair.store(None);
             self.agent_conn.selected_pair.store(p.clone());
             self.reported_pair.store(p.as_ref().map(|pair| {
-                Self::reported_identity(
+                self.reported_identity(
                     pair,
                     candidates
                         .get(&pair.remote.network_type())
@@ -387,6 +391,7 @@ impl AgentInternal {
     // A port alone is never evidence. An announced relay always wins, even
     // over an earlier host name that resolved to the same endpoint.
     fn reported_identity(
+        &self,
         pair: &Arc<CandidatePair>,
         candidates: &[Arc<dyn Candidate + Send + Sync>],
     ) -> Arc<CandidatePair> {
@@ -404,8 +409,18 @@ impl AgentInternal {
         let mut known = None;
         let mut ambiguous = false;
         for candidate in candidates {
-            if candidate.component() != remote.component() || candidate.addr() != endpoint {
+            if candidate.component() != remote.component() || candidate.port() != endpoint.port() {
                 continue;
+            }
+            if candidate.addr() != endpoint {
+                if remote.candidate_type() != PeerReflexive
+                    || !self.local_checks.lock().confirms(pair, &**candidate)
+                    || candidates
+                        .iter()
+                        .any(|c| c.candidate_type() == Relay && c.addr() == candidate.addr())
+                {
+                    continue;
+                }
             }
             match candidate.candidate_type() {
                 Relay => {
@@ -433,6 +448,35 @@ impl AgentInternal {
             .state
             .store(pair.state.load(Ordering::SeqCst), Ordering::SeqCst);
         Arc::new(observed)
+    }
+
+    // Called with remote_candidates locked. A queued event reads the latest identity.
+    fn refresh_identity(
+        &self,
+        network: NetworkType,
+        port: u16,
+        candidates: &[Arc<dyn Candidate + Send + Sync>],
+    ) {
+        let Some(pair) = self.agent_conn.get_selected_pair() else {
+            return;
+        };
+        if pair.remote.network_type() != network || pair.remote.port() != port {
+            return;
+        }
+        let reported = self.reported_identity(&pair, candidates);
+        if self
+            .reported_pair
+            .load()
+            .as_ref()
+            .is_some_and(|old| !Arc::ptr_eq(&old.remote, &reported.remote))
+        {
+            self.reported_pair.store(Some(reported));
+            if let Ok(guard) = self.chan_candidate_pair_tx.try_lock() {
+                if let Some(tx) = &*guard {
+                    let _ = tx.try_send(());
+                }
+            }
+        }
     }
 
     pub(crate) async fn ping_all_candidates(&self) {
@@ -591,12 +635,14 @@ impl AgentInternal {
         let _ = self.force_candidate_contact_tx.try_send(true);
     }
 
+    #[cfg(test)]
     pub(crate) async fn add_remote_candidate(&self, c: &Arc<dyn Candidate + Send + Sync>) {
         let generation = self.remote_generation.load(Ordering::SeqCst);
-        self.add_announced_candidate(c, generation).await;
+        self.add_remote_candidate_for_generation(c, generation)
+            .await;
     }
 
-    pub(crate) async fn add_announced_candidate(
+    pub(crate) async fn add_remote_candidate_for_generation(
         &self,
         c: &Arc<dyn Candidate + Send + Sync>,
         generation: u64,
@@ -618,25 +664,7 @@ impl AgentInternal {
 
             let candidates = remote_candidates.entry(network_type).or_default();
             candidates.push(c.clone());
-            if let Some(pair) = self.agent_conn.get_selected_pair() {
-                if pair.remote.network_type() == network_type && pair.remote.addr() == c.addr() {
-                    let reported = Self::reported_identity(&pair, candidates);
-                    if self
-                        .reported_pair
-                        .load()
-                        .as_ref()
-                        .is_some_and(|old| !Arc::ptr_eq(&old.remote, &reported.remote))
-                    {
-                        self.reported_pair.store(Some(reported));
-                        // A queued notification reads the latest identity.
-                        if let Ok(guard) = self.chan_candidate_pair_tx.try_lock() {
-                            if let Some(tx) = &*guard {
-                                let _ = tx.try_send(());
-                            }
-                        }
-                    }
-                }
-            }
+            self.refresh_identity(network_type, c.port(), candidates);
         }
 
         let mut local_cands = vec![];
@@ -781,6 +809,7 @@ impl AgentInternal {
         {
             let mut remote_candidates = self.remote_candidates.lock().await;
             self.remote_generation.fetch_add(1, Ordering::SeqCst);
+            *self.local_checks.lock() = LocalChecks::default();
             self.reported_pair.store(None);
             for cs in remote_candidates.values_mut() {
                 for c in cs {
@@ -1005,6 +1034,7 @@ impl AgentInternal {
                 return;
             }
         } else if m.typ.class == CLASS_REQUEST {
+            let generation = self.remote_generation.load(Ordering::SeqCst);
             {
                 let ufrag_pwd = self.ufrag_pwd.lock().await;
                 let username =
@@ -1030,6 +1060,30 @@ impl AgentInternal {
                 }
             }
 
+            // Record only after the username and message integrity checks. A
+            // signalled peer-reflexive address cannot stand in for a real probe.
+            if local.candidate_type() == CandidateType::Host
+                && local.component() == 1
+                && local.addr().ip() == remote.ip()
+                && matches!(local.network_type(), NetworkType::Udp4 | NetworkType::Udp6)
+            {
+                let mut priority = crate::priority::PriorityAttr::default();
+                if priority.get_from(m).is_ok() {
+                    let candidates = self.remote_candidates.lock().await;
+                    if generation != self.remote_generation.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let changed = self
+                        .local_checks
+                        .lock()
+                        .record(local.addr(), remote, priority.0);
+                    if changed {
+                        if let Some(known) = candidates.get(&local.network_type()) {
+                            self.refresh_identity(local.network_type(), remote.port(), known);
+                        }
+                    }
+                }
+            }
             if remote_candidate.is_none() {
                 let (ip, port, network_type) = (remote.ip(), remote.port(), NetworkType::Udp4);
 
@@ -1063,7 +1117,8 @@ impl AgentInternal {
                     remote
                 );
                 if let Some(rc) = &remote_candidate {
-                    self.add_remote_candidate(rc).await;
+                    self.add_remote_candidate_for_generation(rc, generation)
+                        .await;
                 }
             }
 

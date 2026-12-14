@@ -25,3 +25,21 @@ Ao atualizar a dependência, verificar o teste de porta fechada, os testes
 keep_ e resolved_mdns_host no módulo agent_test da cópia e o teste
 fhd_live_only_recovers_after_matching_late_announcement no app antes de
 remover esta pasta ou a substituição em [patch.crates-io].
+
+## Duas interfaces no mesmo computador
+
+O Edge pode enviar verificações do mesmo socket UDP para vários IPs do
+próprio PC. O Windows usa como origem o IP de destino local, que pode
+diferir do IP vinculado ao nome mDNS. A identidade continua incerta até
+que o agente tenha recebido verificações autenticadas nas duas interfaces.
+
+Para essa associação, o IP de origem de cada verificação deve ser idêntico
+ao IP local do socket que a recebeu. A porta do navegador, o componente e
+a preferência local ICE precisam coincidir entre as duas verificações e o
+anúncio mDNS. A prioridade segue a [seção 7.1.1 da RFC 8445](https://www.rfc-editor.org/rfc/rfc8445.html#section-7.1.1).
+Um conflito, relay correspondente ou reinício invalida essa associação.
+O destino usado para enviar os pacotes permanece o par eleito pelo ICE.
+
+As verificações de regressão `keep_same_machine_` usam requisições STUN
+com integridade válida e inválida. Para exercitar a bancada com vídeo e
+mDNS reais, use o teste opcional `edge_adaptive_two_viewers` do Keep.

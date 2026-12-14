@@ -2414,7 +2414,8 @@ async fn keep_late_udp_candidate_identifies_the_selected_endpoint_without_rerout
         let old_generation = a.remote_generation.load(Ordering::SeqCst);
         agent.restart(String::new(), String::new()).await?;
         assert!(agent.get_selected_candidate_pair().is_none());
-        a.add_announced_candidate(&named, old_generation).await;
+        a.add_remote_candidate_for_generation(&named, old_generation)
+            .await;
         assert!(a.remote_candidates.lock().await.is_empty());
         agent.close().await?;
     }
@@ -2448,5 +2449,165 @@ async fn keep_late_relay_takes_priority_over_a_previously_direct_candidate() -> 
         Relay
     );
     agent.close().await?;
+    Ok(())
+}
+
+async fn self_check(
+    agent: &Agent,
+    local: &IceEndpoint,
+    from: SocketAddr,
+    priority: u32,
+    authenticated: bool,
+) -> Result<()> {
+    let (username, mut key) = {
+        let creds = agent.internal.ufrag_pwd.lock().await;
+        (
+            format!("{}:{}", creds.local_ufrag, creds.remote_ufrag),
+            creds.local_pwd.clone(),
+        )
+    };
+    if !authenticated {
+        key.push('x');
+    }
+    let mut msg = Message::new();
+    msg.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(Username::new(ATTR_USERNAME, username)),
+        Box::new(PriorityAttr(priority)),
+        Box::new(MessageIntegrity::new_short_term_integrity(key)),
+        Box::new(FINGERPRINT),
+    ])?;
+    agent.internal.handle_inbound(&mut msg, local, from).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn keep_same_machine_requires_both_authenticated_interface_checks() -> Result<()> {
+    use CandidateType::{Host, PeerReflexive, Relay};
+    for signalled_first in [true, false] {
+        let agent = Agent::new(AgentConfig {
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            ..Default::default()
+        })
+        .await?;
+        let a = &agent.internal;
+        let first = endpoint(Host, "192.0.2.1", 31001, "udp", 1);
+        let second = endpoint(Host, "192.0.2.2", 31002, "udp", 1);
+        let seen = endpoint(PeerReflexive, "192.0.2.1", 32000, "udp", 1);
+        let named = endpoint(Host, "viewer.local", 32000, "udp", 1);
+        named.set_ip(&second.addr().ip())?;
+        let priority = (110 << 24) | (named.priority() & 0x00ff_ffff);
+        let raw = Arc::new(CandidatePair::new(first.clone(), seen.clone(), true));
+        self_check(&agent, &first, seen.addr(), priority, true).await?;
+        a.set_selected_pair(Some(raw.clone())).await;
+        let kind = || {
+            agent
+                .get_selected_candidate_pair()
+                .unwrap()
+                .remote
+                .candidate_type()
+        };
+        if signalled_first {
+            a.add_remote_candidate(&named).await;
+        }
+        self_check(&agent, &second, named.addr(), priority, false).await?;
+        assert_eq!(kind(), PeerReflexive, "bad integrity");
+        self_check(&agent, &first, named.addr(), priority, true).await?;
+        assert_eq!(
+            kind(),
+            PeerReflexive,
+            "this check was from a different host"
+        );
+        self_check(&agent, &second, named.addr(), priority, true).await?;
+        if !signalled_first {
+            assert_eq!(kind(), PeerReflexive, "missing announcement");
+            a.add_remote_candidate(&named).await;
+        }
+        assert_eq!(
+            kind(),
+            Host,
+            "same host sent authenticated checks on both interfaces"
+        );
+        assert!(Arc::ptr_eq(
+            &a.agent_conn.get_selected_pair().unwrap(),
+            &raw
+        ));
+        let relay = endpoint(Relay, "192.0.2.2", 32000, "udp", 1);
+        a.add_remote_candidate(&relay).await;
+        assert_eq!(
+            kind(),
+            PeerReflexive,
+            "cannot rely on an alias with a relay"
+        );
+        agent.restart(String::new(), String::new()).await?;
+        a.add_remote_candidate(&named).await;
+        a.set_selected_pair(Some(raw)).await;
+        assert_eq!(kind(), PeerReflexive, "a restart expires the checks");
+        agent.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keep_same_machine_does_not_merge_unrelated_sockets() -> Result<()> {
+    use CandidateType::{Host, PeerReflexive};
+    for case in [
+        "priority",
+        "port",
+        "remote",
+        "numeric",
+        "candidate",
+        "component",
+        "missing",
+    ] {
+        let agent = Agent::new(AgentConfig::default()).await?;
+        let a = &agent.internal;
+        let one = endpoint(Host, "192.0.2.1", 31001, "udp", 1);
+        let two = endpoint(Host, "192.0.2.2", 31002, "udp", 1);
+        let ip = if case == "remote" {
+            "192.0.2.3"
+        } else {
+            "192.0.2.1"
+        };
+        let seen = endpoint(PeerReflexive, ip, 32000, "udp", 1);
+        let name = if case == "numeric" {
+            "192.0.2.2"
+        } else {
+            "viewer.local"
+        };
+        let port = if case == "port" { 32001 } else { 32000 };
+        let component = if case == "component" { 2 } else { 1 };
+        let named = endpoint(Host, name, port, "udp", component);
+        named.set_ip(&two.addr().ip())?;
+        let priority = (110 << 24) | (named.priority() & 0x00ff_ffff);
+        if case != "missing" {
+            let p = if case == "candidate" {
+                priority - 256
+            } else {
+                priority
+            };
+            self_check(&agent, &one, seen.addr(), p, true).await?;
+        }
+        let other = if matches!(case, "priority" | "candidate") {
+            priority - 256
+        } else {
+            priority
+        };
+        self_check(&agent, &two, named.addr(), other, true).await?;
+        a.add_remote_candidate(&named).await;
+        a.set_selected_pair(Some(Arc::new(CandidatePair::new(one, seen, true))))
+            .await;
+        assert_eq!(
+            agent
+                .get_selected_candidate_pair()
+                .unwrap()
+                .remote
+                .candidate_type(),
+            PeerReflexive,
+            "{case}"
+        );
+        agent.close().await?;
+    }
     Ok(())
 }

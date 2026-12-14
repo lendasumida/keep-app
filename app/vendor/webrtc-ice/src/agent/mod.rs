@@ -15,6 +15,7 @@ pub(crate) mod agent_internal;
 pub mod agent_selector;
 pub mod agent_stats;
 pub mod agent_transport;
+mod local_checks;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -300,7 +301,8 @@ impl Agent {
                     if let Ok(candidate) =
                         Self::resolve_and_add_multicast_candidate(mdns_conn, host_candidate).await
                     {
-                        ai.add_announced_candidate(&candidate, generation).await;
+                        ai.add_remote_candidate_for_generation(&candidate, generation)
+                            .await;
                     }
                 }
             });
@@ -308,7 +310,8 @@ impl Agent {
             let ai = Arc::clone(&self.internal);
             let candidate = Arc::clone(c);
             tokio::spawn(async move {
-                ai.add_announced_candidate(&candidate, generation).await;
+                ai.add_remote_candidate_for_generation(&candidate, generation)
+                    .await;
             });
         }
 
