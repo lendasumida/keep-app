@@ -1,0 +1,586 @@
+{
+  "appCommit": "d0932ccb59e8e6d981a853dd3f09af40b44524dc",
+  "playerCommit": "ed887252b2bfd9fd76e36d94b3fd93bca2935766",
+  "windowsExeSha256": "4b3ba24ce399563b4d9c2a7db0f42af5919e11be0ea24af4c34340069821c273",
+  "setting": {
+    "browser": "Microsoft Edge",
+    "local": true,
+    "syntheticVideo": "H.264, GOP 30/15, 12/2 Mbps",
+    "audio": "Opus silencioso",
+    "limitedUdpKbpsB": 3500,
+    "lateAnnouncementRoundsB": 3,
+    "stunDelayMsB": 650,
+    "transitionPollingMs": 250,
+    "minNativeGapMs": 150
+  },
+  "sequences": [
+    {
+      "description": "Entrada com mais 60 ms de ida e volta em B",
+      "additionalRttMsB": 60,
+      "rows": [
+        {
+          "phase": "start",
+          "transitionMs": 5482,
+          "udpKbpsB": 12890,
+          "droppedDatagramsB": 0,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 0,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 60161,
+              "frames": 3609,
+              "fps": 59.99,
+              "audioPackets": 3008,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 121,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 1080,
+              "elapsedMs": 60161,
+              "frames": 3609,
+              "fps": 59.99,
+              "audioPackets": 3008,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 121,
+              "pair": "srflx/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "Entrada com mais 100 ms de ida e volta em B",
+      "additionalRttMsB": 100,
+      "rows": [
+        {
+          "phase": "start",
+          "transitionMs": 11346,
+          "udpKbpsB": 12854,
+          "droppedDatagramsB": 0,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 0,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 60080,
+              "frames": 3597,
+              "fps": 59.87,
+              "audioPackets": 3004,
+              "pli": 0,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 1080,
+              "elapsedMs": 60080,
+              "frames": 3596,
+              "fps": 59.85,
+              "audioPackets": 3004,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "srflx/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "Entrada, limitação e recuperação de B, seguidas de interrupção dos fragmentos de vídeo somente em B",
+      "additionalRttMsB": 0,
+      "rows": [
+        {
+          "phase": "start",
+          "transitionMs": 4218,
+          "udpKbpsB": 12929,
+          "droppedDatagramsB": 0,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 0,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 60135,
+              "frames": 3583,
+              "fps": 59.58,
+              "audioPackets": 3006,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 1080,
+              "elapsedMs": 60135,
+              "frames": 3589,
+              "fps": 59.68,
+              "audioPackets": 3006,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "srflx/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            }
+          ]
+        },
+        {
+          "phase": "light",
+          "transitionMs": 525,
+          "udpKbpsB": 2102,
+          "droppedDatagramsB": 439,
+          "droppedByKindB": {
+            "audio": 2,
+            "data": 437,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 60180,
+              "frames": 3599,
+              "fps": 59.8,
+              "audioPackets": 3009,
+              "pli": 0,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 121,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 540,
+              "elapsedMs": 60180,
+              "frames": 1779,
+              "fps": 29.56,
+              "audioPackets": 3009,
+              "pli": 0,
+              "nack": 0,
+              "keys": 120,
+              "missing": 0,
+              "lostAudio": 2,
+              "proofs": 121,
+              "pair": "srflx/host",
+              "nativeFrames": 1779,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": [
+                263,
+                199,
+                167
+              ]
+            }
+          ]
+        },
+        {
+          "phase": "auto",
+          "transitionMs": 6751,
+          "udpKbpsB": 12977,
+          "droppedDatagramsB": 0,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 0,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 60163,
+              "frames": 3610,
+              "fps": 60,
+              "audioPackets": 3008,
+              "pli": 0,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 1080,
+              "elapsedMs": 60163,
+              "frames": 3610,
+              "fps": 60,
+              "audioPackets": 3008,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "srflx/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            }
+          ]
+        },
+        {
+          "phase": "loss",
+          "transitionMs": 266,
+          "udpKbpsB": 3001,
+          "droppedDatagramsB": 0,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 0,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 3120,
+              "frames": 187,
+              "fps": 59.94,
+              "audioPackets": 156,
+              "pli": 0,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 6,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 540,
+              "elapsedMs": 3120,
+              "frames": 82,
+              "fps": 26.28,
+              "audioPackets": 156,
+              "pli": 0,
+              "nack": 0,
+              "keys": 6,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 6,
+              "pair": "srflx/host",
+              "nativeFrames": 81,
+              "discardedDataFragments": 32,
+              "nativeGapsMs": []
+            }
+          ]
+        },
+        {
+          "phase": "recovered",
+          "transitionMs": 2864,
+          "udpKbpsB": 12927,
+          "droppedDatagramsB": 0,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 0,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 3107,
+              "frames": 186,
+              "fps": 59.86,
+              "audioPackets": 155,
+              "pli": 0,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 6,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 1080,
+              "elapsedMs": 3107,
+              "frames": 187,
+              "fps": 60.19,
+              "audioPackets": 155,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 6,
+              "pair": "srflx/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "description": "B limitado desde a entrada",
+      "additionalRttMsB": 0,
+      "rows": [
+        {
+          "phase": "limitedJoin",
+          "initialFullFrames": 2,
+          "transitionMs": 4939,
+          "udpKbpsB": 2096,
+          "droppedDatagramsB": 299,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 296,
+            "other": 0,
+            "video": 3
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 60203,
+              "frames": 3605,
+              "fps": 59.88,
+              "audioPackets": 3011,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 121,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 540,
+              "elapsedMs": 60203,
+              "frames": 1773,
+              "fps": 29.45,
+              "audioPackets": 3011,
+              "pli": 0,
+              "nack": 1,
+              "keys": 120,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 121,
+              "pair": "srflx/host",
+              "nativeFrames": 1772,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": [
+                204,
+                200,
+                471,
+                200
+              ]
+            }
+          ]
+        },
+        {
+          "phase": "start",
+          "transitionMs": 6538,
+          "udpKbpsB": 12955,
+          "droppedDatagramsB": 0,
+          "droppedByKindB": {
+            "audio": 0,
+            "data": 0,
+            "other": 0,
+            "video": 0
+          },
+          "viewers": [
+            {
+              "viewer": "A",
+              "height": 1080,
+              "elapsedMs": 60027,
+              "frames": 3586,
+              "fps": 59.74,
+              "audioPackets": 3001,
+              "pli": 0,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "host/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            },
+            {
+              "viewer": "B",
+              "height": 1080,
+              "elapsedMs": 60026,
+              "frames": 3589,
+              "fps": 59.79,
+              "audioPackets": 3001,
+              "pli": 1,
+              "nack": 0,
+              "keys": 0,
+              "missing": 0,
+              "lostAudio": 0,
+              "proofs": 120,
+              "pair": "srflx/host",
+              "nativeFrames": 0,
+              "discardedDataFragments": 0,
+              "nativeGapsMs": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "playerTestedHead": "ed887252b2bfd9fd76e36d94b3fd93bca2935766",
+  "combinedTrial": {
+    "playerCommit": "de7482272eb393b7771211fb4a317f2881666657",
+    "testPassed": false,
+    "previousFailure": {
+      "head": "ed887252b2bfd9fd76e36d94b3fd93bca2935766",
+      "phase": "limitedJoin",
+      "rejectAfterReadyMs": 1501,
+      "stopLagAfterReadyMs": 1564,
+      "unexpectedFullHdFramesDuringLimitedWindow": 1
+    },
+    "description": "Entrada limitada a 3,5 Mbps e mais 60 ms em B, com a última alteração local",
+    "additionalRttMsB": 60,
+    "rows": [
+      {
+        "phase": "limitedJoin",
+        "initialFullFrames": 3,
+        "transitionMs": 6018,
+        "udpKbpsB": 2112,
+        "droppedDatagramsB": 279,
+        "droppedByKindB": {
+          "audio": 0,
+          "data": 248,
+          "other": 0,
+          "video": 31
+        },
+        "viewers": [
+          {
+            "viewer": "A",
+            "height": 1080,
+            "elapsedMs": 60225,
+            "frames": 3606,
+            "fps": 59.88,
+            "audioPackets": 3012,
+            "pli": 0,
+            "nack": 0,
+            "keys": 0,
+            "missing": 0,
+            "lostAudio": 0,
+            "proofs": 120,
+            "pair": "host/host",
+            "nativeFrames": 0,
+            "discardedDataFragments": 0,
+            "nativeGapsMs": []
+          },
+          {
+            "viewer": "B",
+            "height": 540,
+            "elapsedMs": 60225,
+            "frames": 1754,
+            "fps": 29.12,
+            "audioPackets": 3011,
+            "pli": 0,
+            "nack": 20,
+            "keys": 120,
+            "missing": 0,
+            "lostAudio": 0,
+            "proofs": 121,
+            "pair": "srflx/host",
+            "nativeFrames": 1755,
+            "discardedDataFragments": 0,
+            "nativeGapsMs": [
+              454,
+              388,
+              400,
+              438
+            ]
+          }
+        ]
+      },
+      {
+        "failure": "unexpected-B-state-start"
+      }
+    ],
+    "unrestrictedRecovery": {
+      "firstDrawAfterReadyMs": 172,
+      "rejectAfterReadyMs": 1502,
+      "stopAfterReadyMs": 1576,
+      "fullHdFramesShown": 69,
+      "routeRoundCountAtReady": 145,
+      "routeRoundCountBeforeReject": 145,
+      "lastObservedHeightAfter30s": 540
+    }
+  }
+}

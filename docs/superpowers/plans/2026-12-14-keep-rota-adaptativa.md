@@ -16,7 +16,7 @@
 - Preservar a restrição de 8.000 kbps por cópia RTP com TURN ou rota incerta. Nunca liberar dados Full HD sem prova direta. Não aceitar uma porta isolada ou todo `prflx`.
 - Desafios a cada 500 ms e validade estrita de 1.500 ms. Mensagens de controle com até 512 bytes. Não emitir IP, porta, nome mDNS ou SDP no canal de controle ou nos registros de diagnóstico.
 - Versões antigas mantêm o funcionamento anterior. Não atrasar a conexão por um temporizador fixo. Não alterar preferências individuais.
-- App local em `keep-app-rota` com as fontes combinadas identificadas no diagnóstico. Player em `peek-main` a partir de `c98dd61`. Ramo `fix/keep-rota-adaptativa` em cada repositório.
+- App local em `keep-app-rota` com as fontes combinadas identificadas no diagnóstico. Player em `peek-main` a partir de `c98dd61`. O app usa o ramo local `fix/keep-rota-adaptativa-local`. Para o player, o [PR #22](https://github.com/lendasumida/keep-worker/pull/22) usa `fix/keep-rota-adaptativa` e o [PR #23](https://github.com/lendasumida/keep-worker/pull/23) usa `fix/keep-fhd-ritmo-inicial`.
 
 ## Review Focus
 
@@ -34,11 +34,11 @@
 
 **Interfaces** A leitura de `get_selected_candidate_pair()` mantém o tipo de retorno da biblioteca. O par visto pela aplicação identifica o candidato direto somente após equivalência inequívoca de endpoint. O pareamento e os sockets internos do ICE continuam intactos.
 
-- [ ] Reproduzir o erro com `resolved_mdns_host_matches_only_its_own_udp_endpoint`, o anúncio tardio e as recusas com IP, porta, componente, protocolo, geração, conflito ou relay divergentes.
-- [ ] Executar `cargo test --manifest-path vendor/webrtc-ice/Cargo.toml --lib keep_` e o teste mDNS. Confirmar que os casos positivos falham antes da correção.
-- [ ] Comparar o IP resolvido e reconciliar candidato remoto tardio na leitura da rota. Priorizar relay, preservar evidência insuficiente como incerta e impedir reaproveitamento na reinicialização.
-- [ ] Repetir testes ICE e validar o Host com `cargo test --locked --lib fhd_live_ -- --test-threads=1`. Conferir `hello` após candidato tardio e ausência quando incerto.
-- [ ] Revisar o diff e criar o commit local do app.
+- [x] Reproduzir o erro com `resolved_mdns_host_matches_only_its_own_udp_endpoint`, o anúncio tardio e as recusas com IP, porta, componente, protocolo, geração, conflito ou relay divergentes.
+- [x] Executar `cargo test --manifest-path vendor/webrtc-ice/Cargo.toml --lib keep_` e o teste mDNS. Confirmar que os casos positivos falham antes da correção.
+- [x] Comparar o IP resolvido e reconciliar candidato remoto tardio na leitura da rota. Priorizar relay, preservar evidência insuficiente como incerta e impedir reaproveitamento na reinicialização.
+- [x] Repetir testes ICE e validar o Host com `cargo test --locked --lib fhd_live_ -- --test-threads=1`. Conferir `hello` após candidato tardio e ausência quando incerto.
+- [x] Revisar o diff e criar o commit local do app.
 
 ### Task 2: Confirmar o mesmo caminho no app e no player
 
@@ -46,10 +46,10 @@
 
 **Interfaces** `route_check` preserva `round` e aceita um campo opcional `proof`. SHA-256 de uma representação canônica com versão, contexto da conexão, rodada, protocolo UDP, componente, tipo e endpoint que o espectador anunciou. `route_status` permanece compatível. O caminho comum continua funcionando sem WebCrypto.
 
-- [ ] Criar testes negativos e positivos com vetor compartilhado, candidato de cada lado, nome oculto, identidade trocada, anúncio tardio, TURN, economia e resposta assíncrona obsoleta.
-- [ ] Executar `pnpm exec vitest run tests/fhdViewer.test.ts tests/fhdRoute.test.ts` e os testes Rust de autorização. Identificar as falhas do código anterior.
-- [ ] Gerar prova no par autorizado pelo Host. No navegador, conferir o par selecionado, candidatos da mesma conexão e a prova quando necessária. Conferir a validade de novo após cada espera e revogar na mudança de rota.
-- [ ] Repetir os testes, confirmar o mesmo vetor nos dois lados e fazer commits separados. Nenhuma mudança de servidor de sinalização.
+- [x] Criar testes negativos e positivos com vetor compartilhado, candidato de cada lado, nome oculto, identidade trocada, anúncio tardio, TURN, economia e resposta assíncrona obsoleta.
+- [x] Executar `pnpm exec vitest run tests/fhdViewer.test.ts tests/fhdRoute.test.ts` e os testes Rust de autorização. Identificar as falhas do código anterior.
+- [x] Gerar prova no par autorizado pelo Host. No navegador, conferir o par selecionado, candidatos da mesma conexão e a prova quando necessária. Conferir a validade de novo após cada espera e revogar na mudança de rota.
+- [x] Repetir os testes, confirmar o mesmo vetor nos dois lados e fazer commits separados. Nenhuma mudança de servidor de sinalização.
 
 ### Task 3: Validar entrega, reversão e executável
 
@@ -57,9 +57,9 @@
 
 **Interfaces** O teste usa o Host adaptativo real, o módulo WebRTC real do player e quadros H.264 sintéticos válidos. Observa dimensões do vídeo e canvas, mensagens `presented`, estados e recuperação sem expor endereços.
 
-- [ ] Testar o Edge com mDNS ativo, ordem normal e invertida, dois espectadores e transições automático → leve → automático. Confirmar que o outro mantém Full HD. Verificar recusa de rota não confirmada e recuperação.
-- [ ] Executar `cargo test --offline --locked -- --test-threads=1`, Clippy, formatação direcionada, `pnpm types`, `pnpm check` e testes de navegador aplicáveis. Registrar qualquer limitação de ambiente.
-- [ ] Montar `cargo build --release --locked` com a base VPS do usuário e confirmar o executável, o hash e os orçamentos. Revisar e registrar o resultado por repositório.
+- [x] Testar o Edge com mDNS ativo, ordem normal e invertida, dois espectadores e transições automático → leve → automático. Confirmar que o outro mantém Full HD. Verificar recusa de rota não confirmada e recuperação.
+- [x] Executar `cargo test --offline --locked -- --test-threads=1`, Clippy, formatação direcionada, `pnpm types`, `pnpm check` e testes de navegador aplicáveis. Registrar qualquer limitação de ambiente.
+- [x] Montar `cargo build --release --locked` com a base VPS do usuário e confirmar o executável, o hash e os orçamentos. Revisar e registrar o resultado por repositório.
 
 ### Task 4: Entregar via PR e Cloudflare
 
