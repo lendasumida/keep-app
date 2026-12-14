@@ -1,6 +1,7 @@
 //! Bancada opcional. KEEP_WEB_TEST aponta para o checkout do player com as dependências instaladas.
 //! KEEP_SAMPLE_MS=60000 pede três janelas de um minuto e verifica a cadência após cada transição.
 //! KEEP_TEST_LOAD=1 completa os quadros com NAL de preenchimento para transmitir 12 e 2 Mbps.
+//! KEEP_TEST_GOP=1 intercala deltas reais e recalcula a política de qualidade a cada segundo.
 use super::*;
 use VideoProfile::{Light, Main};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -18,6 +19,33 @@ fn payload(mut frame: Vec<u8>, bytes: usize) -> Vec<u8> {
         frame.push(0x80);
     }
     frame
+}
+
+struct Pictures {
+    units: Vec<Vec<u8>>,
+    next: usize,
+}
+
+impl Pictures {
+    fn new(boot: &Value, key: &str, deltas: &str, bytes: usize) -> Self {
+        let decode = |row: &Value| payload(STANDARD.decode(row.as_str().unwrap()).unwrap(), bytes);
+        let mut units = vec![decode(&boot[key])];
+        for row in boot[deltas].as_array().unwrap() {
+            let unit = decode(row);
+            assert!(h264::nal_types(&unit).any(|n| n == 1));
+            units.push(unit);
+        }
+        Self { units, next: 0 }
+    }
+
+    fn fill(&mut self, frame: &mut VideoFrame, request: &AtomicBool) {
+        if request.swap(false, Ordering::AcqRel) {
+            self.next = 0;
+        }
+        frame.keyframe = self.next == 0;
+        frame.data.clone_from(&self.units[self.next]);
+        self.next = (self.next + 1) % self.units.len();
+    }
 }
 
 async fn route_details(host: &Host, name: &str) {
@@ -67,11 +95,21 @@ async fn edge_adaptive_two_viewers() {
     });
     let boot = timeout(Duration::from_secs(30), replies.recv()).await.unwrap().unwrap();
     assert_eq!(boot["boot"], true, "falha no Edge {:?}", boot["failure"]);
-    let big = payload(STANDARD.decode(boot["big"].as_str().unwrap()).unwrap(), 25000);
-    let small = payload(STANDARD.decode(boot["small"].as_str().unwrap()).unwrap(), 8333);
-    eprintln!("EDGE-LOAD bytes por quadro {} / {}", big.len(), small.len());
-    assert!(h264::active_sps(&big, 1920, 1080).is_some());
-    assert!(h264::active_sps(&small, 960, 540).is_some());
+    let mut big = Pictures::new(&boot, "big", "mainDeltas", 25000);
+    let mut small = Pictures::new(&boot, "small", "lightDeltas", 8333);
+    let moving = std::env::var("KEEP_TEST_GOP").as_deref() == Ok("1");
+    if moving {
+        assert_eq!((big.units.len(), small.units.len()), (30, 15));
+    }
+    eprintln!(
+        "EDGE-LOAD bytes por IDR {} / {}, GOP {} / {}",
+        big.units[0].len(),
+        small.units[0].len(),
+        big.units.len(),
+        small.units.len()
+    );
+    assert!(h264::active_sps(&big.units[0], 1920, 1080).is_some());
+    assert!(h264::active_sps(&small.units[0], 960, 540).is_some());
 
     let (tx, mut signals) = mpsc::unbounded_channel();
     let mut host = Host::new(
@@ -128,22 +166,25 @@ async fn edge_adaptive_two_viewers() {
                 if frames == 0 {
                     if host.connected() != 2 { continue; }
                     let mut first = main_idr(0, 12000);
-                    first.data = big.clone();
+                    first.data = big.units[0].clone();
                     host.send_video(Main, first);
+                }
+                if frames == 0 || (moving && frames.is_multiple_of(60)) {
                     let limits = PolicyLimits {
                         configured: 20000, common: 50000, light_rate: 2000, min_main_for_fps: 2000
                     };
-                    host.quality_feedback(12000, 12000, true, limits).await;
+                    let q = host.quality_feedback(12000, 12000, true, limits).await;
+                    assert!(q.charged_kbps <= 50000);
                 }
                 frames += 1;
                 let elapsed = Duration::from_nanos(frames * 16_666_667);
                 let mut frame = main_idr(0, 12000);
                 frame.time = elapsed;
-                frame.data = big.clone();
+                big.fill(&mut frame, &host.keyframes[Main.index()]);
                 host.send_video(Main, frame);
                 if frames.is_multiple_of(2) {
                     let mut frame = idr(0, 84);
-                    frame.data = small.clone();
+                    small.fill(&mut frame, &host.keyframes[Light.index()]);
                     frame.time = elapsed;
                     frame.bitrate_kbps = 2000;
                     frame.light_generation = Some(host.light_generation.load(Ordering::Acquire));

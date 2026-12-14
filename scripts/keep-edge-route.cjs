@@ -2,6 +2,8 @@
 // KEEP_TEST_STUN=1 adds the app's public STUN discovery servers.
 // KEEP_TEST_NET=1 uses a test-only local NAT and limits B to 3.5 Mbps in Auto.
 // KEEP_TEST_COLD=1 also limits B from its very first packet through the initial trial.
+// KEEP_TEST_GOP=1 sends moving H.264 sequences and enables periodic feedback.
+// KEEP_TEST_RTT_MS sets the second peer's round-trip propagation delay with KEEP_TEST_NET=1.
 const fs = require("node:fs");
 const path = require("node:path");
 const { stripTypeScriptTypes } = require("node:module");
@@ -18,7 +20,7 @@ function lightPayload(frame) {
   const raw = Buffer.from(frame);
   if (process.env.KEEP_TEST_LOAD !== "1") return raw;
   const slice = raw.findIndex((value, i) =>
-    (value & 31) === 5 && raw[i - 1] === 1 && raw[i - 2] === 0 && raw[i - 3] === 0);
+    [1, 5].includes(value & 31) && raw[i - 1] === 1 && raw[i - 2] === 0 && raw[i - 3] === 0);
   const pos = slice - (raw[slice - 4] === 0 ? 4 : 3);
   if (pos < 0 || raw.length > 8250) return raw;
   let size = 8333 - raw.length - 8;
@@ -28,29 +30,40 @@ function lightPayload(frame) {
   return Buffer.concat([raw.subarray(0, pos), sei, raw.subarray(pos)]);
 }
 
-// Real Annex B keyframes for the main and fallback decoders, generated entirely in memory.
-async function keyframe({ width, height, framerate, bitrate, codec }) {
+// Real Annex B pictures for the main and fallback decoders, generated entirely in memory.
+async function sequence({ width, height, framerate, bitrate, codec, moving }) {
   const input = new Uint8Array(width * height * 3 / 2).fill(128);
   input.fill(54, 0, width * height);
   input.fill(126, 0, width * height / 2);
-  let bytes;
+  const pictures = [];
   const encoder = new VideoEncoder({
     output: chunk => {
       const raw = new Uint8Array(chunk.byteLength);
       chunk.copyTo(raw);
-      bytes = Array.from(raw);
+      pictures.push(Array.from(raw));
     },
     error: error => { throw error; }
   });
   encoder.configure({ width, height, framerate, bitrate, codec, latencyMode: "realtime",
     hardwareAcceleration: "prefer-software", avc: { format: "annexb" } });
-  const frame = new VideoFrame(input, { format: "I420", codedWidth: width, codedHeight: height,
-    timestamp: 0, duration: Math.round(1e6 / framerate) });
-  encoder.encode(frame, { keyFrame: true });
-  frame.close();
+  const count = moving ? framerate / 2 : 1;
+  for (let i = 0; i < count; i++) {
+    if (moving) {
+      const x = Math.round(width * i / count);
+      for (let y = 32; y < 96; y++) {
+        input.fill(126, y * width, (y + 1) * width);
+        input.fill(218, y * width + x, y * width + x + 48);
+      }
+    }
+    const frame = new VideoFrame(input, { format: "I420", codedWidth: width, codedHeight: height,
+      timestamp: Math.round(i * 1e6 / framerate), duration: Math.round(1e6 / framerate) });
+    encoder.encode(frame, { keyFrame: i === 0 });
+    frame.close();
+  }
   await encoder.flush();
   encoder.close();
-  return bytes;
+  if (pictures.length !== count) throw Error("encoder-dropped-frame");
+  return pictures;
 }
 
 async function client({ late, stun, mapped }) {
@@ -66,6 +79,43 @@ async function client({ late, stun, mapped }) {
     earlyHello: 0, dropped: 0, stops: 0, reject: 0, needIdr: 0, full: 0 };
   const offered = [];
   const pending = [];
+  // Observe the same stats snapshot that the player evaluates. Never log
+  // actual transport IDs, endpoint addresses, ports or ICE credentials.
+  const routeIssues = [];
+  const getStats = pc.getStats.bind(pc);
+  let selectedId, endpoints, observed;
+  pc.getStats = async (...args) => {
+    const stats = await getStats(...args);
+    const t = [...stats.values()].find(row => row.type === "transport");
+    const p = stats.get(t?.selectedCandidatePairId);
+    const local = stats.get(p?.localCandidateId), remote = stats.get(p?.remoteCandidateId);
+    const key = JSON.stringify([local, remote].map(c => [c?.candidateType, c?.address, c?.port, c?.usernameFragment]));
+    observed = { changes: t?.selectedCandidatePairChanges, ice: t?.iceState,
+      selected: p?.state, nominated: p?.nominated, changedPair: !!selectedId && selectedId !== p?.id,
+      changedEndpoints: !!endpoints && endpoints !== key, pair: [local?.candidateType, remote?.candidateType] };
+    if (p) { selectedId = p.id; endpoints = key; }
+    return stats;
+  };
+  // Count actual display gaps as well as decodes. A paused native track may
+  // leave the previous 540p picture visible while a Full HD retry is pending.
+  const gaps = [];
+  let lastFrame, lastReady, lastCheck;
+  let nativeFrames = 0, maxResponseMs = 0;
+  function nativeFrame(now, meta) {
+    if (canvas.hidden) {
+      nativeFrames++;
+      const at = meta.presentationTime;
+      if (lastFrame && meta.presentedFrames === lastFrame.count + 1 &&
+          at - lastFrame.at >= 150 && gaps.length < 64) {
+        gaps.push({ at, ms: Math.round(at - lastFrame.at), retry: lastReady?.epoch,
+          sinceReadyMs: lastReady && Math.round(at - lastReady.at),
+          firstDataMs: lastReady?.data, rejectMs: lastReady?.reject, stopMs: lastReady?.stop });
+      }
+      lastFrame = { at, count: meta.presentedFrames };
+    } else lastFrame = null;
+    video.requestVideoFrameCallback(nativeFrame);
+  }
+  video.requestVideoFrameCallback(nativeFrame);
   let hold = late;
   let interrupt = false;
   // Observe the real control messages. In the loss phase, discard only incoming
@@ -76,10 +126,20 @@ async function client({ late, stun, mapped }) {
         info.dropped++;
         event.stopImmediatePropagation();
       }
-      if (typeof event.data !== "string") return;
+      if (typeof event.data !== "string") {
+        if (lastReady && lastReady.data === undefined && event.data instanceof ArrayBuffer &&
+            event.data.byteLength >= 26 && new DataView(event.data).getUint32(2) === lastReady.epoch) {
+          lastReady.data = Math.round(performance.now() - lastReady.at);
+        }
+        return;
+      }
       const message = JSON.parse(event.data);
-      if (message.type === "route_check" && message.proof) info.proofs++;
+      if (message.type === "route_check") {
+        lastCheck = { round: message.round, at: performance.now() };
+        if (message.proof) info.proofs++;
+      }
       if (message.type === "stop") {
+        if (message.epoch === lastReady?.epoch) lastReady.stop = Math.round(performance.now() - lastReady.at);
         info.stops++;
         info.stopReason = ["lag", "stall"].includes(message.reason) ? message.reason : "other";
       }
@@ -93,11 +153,24 @@ async function client({ late, stun, mapped }) {
   RTCDataChannel.prototype.send = function (data) {
     if (typeof data === "string") {
       const message = JSON.parse(data);
-      if (message.type === "presented") info.acks++;
-      if (message.type === "reject") info.reject++;
+      if (message.type === "ready") lastReady = { epoch: message.epoch, at: performance.now() };
+      if (message.type === "presented") {
+        info.acks++;
+        lastFrame = null;
+      }
+      if (message.type === "reject") {
+        if (message.epoch === lastReady?.epoch) lastReady.reject = Math.round(performance.now() - lastReady.at);
+        info.reject++;
+      }
       if (message.type === "need_idr") info.needIdr++;
       if (message.type === "route_status") {
+        if (message.round === lastCheck?.round) {
+          maxResponseMs = Math.max(maxResponseMs, Math.ceil(performance.now() - lastCheck.at));
+        }
         info.checks++;
+        if (!message.direct && routeIssues.length < 8) {
+          routeIssues.push({ ...observed, round: message.round, state: pc.connectionState });
+        }
         if (message.direct) info.direct++;
         if (message.full) info.full++;
         if (hold && ++info.heldChecks === 3) {
@@ -147,7 +220,7 @@ async function client({ late, stun, mapped }) {
     const remote = stats.get(pair?.remoteCandidateId);
     const rtp = kind => rows.find(row => row.type === "inbound-rtp" && row.kind === kind);
     return {
-      ...info, at: performance.now(), state: pc.connectionState, canvas: !canvas.hidden,
+      ...info, gaps, nativeFrames, maxResponseMs, routeIssues, at: performance.now(), state: pc.connectionState, canvas: !canvas.hidden,
       width: canvas.hidden ? video.videoWidth : canvas.width,
       height: canvas.hidden ? video.videoHeight : canvas.height,
       decoded: rtp("video")?.framesDecoded ?? 0, audio: rtp("audio")?.packetsReceived ?? 0,
@@ -197,6 +270,7 @@ async function measure(pages, network) {
     const full = !cold && phase !== "light" && phase !== "loss";
     const duration = phase === "loss" || phase === "recovered" ? 3000 : sample;
     const requested = Date.now();
+    let transitionMs;
     let baseline;
     let before;
     let previous = 0;
@@ -219,6 +293,7 @@ async function measure(pages, network) {
         if (phase === "start" && rows.some(row => !row.mdns || !row.proofs)) throw Error("missing-mDNS-or-proof");
         if (b.earlyHello || b.heldChecks !== 3) throw Error("unconfirmed-late-path");
         baseline = rows;
+        transitionMs = Date.now() - requested;
         before = network?.snapshot();
         started = true;
         continue;
@@ -235,16 +310,18 @@ async function measure(pages, network) {
         const field = row.canvas ? "acks" : "decoded";
         const frames = row[field] - prev[field];
         return { height: row.height, frames, elapsed: Math.round(elapsed), fps: +(frames * 1000 / elapsed).toFixed(2),
+          maxResponseMs: row.maxResponseMs, nativeFrames: row.nativeFrames - prev.nativeFrames,
+          gaps: row.gaps.slice(prev.gaps.length).filter(gap => gap.at - gap.ms >= prev.at),
           audio: row.audio - prev.audio, pair: row.pair, proofs: row.proofs - prev.proofs, dropped: row.dropped - prev.dropped };
       });
       const after = network?.snapshot();
       const kbps = after && Math.round((after.bytes - before.bytes) * 8 / results[1].elapsed);
       const lost = after && after.dropped - before.dropped;
       if (cold) {
-        write({ phase, limitedJoin: results, kbps, lost, initialFullFrames: baseline[1].acks });
+        write({ phase, limitedJoin: results, kbps, lost, transitionMs, initialFullFrames: baseline[1].acks });
         if (results[0].fps < 57 || results[1].fps < 28.5) throw Error("limited-join-cadence");
       } else {
-        write({ phase, results, kbps, lost });
+        write({ phase, results, kbps, lost, transitionMs });
       }
       if (network && (!kbps || (limited && kbps > 3600))) throw Error("invalid-network-rate");
       if (results.some(row => !row.audio || !row.frames || !row.proofs)) throw Error("no-media-or-proof-" + phase);
@@ -263,11 +340,14 @@ async function run() {
   try {
     if (process.env.KEEP_TEST_NET === "1") network = await require("./keep-edge-net.cjs")();
     const pages = await Promise.all([viewer(browser, "A", false), viewer(browser, "B", true, network)]);
-    const [big, small] = await Promise.all([
-      pages[0].evaluate(keyframe, { width: 1920, height: 1080, framerate: 60, bitrate: 12000000, codec: "avc1.42c02a" }),
-      pages[1].evaluate(keyframe, { width: 960, height: 540, framerate: 30, bitrate: 2000000, codec: "avc1.42c01f" })
+    const moving = process.env.KEEP_TEST_GOP === "1";
+    const [[big, ...mainDeltas], [small, ...lightDeltas]] = await Promise.all([
+      pages[0].evaluate(sequence, { width: 1920, height: 1080, framerate: 60, bitrate: 12000000, codec: "avc1.42c02a", moving }),
+      pages[1].evaluate(sequence, { width: 960, height: 540, framerate: 30, bitrate: 2000000, codec: "avc1.42c01f", moving })
     ]);
-    write({ boot: true, big: Buffer.from(big).toString("base64"), small: lightPayload(small).toString("base64") });
+    const base64 = bytes => Buffer.from(bytes).toString("base64");
+    write({ boot: true, big: base64(big), small: base64(lightPayload(small)),
+      mainDeltas: mainDeltas.map(base64), lightDeltas: lightDeltas.map(lightPayload).map(base64) });
     const measurement = measure(pages, network).catch(error => {
       const reason = /^[a-zA-Z0-9-]+$/.test(error.message) ? error.message : error.name;
       write({ failure: reason });

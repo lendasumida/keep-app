@@ -20,6 +20,9 @@ function bindingResponse(request, address, port) {
 }
 
 module.exports = async function network() {
+  // Optional symmetric propagation delay, in addition to queueing at the bottleneck.
+  const rtt = Number(process.env.KEEP_TEST_RTT_MS ?? 0);
+  if (!Number.isInteger(rtt) || rtt < 0 || rtt > 500) throw Error("invalid-test-rtt");
   const entry = Object.values(os.networkInterfaces()).flat().find(row =>
     row.family === "IPv4" && !row.internal && privateV4.test(row.address));
   if (!entry) throw Error("no-local-ipv4-for-test");
@@ -40,6 +43,14 @@ module.exports = async function network() {
   const internalPort = viewerSide.address().port;
   let closed = false;
   const delayed = new Set();
+  function deliver(udp, packet, port) {
+    if (!rtt) return udp.send(packet, port, address);
+    const timer = setTimeout(() => {
+      delayed.delete(timer);
+      if (!closed) udp.send(packet, port, address);
+    }, rtt / 2);
+    delayed.add(timer);
+  }
   stun.on("message", (packet, from) => {
     if (from.address !== address || (viewerPort && from.port !== viewerPort) ||
         packet.length < 20 || packet.readUInt16BE(0) !== 1 || packet.readUInt32BE(4) !== 0x2112a442) return;
@@ -59,7 +70,7 @@ module.exports = async function network() {
   const bytesPerMs = 3500 / 8;
   const send = packet => {
     bytes += packet.length;
-    viewerSide.send(packet, viewerPort, address);
+    deliver(viewerSide, packet, viewerPort);
   };
   function drain() {
     const now = performance.now();
@@ -83,13 +94,13 @@ module.exports = async function network() {
   });
   viewerSide.on("message", (packet, from) => {
     if (from.address === address && from.port === viewerPort && hostPort)
-      hostSide.send(packet, hostPort, address);
+      deliver(hostSide, packet, hostPort);
   });
 
   return {
     url: "stun:" + address + ":" + stun.address().port,
     limit(value) { limited = value; drain(); },
-    snapshot() { return { bytes, dropped, kbps: limited ? 3500 : null }; },
+    snapshot() { return { bytes, dropped, rtt, kbps: limited ? 3500 : null }; },
     // Restrict signaling to the two mapped endpoints, so no direct shortcut
     // between local processes can bypass the bandwidth limit.
     signal(data, toHost) {
