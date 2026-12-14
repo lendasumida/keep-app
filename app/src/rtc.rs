@@ -124,6 +124,22 @@ struct Reports {
 }
 
 impl Reports {
+    /// A publicação tem um único receptor. A perda corta a taxa uma vez;
+    /// nas leituras seguintes só impede a subida enquanto ainda for recente.
+    fn whip_feedback(&mut self, now: Instant) -> Feedback {
+        let recent = |at| now.saturating_duration_since(at) < FEEDBACK_TTL;
+        let mut feedback = Feedback { viewers: 1, ..Default::default() };
+        let backoff = self.backoff.take().and_then(|(rate, at)| recent(at).then_some(rate));
+        let loss = self.fresh_loss.take().and_then(|(loss, at)| recent(at).then_some(loss));
+        merge_report(
+            &mut feedback,
+            backoff,
+            loss.unwrap_or_default(),
+            self.last_high_loss.is_some_and(recent),
+        );
+        feedback
+    }
+
     fn record_loss(&mut self, loss: f32, now: Instant) {
         if self.fresh_loss.is_none_or(|(old, at)| loss >= old || now - at >= FEEDBACK_TTL) {
             self.fresh_loss = Some((loss, now));
@@ -274,9 +290,10 @@ impl CopyMetrics {
         probing: bool,
     ) -> CopyWindow {
         let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
-        copy.paused = v.paused;
-        copy.reserved_kbps = v.charged_kbps();
-        copy.profile = v.profile.index();
+        let data = v.live.is_some() && v.lab.active_rate() > 0;
+        copy.paused = v.paused && !data;
+        copy.reserved_kbps = if data { v.lab.active_rate() } else { v.charged_kbps() };
+        copy.profile = if data { VideoProfile::Main } else { v.profile }.index();
         copy.pending = v.pending.map(|(p, _)| p.index());
         copy.audio_packets = take(&self.audio_packets);
         copy.switches = take(&self.switches);
@@ -404,9 +421,8 @@ struct QueuedPromotion {
 struct PeerVideo {
     #[cfg(test)]
     t7_route: Option<fhd_lab::Route>,
-    #[cfg(test)]
+    live: Option<fhd_lab::Live>,
     fhd: Option<Arc<fhd_lab::Channels>>,
-    #[cfg(test)]
     lab: fhd_lab::Switch,
     binding: Arc<Mutex<Binding>>,
     revision: u64,
@@ -569,6 +585,14 @@ impl PeerVideo {
             })
     }
 
+    fn delivered(&self, light_generation: &AtomicU64) -> Option<VideoProfile> {
+        if self.live.is_some() && self.lab.active_rate() > 0 {
+            self.lab.key_sent.then_some(VideoProfile::Main)
+        } else {
+            self.active(light_generation).then_some(self.profile)
+        }
+    }
+
     fn can_request(&self, p: VideoProfile) -> bool {
         if p == VideoProfile::Light && self.light_unavailable {
             return false;
@@ -625,6 +649,14 @@ impl PeerVideo {
     }
 
     fn select(&mut self, route: Option<bool>) {
+        if route != Some(false)
+            && let Some(live) = &mut self.live
+        {
+            if self.selected == Some(false) {
+                live.invalidate();
+            }
+            self.lab.cancel("route");
+        }
         #[cfg(test)]
         if route == Some(true) {
             self.revoke_t7();
@@ -750,11 +782,10 @@ impl PeerVideo {
             pending_relay: false,
             promotion_ceiling: UPLOAD_BUDGET_KBPS,
             awaiting_main_trial: false,
-            #[cfg(test)]
+            live: None,
             fhd: None,
             #[cfg(test)]
             t7_route: None,
-            #[cfg(test)]
             lab: Default::default(),
         }
     }
@@ -914,7 +945,9 @@ impl PeerVideo {
     }
 
     fn reset_transport(&mut self) {
-        #[cfg(test)]
+        if let Some(live) = &mut self.live {
+            live.invalidate();
+        }
         self.lab.cancel("transport");
         self.queued_promotion = None;
         self.committed = 0;
@@ -1131,7 +1164,10 @@ fn through_relay(pair: &RTCIceCandidatePair, announced: &HashSet<SocketAddr>) ->
     // O pacote de um relay pode chegar antes do candidato dele. O par fica então com um
     // endereço "peer reflexive", igual ao anunciado depois.
     if pair.remote.typ != RTCIceCandidateType::Prflx {
-        return Some(false);
+        return [&pair.local, &pair.remote]
+            .iter()
+            .all(|c| matches!(c.typ, RTCIceCandidateType::Host | RTCIceCandidateType::Srflx))
+            .then_some(false);
     }
     let ip = pair.remote.address.parse().ok()?;
     announced.contains(&SocketAddr::new(ip, pair.remote.port)).then_some(true)
@@ -1202,6 +1238,7 @@ impl LightOffer {
 }
 
 pub struct Host {
+    adaptive_delivery: bool,
     #[cfg(test)]
     remote_lab: bool,
     #[cfg(test)]
@@ -1227,7 +1264,6 @@ pub struct Host {
     peers: Mutex<HashMap<String, Peer>>,
     // Lido e alterado somente sob a trava de peers. Inclui gerações já removidas.
     writing_kbps: AtomicU32,
-    #[cfg(test)]
     data_kbps: AtomicU32,
     common_kbps: AtomicU32,
     generations: AtomicU64,
@@ -1236,6 +1272,145 @@ pub struct Host {
     keyframes: [Arc<AtomicBool>; 2],
     light_generation: Arc<AtomicU64>,
     idle_generation: Arc<AtomicU64>,
+}
+
+fn media_engine(video_codec: &RTCRtpCodecCapability) -> Result<(MediaEngine, Registry)> {
+    let mut media = MediaEngine::default();
+    media.register_codec(
+        RTCRtpCodecParameters {
+            capability: opus_capability(),
+            payload_type: 111,
+            ..Default::default()
+        },
+        RTPCodecType::Audio,
+    )?;
+    media.register_codec(
+        RTCRtpCodecParameters {
+            capability: video_codec.clone(),
+            payload_type: VIDEO_PAYLOAD_TYPE,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )?;
+    for kind in [RTPCodecType::Audio, RTPCodecType::Video] {
+        media.register_header_extension(
+            RTCRtpHeaderExtensionCapability { uri: ABS_SEND_TIME.to_owned() },
+            kind,
+            None,
+        )?;
+    }
+    // Sem transport-cc de propósito: assim o navegador estima a banda e envia REMB.
+    let registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media));
+    Ok((media, registry))
+}
+
+async fn send_only(
+    pc: &RTCPeerConnection,
+    track: Arc<dyn TrackLocal + Send + Sync>,
+) -> Result<Arc<RTCRtpSender>> {
+    let transceiver = pc
+        .add_transceiver_from_track(
+            track,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Sendonly,
+                send_encodings: Vec::new(),
+            }),
+        )
+        .await?;
+    Ok(transceiver.sender().await)
+}
+
+/// Uma publicação WHIP usa apenas o vídeo principal e o áudio do mixer.
+/// Não há espectadores individuais, negociação de perfis ou canais de dados.
+pub(crate) struct WhipMedia {
+    video: Arc<TrackLocalStaticSample>,
+    audio: Arc<AudioTrack>,
+    keyframe: Arc<AtomicBool>,
+    reports: Arc<Mutex<Reports>>,
+    tasks: FeedbackTasks,
+}
+
+impl WhipMedia {
+    pub(crate) fn prepare(keyframe: Arc<AtomicBool>) -> Result<(API, Self)> {
+        let codec = h264_capability_for(H264_FMTP);
+        let (media, registry) = media_engine(&codec)?;
+        let api =
+            APIBuilder::new().with_media_engine(media).with_interceptor_registry(registry).build();
+        let tracks = Self {
+            video: media_track(codec, "video"),
+            audio: Arc::new(AudioTrack::new(None)),
+            keyframe,
+            reports: Arc::default(),
+            tasks: FeedbackTasks(Vec::with_capacity(4)),
+        };
+        Ok((api, tracks))
+    }
+
+    pub(crate) async fn attach(&mut self, pc: &RTCPeerConnection) -> Result<()> {
+        let video = self.video.clone() as Arc<dyn TrackLocal + Send + Sync>;
+        for (track, is_video) in [(video, true), (self.audio.rtp.clone(), false)] {
+            let sender = send_only(pc, track).await?;
+            self.tasks.0.push(tokio::spawn(read_feedback(
+                sender,
+                self.reports.clone(),
+                FeedbackTarget::whip(is_video, &self.keyframe),
+                None,
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        mut video_rx: mpsc::Receiver<VideoFrame>,
+        mut audio_rx: mpsc::Receiver<(Vec<u8>, Duration, Instant)>,
+        probe: Option<Arc<AudioProbe>>,
+        faults: Arc<AudioFaults>,
+    ) {
+        let video = self.video.clone();
+        let keyframe = self.keyframe.clone();
+        self.tasks.0.push(tokio::spawn(async move {
+            let mut clock = VideoClock::default();
+            let mut needs_keyframe = true;
+            while let Some(frame) = video_rx.recv().await {
+                if frame.keyframe {
+                    needs_keyframe = keyframe_sps(&frame).is_none();
+                    if needs_keyframe {
+                        keyframe.store(true, Ordering::Release);
+                    }
+                }
+                if needs_keyframe {
+                    continue;
+                }
+                clock.align(&video, frame.time).await;
+                if !send(&video, Bytes::from(frame.data), Duration::ZERO).await {
+                    needs_keyframe = true;
+                    keyframe.store(true, Ordering::Release);
+                }
+            }
+        }));
+        let audio = PeerAudio::new(self.audio.clone(), probe.clone(), faults);
+        self.tasks.0.push(tokio::spawn(async move {
+            while let Some((data, at, queued)) = audio_rx.recv().await {
+                // Não despejar no escritor os blocos acumulados durante a negociação.
+                if queued.elapsed() < FRAME_DURATION
+                    && !audio.try_enqueue(Bytes::from(data), at, queued)
+                    && let Some(p) = &probe
+                {
+                    p.observe(AudioStage::Queue, Duration::ZERO, true);
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn feedback(&self) -> Feedback {
+        self.reports.lock().unwrap_or_else(|e| e.into_inner()).whip_feedback(Instant::now())
+    }
+}
+
+fn keyframe_sps(frame: &VideoFrame) -> Option<[u8; 3]> {
+    let format = frame.encoder_format.filter(|_| frame.keyframe)?;
+    h264::active_sps(&frame.data, format.width, format.height)
 }
 
 impl Host {
@@ -1270,37 +1445,13 @@ impl Host {
         builder: APIBuilder,
     ) -> Result<Arc<Self>> {
         let video_codec = h264_capability_for(fmtp);
-        let mut media = MediaEngine::default();
-        media.register_codec(
-            RTCRtpCodecParameters {
-                capability: opus_capability(),
-                payload_type: 111,
-                ..Default::default()
-            },
-            RTPCodecType::Audio,
-        )?;
-        media.register_codec(
-            RTCRtpCodecParameters {
-                capability: video_codec.clone(),
-                payload_type: VIDEO_PAYLOAD_TYPE,
-                ..Default::default()
-            },
-            RTPCodecType::Video,
-        )?;
-        for kind in [RTPCodecType::Audio, RTPCodecType::Video] {
-            media.register_header_extension(
-                RTCRtpHeaderExtensionCapability { uri: ABS_SEND_TIME.to_owned() },
-                kind,
-                None,
-            )?;
-        }
-        // Sem transport-cc de propósito: assim o navegador estima a banda e envia REMB.
-        let registry = configure_rtcp_reports(configure_nack(Registry::new(), &mut media));
+        let (media, registry) = media_engine(&video_codec)?;
         #[cfg(test)]
         let (registry, gate) = quality_test::install(registry);
         let api = builder.with_media_engine(media).with_interceptor_registry(registry).build();
 
         Ok(Arc::new(Self {
+            adaptive_delivery: false,
             #[cfg(test)]
             fhd_viewer: None,
             #[cfg(test)]
@@ -1321,7 +1472,6 @@ impl Host {
             outgoing,
             peers: Mutex::default(),
             writing_kbps: AtomicU32::default(),
-            #[cfg(test)]
             data_kbps: AtomicU32::default(),
             common_kbps: AtomicU32::new(UPLOAD_BUDGET_KBPS),
             generations: AtomicU64::new(0),
@@ -1366,7 +1516,6 @@ impl Host {
     fn charged_kbps(&self, peers: &HashMap<String, Peer>) -> u32 {
         // A escrita de cada geração viva já está no total da sala.
         let writing = self.writing_kbps.load(Ordering::Relaxed);
-        #[cfg(test)]
         let writing = writing + self.data_kbps.load(Ordering::Relaxed);
         writing
             + peers
@@ -1390,16 +1539,14 @@ impl Host {
     ) -> bool {
         let used = self.charged_kbps(peers);
         let budget = self.common_kbps.load(Ordering::Relaxed);
-        #[cfg(test)]
         let budget = self.rtp_budget(peers, budget);
+        let protect_grants = self.adaptive_delivery && self.data_kbps.load(Ordering::Relaxed) > 0;
         #[cfg(test)]
-        if target == VideoProfile::Light
-            && self.fhd_viewer.is_some()
-            && (self.retiring_data(peers) > 0 || self.fhd_viewer.as_deref() == Some(id))
-            && rate > self.spare_after_grants(peers, id, budget)
-        {
-            return false;
-        }
+        let protect_grants = protect_grants
+            || self.fhd_viewer.is_some()
+                && (self.retiring_data(peers) > 0 || self.fhd_viewer.as_deref() == Some(id));
+        let light_spare = (target == VideoProfile::Light && protect_grants)
+            .then(|| self.spare_after_grants(peers, id, budget));
         let Some(video) = peers
             .get_mut(id)
             .filter(|p| p.generation == generation && p.connected())
@@ -1407,6 +1554,15 @@ impl Host {
         else {
             return false;
         };
+        if let Some(spare) = light_spare {
+            // Uma nova concessão Main pode depender de um IDR com taxa
+            // menor. Até lá, o Light que já está na conta mantém sua vaga.
+            let held =
+                if self.adaptive_delivery && video.profile == target { video.reserved } else { 0 };
+            if rate > spare.max(held) {
+                return false;
+            }
+        }
         if rate > video.grant[target.index()]
             || (video.selected != Some(false) && rate > RELAY_CEILING_KBPS)
             || !video.can_request(target)
@@ -1430,7 +1586,6 @@ impl Host {
         if (profile == VideoProfile::Light) != frame.light_generation.is_some() {
             if profile == VideoProfile::Main {
                 for peer in self.lock().values_mut() {
-                    #[cfg(test)]
                     if let Some(v) = &mut peer.video {
                         v.lab.cancel("generation");
                     }
@@ -1444,9 +1599,7 @@ impl Host {
         let format = frame.encoder_format.map(|f| (f.width, f.height, f.fps));
         let changed =
             frame.keyframe || h264::nal_types(&frame.data).any(|n| matches!(n, 5 | 7 | 8));
-        let sets = format
-            .filter(|_| frame.keyframe)
-            .and_then(|(w, h, _)| h264::active_sps(&frame.data, w, h));
+        let sets = keyframe_sps(&frame);
         let frame = OutboundVideo {
             keyframe: sets.is_some(),
             data: Bytes::from(frame.data),
@@ -1496,15 +1649,25 @@ impl Host {
         }
         let mut used = self.charged_kbps(&peers);
         let budget = self.common_kbps.load(Ordering::Relaxed);
-        #[cfg(test)]
         let budget = self.rtp_budget(&peers, budget);
         let mut recipients: Vec<_> = peers.values_mut().filter(|peer| peer.connected()).collect();
         recipients.sort_unstable_by_key(|p| {
-            (!p.video.as_ref().is_some_and(|v| v.protected), p.generation)
+            // Uma promoção mais barata pode viabilizar este mesmo IDR para os
+            // demais. Só `route` bem-sucedida libera a vaga; a escrita em voo
+            // continua cobrada por `charged_kbps`.
+            let video = p.video.as_ref();
+            let cheaper = frame.keyframe
+                && profile == VideoProfile::Main
+                && video.is_some_and(|v| {
+                    v.profile == VideoProfile::Light
+                        && v.pending.is_some_and(|(target, _)| target == profile)
+                        && v.proof == 0
+                        && v.reserved > frame.bitrate_kbps
+                });
+            (!cheaper, !video.is_some_and(|v| v.protected), p.generation)
         });
         for peer in recipients {
             let Some(video) = &mut peer.video else { continue };
-            #[cfg(test)]
             if profile == VideoProfile::Main && video.fhd.is_some() {
                 video.lab.capture(self, &frame, format, sets, changed, now);
             }
@@ -1694,28 +1857,37 @@ impl Host {
         let mut feedback = FeedbackTasks(Vec::with_capacity(3));
         let audio = Arc::new(AudioTrack::new(metrics.clone()));
         for (track, is_video) in [(bound, true), (audio.rtp.clone(), false)] {
-            let transceiver = pc
-                .add_transceiver_from_track(
-                    track,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Sendonly,
-                        send_encodings: Vec::new(),
-                    }),
-                )
-                .await?;
-            let sender = transceiver.sender().await;
+            let sender = send_only(&pc, track).await?;
             feedback.0.push(tokio::spawn(read_feedback(
                 sender,
                 reports.clone(),
-                is_video.then(|| (Arc::downgrade(self), viewer.to_owned(), generation)),
+                is_video.then(|| {
+                    FeedbackTarget::Viewer(Arc::downgrade(self), viewer.to_owned(), generation)
+                }),
                 metrics.clone(),
             )));
         }
         let (tx, rx) = mpsc::channel(4);
         let mut peer_video = PeerVideo::new(tx);
+        let offer_channels = self.adaptive_delivery;
         #[cfg(test)]
-        if self.fhd_viewer.as_deref() == Some(viewer) {
-            peer_video.fhd = Some(fhd_lab::Channels::create(&pc, Arc::downgrade(self)).await?);
+        let offer_channels = offer_channels || self.fhd_viewer.as_deref() == Some(viewer);
+        if offer_channels {
+            match fhd_lab::Channels::create(&pc, Arc::downgrade(self), viewer, generation).await {
+                Ok(channels) => {
+                    if self.adaptive_delivery {
+                        peer_video.live = Some(fhd_lab::Live::new(generation));
+                        feedback.0.push(self.monitor_delivery(
+                            viewer.to_owned(),
+                            generation,
+                            channels.clone(),
+                        ));
+                    }
+                    peer_video.fhd = Some(channels);
+                }
+                Err(_) if self.adaptive_delivery => log::debug!("canais de vídeo indisponíveis"),
+                Err(e) => return Err(e),
+            }
         }
         #[cfg(test)]
         if self.t7 {
@@ -1764,8 +1936,10 @@ impl Host {
                         host.lock().get_mut(&id).filter(|p| p.generation == generation)
                     && let Some(video) = &mut peer.video
                 {
-                    #[cfg(test)]
                     video.lab.observe_pair(&pair);
+                    if let Some(live) = &mut video.live {
+                        live.observe(Some(&pair));
+                    }
                     #[cfg(test)]
                     if video.t7_route.as_ref().is_some_and(|r| r.changed(&pair)) {
                         video.revoke_t7();
@@ -1796,7 +1970,7 @@ impl Host {
                         host.audio_state(&id, generation, true);
                         host.reset_peer_video(&id, generation);
                         let id = id.clone();
-                        return Box::pin(async move { host.refresh_route(&id, generation).await });
+                        tokio::spawn(async move { host.refresh_route(&id, generation).await });
                     }
                     RTCPeerConnectionState::Disconnected => {
                         host.audio_state(&id, generation, false);
@@ -1982,11 +2156,8 @@ impl Host {
             }
             connected += 1;
             let video = peer.video.as_ref()?;
-            (peer.answered && video.active(&self.light_generation)).then_some((
-                peer.generation,
-                video.profile.index(),
-                video.selected,
-            ))
+            let profile = video.delivered(&self.light_generation)?;
+            peer.answered.then_some((peer.generation, profile.index(), video.selected))
         });
         let same = same_audience(expected, current);
         (connected, same)
@@ -2045,13 +2216,15 @@ impl Host {
         main_offer: u32,
         can_light: bool,
         routes: &HashMap<String, (u64, bool)>,
-        limits: PolicyLimits,
+        mut limits: PolicyLimits,
         now: Instant,
     ) -> QualityFeedback {
         use VideoProfile::{Light, Main};
         let mut peers = self.lock();
         self.common_kbps.store(limits.common.min(UPLOAD_BUDGET_KBPS), Ordering::Relaxed);
+        self.revoke_excess_data(&mut peers);
         let mut room = Vec::new();
+        let mut active_light_kbps = 0;
         let mut signals = HashMap::new();
         let mut profiles = [Feedback::default(); 2];
         let mut audience = Vec::new();
@@ -2062,6 +2235,7 @@ impl Host {
             let connected = peer.connected();
             let Some(v) = &mut peer.video else { continue };
             if !connected || !v.sync_binding() || v.queue.is_closed() {
+                v.lab.cancel("transport");
                 let full = v.full_in_window;
                 v.pause_video();
                 v.grant = [0; 2];
@@ -2097,11 +2271,16 @@ impl Host {
             let selected =
                 routes.get(id).filter(|(g, _)| *g == peer.generation).map(|&(_, relay)| relay);
             v.select(selected);
-            #[cfg(test)]
             if v.fhd.is_some() {
                 v.lab.configured = limits.configured;
                 if v.lab.cut {
                     *peer.reports.lock().unwrap_or_else(|e| e.into_inner()) = Reports::default();
+                    let rate = v.lab.active_rate();
+                    if v.live.is_some() && rate > 0 {
+                        // O RTCP residual pertence ao Light interrompido.
+                        signals.insert(peer.generation, (None, None, None, false, false, false));
+                        room.push(fhd_lab::Live::candidate(id, peer.generation, rate));
+                    }
                     continue;
                 }
             }
@@ -2109,6 +2288,9 @@ impl Host {
             let expired = v.expire_switch(now);
             let full = std::mem::take(&mut v.full_in_window);
             let active = (!v.paused && v.reserved > 0).then_some(v.profile);
+            if active == Some(Light) {
+                active_light_kbps = active_light_kbps.max(v.reserved);
+            }
             let mut reports = peer.reports.lock().unwrap_or_else(|e| e.into_inner());
             if v.paused {
                 *reports = Reports::default();
@@ -2154,6 +2336,9 @@ impl Host {
             }
             let ready = v.retry.ready(now);
             let light_ok = v.supports(Light) && ready;
+            if v.live.is_some() && v.router.streams[0].is_none() {
+                self.request_keyframe(Main);
+            }
             let main_ok = v.supports(Main) && !v.incompatible && ready;
             // A bancada B inicia e retorna por Light. A aceitação WebCodecs
             // não concede vaga Main, promoção ou sondagem de RTP.
@@ -2168,21 +2353,22 @@ impl Host {
                 if discovering {
                     self.request_keyframe(Main);
                 }
-                main_ok && v.fhd.is_none() && !discovering
+                main_ok && (v.fhd.is_none() || v.live.is_some()) && !discovering
             };
             let direct = selected == Some(false);
             let prefer_light = light_ok
                 && (can_light || !main_ok)
-                && match v.profile {
-                    Light => {
-                        // A suspeita revoga até a promoção que já aguardava
-                        // um IDR e não precisava disputar banda.
-                        suspect
-                            || !v.evidence.can_promote(now)
-                                && (v.prefer_light || v.pending.is_none())
-                    }
-                    Main => v.prefer_light,
-                };
+                && (v.live.as_ref().is_some_and(|live| live.economy)
+                    || match v.profile {
+                        Light => {
+                            // A suspeita revoga até a promoção que já aguardava
+                            // um IDR e não precisava disputar banda.
+                            suspect
+                                || !v.evidence.can_promote(now)
+                                    && (v.prefer_light || v.pending.is_none())
+                        }
+                        Main => v.prefer_light,
+                    });
             let trial = v.main_trial_until.is_some_and(|end| now < end);
             signals.insert(
                 peer.generation,
@@ -2199,6 +2385,7 @@ impl Host {
                 probe_block: None,
                 id: id.clone(),
                 generation: peer.generation,
+                fixed_main_kbps: 0,
                 direct,
                 main: main_ok,
                 known_main: v.router.streams[0].is_some(),
@@ -2267,11 +2454,15 @@ impl Host {
             || high.backoff_kbps.is_some_and(|k| k < main_target);
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
         let previous_owner = probe.owner();
-        #[cfg(test)]
-        let pressure = pressure
-            || self.retiring_data(&peers) > 0
-            || peers.values().any(|p| p.video.as_ref().is_some_and(|v| v.lab.cut));
-        let plan = probe.decide(now, &mut room, limits, pressure, |id, share| {
+        let cut = peers.values().any(|p| p.video.as_ref().is_some_and(|v| v.lab.cut));
+        let pressure = pressure || self.data_kbps.load(Ordering::Relaxed) > 0 || cut;
+        let retiring = if self.adaptive_delivery { self.retiring_data(&peers) } else { 0 };
+        // A leitura do encoder antecede a trava da sala. Para preservar uma
+        // entrega existente, usar o custo que suas cópias realmente reservaram.
+        if active_light_kbps > 0 {
+            limits.light_rate = active_light_kbps;
+        }
+        let plan = probe.decide(now, &mut room, limits, retiring, pressure, |id, share| {
             can_light && peers[id].video.as_ref().unwrap().evidence.qualified(now, share)
         });
         #[cfg(test)]
@@ -2282,7 +2473,9 @@ impl Host {
         };
         let mut ceilings = plan.ceilings;
         let discover = plan.discovery && (!can_light || probe.discover(now));
-        let light_demand = discover || room.iter().any(|c| c.target == Some(Light));
+        // Manter o encoder de contingência acordado, sem criar uma cópia Light.
+        let standby = self.adaptive_delivery && cut;
+        let light_demand = standby || discover || room.iter().any(|c| c.target == Some(Light));
         let mut wants_light = can_light && light_demand;
         let direct = room.iter().any(|c| c.direct && c.target == Some(Main));
         let mut requests = [room.iter().any(|c| c.main && !c.known_main), can_light && discover];
@@ -2291,6 +2484,9 @@ impl Host {
         for c in &room {
             let peer = peers.get_mut(&c.id).unwrap();
             let v = peer.video.as_mut().unwrap();
+            if v.lab.cut {
+                continue;
+            }
             // O planejador pode retirar a promoção antes da fila ou enquanto
             // o IDR aguarda o escritor. Não reutilizar a prova dessa tentativa.
             if v.profile == Light
@@ -2365,7 +2561,9 @@ impl Host {
                     c.proof > 0 && peers[&c.id].video.as_ref().unwrap().loan_until.is_some()
                 });
         for c in &room {
-            if let Some(target) = c.target {
+            if let Some(target) = c.target
+                && !peers[&c.id].video.as_ref().unwrap().lab.cut
+            {
                 let v = peers[&c.id].video.as_ref().unwrap();
                 let mut rate = plan.ceilings[target.index()];
                 if target == Main {
@@ -2373,7 +2571,6 @@ impl Host {
                     // permitir apenas o quadro atual. A fila reconta o saldo real.
                     let others = self.charged_kbps(&peers) - v.charged_kbps();
                     let budget = limits.common.min(UPLOAD_BUDGET_KBPS);
-                    #[cfg(test)]
                     let budget = self.rtp_budget(&peers, budget);
                     let available = budget.saturating_sub(others);
                     if rate > available {
@@ -2404,16 +2601,21 @@ impl Host {
                 }
             }
             let v = peers[&c.id].video.as_ref().unwrap();
-            if v.active(&self.light_generation) {
-                audience.push((c.generation, v.profile.index(), v.selected));
-                if v.profile == Light || c.target == Some(Main) && (!direct || c.direct) {
-                    profiles[v.profile.index()].viewers += 1;
+            if let Some(profile) = v.delivered(&self.light_generation) {
+                audience.push((c.generation, profile.index(), v.selected));
+                if profile == Light || c.target == Some(Main) && (!direct || c.direct) {
+                    profiles[profile.index()].viewers += 1;
                 }
+            } else if c.fixed_main_kbps > 0 {
+                // A reserva já limita o controlador antes da primeira escrita completa.
+                profiles[Main.index()].viewers += 1;
             }
             if let Some(m) = &v.metrics {
                 let (estimate, loss, _, _, full, _) = signals[&c.generation];
                 let main_block = c.main_block;
-                let reason = if v.paused {
+                let reason = if v.lab.cut {
+                    "data"
+                } else if v.paused {
                     if !can_light
                         && (c.target == Some(Light)
                             || previous_owner == Some(c.generation)
@@ -2463,7 +2665,7 @@ impl Host {
             }
         }
         // A última geração pode ter saído com uma escrita ainda em voo.
-        let charged_kbps = if self.metrics.is_some() { self.charged_kbps(&peers) } else { 0 };
+        let charged_kbps = self.charged_kbps(&peers);
         QualityFeedback {
             profiles,
             ceilings,
@@ -2508,6 +2710,26 @@ impl Host {
         };
         cache.put(Instant::now(), servers.clone());
         servers
+    }
+}
+
+#[derive(Default)]
+struct VideoClock(Option<u64>);
+
+impl VideoClock {
+    fn advance(&mut self, time: Duration) -> u64 {
+        let ticks = (time.as_micros() * 9 / 100) as u64;
+        let advance = self.0.map_or(0, |last| ticks.saturating_sub(last));
+        self.0 = Some(self.0.map_or(ticks, |last| last.max(ticks)));
+        advance
+    }
+
+    async fn align(&mut self, track: &TrackLocalStaticSample, time: Duration) {
+        // A amostra vazia avança o relógio sem emitir RTP nem trocar a trilha.
+        let advance = self.advance(time);
+        if advance > 0 {
+            let _ = send(track, Bytes::new(), video_span(advance)).await;
+        }
     }
 }
 
@@ -2558,7 +2780,7 @@ async fn write_video(
     peer_id: (std::sync::Weak<Host>, String, u64),
     metrics: Option<Arc<CopyMetrics>>,
 ) {
-    let mut clock: Option<u64> = None;
+    let mut clock = VideoClock::default();
     let mut needs_keyframe = true;
     while let Some(frame) = queue.recv().await {
         if frame.epoch != current_epoch.load(Ordering::Relaxed) {
@@ -2571,16 +2793,7 @@ async fn write_video(
         if needs_keyframe && !frame.keyframe {
             continue;
         }
-        let ticks = (frame.time.as_micros() * 9 / 100) as u64;
-        // A amostra vazia avança o relógio sem emitir RTP. A trilha e sua sequência
-        // permanecem as mesmas enquanto este espectador estiver conectado.
-        if let Some(last) = clock {
-            let advance = ticks.saturating_sub(last);
-            if advance > 0 {
-                let _ = send(&track, Bytes::new(), video_span(advance)).await;
-            }
-        }
-        clock = Some(clock.map_or(ticks, |last| last.max(ticks)));
+        clock.align(&track, frame.time).await;
         let Some(host) = peer_id.0.upgrade() else { break };
         let pc = host
             .lock()
@@ -2593,7 +2806,6 @@ async fn write_video(
             let mut peers = host.lock();
             let used = host.charged_kbps(&peers);
             let budget = host.common_kbps.load(Ordering::Relaxed);
-            #[cfg(test)]
             let budget = host.rtp_budget(&peers, budget);
             let Some(peer) = peers.get_mut(&peer_id.1).filter(|p| p.generation == peer_id.2) else {
                 break;
@@ -2681,9 +2893,13 @@ async fn write_video(
             debug_assert_eq!(video.in_flight, 0);
             video.in_flight = frame.bitrate_kbps;
             host.writing_kbps.fetch_add(video.in_flight, Ordering::Relaxed);
-            let unpaused = metrics
-                .as_ref()
-                .and_then(|_| video.binding.lock().unwrap().paused.clone())
+            // A API também retorna sucesso com a trilha inativa. Só um IDR
+            // leve escrito com o vínculo ativo pode habilitar a transição.
+            let check_light =
+                host.adaptive_delivery && frame.light_generation.is_some() && frame.keyframe;
+            let unpaused = (metrics.is_some() || check_light)
+                .then(|| video.binding.lock().unwrap().paused.clone())
+                .flatten()
                 .filter(|paused| !paused());
             (
                 VideoWrite {
@@ -2697,10 +2913,13 @@ async fn write_video(
         };
         let size = frame.data.len();
         needs_keyframe = !send(&track, frame.data, Duration::ZERO).await;
+        let accepted = !needs_keyframe && unpaused.is_some_and(|paused| !paused());
+        let record_light = host.adaptive_delivery && frame.keyframe && accepted;
         #[cfg(test)]
-        if !needs_keyframe
+        let record_light = record_light || host.fhd_viewer.is_some();
+        if record_light
+            && !needs_keyframe
             && frame.light_generation.is_some()
-            && host.fhd_viewer.is_some()
             && let Some(v) = host
                 .lock()
                 .get_mut(&peer_id.1)
@@ -2708,6 +2927,7 @@ async fn write_video(
                 .and_then(|p| p.video.as_mut())
         {
             v.lab.light_epoch = Some(frame.epoch);
+            #[cfg(test)]
             if host.remote_lab {
                 // A API aceitou a amostra; só o receptor confirma a entrega.
                 v.lab.light_accepted += 1;
@@ -2717,7 +2937,7 @@ async fn write_video(
         if let Some(m) = &metrics {
             if needs_keyframe {
                 m.failures.fetch_add(1, Ordering::Relaxed);
-            } else if unpaused.is_some_and(|paused| !paused()) {
+            } else if accepted {
                 m.writes.lock().unwrap().api_accepted(
                     usize::from(frame.light_generation.is_some()),
                     size,
@@ -2842,23 +3062,24 @@ fn close_later(pc: Option<Arc<RTCPeerConnection>>) {
     }
 }
 
-/// Lê o RTCP de um envio até a conexão fechar.
-async fn read_feedback(
-    sender: Arc<RTCRtpSender>,
-    reports: Arc<Mutex<Reports>>,
-    video: Option<(std::sync::Weak<Host>, String, u64)>,
-    metrics: Option<Arc<CopyMetrics>>,
-) {
-    while let Ok((packets, _)) = sender.read_rtcp().await {
-        let Some((host, id, generation)) = &video else { continue };
-        if let Some(m) = &metrics {
-            m.rtcp.fetch_add(packets.len() as u64, Ordering::Relaxed);
-        }
-        for packet in packets {
-            let packet = packet.as_any();
-            if (packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>())
-                && let Some(host) = host.upgrade()
-            {
+enum FeedbackTarget {
+    Viewer(std::sync::Weak<Host>, String, u64),
+    WhipVideo(Arc<AtomicBool>),
+    WhipAudio,
+}
+
+impl FeedbackTarget {
+    fn whip(is_video: bool, keyframe: &Arc<AtomicBool>) -> Option<Self> {
+        // As duas trilhas da publicação compartilham a estimativa de perda.
+        Some(if is_video { Self::WhipVideo(keyframe.clone()) } else { Self::WhipAudio })
+    }
+
+    fn request(&self) {
+        match self {
+            Self::WhipAudio => {}
+            Self::WhipVideo(wanted) => wanted.store(true, Ordering::Release),
+            Self::Viewer(host, id, generation) => {
+                let Some(host) = host.upgrade() else { return };
                 let peers = host.lock();
                 if let Some(peer) = peers.get(id).filter(|peer| peer.generation == *generation)
                     && let Some(video) = &peer.video
@@ -2867,15 +3088,45 @@ async fn read_feedback(
                     host.request_keyframe(video.profile);
                 }
             }
-            let mut reports = reports.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(remb) = packet.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
-                reports.estimate((remb.bitrate / 1000.0) as u32);
-            } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
-                && let Some(worst) = report.reports.iter().map(|r| r.fraction_lost).max()
-            {
-                let loss = f32::from(worst) / 256.0;
-                reports.record_loss(loss, Instant::now());
-            }
+        }
+    }
+}
+
+/// Lê o RTCP de um envio até a conexão fechar.
+async fn read_feedback(
+    sender: Arc<RTCRtpSender>,
+    reports: Arc<Mutex<Reports>>,
+    target: Option<FeedbackTarget>,
+    metrics: Option<Arc<CopyMetrics>>,
+) {
+    while let Ok((packets, _)) = sender.read_rtcp().await {
+        handle_feedback(&packets, &reports, target.as_ref(), metrics.as_deref());
+    }
+}
+
+fn handle_feedback(
+    packets: &[Box<dyn webrtc::rtcp::packet::Packet + Send + Sync>],
+    reports: &Mutex<Reports>,
+    target: Option<&FeedbackTarget>,
+    metrics: Option<&CopyMetrics>,
+) {
+    let Some(target) = target else { return };
+    if let Some(m) = metrics {
+        m.rtcp.fetch_add(packets.len() as u64, Ordering::Relaxed);
+    }
+    for packet in packets {
+        let packet = packet.as_any();
+        if packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>() {
+            target.request();
+        }
+        let mut reports = reports.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(remb) = packet.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
+            reports.estimate((remb.bitrate / 1000.0) as u32);
+        } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
+            && let Some(worst) = report.reports.iter().map(|r| r.fraction_lost).max()
+        {
+            let loss = f32::from(worst) / 256.0;
+            reports.record_loss(loss, Instant::now());
         }
     }
 }
@@ -2913,7 +3164,6 @@ mod rtc_priority;
 #[cfg(test)]
 #[path = "rtc_browser_test.rs"]
 mod browser_test;
-#[cfg(test)]
 #[path = "rtc_fhd_lab.rs"]
 mod fhd_lab;
 #[cfg(test)]
@@ -3229,6 +3479,75 @@ mod tests {
             let converted = (video_span(ticks).as_secs_f64() * 90_000.0) as u32;
             assert_eq!(u64::from(converted), ticks);
         }
+    }
+
+    #[test]
+    fn video_clock_keeps_capture_gaps_without_rewinding_on_late_frames() {
+        let mut clock = VideoClock::default();
+        assert_eq!(clock.advance(Duration::from_micros(16_667)), 0);
+        assert_eq!(clock.advance(Duration::from_micros(50_000)), 3_000);
+        assert_eq!(clock.advance(Duration::from_micros(33_333)), 0);
+        assert_eq!(clock.advance(Duration::from_micros(66_667)), 1_500);
+    }
+
+    #[test]
+    fn whip_uses_the_worst_track_loss_but_only_video_can_request_a_keyframe() {
+        use webrtc::rtcp::reception_report::ReceptionReport;
+
+        let reports = Mutex::new(Reports::default());
+        let keyframe = Arc::new(AtomicBool::new(false));
+        let audio = FeedbackTarget::whip(false, &keyframe);
+        let video = FeedbackTarget::whip(true, &keyframe);
+        let loss = |fraction_lost| {
+            Box::new(ReceiverReport {
+                reports: vec![ReceptionReport { fraction_lost, ..Default::default() }],
+                ..Default::default()
+            })
+        };
+        let pli = || Box::new(PictureLossIndication::default());
+        let feedback = || reports.lock().unwrap().whip_feedback(Instant::now());
+
+        // No P2P, a trilha de áudio não participa da adaptação de vídeo.
+        let metrics = CopyMetrics::default();
+        handle_feedback(&[loss(128), pli()], &reports, None, Some(&metrics));
+        assert_eq!(metrics.rtcp.load(Ordering::Relaxed), 0);
+        assert_eq!(feedback().loss, 0.0);
+
+        handle_feedback(&[loss(64), pli()], &reports, audio.as_ref(), None);
+        assert!(!keyframe.load(Ordering::Acquire));
+        handle_feedback(&[loss(16)], &reports, video.as_ref(), None);
+        assert_eq!(feedback().loss, 0.25);
+
+        handle_feedback(&[loss(96), pli()], &reports, video.as_ref(), None);
+        assert!(keyframe.load(Ordering::Acquire));
+        handle_feedback(&[loss(32)], &reports, audio.as_ref(), None);
+        assert_eq!(feedback().loss, 0.375);
+    }
+
+    #[test]
+    fn whip_consumes_each_congestion_signal_once_and_expires_the_hold() {
+        let now = Instant::now();
+        let mut reports = Reports::default();
+        reports.estimate_at(8_000, now);
+        reports.estimate_at(5_000, now);
+        reports.record_loss(0.25, now);
+        reports.record_loss(0.01, now);
+        let first = reports.whip_feedback(now);
+        assert_eq!(first.viewers, 1);
+        assert!(!first.relayed);
+        assert_eq!(first.backoff_kbps, Some(5_000));
+        assert_eq!(first.loss, 0.25);
+        let next = reports.whip_feedback(now + Duration::from_secs(1));
+        assert_eq!(next.backoff_kbps, None);
+        assert_eq!(next.loss, 0.0);
+        assert!(next.hold_increase);
+
+        reports.estimate_at(3_000, now + Duration::from_secs(2));
+        reports.record_loss(0.20, now + Duration::from_secs(2));
+        let expired = reports.whip_feedback(now + Duration::from_secs(3) + FEEDBACK_TTL);
+        assert_eq!(expired.backoff_kbps, None);
+        assert_eq!(expired.loss, 0.0);
+        assert!(!expired.hold_increase);
     }
 
     #[test]

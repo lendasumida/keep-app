@@ -13,6 +13,7 @@ use tokio::{
     runtime::Runtime,
     sync::{mpsc, watch},
 };
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
 use crate::{
     audio::{
@@ -32,11 +33,13 @@ use crate::{
         },
         sources::{Source, SourceId},
     },
+    whip::{VpsRoom, WhipPeer},
 };
 
 /// Quadros prontos que podem esperar pela rede.
 pub(crate) const VIDEO_QUEUE: usize = 4;
 const AUDIO_QUEUE: usize = 25;
+pub const VPS_CEILING_KBPS: u32 = 15_000;
 
 #[derive(Default)]
 pub(crate) struct LightRecovery {
@@ -322,6 +325,7 @@ pub struct Session {
     pub link: String,
     /// Início, em segundos desde 1970.
     pub started: u64,
+    pub vps_room: Option<Arc<VpsRoom>>,
     video: Arc<VideoControl>,
     status: Arc<Mutex<Status>>,
     stop: watch::Sender<bool>,
@@ -329,19 +333,64 @@ pub struct Session {
     runtime: Option<Runtime>,
 }
 
+fn runtime() -> Result<Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("keep-net")
+        .enable_all()
+        .build()?)
+}
+
+struct AudioCapture {
+    audio: AudioEngine,
+    audio_rx: mpsc::Receiver<(Vec<u8>, Duration, Instant)>,
+    audio_probe: Option<Arc<AudioProbe>>,
+    audio_faults: Arc<AudioFaults>,
+}
+
+impl AudioCapture {
+    fn start(selection: SharedSelection) -> Result<Self> {
+        let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE);
+        let mut opus = OpusEncoder::new()?;
+        let audio_probe = Diagnostics::requested().then(|| Arc::new(AudioProbe::new()));
+        let audio_faults = Arc::new(AudioFaults::default());
+        let faults = audio_faults.clone();
+        let producer = audio_probe.clone();
+        let mut next_audio = Duration::ZERO;
+        let audio = AudioEngine::start_monitored(selection, audio_probe.clone(), move |samples| {
+            // O tempo de mídia avança mesmo quando o encode ou a fila falham.
+            let captured_at = next_audio;
+            next_audio += FRAME_DURATION;
+            let start = producer.as_ref().map(|_| Instant::now());
+            let encoded = opus.encode(samples);
+            faults.encoded(encoded.is_ok());
+            if let (Some(p), Some(start)) = (&producer, start) {
+                p.observe(AudioStage::Opus, start.elapsed(), encoded.is_err());
+            }
+            if let Ok(packet) = encoded {
+                let result = audio_tx.try_send((packet, captured_at, Instant::now()));
+                if let Some(p) = &producer {
+                    let stage = if matches!(result, Err(mpsc::error::TrySendError::Closed(_))) {
+                        AudioStage::Closed
+                    } else {
+                        AudioStage::Queue
+                    };
+                    p.observe(stage, Duration::ZERO, result.is_err());
+                }
+            }
+        })?;
+        Ok(Self { audio, audio_rx, audio_probe, audio_faults })
+    }
+}
+
 impl Session {
     /// Prepara captura e encoder e só então pede a sala (o que publica o aviso no Discord).
     /// Bloqueia: chame fora da thread da interface.
     pub fn start(options: Options, open_room: impl FnOnce() -> Result<Room>) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("keep-net")
-            .enable_all()
-            .build()?;
+        let runtime = runtime()?;
 
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>(VIDEO_QUEUE);
         let (light_tx, light_rx) = mpsc::channel::<VideoFrame>(VIDEO_QUEUE);
-        let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE);
         let video_full_drops = Arc::new(AtomicU64::new(0));
         let light_full_drops = Arc::new(AtomicU64::new(0));
         let light_frames = Arc::new(AtomicU64::new(0));
@@ -367,38 +416,8 @@ impl Session {
             light_sink,
         )
         .context("não foi possível iniciar o vídeo")?;
-        let mut opus = OpusEncoder::new()?;
-        let audio_probe = Diagnostics::requested().then(|| Arc::new(AudioProbe::new()));
-        let audio_faults = Arc::new(AudioFaults::default());
-        let faults = audio_faults.clone();
-        let producer = audio_probe.clone();
-        let mut next_audio = Duration::ZERO;
-        let audio = AudioEngine::start_monitored(
-            options.audio.clone(),
-            audio_probe.clone(),
-            move |samples| {
-                // O tempo de mídia avança mesmo quando o encode ou a fila falham.
-                let captured_at = next_audio;
-                next_audio += FRAME_DURATION;
-                let start = producer.as_ref().map(|_| Instant::now());
-                let encoded = opus.encode(samples);
-                faults.encoded(encoded.is_ok());
-                if let (Some(p), Some(start)) = (&producer, start) {
-                    p.observe(AudioStage::Opus, start.elapsed(), encoded.is_err());
-                }
-                if let Ok(packet) = encoded {
-                    let result = audio_tx.try_send((packet, captured_at, Instant::now()));
-                    if let Some(p) = &producer {
-                        let stage = if matches!(result, Err(mpsc::error::TrySendError::Closed(_))) {
-                            AudioStage::Closed
-                        } else {
-                            AudioStage::Queue
-                        };
-                        p.observe(stage, Duration::ZERO, result.is_err());
-                    }
-                }
-            },
-        )?;
+        let AudioCapture { audio, audio_rx, audio_probe, audio_faults } =
+            AudioCapture::start(options.audio)?;
 
         let room = open_room()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -416,10 +435,10 @@ impl Session {
             signal_tx,
             control.keyframe_wanted.clone(),
         )?;
-        Arc::get_mut(&mut host)
-            .expect("host exclusivo")
-            .set_audio_monitor(audio_probe.clone(), audio_faults.clone());
-        Arc::get_mut(&mut host).expect("a sala ainda não iniciou").set_light_control(&light);
+        let exclusive = Arc::get_mut(&mut host).expect("a sala ainda não iniciou");
+        exclusive.set_audio_monitor(audio_probe.clone(), audio_faults.clone());
+        exclusive.set_light_control(&light);
+        exclusive.enable_adaptive_delivery();
         let driver = Driver {
             audio_faults,
             audio_probe,
@@ -450,6 +469,47 @@ impl Session {
         Ok(Self {
             link,
             started: now.as_secs(),
+            vps_room: None,
+            video: control,
+            status,
+            stop,
+            task: Some(task),
+            runtime: Some(runtime),
+        })
+    }
+
+    /// Abre a sala da VPS só depois de preparar a captura e o mixer.
+    pub fn start_vps(
+        options: Options,
+        open_room: impl FnOnce() -> Result<VpsRoom>,
+    ) -> Result<Self> {
+        let runtime = runtime()?;
+        let ceiling = options.max_bitrate_kbps.min(VPS_CEILING_KBPS);
+        let (video_tx, video_rx) = mpsc::channel(VIDEO_QUEUE);
+        let video_full_drops = Arc::new(AtomicU64::new(0));
+        let video = VideoPipeline::start_verified(
+            options.video,
+            options.source,
+            options.expected_source,
+            Controller::new(ceiling).update(Default::default()),
+            ceiling,
+            video_sink(video_tx, video_full_drops.clone(), None),
+        )
+        .context("não foi possível iniciar o vídeo")?;
+        let audio = AudioCapture::start(options.audio)?;
+        let room = Arc::new(open_room()?);
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (stop, stopping) = watch::channel(false);
+        let control = video.control.clone();
+        let mut controller = Controller::new(ceiling);
+        controller.set_upload_ceiling(VPS_CEILING_KBPS);
+        let driver = VpsDriver { video, video_rx, video_full_drops, audio, controller };
+        let task = runtime.spawn(driver.run(room.clone(), status.clone(), stopping));
+        Ok(Self {
+            link: room.watch_url.clone(),
+            started,
+            vps_room: Some(room),
             video: control,
             status,
             stop,
@@ -464,6 +524,7 @@ impl Session {
         Self {
             link: "https://keep.invalid/s/teste?v=1".to_owned(),
             started: 0,
+            vps_room: None,
             video: Arc::new(VideoControl::inert(source)),
             status: Arc::new(Mutex::new(Status { phase, ..Status::default() })),
             stop: watch::channel(false).0,
@@ -489,6 +550,10 @@ impl Session {
 
     /// A plateia atual (só quando no ar) e o marcador de entradas, sem copiar os nomes.
     pub fn audience(&self) -> (Option<usize>, u64) {
+        // O receptor WHIP não informa quantas pessoas estão assistindo.
+        if self.vps_room.is_some() {
+            return (None, 0);
+        }
         let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         ((status.phase == Phase::Live).then_some(status.viewers.len()), status.audience_growth)
     }
@@ -551,7 +616,10 @@ impl Session {
     }
 
     /// Formato e teto pedidos para a sala existente.
-    pub fn set_quality(&self, quality: VideoQuality) {
+    pub fn set_quality(&self, mut quality: VideoQuality) {
+        if self.vps_room.is_some() {
+            quality.max_bitrate_kbps = quality.max_bitrate_kbps.min(VPS_CEILING_KBPS);
+        }
         self.video.set_quality(quality);
     }
 
@@ -578,6 +646,137 @@ impl Drop for Session {
             let _ = runtime
                 .block_on(async { tokio::time::timeout(Duration::from_secs(8), task).await });
             runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
+}
+
+struct VpsDriver {
+    video: VideoPipeline,
+    video_rx: mpsc::Receiver<VideoFrame>,
+    video_full_drops: Arc<AtomicU64>,
+    audio: AudioCapture,
+    controller: Controller,
+}
+
+impl VpsDriver {
+    async fn run(
+        self,
+        room: Arc<VpsRoom>,
+        status: Arc<Mutex<Status>>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let phase = |phase| status.lock().unwrap_or_else(|e| e.into_inner()).phase = phase;
+        let control = self.video.control.clone();
+        let mut peer = match WhipPeer::connect(room.clone(), control.keyframe_wanted.clone()).await
+        {
+            Ok(peer) => peer,
+            Err(_) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    drop(self);
+                    room.cancel();
+                })
+                .await;
+                phase(Phase::Ended("Não foi possível conectar à VPS.".to_owned()));
+                return;
+            }
+        };
+        let Self { video, video_rx, video_full_drops, audio, mut controller } = self;
+        let AudioCapture { audio, audio_rx, audio_probe, audio_faults } = audio;
+        peer.media.publish(video_rx, audio_rx, audio_probe, audio_faults.clone());
+
+        // A fila pode ter enchido durante a negociação, antes do primeiro envio.
+        let mut frames = control.status().frames;
+        video_full_drops.store(0, Ordering::Relaxed);
+        let mut drops = DropMeter::default();
+        let mut frame_rate = FrameRate::default();
+        let mut warning = None;
+        let mut second = tokio::time::interval(Duration::from_secs(1));
+        second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut meter = tokio::time::interval(Duration::from_millis(100));
+        meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut ready = false;
+        let mut connected = false;
+        let mut disconnected = None;
+        let ended = loop {
+            if *stop.borrow() {
+                break None;
+            }
+            tokio::select! {
+                _ = stop.changed() => break None,
+                _ = second.tick() => {
+                    let state = peer.pc.connection_state();
+                    if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
+                        break Some("A conexão de vídeo com a VPS terminou.".to_owned());
+                    }
+                    if state == RTCPeerConnectionState::Connected {
+                        disconnected = None;
+                        if !connected {
+                            connected = true;
+                            control.keyframe_wanted.store(true, Ordering::Release);
+                        }
+                        if !ready {
+                            let room = room.clone();
+                            ready = matches!(
+                                tokio::task::spawn_blocking(move || room.ready()).await,
+                                Ok(Ok(true))
+                            );
+                        }
+                        if ready {
+                            phase(Phase::Live);
+                        }
+                    } else {
+                        connected = false;
+                        if ready {
+                            phase(Phase::Reconnecting);
+                            let since = disconnected.get_or_insert_with(Instant::now);
+                            if since.elapsed() > Duration::from_secs(10) {
+                                break Some("A conexão com a VPS caiu.".to_owned());
+                            }
+                        }
+                    }
+                    if !ready && Instant::now() > deadline {
+                        break Some("O MediaMTX não confirmou a publicação.".to_owned());
+                    }
+                    audio_faults.warn_pending(&mut warning);
+                    let video = control.status();
+                    if let Some(error) = &video.failure {
+                        break Some(format!("O vídeo parou: {error}"));
+                    }
+                    let encoded = video.frames.saturating_sub(frames);
+                    frames = video.frames;
+                    let mut feedback = peer.media.feedback();
+                    feedback.sender_drops =
+                        drops.sample(encoded, video_full_drops.swap(0, Ordering::Relaxed));
+                    let (_, active) = control.quality();
+                    controller.set_max_kbps(active.max_bitrate_kbps);
+                    let target = controller.update(feedback);
+                    let current = control.bitrate_kbps.load(Ordering::Relaxed);
+                    if let Some(bitrate) = controller.adjustment(current) {
+                        control.bitrate_kbps.store(bitrate, Ordering::Relaxed);
+                    }
+                    let limit = frame_rate.limit(target, video.width, video.height, active.fps);
+                    control.fps_limit.store(limit, Ordering::Relaxed);
+                }
+                _ = meter.tick() => {
+                    let video = control.status();
+                    let (level, problem) = (audio.level(), audio.problem());
+                    let mut state = status.lock().unwrap_or_else(|e| e.into_inner());
+                    state.bitrate_kbps = video.bitrate_kbps;
+                    state.video = video;
+                    state.audio_level = level;
+                    state.audio_problem = problem;
+                }
+            }
+        };
+        peer.close().await;
+        let _ = tokio::task::spawn_blocking(move || {
+            drop((video, audio));
+            AudioFaults::warn(audio_faults.take());
+        })
+        .await;
+        if let Some(reason) = ended {
+            phase(Phase::Ended(reason));
         }
     }
 }
@@ -673,12 +872,7 @@ impl Driver {
                     None => break Some("A conexão com a sala foi encerrada.".to_owned()),
                 },
                 _ = second.tick() => {
-                    if warning.as_ref().is_none_or(|task| task.is_finished()) {
-                        let counts = self.audio_faults.take();
-                        if counts != (0, 0) {
-                            warning = Some(tokio::task::spawn_blocking(move || AudioFaults::warn(counts)));
-                        }
-                    }
+                    self.audio_faults.warn_pending(&mut warning);
                     let video = self.video.control.status();
                     let (since, frames, dropped, bytes) = std::mem::replace(
                         &mut video_totals,
@@ -903,6 +1097,15 @@ impl AudioFaults {
 
     fn take(&self) -> (u64, u64) {
         (self.opus.swap(0, Ordering::Relaxed), self.write.swap(0, Ordering::Relaxed))
+    }
+
+    fn warn_pending(&self, warning: &mut Option<tokio::task::JoinHandle<()>>) {
+        if warning.as_ref().is_none_or(|task| task.is_finished()) {
+            let counts = self.take();
+            if counts != (0, 0) {
+                *warning = Some(tokio::task::spawn_blocking(move || Self::warn(counts)));
+            }
+        }
     }
 
     fn warn((opus, write): (u64, u64)) {

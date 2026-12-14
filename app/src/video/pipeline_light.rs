@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -13,7 +13,7 @@ use anyhow::Result;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use super::{
-    FAILURE_LIMIT, KeyframeGate, LightControl, RETRY_PAUSE, Stage, VideoFrame,
+    FAILURE_LIMIT, KeyframeGate, LightControl, RETRY_PAUSE, Stage, VideoFrame, lock,
     yield_processor_to_games,
 };
 use crate::{
@@ -31,6 +31,12 @@ const FPS: u32 = 30;
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const CLOCK_TOLERANCE: Duration = Duration::from_millis(5);
 const OUTPUT_LIMIT: Duration = Duration::from_secs(2);
+/// Três períodos do leve. Se o driver travar, a captura segue com o principal antigo.
+const SWITCH_WAIT: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+#[path = "pipeline_switch_test.rs"]
+mod switch_test;
 
 pub(super) type LightSink = Box<dyn FnMut(VideoFrame) -> bool + Send>;
 
@@ -39,6 +45,78 @@ struct Shared {
     generation: Arc<AtomicU64>,
     failed: AtomicU64,
     pending: AtomicBool,
+    slot: Mutex<EncoderSlot>,
+    released: Condvar,
+}
+
+#[derive(Default)]
+struct EncoderSlot {
+    light: bool,
+    switching: bool,
+}
+
+struct LightLease<'a>(&'a Shared);
+
+impl Drop for LightLease<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.slot).light = false;
+        self.0.released.notify_one();
+    }
+}
+
+struct LeasedEncoder<'a, T> {
+    // A ordem importa: o destrutor do MFT termina antes de avisar a captura.
+    encoder: T,
+    _lease: LightLease<'a>,
+}
+
+impl Shared {
+    fn open_light<T>(
+        &self,
+        open: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<LeasedEncoder<'_, T>>> {
+        {
+            let mut slot = lock(&self.slot);
+            if slot.switching || slot.light {
+                return Ok(None);
+            }
+            slot.light = true;
+        }
+        // A abertura em curso já ocupa a vaga, mesmo se o driver acabar recusando.
+        let lease = LightLease(self);
+        Ok(Some(LeasedEncoder { encoder: open()?, _lease: lease }))
+    }
+
+    fn yield_to_switch<T>(&self, encoding: &mut Option<LeasedEncoder<'_, T>>) -> bool {
+        let switching = lock(&self.slot).switching;
+        if switching {
+            *encoding = None;
+        }
+        switching
+    }
+}
+
+struct SwitchLease<'a>(&'a LightProducer);
+
+impl Drop for SwitchLease<'_> {
+    fn drop(&mut self) {
+        let control = &self.0.control;
+        if control.bitrate_kbps.load(Ordering::Acquire) != 0
+            && !control.unavailable.load(Ordering::Acquire)
+        {
+            control.keyframe_wanted.store(true, Ordering::Release);
+        }
+        lock(&self.0.shared.slot).switching = false;
+    }
+}
+
+/// A operação inclui descartar o antigo ou a candidata recusada antes de retomar o leve.
+pub(super) fn with_encoder_slot<T>(
+    light: Option<&LightProducer>,
+    replace: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _lease = light.map(LightProducer::reserve_encoder).transpose()?;
+    replace()
 }
 
 struct Image {
@@ -60,6 +138,22 @@ pub(super) struct LightProducer {
 }
 
 impl LightProducer {
+    fn reserve_encoder(&self) -> Result<SwitchLease<'_>> {
+        let mut slot = lock(&self.shared.slot);
+        anyhow::ensure!(!slot.switching, "já há uma troca de encoder em andamento");
+        slot.switching = true;
+        let (mut slot, timeout) = self
+            .shared
+            .released
+            .wait_timeout_while(slot, SWITCH_WAIT, |slot| slot.light)
+            .unwrap_or_else(|e| e.into_inner());
+        if timeout.timed_out() || slot.light {
+            slot.switching = false;
+            anyhow::bail!("o encoder leve não foi liberado a tempo");
+        }
+        Ok(SwitchLease(self))
+    }
+
     pub(super) fn spawn(
         control: Arc<LightControl>,
         sink: LightSink,
@@ -334,7 +428,7 @@ fn run(
 ) {
     yield_processor_to_games();
     let mut latest: Option<Image> = None;
-    let mut encoding: Option<Encoding> = None;
+    let mut encoding = None;
     let mut generation = 0;
     let mut failures = 0;
     let mut retry_at = started;
@@ -391,6 +485,11 @@ fn run(
             retry_at = now;
             generation = active;
         }
+        // Mesmo sem imagem nova, ceder a vaga. A pausa conserva a última textura
+        // para que uma fonte parada possa voltar a produzir na mesma geração.
+        if shared.yield_to_switch(&mut encoding) {
+            continue;
+        }
         let Some(image) = &latest else { continue };
         if !current(control, shared, image.generation) {
             latest = None;
@@ -406,22 +505,16 @@ fn run(
         }
         let result = (|| {
             if encoding.is_none() {
-                encoding = Some(Encoding::open(&image.gpu, bitrate)?);
+                encoding = shared.open_light(|| Encoding::open(&image.gpu, bitrate))?;
             }
+            let Some(leased) = &mut encoding else { return Ok(false) };
             if !current(control, shared, image.generation) {
                 return Ok(false);
             }
             if paced {
                 next = Instant::now() + PERIOD - CLOCK_TOLERANCE;
             }
-            encoding.as_mut().expect("aberto acima").encode(
-                control,
-                image,
-                started.elapsed(),
-                bitrate,
-                shared,
-                &mut sink,
-            )
+            leased.encoder.encode(control, image, started.elapsed(), bitrate, shared, &mut sink)
         })();
         match result {
             Ok(true) => failures = 0,

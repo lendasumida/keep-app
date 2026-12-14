@@ -5,10 +5,10 @@ use std::io::Read;
 use super::stream::logo_scale;
 use super::updates::{CHECK_FAILED, check_failed_text};
 use super::{
-    Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
-    VOLUME_SETTLE, config_to_write, finish_login, fit_window, follow_rejected_switch,
-    hotkey_needs_request, idle_source, logical_size, merge_windows, missing_text, newly_shown,
-    save_changes, screen_notice, start_warning,
+    HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
+    VOLUME_SETTLE, config_to_write, finish_login, fit_window, hotkey_needs_request, idle_source,
+    logical_size, merge_windows, missing_text, newly_shown, save_changes, screen_notice,
+    start_warning,
     test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started},
     window_label, window_size_to_keep,
 };
@@ -158,6 +158,23 @@ fn a_login_that_cannot_start_stops_waiting() {
     app.log_in();
     assert!(app.login.is_none());
     assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
+}
+
+#[test]
+fn stream_video_uses_automatic_stretch_with_new_and_legacy_settings() {
+    use keep::config::{MonitorCapture, Resolution};
+
+    let mut app = app_without_tasks();
+    assert!(app.video_settings().stretch);
+    let settings = "resolution = 'source'\nfps = 30\ncapture_method = 'compatibility'";
+    for field in ["stretch = false", "stretch = true", ""] {
+        app.config = toml::from_str(&format!("{field}\n{settings}")).unwrap();
+        let video = app.video_settings();
+        assert!(video.stretch, "{field}");
+        assert_eq!((video.resolution, video.fps), (Resolution::Source, 30));
+        assert_eq!(video.monitor_capture, MonitorCapture::Compatibility);
+        assert!(!video.force_software);
+    }
 }
 
 #[test]
@@ -519,19 +536,29 @@ fn only_the_login_still_waited_for_saves_the_session() {
 
 #[test]
 fn the_screen_goes_back_to_what_is_on_air_after_a_failed_switch() {
+    use keep::session::{Phase, Session};
+
     let (old, new) = (SourceId::Monitor(1), SourceId::Window(2));
-    let (mut seen, mut source, mut stretch) = (0, Some(new), true);
-    let choice = Choice { source: &mut source, stretch: &mut stretch };
-    assert!(!follow_rejected_switch(&mut seen, 0, (old, false), choice));
-    assert_eq!((source, stretch), (Some(new), true), "sem falha, nada muda");
-    let choice = Choice { source: &mut source, stretch: &mut stretch };
-    assert!(follow_rejected_switch(&mut seen, 1, (old, false), choice));
-    assert_eq!((source, stretch, seen), (Some(old), false, 1));
+    let mut app = app_without_tasks();
+    let tray = super::test_support::add_tray(&mut app);
+    app.attentive = false;
+    app.stream = Stream::Live(Box::new(Session::inert(old, Phase::Live)));
+    app.source = Some(new);
+    app.sync_choice();
+    assert_eq!(app.source, Some(new), "sem falha, nada muda");
+
+    let Stream::Live(session) = &app.stream else { unreachable!() };
+    session.set_source(new);
+    session.finish_inert_switch(false);
+    app.sync_choice();
+    assert_eq!(app.source, Some(old));
+    assert_eq!(tray.borrow().notices.len(), 1);
+
     // Cada falha vale uma vez: uma escolha nova não é desfeita pela anterior.
-    source = Some(new);
-    let choice = Choice { source: &mut source, stretch: &mut stretch };
-    assert!(!follow_rejected_switch(&mut seen, 1, (old, false), choice));
-    assert_eq!(source, Some(new));
+    app.source = Some(new);
+    app.sync_choice();
+    assert_eq!(app.source, Some(new));
+    assert_eq!(tray.borrow().notices.len(), 1);
 }
 
 #[test]
@@ -640,6 +667,65 @@ mod controls {
         let mut app = app_with_recorded_tasks();
         sign_in(&mut app);
         app
+    }
+
+    #[test]
+    fn vps_requires_the_selected_guild_and_a_free_slot() {
+        let mut app = ready();
+        let vps = keep::whip::GUILD_ID;
+        let toggle = "Modo VPS";
+        let password = "Senha da live (opcional)";
+        set_guilds(
+            &mut app,
+            vec![approved("1", "Servidor A"), approved(vps, "Havaiana com Prego")],
+        );
+        app.vps_availability = Some(true);
+        assert!(has_button(&mut app, START));
+        assert!(!shows(&mut app, toggle));
+        assert!(!shows(&mut app, password));
+
+        app.config.guild_id = Some(vps.to_owned());
+        app.vps_availability = Some(false);
+        assert!(has_button(&mut app, START));
+        assert!(shows(&mut app, "VPS em uso"));
+        assert!(shows(&mut app, toggle));
+        click(&mut app, toggle);
+        assert!(!app.vps_mode);
+        assert!(!shows(&mut app, password));
+
+        app.vps_availability = Some(true);
+        assert!(has_button(&mut app, START));
+        assert!(!shows(&mut app, password));
+        click(&mut app, toggle);
+        assert!(app.vps_mode);
+        assert!(shows(&mut app, password));
+
+        app.vps_availability = Some(false);
+        assert!(!is_enabled(&mut app, START));
+        click(&mut app, toggle);
+        assert!(!app.vps_mode);
+        assert!(!shows(&mut app, password));
+    }
+
+    #[test]
+    fn vps_switching_away_resets_selection_and_drops_a_late_availability() {
+        let mut app = ready();
+        let vps = keep::whip::GUILD_ID;
+        set_guilds(&mut app, vec![approved("1", "Servidor A"), approved(vps, "Servidor B")]);
+        app.config.guild_id = Some(vps.to_owned());
+        app.vps_availability = Some(true);
+        click(&mut app, "Modo VPS");
+        assert!(app.vps_mode);
+        app.vps_room_password = "teste".to_owned();
+        app.vps_check_pending = true;
+        app.config.guild_id = Some("1".to_owned());
+        app.mailbox.post(Event::VpsAvailability(Some(true)));
+        app.receive(&egui::Context::default());
+        assert!(!app.vps_mode);
+        assert!(app.vps_room_password.is_empty());
+        assert_eq!(app.vps_availability, None);
+        assert!(!app.vps_check_pending);
+        assert!(is_enabled(&mut app, START));
     }
 
     fn on_air(app: &mut KeepApp) {
@@ -1016,6 +1102,56 @@ mod controls {
         app.config.audio.apps.clear();
         assert!(shows(&mut app, "Os programas aparecem aqui quando usam o som."));
         assert!(shows(&mut app, "Som dos programas: ligado, 100%"));
+    }
+
+    fn vps_at_the_limit(phase: Phase) -> KeepApp {
+        let mut app = ready();
+        app.config.max_bitrate_kbps = 20_000;
+        let mut session = Session::inert(SourceId::Monitor(1), phase);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        let mut quality = session.quality().0;
+        quality.max_bitrate_kbps = app.config.max_bitrate_kbps;
+        session.set_quality(quality);
+        session.finish_inert_switch(true);
+        assert_eq!(session.quality().1.max_bitrate_kbps, 15_000);
+        app.stream = Stream::Live(Box::new(session));
+        app
+    }
+
+    #[test]
+    fn vps_does_not_replace_the_next_p2p_limit_even_when_stopped_while_connecting() {
+        for phase in [Phase::Connecting, Phase::Live] {
+            let mut app = vps_at_the_limit(phase);
+            app.sync_choice();
+            app.stop_stream();
+            assert_eq!(app.config.max_bitrate_kbps, 20_000);
+            let session = Session::inert(SourceId::Monitor(1), Phase::Live);
+            let mut quality = session.quality().0;
+            quality.max_bitrate_kbps = app.config.max_bitrate_kbps;
+            session.set_quality(quality);
+            session.finish_inert_switch(true);
+            app.stream = Stream::Live(Box::new(session));
+            app.sync_choice();
+            assert_eq!(app.config.max_bitrate_kbps, 20_000);
+            let Stream::Live(session) = &app.stream else { unreachable!() };
+            quality.max_bitrate_kbps = 12_500;
+            session.set_quality(quality);
+            session.finish_inert_switch(true);
+            app.sync_choice();
+            assert_eq!(app.config.max_bitrate_kbps, 12_500);
+        }
+    }
+
+    #[test]
+    fn vps_quality_control_offers_only_publishable_rates() {
+        let mut app = vps_at_the_limit(Phase::Live);
+        app.sync_choice();
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps");
+        let nodes = nodes_at_width(&mut app, SIZE.x);
+        let slider = nodes.iter().find(|n| n.role() == egui::accesskit::Role::Slider).unwrap();
+        assert_eq!(slider.max_numeric_value(), Some(15.0));
+        assert!(shows(&mut app, "Limite da VPS"));
+        assert!(!shows(&mut app, "Aguardando métricas de vídeo…"));
     }
 
     #[test]
@@ -2119,14 +2255,15 @@ mod controls {
             .expect("a linha de qualidade");
         click(&mut app, &summary);
         let groups = radio_groups(&mut app);
-        // As duas opções "Original" se distinguem pelo grupo.
+        assert_eq!(groups.len(), 2, "{groups:?}");
         for expected in [
             group("Resolução", &["720p", "1080p", "Original"]),
             group("Fluidez", &["30 fps", "60 fps"]),
-            group("Imagem", &["Original", "Esticada (16:9)"]),
         ] {
             assert!(groups.contains(&expected), "{expected:?} em {groups:?}");
         }
+        click(&mut app, "Original");
+        assert!(shows(&mut app, "Qualidade: Original · 60 fps · até 8 Mbps"));
 
         click(&mut app, "Configurações");
         let groups = radio_groups(&mut app);
@@ -3350,8 +3487,8 @@ mod controls {
     fn nothing_is_written_while_the_pointer_is_held() {
         let mut app = recording_writes();
         mouse(&mut app, true);
-        for stretch in [true, false, true] {
-            app.config.stretch = stretch;
+        for sounds in [false, true, false] {
+            app.config.sounds = sounds;
             app.config.fps = 30;
             app.persist(false);
         }
@@ -3379,7 +3516,7 @@ mod controls {
     #[test]
     fn a_change_without_the_pointer_is_written_at_once() {
         let mut app = recording_writes();
-        app.config.stretch = !app.config.stretch;
+        app.config.sounds = !app.config.sounds;
         app.persist(false);
         assert_eq!(WRITES.take(), [app.config.clone()]);
     }
@@ -3629,14 +3766,17 @@ mod controls {
 
     #[test]
     fn closing_while_starting_keeps_the_choices_from_an_older_failed_switch() {
+        open_windows(vec![window(2, "Jogo")]);
         let mut app = starting();
         // Sobra de uma transmissão anterior, em que uma troca falhou.
         app.rejected_seen = 1;
-        app.config.stretch = true;
-        logic(&mut app, true);
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Jogo");
+        assert_eq!(app.source, Some(SourceId::Window(2)));
+        assert!(held(&logic(&mut app, true)));
         session_arrives(&mut app, Ok(()));
         logic(&mut app, false);
-        assert!(app.config.stretch, "a sessão nova não teve troca recusada");
+        assert_eq!(app.source, Some(SourceId::Window(2)), "a sessão nova não teve troca recusada");
     }
 
     #[test]
@@ -5090,13 +5230,13 @@ fn other_settings_save_while_volume_is_deferred() {
     let mut seen = (config.audio.volume, start);
     let (mut failed, mut writes) = (None, Vec::new());
     config.audio.volume = 150;
-    config.stretch = !config.stretch;
+    config.fps = 30;
     persist_step(&config, &mut saved, &mut seen, &mut failed, true, start, &mut writes);
     assert!(writes.is_empty(), "nada é gravado com o ponteiro apertado");
     persist_step(&config, &mut saved, &mut seen, &mut failed, false, start, &mut writes);
     // Gravou a outra preferência com o volume antigo, e o volume segue pendente.
     assert_eq!(writes, vec![100]);
-    assert_eq!(saved.stretch, config.stretch);
+    assert_eq!(saved.fps, 30);
     assert_eq!(saved.audio.volume, 100);
     // Voltar ao volume salvo não deixa nada pendente.
     config.audio.volume = 100;

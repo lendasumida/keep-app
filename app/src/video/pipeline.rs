@@ -33,7 +33,7 @@ use crate::{
 
 #[path = "pipeline_light.rs"]
 mod light_output;
-use light_output::{LightProducer, LightSink};
+use light_output::{LightProducer, LightSink, with_encoder_slot};
 
 #[cfg(test)]
 #[path = "pipeline_idle_test.rs"]
@@ -192,6 +192,35 @@ struct CaptureChoice {
     stretch: bool,
     expected: Option<Source>,
     quality: VideoQuality,
+}
+
+impl CaptureChoice {
+    fn changes_format(&self, on_air: &Self) -> bool {
+        // Esticar uma fonte estreita também pode mudar as dimensões codificadas.
+        self.stretch != on_air.stretch
+            || self.quality.resolution != on_air.quality.resolution
+            || self.quality.fps != on_air.quality.fps
+    }
+
+    fn probe_format_change(
+        &self,
+        on_air: &Self,
+        candidate: Format,
+        fps_limit: &AtomicU32,
+        probe: impl FnOnce(u32) -> Result<Vec<Packet>>,
+    ) -> Result<Option<FormatProbe>> {
+        if !self.changes_format(on_air) {
+            return Ok(None);
+        }
+        // O MFT pode devolver o IDR de uma entrada anterior. Manter a cadência
+        // de toda a prova fixa, inclusive se o controlador mudar durante a espera.
+        let fps = limited_fps(candidate.fps, fps_limit);
+        let kbps = effective_kbps(candidate.bitrate_kbps, candidate.fps, fps);
+        let packets = probe(fps)?;
+        let first = packets.first().ok_or_else(|| anyhow!("prova sem quadro"))?;
+        let rate = RateEpoch { kbps, fps, since: first.time };
+        Ok(Some(FormatProbe { packets, rate }))
+    }
 }
 
 struct ActiveChoice {
@@ -471,39 +500,53 @@ fn switch<S>(
     wanted: &CaptureChoice,
     open: impl FnOnce(&S, &CaptureChoice) -> Result<(S, Option<Arc<AtomicBool>>)>,
 ) -> bool {
-    switch_committing(control, stage, wanted, open, || {})
+    switch_committing(control, stage, wanted, None, open, || {})
 }
 
 fn switch_committing<S>(
     control: &VideoControl,
     stage: &mut S,
     wanted: &CaptureChoice,
+    light: Option<&LightProducer>,
     open: impl FnOnce(&S, &CaptureChoice) -> Result<(S, Option<Arc<AtomicBool>>)>,
     committing: impl FnOnce(),
 ) -> bool {
-    match open(stage, wanted) {
-        Ok((new, closed_signal)) => {
-            let choice = lock(&control.choice);
-            let mut active = lock(&control.active);
-            if !active.frozen && *choice == *wanted {
-                committing();
-                active.observe_closed();
-                let old = std::mem::replace(stage, new);
-                active.choice.clone_from(wanted);
-                active.closed_signal = closed_signal;
-                lock(&control.status).switch_problem = None;
-                drop(active);
-                drop(choice);
-                drop(old);
-                return true;
-            }
+    with_encoder_slot(light, || {
+        let (new, closed_signal) = open(stage, wanted)?;
+        let choice = lock(&control.choice);
+        let mut active = lock(&control.active);
+        if active.frozen || *choice != *wanted {
+            return Ok(false);
         }
-        Err(error) => {
-            log::warn!("troca de fonte ou formato falhou: {error:#}");
-            control.reject_switch(wanted, SWITCH_FAILED);
-        }
-    }
-    false
+        committing();
+        active.observe_closed();
+        let old = std::mem::replace(stage, new);
+        active.choice.clone_from(wanted);
+        active.closed_signal = closed_signal;
+        lock(&control.status).switch_problem = None;
+        drop(active);
+        drop(choice);
+        drop(old);
+        Ok(true)
+    })
+    .unwrap_or_else(|error| {
+        log::warn!("troca de fonte ou formato falhou: {error:#}");
+        control.reject_switch(wanted, SWITCH_FAILED);
+        false
+    })
+}
+
+/// No redimensionamento e na recuperação a etapa antiga também continua viva
+/// durante a abertura. Devolva a vaga somente depois de substituí-la.
+fn reopen_stage<S>(
+    stage: &mut S,
+    light: Option<&LightProducer>,
+    open: impl FnOnce(&S) -> Result<S>,
+) -> Result<()> {
+    with_encoder_slot(light, || {
+        *stage = open(stage)?;
+        Ok(())
+    })
 }
 
 /// Tudo que depende da fonte e do tamanho do vídeo.
@@ -618,6 +661,17 @@ struct RateLimit {
     refused_at: Option<Instant>,
 }
 
+fn limited_fps(encoder_fps: u32, limit: &AtomicU32) -> u32 {
+    match limit.load(Ordering::Relaxed) {
+        0 => encoder_fps,
+        fps => encoder_fps.min(fps),
+    }
+}
+
+fn effective_kbps(nominal_kbps: u32, encoder_fps: u32, fps: u32) -> u32 {
+    nominal_kbps.saturating_mul(fps) / encoder_fps
+}
+
 impl RateLimit {
     /// `kbps`: o limite com que o codificador foi aberto.
     fn new(kbps: u32) -> Self {
@@ -639,7 +693,7 @@ impl RateLimit {
     ) {
         let fps = fps.max(1);
         let wanted = target.saturating_mul(encoder_fps) / fps;
-        self.accepted_kbps = current.saturating_mul(fps) / encoder_fps;
+        self.accepted_kbps = effective_kbps(current, encoder_fps, fps);
         if wanted != current {
             if self.refused_at.is_some_and(|at| now.duration_since(at) < RATE_RETRY) {
                 return;
@@ -653,9 +707,79 @@ impl RateLimit {
                 return;
             }
         }
-        self.accepted_kbps = wanted.saturating_mul(fps) / encoder_fps;
+        self.accepted_kbps = effective_kbps(wanted, encoder_fps, fps);
         self.refused_at = None;
     }
+}
+
+struct FormatProbe {
+    packets: Vec<Packet>,
+    rate: RateEpoch,
+}
+
+#[derive(Clone, Copy)]
+struct RateEpoch {
+    kbps: u32,
+    fps: u32,
+    since: Duration,
+}
+
+impl RateEpoch {
+    fn new(kbps: u32, fps: u32) -> Self {
+        Self { kbps, fps, since: Duration::ZERO }
+    }
+
+    fn for_batch(
+        &mut self,
+        kbps: u32,
+        now: Duration,
+        mut format: Format,
+        proof: Option<&FormatProbe>,
+    ) -> BatchFormat {
+        if let Some(proof) = proof {
+            *self = proof.rate;
+        }
+        // Mesmo com os mesmos kbps efetivos, a compensação de FPS muda
+        // a cadência de entrada e o formato anunciado ao receptor.
+        if self.kbps != kbps || self.fps != format.fps {
+            *self = Self { kbps, fps: format.fps, since: now };
+        }
+        if let Some(proof) = proof {
+            // A época nova vale só para as próximas entradas, nunca para o IDR.
+            format.fps = proof.rate.fps;
+            format.bitrate_kbps = proof.rate.kbps;
+            return BatchFormat { format, rate: proof.rate };
+        }
+        BatchFormat { format, rate: *self }
+    }
+}
+
+struct BatchFormat {
+    format: Format,
+    rate: RateEpoch,
+}
+
+impl BatchFormat {
+    fn frame(&self, packet: Packet) -> VideoFrame {
+        let known = packet.time >= self.rate.since;
+        VideoFrame {
+            encoder_format: known.then_some(self.format),
+            data: packet.data,
+            time: packet.time,
+            keyframe: packet.keyframe,
+            light_generation: None,
+            bitrate_kbps: if known { self.rate.kbps } else { u32::MAX },
+        }
+    }
+}
+
+fn probe_packets((width, height): (u32, u32), mut packets: Vec<Packet>) -> Option<Vec<Packet>> {
+    // Usar a mesma prova do emissor antes de liberar a etapa que ainda funciona.
+    let index = packets.iter().position(|packet| {
+        packet.keyframe && super::h264::active_sps(&packet.data, width, height).is_some()
+    })?;
+    packets.drain(..index);
+    Some(packets)
 }
 
 impl Stage {
@@ -798,13 +922,23 @@ impl Stage {
         Ok(())
     }
 
-    /// Antes de descartar a etapa antiga, exige um quadro completo da nova. Envia o
-    /// resultado da prova após a troca, para que quadros seguintes tenham essa referência.
+    #[cfg(test)]
     fn probe_format(
         &mut self,
         started: Instant,
         stop: &AtomicBool,
         fps_limit: &AtomicU32,
+    ) -> Result<Vec<Packet>> {
+        self.probe_at_fps(started, stop, limited_fps(self.fps, fps_limit))
+    }
+
+    /// Antes de descartar a etapa antiga, exige um quadro completo da nova. Envia o
+    /// resultado da prova após a troca, para que quadros seguintes tenham essa referência.
+    fn probe_at_fps(
+        &mut self,
+        started: Instant,
+        stop: &AtomicBool,
+        fps: u32,
     ) -> Result<Vec<Packet>> {
         let deadline = Instant::now() + FORMAT_PROBE_LIMIT;
         let mut keyframes = KeyframeGate::default();
@@ -814,13 +948,10 @@ impl Stage {
             // Uma recusa do encoder não pode condenar a troca: pede de novo na
             // próxima tentativa (o portão limita a um pedido a cada 500 ms).
             wanted.store(true, Ordering::Release);
-            let mut packets = self.step(now - started, &mut keyframes, &wanted, false)?;
-            if let Some(index) = packets.iter().position(|packet| packet.keyframe) {
-                packets.drain(..index);
+            let packets = self.step(now - started, &mut keyframes, &wanted, false)?;
+            if let Some(packets) = probe_packets(self.size, packets) {
                 return Ok(packets);
             }
-            let limit = fps_limit.load(Ordering::Relaxed);
-            let fps = if limit == 0 { self.fps } else { self.fps.min(limit) };
             let next = (now + Duration::from_secs(1) / fps).min(deadline);
             pause(stop, next.saturating_duration_since(Instant::now()));
             now = Instant::now();
@@ -965,7 +1096,7 @@ fn run(
         LightProducer::spawn(control, sink, started, settings.force_software)
     });
     let mut next = started;
-    let mut rate_epoch = (bitrate, Duration::ZERO);
+    let mut rate_epoch = RateEpoch::new(bitrate, stage.fps);
     let mut keyframes = KeyframeGate::default();
     let mut checked = started;
     let mut resized = Settled::default();
@@ -1015,8 +1146,7 @@ fn run(
             continue;
         }
         let Some(stage) = slot.as_mut() else { continue };
-        let limit = control.fps_limit.load(Ordering::Relaxed);
-        let fps = if limit == 0 { stage.fps } else { stage.fps.min(limit) };
+        let fps = limited_fps(stage.fps, &control.fps_limit);
         next += Duration::from_secs(1) / fps;
         let now = Instant::now();
         if next > now {
@@ -1038,10 +1168,8 @@ fn run(
         if wanted != on_air {
             let changing_source =
                 wanted.source != on_air.source || wanted.expected != on_air.expected;
-            let changing_quality = wanted.quality.resolution != on_air.quality.resolution
-                || wanted.quality.fps != on_air.quality.fps;
             let changing_stretch = wanted.stretch != on_air.stretch;
-            let changing_format = changing_stretch || changing_quality;
+            let changing_format = wanted.changes_format(&on_air);
             if !changing_source && !changing_format {
                 if control
                     .apply_bitrate_only(&wanted, |kbps| stage.confirm_bitrate_ceiling(kbps, fps))
@@ -1052,6 +1180,7 @@ fn run(
                 control,
                 stage,
                 &wanted,
+                light.as_ref(),
                 |stage, wanted| {
                     // Não se sabe quando uma janela escondida voltará a ter imagem. A recusa é
                     // só aqui, para a recuperação do encoder poder reabri-la; minimizada passa,
@@ -1089,10 +1218,12 @@ fn run(
                         bitrate.min(wanted.quality.max_bitrate_kbps),
                     )?;
                     anyhow::ensure!(!stage.grabber.is_closed(), "a tela ou janela foi fechada");
-                    if changing_quality {
-                        first_packets =
-                            Some(stage.probe_format(started, stop, &control.fps_limit)?);
-                    }
+                    first_packets = wanted.probe_format_change(
+                        &on_air,
+                        stage.encoder.format(),
+                        &control.fps_limit,
+                        |fps| stage.probe_at_fps(started, stop, fps),
+                    )?;
                     Ok((stage, closed))
                 },
                 || {
@@ -1125,7 +1256,7 @@ fn run(
                 stage.report_format(control);
             } else {
                 first_packets = None;
-                if changing_quality {
+                if changing_format {
                     refresh_desktop = true;
                     next = Instant::now();
                 }
@@ -1139,7 +1270,8 @@ fn run(
             && (stage.opened_minimized || stage.outgrown(settings.stretch))
         {
             let source_size = stage.grabber.size();
-            let reopened = stage.grabber.reopen(&gpu).and_then(|grabber| {
+            let reopened = reopen_stage(stage, light.as_ref(), |stage| {
+                let grabber = stage.grabber.reopen(&gpu)?;
                 let new =
                     Stage::new(&gpu, stage.source, grabber, settings, recovery.software, bitrate)?;
                 anyhow::ensure!(
@@ -1149,8 +1281,7 @@ fn run(
                 Ok(new)
             });
             match reopened {
-                Ok(new) => {
-                    *stage = new;
+                Ok(()) => {
                     if let Some(light) = &mut light {
                         light.image_changed();
                     }
@@ -1176,11 +1307,15 @@ fn run(
         }
 
         bitrate = control.bitrate_kbps.load(Ordering::Relaxed).min(on_air.quality.max_bitrate_kbps);
-        let fps = if limit == 0 { stage.fps } else { stage.fps.min(limit) };
+        let fps = limited_fps(stage.fps, &control.fps_limit);
         stage.set_rate(bitrate, fps);
-        if stage.rate.accepted_kbps != rate_epoch.0 {
-            rate_epoch = (stage.rate.accepted_kbps, started.elapsed());
-        }
+        let batch = rate_epoch.for_batch(
+            stage.rate.accepted_kbps,
+            started.elapsed(),
+            // A cadência efetiva pode ser menor que a nominal do MFT.
+            Format { fps, ..stage.encoder.format() },
+            first_packets.as_ref(),
+        );
         {
             let mut status = lock(&control.status);
             status.fps = fps;
@@ -1189,11 +1324,11 @@ fn run(
         }
 
         let packets = match first_packets {
-            Some(packets) => {
+            Some(proof) => {
                 if let Some(light) = &mut light {
                     light.publish(&gpu, stage, false);
                 }
-                Ok(packets)
+                Ok(proof.packets)
             }
             None => stage.update_picture(refresh_desktop).and_then(|picture| {
                 if let Some(light) = &mut light {
@@ -1232,17 +1367,7 @@ fn run(
                     if keyframe && super::h264::can_start_track(&packet.data) {
                         log::debug!("Main: IDR emitido em {:?}", packet.time);
                     }
-                    let bitrate_kbps =
-                        if packet.time >= rate_epoch.1 { rate_epoch.0 } else { u32::MAX };
-                    let frame = VideoFrame {
-                        // O limite ativo de cadência pode ser menor que o FPS nominal do MFT.
-                        encoder_format: Some(Format { fps, ..stage.encoder.format() }),
-                        data: packet.data,
-                        time: packet.time,
-                        keyframe,
-                        light_generation: None,
-                        bitrate_kbps,
-                    };
+                    let frame = batch.frame(packet);
                     #[cfg(test)]
                     {
                         lock(&control.status).synthetic_input = stage.synthetic_input;
@@ -1271,7 +1396,7 @@ fn run(
                 if stage.closed || stage.grabber.is_closed() {
                     continue;
                 }
-                if recovery.retry(stage, error, |stage, software| {
+                if recovery.retry(stage, error, light.as_ref(), |stage, software| {
                     let grabber = stage.grabber.reopen(&gpu)?;
                     Stage::new(&gpu, stage.source, grabber, settings, software, bitrate)
                 })? {
@@ -1310,6 +1435,7 @@ impl Recovery {
         &mut self,
         stage: &mut S,
         error: anyhow::Error,
+        light: Option<&LightProducer>,
         open: impl FnOnce(&S, bool) -> Result<S>,
     ) -> Result<bool> {
         self.failures += 1;
@@ -1320,9 +1446,8 @@ impl Recovery {
             return Err(error);
         }
         let software = self.software || self.failures >= FAILURE_LIMIT;
-        match open(stage, software) {
-            Ok(new) => {
-                *stage = new;
+        match reopen_stage(stage, light, |stage| open(stage, software)) {
+            Ok(()) => {
                 // Só conta como trocado quando a etapa por software abre de fato.
                 if software && !self.software {
                     log::warn!("trocando para o encoder por software");
@@ -1402,10 +1527,143 @@ impl DeviceRecovery {
 }
 
 #[cfg(test)]
+pub(crate) use tests::format_switch_frames;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn control(source: SourceId) -> VideoControl {
+    // Baseline restrito, 80 × 45 macroblocos, SPS 0, PPS 0, IDR.
+    pub(super) const KEY_720: &[u8] = &[
+        0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xe4, 0, 0, 0, 1, 0x68, 0xce,
+        0x38, 0x80, 0, 0, 1, 0x65, 0xb8, 0x49, 0x3c,
+    ];
+
+    // Entrada para o teste cruzado do emissor. Só o MFT é substituído: a troca,
+    // a seleção do primeiro IDR e os metadados de envio usam o caminho normal.
+    pub(crate) fn format_switch_frames(
+        (encoder_fps, opening_kbps): (u32, u32),
+        (limit, next_limit): (u32, u32),
+        target: u32,
+    ) -> [VideoFrame; 4] {
+        let control = control(OLD);
+        control.bitrate_kbps.store(6000, Ordering::Relaxed);
+        control.fps_limit.store(limit, Ordering::Relaxed);
+        let on_air = lock(&control.choice).clone();
+        let mut stage = Format { width: 1920, height: 1080, fps: 60, bitrate_kbps: 6000 };
+        let mut epoch = RateEpoch::new(6000, stage.fps);
+        let key =
+            |ms| Packet { data: KEY_720.to_vec(), time: Duration::from_millis(ms), keyframe: true };
+        control.set_quality(VideoQuality {
+            resolution: Resolution::P720,
+            fps: encoder_fps,
+            max_bitrate_kbps: opening_kbps,
+        });
+        let wanted = lock(&control.choice).clone();
+        let mut first = None;
+        assert!(switch(&control, &mut stage, &wanted, |_, choice| {
+            let candidate =
+                Format { width: 1280, height: 720, fps: encoder_fps, bitrate_kbps: opening_kbps };
+            first = choice.probe_format_change(&on_air, candidate, &control.fps_limit, |_| {
+                control.bitrate_kbps.store(target, Ordering::Relaxed);
+                control.fps_limit.store(next_limit, Ordering::Relaxed);
+                let delta = Packet {
+                    data: vec![0, 0, 1, 0x41, 0xe2, 0x2a],
+                    time: Duration::from_millis(133),
+                    keyframe: false,
+                };
+                probe_packets((1280, 720), vec![key(100), delta]).ok_or_else(|| anyhow!("IDR"))
+            })?;
+            Ok((candidate, None))
+        }));
+        let mut rate = RateLimit::new(stage.bitrate_kbps);
+        let fps = limited_fps(stage.fps, &control.fps_limit);
+        rate.apply(
+            control.bitrate_kbps.load(Ordering::Relaxed),
+            (stage.fps, fps),
+            stage.bitrate_kbps,
+            Instant::now(),
+            |kbps| {
+                stage.bitrate_kbps = kbps;
+                Ok(())
+            },
+        );
+        let batch = epoch.for_batch(
+            rate.accepted_kbps,
+            Duration::from_millis(150),
+            Format { fps, ..stage },
+            first.as_ref(),
+        );
+        let mut packets = first.unwrap().packets.into_iter();
+        let proof = batch.frame(packets.next().unwrap());
+        let delta = batch.frame(packets.next().unwrap());
+        // Uma saída comum do MFT chega depois de outro ajuste, sem prova da taxa antiga.
+        let batch = epoch.for_batch(
+            2000,
+            Duration::from_millis(200),
+            Format { fps, bitrate_kbps: 2000, ..stage },
+            None,
+        );
+        [proof, delta, batch.frame(key(140)), batch.frame(key(210))]
+    }
+
+    #[test]
+    fn switch_encoder_fps_alone_after_the_proof_does_not_relabel_a_delayed_output() {
+        for (before, after, nominal) in [(60, 30, 1500), (30, 60, 3000)] {
+            let control = control(OLD);
+            let on_air = lock(&control.choice).clone();
+            let mut wanted = on_air.clone();
+            wanted.quality.resolution = Resolution::P720;
+            let candidate = Format { width: 1280, height: 720, fps: 60, bitrate_kbps: nominal };
+            let key = |ms| Packet {
+                data: KEY_720.to_vec(),
+                time: Duration::from_millis(ms),
+                keyframe: true,
+            };
+            control.fps_limit.store(before, Ordering::Relaxed);
+            let proof = wanted
+                .probe_format_change(&on_air, candidate, &control.fps_limit, |_| Ok(vec![key(100)]))
+                .unwrap()
+                .unwrap();
+            let mut epoch = RateEpoch::new(6000, 60);
+            let batch = epoch.for_batch(
+                1500,
+                Duration::from_millis(150),
+                Format { fps: before, ..candidate },
+                Some(&proof),
+            );
+            assert_eq!(batch.frame(key(100)).bitrate_kbps, 1500);
+            // A troca de FPS é posterior à prova. O controle compensa a
+            // taxa nominal e mantém os mesmos 1.500 efetivos.
+            let adjusted = Format { fps: after, bitrate_kbps: 1500 * 60 / after, ..candidate };
+            let batch = epoch.for_batch(1500, Duration::from_millis(200), adjusted, None);
+            let stale = batch.frame(key(170));
+            assert_eq!(stale.bitrate_kbps, u32::MAX);
+            assert!(stale.encoder_format.is_none());
+            let new = batch.frame(key(210));
+            assert_eq!(new.bitrate_kbps, 1500);
+            assert_eq!(new.encoder_format.unwrap().fps, after);
+        }
+    }
+
+    #[test]
+    fn switch_encoder_delayed_proof_keeps_the_input_cadence_across_a_limit_change() {
+        for (limits, fps, kbps) in [((30, 0), 30, 2000), ((0, 30), 60, 4000)] {
+            let [key, delta, stale, next] = format_switch_frames((60, 4000), limits, 2000);
+            for frame in [key, delta] {
+                let format = frame.encoder_format.unwrap();
+                assert_eq!(
+                    (format.fps, format.bitrate_kbps, frame.bitrate_kbps),
+                    (fps, kbps, kbps)
+                );
+            }
+            assert_eq!(stale.bitrate_kbps, u32::MAX);
+            assert_eq!(next.bitrate_kbps, 2000);
+            assert_ne!(next.encoder_format.unwrap().fps, fps);
+        }
+    }
+
+    pub(super) fn control(source: SourceId) -> VideoControl {
         let quality =
             VideoQuality { resolution: Resolution::P1080, fps: 60, max_bitrate_kbps: 8_000 };
         let choice = CaptureChoice { source, stretch: false, expected: None, quality };
@@ -1979,6 +2237,7 @@ mod tests {
             &control,
             &mut stage,
             &wanted,
+            None,
             |_, _| {
                 control.set_source(OLD);
                 Ok((2, None))
@@ -2042,10 +2301,11 @@ mod tests {
     fn a_stage_that_cannot_reopen_does_not_end_the_video() {
         let mut recovery = Recovery::default();
         let mut stage = 1;
-        let reopened = recovery.retry(&mut stage, anyhow!("encode"), |_, _| Err(anyhow!("driver")));
+        let reopened =
+            recovery.retry(&mut stage, anyhow!("encode"), None, |_, _| Err(anyhow!("driver")));
         assert!(!reopened.unwrap());
         assert_eq!(stage, 1, "a etapa anterior continua");
-        let reopened = recovery.retry(&mut stage, anyhow!("encode"), |_, software| {
+        let reopened = recovery.retry(&mut stage, anyhow!("encode"), None, |_, software| {
             assert!(!software);
             Ok(2)
         });
@@ -2059,7 +2319,7 @@ mod tests {
         let mut stage = 0;
         let mut asked = Vec::new();
         let given_up = loop {
-            let result = recovery.retry(&mut stage, anyhow!("encode"), |_, software| {
+            let result = recovery.retry(&mut stage, anyhow!("encode"), None, |_, software| {
                 asked.push(software);
                 Err(anyhow!("driver"))
             });
@@ -2083,14 +2343,14 @@ mod tests {
             if attempt == 3 { Err(anyhow!("driver")) } else { Ok(i32::from(software)) }
         };
         for _ in 0..4 {
-            recovery.retry(&mut stage, anyhow!("encode"), &mut open).unwrap();
+            recovery.retry(&mut stage, anyhow!("encode"), None, &mut open).unwrap();
         }
         assert!(recovery.software);
         // Já em software: mais duas falhas são toleradas, a terceira encerra.
         for _ in 0..2 {
-            recovery.retry(&mut stage, anyhow!("encode"), &mut open).unwrap();
+            recovery.retry(&mut stage, anyhow!("encode"), None, &mut open).unwrap();
         }
-        assert!(recovery.retry(&mut stage, anyhow!("encode"), &mut open).is_err());
+        assert!(recovery.retry(&mut stage, anyhow!("encode"), None, &mut open).is_err());
     }
 
     #[test]
@@ -2099,13 +2359,13 @@ mod tests {
         let mut stage = 0;
         for _ in 0..3 {
             let failed = |_: &i32, _| Err(anyhow!("driver"));
-            recovery.retry(&mut stage, anyhow!("encode"), failed).unwrap();
+            recovery.retry(&mut stage, anyhow!("encode"), None, failed).unwrap();
         }
         // A troca não abriu e a placa voltou a codificar: o vídeo continua nela.
         recovery.succeeded();
         assert!(!recovery.software);
         recovery
-            .retry(&mut stage, anyhow!("encode"), |_, software| {
+            .retry(&mut stage, anyhow!("encode"), None, |_, software| {
                 assert!(!software);
                 Ok(1)
             })
@@ -2118,7 +2378,7 @@ mod tests {
         let mut stage = 0;
         for _ in 0..10 {
             recovery
-                .retry(&mut stage, anyhow!("encode"), |_, software| Ok(i32::from(software)))
+                .retry(&mut stage, anyhow!("encode"), None, |_, software| Ok(i32::from(software)))
                 .unwrap();
             recovery.succeeded();
         }

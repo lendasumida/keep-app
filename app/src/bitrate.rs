@@ -1,7 +1,7 @@
 //! Escolhe o bitrate de cada perfil e reparte a banda entre as cópias enviadas.
 
 /// Banda de envio dividida entre os espectadores (mesmo valor da versão web).
-pub const UPLOAD_BUDGET_KBPS: u32 = 32_000;
+pub const UPLOAD_BUDGET_KBPS: u32 = 50_000;
 /// Abaixo disso a imagem deixa de ser útil; um espectador lento não derruba os outros além daqui.
 pub const FLOOR_KBPS: u32 = 1_200;
 /// Teto do vídeo enquanto alguém assiste por um relay TURN, que gasta a franquia da
@@ -293,8 +293,8 @@ mod tests {
 
     #[test]
     fn profile_budget_accounts_for_copies_without_exceeding_the_upload() {
-        assert_eq!(profile_ceilings(2, 1), [15_000, 2_000]);
-        assert_eq!(profile_ceilings(3, 0), [10_666, 2_000]);
+        assert_eq!(profile_ceilings(3, 1), [16_000, 2_000]);
+        assert_eq!(profile_ceilings(3, 0), [16_666, 2_000]);
         for main in 0..=50 {
             for light in 0..=50 {
                 let [high, low] = profile_ceilings(main, light);
@@ -450,9 +450,10 @@ mod tests {
 
     #[test]
     fn shares_the_upload_budget() {
-        let mut c = Controller::new(8_000);
-        let crowd = Feedback { viewers: 10, ..Default::default() };
-        assert_eq!(run(&mut c, crowd, 30), 3_200);
+        let mut c = Controller::new(20_000);
+        for (viewers, kbps) in [(4, 12_500), (7, 7_142), (10, 5_000), (2, 20_000)] {
+            assert_eq!(run(&mut c, Feedback { viewers, ..DIRECT }, 40), kbps);
+        }
     }
 
     #[test]
@@ -534,7 +535,7 @@ mod tests {
     fn congestion_and_the_upload_budget_still_apply_through_a_relay() {
         let mut c = Controller::new(20_000);
         let crowd = Feedback { viewers: 10, ..RELAYED };
-        assert_eq!(run(&mut c, crowd, 30), 3_200);
+        assert_eq!(run(&mut c, crowd, 30), 5_000);
         run(&mut c, RELAYED, 40);
         assert!(c.update(Feedback { loss: 0.3, ..RELAYED }) < 7_000);
         run(&mut c, RELAYED, 40);

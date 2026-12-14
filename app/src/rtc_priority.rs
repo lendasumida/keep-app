@@ -369,6 +369,8 @@ pub(super) struct Candidate {
     pub probe_block: Option<&'static str>,
     pub id: String,
     pub generation: u64,
+    // Zero para RTP; o escritor de dados já reservou toda a rampa.
+    pub fixed_main_kbps: u32,
     pub direct: bool,
     pub main: bool,
     pub known_main: bool,
@@ -394,19 +396,48 @@ impl RoomProbe {
         now: Instant,
         room: &mut [Candidate],
         limits: super::PolicyLimits,
+        retiring_kbps: u32,
         pressure: bool,
         qualified: impl Fn(&str, u32) -> bool,
     ) -> Plan {
         use VideoProfile::{Light, Main};
-        let common = limits.common.min(UPLOAD_BUDGET_KBPS);
-        let cap = limits.configured.min(common);
-        room.sort_by_key(|c| (!c.protected, c.active != Some(Main), c.generation));
+        // A retirada ocupa apenas o teto físico; não é uma cópia Main ativa.
+        let mut common = limits.common.min(UPLOAD_BUDGET_KBPS - retiring_kbps);
+        let mut cap = limits.configured.min(common);
+        room.sort_by_key(|c| {
+            (c.fixed_main_kbps == 0, !c.protected, c.active != Some(Main), c.generation)
+        });
+        // Apenas o RTP divide o saldo. Reduzir a taxa do encoder não libera
+        // a diferença de uma reserva já assumida pelo escritor de dados.
+        let (fixed, room) = room.split_at_mut(room.partition_point(|c| c.fixed_main_kbps > 0));
+        let has_data = !fixed.is_empty();
+        for c in fixed {
+            c.target = Some(Main);
+            common = common.saturating_sub(c.fixed_main_kbps);
+            cap = cap.min(c.fixed_main_kbps);
+        }
         let mut group = BudgetInput { main: 0, light: 0, cap, common, loan: 0 };
-        let mut spare = common;
         // Um SPS desconhecido pode iniciar a sala, mas não tomar o lugar
         // de um fluxo ativo. O Host solicita IDR mesmo sem conceder vaga.
         let fallback_active = room.iter().any(|c| c.active == Some(Main) && !c.direct);
         let light_active = room.iter().any(|c| c.active == Some(Light));
+        // Até o último escritor drenar, preservar a taxa atual dos leves.
+        // Uma promoção substitui apenas o leve do próprio candidato.
+        let data_reserved = has_data || retiring_kbps > 0;
+        let light_rate = if light_active {
+            limits.light_rate.clamp(LIGHT_START_KBPS, LIGHT_CEILING_KBPS)
+        } else {
+            LIGHT_START_KBPS
+        };
+        let light_slot = if data_reserved { light_rate } else { LIGHT_START_KBPS };
+        let keep_light = |c: &Candidate| {
+            if data_reserved && c.active == Some(Light) && c.light == Some(true) {
+                light_slot
+            } else {
+                0
+            }
+        };
+        let mut held: u32 = room.iter().map(keep_light).sum();
         let protect = fallback_active || light_active;
         let admit_main = |c: &Candidate| c.main && !c.prefer_light && (!protect || c.known_main);
         for c in room.iter_mut() {
@@ -423,11 +454,12 @@ impl RoomProbe {
         }
         // Somente participantes já confirmados ou a primeira tentativa.
         for c in room.iter_mut().filter(|c| c.direct && admit_main(c)) {
-            if cap < FLOOR_KBPS || common / (group.main + 1) < FLOOR_KBPS {
+            let others = held - keep_light(c);
+            let post = cap.min(common.saturating_sub(others) / (group.main + 1));
+            if post < FLOOR_KBPS {
                 continue;
             }
-            let post = cap.min(common / (group.main + 1));
-            if !c.protected && spare < cap {
+            if !c.protected && post < cap {
                 let veto = if pressure {
                     Some("pressure")
                 } else if c.negative {
@@ -453,21 +485,27 @@ impl RoomProbe {
             }
             c.target = Some(Main);
             c.main_block = None;
+            held = others;
             group.main += 1;
-            spare = common - post * group.main;
+            group.cap = post;
         }
-        if group.main == 0 {
-            // Primeiro atender quem só aceita o principal e reservar o piso dos
-            // demais. A taxa das cópias Main é sempre única.
+        let mut spare = common - group.cap * group.main;
+        if group.main == 0 && !has_data {
+            // Sem principal direto ou de dados, os indiretos dividem o saldo.
+            // Um direto vetado acima não pode voltar por esta alternativa.
             room.sort_by_key(|c| (c.light != Some(false), c.active != Some(Main), c.generation));
             let reserve_light =
                 |c: &Candidate| c.light == Some(true) || (!protect && c.light.is_none());
             let mut lights = room.iter().filter(|c| reserve_light(c)).count() as u32;
             group.cap = cap.min(crate::bitrate::RELAY_CEILING_KBPS);
-            for c in room.iter_mut().filter(|c| admit_main(c)) {
-                if group.cap < FLOOR_KBPS || common / (group.main + 1) < FLOOR_KBPS {
-                    break;
+            for c in room.iter_mut().filter(|c| !c.direct && admit_main(c)) {
+                let others = held - keep_light(c);
+                if group.cap < FLOOR_KBPS
+                    || common.saturating_sub(others) / (group.main + 1) < FLOOR_KBPS
+                {
+                    continue;
                 }
+                held = others;
                 if reserve_light(c) {
                     lights -= 1;
                 }
@@ -476,14 +514,20 @@ impl RoomProbe {
                 c.main_block = None;
             }
             if group.main > 0 {
-                let slots = lights.min((common - group.main * FLOOR_KBPS) / LIGHT_START_KBPS);
-                group.cap = group.cap.min((common - slots * LIGHT_START_KBPS) / group.main);
+                // Após a retirada, o piso define quantos cabem. Antes de subir
+                // o principal, conservar a taxa dos leves se couberem todos.
+                let available = common - group.main * FLOOR_KBPS;
+                let slots = lights.min(available / light_slot);
+                let reserved = (slots * light_rate).min(available);
+                group.cap = group.cap.min((common - reserved) / group.main);
             }
         } else if cap <= crate::bitrate::RELAY_CEILING_KBPS {
             for c in room.iter_mut().filter(|c| !c.direct && admit_main(c)) {
-                if spare < cap {
-                    break;
+                let others = held - keep_light(c);
+                if cap < FLOOR_KBPS || spare.saturating_sub(others) < cap {
+                    continue;
                 }
+                held = others;
                 spare -= cap;
                 group.main += 1;
                 c.target = Some(Main);
@@ -502,14 +546,14 @@ impl RoomProbe {
         // Descobrir no encoder compartilhado antes de reduzir os leves ativos.
         let mut discovery = false;
         for c in room.iter_mut().filter(|c| c.target.is_none() && c.light != Some(false)) {
-            if spare < LIGHT_START_KBPS {
+            if spare < light_slot {
                 break;
             }
             if light_active && c.light.is_none() {
                 discovery = true;
                 continue;
             }
-            spare -= LIGHT_START_KBPS;
+            spare -= light_slot;
             group.light += 1;
             c.target = Some(Light);
         }
@@ -583,7 +627,8 @@ impl RoomProbe {
         } else {
             allocation.light_kbps
         };
-        Plan { ceilings: [allocation.main_kbps, light], discovery, loan }
+        let main = if has_data && group.main == 0 { cap } else { allocation.main_kbps };
+        Plan { ceilings: [main, light], discovery, loan }
     }
 }
 
@@ -699,6 +744,82 @@ mod tests {
         assert_eq!((a.main_kbps, a.light_kbps, a.light_slots), (14000, 2000, 2));
     }
 
+    fn indirect(generation: u64, active: VideoProfile) -> Candidate {
+        Candidate {
+            id: generation.to_string(),
+            generation,
+            fixed_main_kbps: 0,
+            direct: false,
+            main: active == Main,
+            known_main: true,
+            light: Some(active == Light),
+            active: Some(active),
+            protected: false,
+            stable: true,
+            prefer_light: false,
+            negative: false,
+            target: None,
+            proof: 0,
+            main_block: None,
+            probe_block: None,
+        }
+    }
+
+    fn draining(room: &mut [Candidate], common: u32) -> [u32; 2] {
+        let limits = super::super::PolicyLimits {
+            configured: 16000,
+            common,
+            light_rate: 2000,
+            min_main_for_fps: 2000,
+        };
+        // Dois escritores de dados (18 e 16 Mbps) deixam 16 Mbps físicos livres.
+        let plan =
+            RoomProbe::default().decide(Instant::now(), room, limits, 34000, true, |_, _| false);
+        assert!(plan.loan.is_none());
+        plan.ceilings
+    }
+
+    #[test]
+    fn priority_room_draining_charges_active_light_before_the_indirect_floor() {
+        for (common, main) in [(3199, 0), (3200, 1200), (9999, 7999), (10000, 8000), (32000, 8000)]
+        {
+            let mut room = [indirect(0, Light), indirect(1, Main)];
+            assert_eq!(draining(&mut room, common), [main, 2000], "saldo {common}");
+            for c in room {
+                assert_eq!(
+                    c.target,
+                    if c.generation == 0 { Some(Light) } else { (main > 0).then_some(Main) }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn priority_room_draining_splits_the_balance_without_retrying_a_vetoed_direct() {
+        let direct = Candidate { direct: true, active: None, ..indirect(4, Main) };
+        let mut room =
+            [indirect(0, Light), indirect(1, Main), indirect(2, Light), indirect(3, Main), direct];
+        // 34.000 em retirada + 2 × 2.000 já admitidos + 2 × 6.000.
+        assert_eq!(draining(&mut room, 32000), [6000, 2000]);
+        for c in room {
+            if c.direct {
+                assert_eq!((c.target, c.main_block), (None, Some("pressure")));
+            } else {
+                assert_eq!(c.target, c.active);
+            }
+        }
+    }
+
+    #[test]
+    fn priority_room_draining_releases_only_the_promoted_light_slot() {
+        let promotion = Candidate { main: true, ..indirect(2, Light) };
+        let mut room = [indirect(0, Light), indirect(1, Main), promotion];
+        assert_eq!(draining(&mut room, 5200), [1600, 2000]);
+        for c in room {
+            assert_eq!(c.target, Some(if c.generation == 0 { Light } else { Main }));
+        }
+    }
+
     #[test]
     fn priority_room_mixed_routes_reserve_main_only_first() {
         let mut room: Vec<_> = (0..6)
@@ -707,6 +828,7 @@ mod tests {
                 probe_block: None,
                 id: g.to_string(),
                 generation: g,
+                fixed_main_kbps: 0,
                 direct: false,
                 main: g != 0,
                 known_main: true,
@@ -727,7 +849,7 @@ mod tests {
             min_main_for_fps: 2000,
         };
         let plan =
-            RoomProbe::default().decide(Instant::now(), &mut room, limits, false, |_, _| false);
+            RoomProbe::default().decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
         assert_eq!(plan.ceilings, [6100, 1500]);
         for c in room {
             assert_eq!(c.target, Some(if c.generation == 0 { Light } else { Main }));
@@ -756,6 +878,7 @@ mod tests {
             let mut room = [4, 3, 2, 1, 0].map(|g| Candidate {
                 id: g.to_string(),
                 generation: g,
+                fixed_main_kbps: 0,
                 direct: g != 4,
                 main: true,
                 known_main: true,
@@ -770,7 +893,7 @@ mod tests {
                 main_block: None,
                 probe_block: None,
             });
-            let plan = probe.decide(t + elapsed, &mut room, limits, false, |_, _| false);
+            let plan = probe.decide(t + elapsed, &mut room, limits, 0, false, |_, _| false);
             let block = |g| room.iter().find(|c| c.generation == g).unwrap().probe_block;
             assert_eq!(plan.loan.map(|(g, _)| g), owner);
             assert_eq!(plan.ceilings, if owner.is_some() { [15250, 1500] } else { [16000, 0] });
@@ -790,6 +913,7 @@ mod tests {
                 probe_block: None,
                 id: g.to_string(),
                 generation: g,
+                fixed_main_kbps: 0,
                 direct: true,
                 main: g < 2 || g == 4,
                 known_main: true,
@@ -826,7 +950,7 @@ mod tests {
                 }
             }
             let plan =
-                probe.decide(t + Duration::from_secs(s), &mut room, limits, false, |_, _| false);
+                probe.decide(t + Duration::from_secs(s), &mut room, limits, 0, false, |_, _| false);
             let running = s < 20 || s == 60;
             assert_eq!(plan.ceilings, if running { [13375, 1750] } else { [14125, 1875] }, "t={s}");
             assert_eq!(probe.owner(), running.then_some(4));
@@ -850,6 +974,7 @@ mod tests {
                         probe_block: None,
                         id: g.to_string(),
                         generation: g,
+                        fixed_main_kbps: 0,
                         direct: true,
                         main: g < n,
                         known_main: true,
@@ -876,6 +1001,7 @@ mod tests {
                     Instant::now(),
                     &mut room,
                     limits,
+                    0,
                     false,
                     |_, _| false,
                 );
@@ -1193,6 +1319,9 @@ mod tests {
             ((2, 1, 20000, 32000, 0), (16000, 0, 0)),
             ((2, 1, 20000, 32000, 1500), (15250, 1500, 1)),
             ((4, 1, 20000, 32000, 0), (8000, 0, 0)),
+            ((4, 1, 20000, 50000, 0), (12500, 0, 0)),
+            ((3, 1, 16000, 50000, 0), (16000, 2000, 1)),
+            ((4, 2, 20000, 50001, u32::MAX), (12000, 2000, 1)),
             ((0, 5, 20000, 32000, 0), (0, 2000, 5)),
             ((0, 0, 20000, 32000, 0), (0, 0, 0)),
             ((2, 2, 20000, 32001, u32::MAX), (15000, 2000, 1)),
@@ -1201,7 +1330,8 @@ mod tests {
             ((2, 1, 20000, 2399, 0), (0, 2000, 1)),
             ((2, 1, 1200, 2400, 0), (1200, 0, 0)),
             ((1, 1, 1199, 32000, 0), (0, 2000, 1)),
-            ((u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0), (0, 1523, 21)),
+            ((u32::MAX, u32::MAX, u32::MAX, 32000, 0), (0, 1523, 21)),
+            ((u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0), (0, 1515, 33)),
         ];
         for (args, expected) in cases.into_iter().chain(cases.into_iter().rev()) {
             let (main, light, cap, common, loan) = args;
@@ -1214,7 +1344,7 @@ mod tests {
     fn priority_budget_respects_balance_and_floors() {
         for main in 0..=32 {
             for light in 0..=32 {
-                for common in [0, 1499, 1500, 8000, 32000] {
+                for common in [0, 1499, 1500, 8000, 32000, 50000] {
                     for loan in [0, 1500, 2000, u32::MAX] {
                         let a = allocate(BudgetInput { main, light, cap: 20000, common, loan });
                         assert!(a.main_kbps == 0 || (1200..=20000).contains(&a.main_kbps));

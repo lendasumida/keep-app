@@ -25,6 +25,10 @@
     "announce": false,
     "guildId": "300000000000000003"
   },
+  "vpsAnnouncementRequest": {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proof": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
   "roomRequestLegacy": {
     "listed": true,
     "announce": false
@@ -204,6 +208,12 @@
     "error": "You are not a member of an allowed server."
   },
   "errors": [
+    { "status": 400, "code": "invalid-json", "error": "Invalid VPS room." },
+    { "status": 403, "code": "stream-not-allowed", "error": "You cannot stream in this server." },
+    { "status": 403, "code": "stream-not-allowed", "error": "The VPS room is not publishing." },
+    { "status": 502, "code": "announcement-failed", "error": "Could not verify the VPS room." },
+    { "status": 502, "code": "announcement-failed", "error": "The bot could not post in the announcement channel." },
+    { "status": 503, "code": "server-not-configured", "error": "Discord is not configured." },
     { "status": 400, "code": "invalid-json", "error": "Invalid JSON." },
     { "status": 400, "code": "missing-login-code", "error": "Missing login code." },
     { "status": 401, "code": "login-required", "error": "Sign in with Discord first." },

@@ -99,17 +99,18 @@ async fn fhd_switch_review_resident_keeps_main_on_grant_cut() {
         r.host.send_video(Main, main_idr(340, 12000));
         assert_eq!(healthy.recv().await.unwrap().header.timestamp.wrapping_sub(first), 14400);
         assert_eq!(r.charge(), 26000);
-        // Mesmo com 32 Mbit/s concedidos, o resíduo não autoriza elevar
-        // a soma física a 12 + 2 + 20 Mbit/s.
+        // Mesmo com 32 Mbit/s concedidos, os resíduos não autorizam elevar
+        // a soma física a 18 + 12 + 2 + 20 Mbit/s.
+        let release_other = hold_retiring_copy(&r.host);
         let q = r.host.quality_feedback(20000, 20000, true, limits_for(20000)).await;
         assert_eq!(q.ceilings[0], 18000);
         r.host.send_video(Main, main_idr(360, 18000));
         assert_eq!(healthy.recv().await.unwrap().header.timestamp.wrapping_sub(first), 16200);
-        assert_eq!(r.charge(), 32000);
-        assert!(r.charge() <= 32000);
+        assert_eq!(r.charge(), 50000);
         r.host.send_video(Main, main_idr(380, 20000));
-        assert!(r.charge() <= 32000);
+        assert!(r.charge() <= 50000);
         assert!(tokio::time::timeout(Duration::from_millis(50), healthy.recv()).await.is_err());
+        release_other();
         r.host.gate.data_buffer.store(0, Ordering::Release);
         while r.status()["residual"] == true {
             tokio::task::yield_now().await;
@@ -142,6 +143,8 @@ async fn fhd_switch_residual_light_cannot_spend_main_ramp() {
             tokio::task::yield_now().await;
         }
         assert_eq!(r.charge(), 30000);
+        let host = r.host.clone();
+        let release_other = hold_retiring_copy(&host);
         r.host.gate.data_buffer.store(262144, Ordering::Release);
         r.reply(json!({"type":"reject","epoch":ready["epoch"]})).await;
         while r.status()["mode"] != "Rtp" {
@@ -152,15 +155,16 @@ async fn fhd_switch_residual_light_cannot_spend_main_ramp() {
         r.host.send_video(Main, main_idr(200, 15000));
         assert!(r.host.lock()["healthy"].video.as_ref().unwrap().active(&r.host.light_generation));
         assert_eq!(healthy.recv().await.unwrap().header.timestamp.wrapping_sub(first), 4500);
-        assert_eq!(r.charge(), 31000);
+        assert_eq!(r.charge(), 49000);
         assert!(r.host.lock()[ID].video.as_ref().unwrap().paused);
         let a = r.audio().await;
         let q = r.host.quality_feedback(15000, 15000, true, limits_for(20000)).await;
         assert_eq!(q.ceilings[0], 16000);
         r.host.send_video(Main, main_idr(250, 16000));
         assert_eq!(healthy.recv().await.unwrap().header.timestamp.wrapping_sub(first), 9000);
-        assert_eq!(r.charge(), 32000);
+        assert_eq!(r.charge(), 50000);
         assert_eq!(r.audio().await.wrapping_sub(a), 960);
+        release_other();
         r.host.gate.data_buffer.store(0, Ordering::Release);
         while r.status()["residual"] == true {
             tokio::task::yield_now().await;

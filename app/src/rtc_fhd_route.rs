@@ -1,9 +1,6 @@
 //! Prova bilateral efêmera, exclusiva de T7. Nunca muda a classificação RTP.
 use super::*;
-use webrtc::{
-    dtls_transport::dtls_transport_state::RTCDtlsTransportState,
-    ice_transport::{ice_protocol::RTCIceProtocol, ice_transport_state::RTCIceTransportState},
-};
+use webrtc::ice_transport::ice_protocol::RTCIceProtocol;
 
 pub(in crate::rtc) const LEASE: Duration = Duration::from_millis(1500);
 
@@ -71,17 +68,9 @@ impl Route {
     }
 
     fn matches(&self, peer: &Peer, pair: &RTCIceCandidatePair) -> bool {
-        let Some(pc) = &peer.pc else { return false };
-        let dtls = pc.dtls_transport();
         !self.revoked
             && self.generation == peer.generation
-            && self.pc.as_ptr() == Arc::as_ptr(pc)
-            && peer.connected()
-            && dtls.state() == RTCDtlsTransportState::Connected
-            && matches!(
-                dtls.ice_transport().state(),
-                RTCIceTransportState::Connected | RTCIceTransportState::Completed
-            )
+            && peer.transport_connected(&self.pc)
             && peer.relays.is_empty()
             && through_relay(pair, &peer.relays) != Some(true)
             && !self.changed(pair)
@@ -94,10 +83,10 @@ impl Route {
 }
 
 impl Peer {
-    pub(in crate::rtc) fn permits_data(&self, pair: &RTCIceCandidatePair) -> bool {
+    pub(super) fn permits_lab_data(&self, pair: &RTCIceCandidatePair) -> bool {
         let Some(video) = &self.video else { return false };
         let Some(route) = &video.t7_route else {
-            return video.selected == Some(false) && loopback(pair);
+            return video.fhd.is_some() && video.selected == Some(false) && loopback(pair);
         };
         route.verified.is_some()
             && video.selected == through_relay(pair, &self.relays)

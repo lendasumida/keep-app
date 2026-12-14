@@ -16,7 +16,7 @@ use eframe::egui::{
 use keep::{
     audio::sessions::AudioApp,
     config::{AudioMode, AudioSelection, Config, Resolution},
-    session::{Phase, Status},
+    session::{Phase, Status, VPS_CEILING_KBPS},
 };
 
 use super::{
@@ -148,6 +148,16 @@ impl KeepApp {
         self.audio_section(ui);
     }
 
+    fn vps_password_field(&mut self, ui: &mut Ui) {
+        ui.label(body_text("Senha da live (opcional)", 13.0, TEXT_PRIMARY));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.vps_room_password)
+                .password(true)
+                .char_limit(128)
+                .hint_text("Sem senha, qualquer pessoa com o link pode assistir"),
+        );
+    }
+
     fn source_section(&mut self, ui: &mut Ui) {
         let assets = Arc::clone(&self.assets);
         let selected = self.source;
@@ -237,7 +247,6 @@ impl KeepApp {
             if refresh {
                 self.refresh_sources();
             }
-            // O resumo da qualidade já diz se a imagem está esticada.
             self.quality_section(ui);
             // A troca durante a live só vale depois que a captura a confirma.
             if matches!(self.stream, Stream::Live(_)) && !self.source_choices.is_empty() {
@@ -257,6 +266,18 @@ impl KeepApp {
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
         // No ar, o resumo dá lugar ao que está sendo enviado.
         let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
+        let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
+        let description = match &self.stream {
+            Stream::Live(session) if vps => {
+                let active = session.quality().1;
+                let format = sent.as_ref().map_or_else(
+                    || format!("{} · {} fps", active.resolution.label(), active.fps),
+                    |s| format!("{}×{} · {} fps", s.video.width, s.video.height, s.video.fps),
+                );
+                format!("{format} · até {}", megabits(active.max_bitrate_kbps as f32 / 1000.))
+            }
+            _ => sent.as_ref().map_or_else(|| summary(&self.config), live_summary),
+        };
         ui.add_space(2.0);
         ui.scope(|ui| {
             let row = ui
@@ -272,8 +293,7 @@ impl KeepApp {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0 + ui.spacing().item_spacing.x);
                         let text =
-                            sent.as_ref().map_or_else(|| summary(&self.config), live_summary);
-                        let text = RichText::new(text).font(mono_font(12.0)).color(TEXT_SECONDARY);
+                            RichText::new(&description).font(mono_font(12.0)).color(TEXT_SECONDARY);
                         // O selo vem depois dos números; eles é que cortam.
                         ui.scope(|ui| {
                             ui.set_max_width((ui.available_width() - 40.0).max(0.0));
@@ -298,10 +318,7 @@ impl KeepApp {
                 .response
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             row.widget_info(|| {
-                let name = format!(
-                    "Qualidade: {}",
-                    sent.as_ref().map_or_else(|| summary(&self.config), live_summary)
-                );
+                let name = format!("Qualidade: {description}");
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
             });
             focus_ring(ui, &row, row.rect, CornerRadius::same(PIXEL_RADIUS));
@@ -309,7 +326,9 @@ impl KeepApp {
                 state.toggle(ui);
             }
             state.show_body_unindented(ui, |ui| {
-                if let Some(status) = &sent {
+                if let Some(status) = &sent
+                    && !vps
+                {
                     profile_details(ui, status);
                 }
                 self.quality_options(ui);
@@ -321,6 +340,7 @@ impl KeepApp {
     fn quality_options(&mut self, ui: &mut Ui) {
         ui.separator();
         let idle = matches!(self.stream, Stream::Idle) && !self.is_live_or_preview();
+        let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
         let live = match &self.stream {
             Stream::Live(session) => Some(session.quality()),
             _ => None,
@@ -354,24 +374,13 @@ impl KeepApp {
             });
             ui.end_row();
 
-            // Fora do bloqueio: dá para trocar com a transmissão no ar.
-            ui.label(body_text("Imagem", 13.0, TEXT_SECONDARY));
-            ui.horizontal(|ui| {
-                let img_opts = [(false, "Original"), (true, "Esticada (16:9)")];
-                pixel_segmented(ui, "Imagem", &mut self.config.stretch, &img_opts);
-                help(
-                    ui,
-                    "Esticada: jogos em 4:3 ou 5:4 preenchem a tela de quem assiste. \
-                     Dá para trocar durante a transmissão.",
-                );
-            });
-            ui.end_row();
-
-            let limit = ui.label(body_text("Limite", 13.0, TEXT_SECONDARY));
+            let label = if vps { "Limite da VPS" } else { "Limite" };
+            let limit = ui.label(body_text(label, 13.0, TEXT_SECONDARY));
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(editable, |ui| {
                     let mut mbps = quality.max_bitrate_kbps as f32 / 1000.0;
-                    let slider = egui::Slider::new(&mut mbps, 1.5..=20.0)
+                    let max = if vps { VPS_CEILING_KBPS as f32 / 1000.0 } else { 20.0 };
+                    let slider = egui::Slider::new(&mut mbps, 1.5..=max)
                         .step_by(0.5)
                         .custom_formatter(|value, _| megabits(value as f32))
                         .custom_parser(parse_megabits);
@@ -379,12 +388,14 @@ impl KeepApp {
                         quality.max_bitrate_kbps = (mbps * 1000.0) as u32;
                     }
                 });
-                help(
-                    ui,
+                let tip = if vps {
+                    "O limite de envio para a VPS vale só para esta transmissão."
+                } else {
                     "O máximo de envio do vídeo para cada pessoa. Diminua se o ping do jogo \
                      subir durante a transmissão. O perfil que usa retransmissão (TURN) \
-                     fica limitado a 8 Mbps.",
-                );
+                     fica limitado a 8 Mbps."
+                };
+                help(ui, tip);
             });
             ui.end_row();
         });
@@ -587,6 +598,28 @@ impl KeepApp {
                 {
                     ui.colored_label(YELLOW, text);
                 }
+                if self.vps_selected() {
+                    let free = self.vps_availability == Some(true);
+                    ui.horizontal(|ui| {
+                        // Uma VPS ocupada bloqueia a ativação, mas permite voltar ao P2P.
+                        ui.add_enabled_ui(free || self.vps_mode, |ui| {
+                            toggle_chip(ui, &mut self.vps_mode, "Modo VPS");
+                        });
+                        let status = match self.vps_availability {
+                            Some(true) => None,
+                            Some(false) => Some("VPS em uso"),
+                            None if self.vps_check_pending => Some("Consultando a VPS…"),
+                            None => Some("VPS indisponível"),
+                        };
+                        if let Some(status) = status {
+                            ui.label(body_text(status, 12.5, TEXT_MUTED));
+                        }
+                    });
+                    if self.vps_mode {
+                        ui.add_enabled_ui(free, |ui| self.vps_password_field(ui));
+                    }
+                }
+                let ready = ready && (!self.vps_mode || self.vps_availability == Some(true));
                 ui.add_space(2.0);
                 let hotkey_text = self.hotkey_text();
                 let clicked = ui
@@ -706,7 +739,7 @@ impl KeepApp {
                 .color(TEXT_PRIMARY);
             ui.add(egui::Label::new(elapsed).selectable(false));
             // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
-            if status.phase == Phase::Live {
+            if status.phase == Phase::Live && !link.starts_with(keep::whip::ORIGIN) {
                 // O espaço desta fonte é estreito demais ao lado dos algarismos: vão dois.
                 let text = format!("· {}", audience(status.viewers.len(), active_copies(status)))
                     .replace(' ', "  ");
@@ -1174,16 +1207,12 @@ fn parse_megabits(text: &str) -> Option<f64> {
 
 /// O que a linha "Qualidade" mostra fechada.
 fn summary(config: &Config) -> String {
-    let mut text = format!(
+    format!(
         "{} · {} fps · até {}",
         config.resolution.label(),
         config.fps,
         megabits(config.max_bitrate_kbps as f32 / 1000.0)
-    );
-    if config.stretch {
-        text.push_str(" · esticada");
-    }
-    text
+    )
 }
 
 #[cfg(test)]
@@ -1371,6 +1400,10 @@ mod tests {
         let output = frame(&egui::Context::default(), &[], |ui| app.quality_options(ui));
         let names = labels(&output);
         assert!(names.iter().any(|name| name == "Aplicar"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name == "Imagem" || name.contains("Esticada")),
+            "{names:?}"
+        );
         assert!(!names.iter().any(|name| name.contains("Pare a transmissão")));
     }
 
@@ -1510,12 +1543,11 @@ mod tests {
 
     #[test]
     fn summarizes_the_quality() {
-        let mut config = Config { max_bitrate_kbps: 8_000, fps: 60, ..Config::default() };
-        assert_eq!(summary(&config), "1080p · 60 fps · até 8 Mbps");
-        config.resolution = Resolution::Source;
-        config.fps = 30;
-        config.max_bitrate_kbps = 7_500;
-        config.stretch = true;
-        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps · esticada");
+        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 8 Mbps");
+        let config = toml::from_str(
+            "stretch = true\nresolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500",
+        )
+        .unwrap();
+        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps");
     }
 }

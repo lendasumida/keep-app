@@ -2,6 +2,8 @@ use super::*;
 
 use webrtc::rtp::packet::Packet;
 
+#[path = "rtc_fhd_live_test.rs"]
+mod fhd_live_test;
 #[path = "rtc_fhd_switch_test.rs"]
 mod fhd_switch_test;
 
@@ -521,14 +523,14 @@ fn video_rate_and_binding_limits() {
     assert_eq!(video_rate(1_000_000, 1000), Some(8000));
     assert_eq!(video_rate(1, 0), None);
     for (main, light, relay, expected, reason) in [
-        (4, 0, false, 8000, "copies"),
-        (4, 0, true, 8000, "copies+TURN"),
-        (3, 1, false, 10000, "copies"),
+        (4, 0, false, 12500, "copies"),
+        (6, 1, true, 8000, "copies+TURN"),
+        (3, 1, false, 16000, "copies"),
         (3, 1, true, 8000, "TURN"),
     ] {
         let ceiling = profile_ceilings(main, light)[0];
-        assert_eq!(limits(32000, ceiling, relay), (expected, reason));
-        let mut controller = crate::bitrate::Controller::new(32000);
+        assert_eq!(limits(20000, ceiling, relay), (expected, reason));
+        let mut controller = crate::bitrate::Controller::new(20000);
         controller.set_upload_ceiling(ceiling);
         let mut target = 0;
         for _ in 0..120 {
@@ -997,10 +999,22 @@ async fn connect_with_channels(
     trickle: bool,
     setup: impl FnOnce(&RTCPeerConnection),
 ) -> (RTCPeerConnection, VideoPackets) {
+    connect_receiver(host, signals, name, high, trickle, setup, |_| String::new()).await
+}
+
+async fn connect_receiver(
+    host: &Arc<Host>,
+    signals: &mut mpsc::UnboundedReceiver<Value>,
+    name: &str,
+    high: bool,
+    trickle: bool,
+    setup: impl FnOnce(&RTCPeerConnection),
+    reject_sections: fn(&mut RTCSessionDescription) -> String,
+) -> (RTCPeerConnection, VideoPackets) {
     let mut media = MediaEngine::default();
     media.register_default_codecs().unwrap();
     let mut builder = APIBuilder::new().with_media_engine(media);
-    if host.fhd_viewer.is_some() {
+    if host.fhd_viewer.is_some() || host.adaptive_delivery {
         builder = builder.with_setting_engine(browser_test::local_settings());
     }
     let api = builder.build();
@@ -1060,7 +1074,9 @@ async fn connect_with_channels(
                 }
                 let data = &data["data"];
                 if let Some(sdp) = data.get("sdp") {
-                    pc.set_remote_description(serde_json::from_value(sdp.clone()).unwrap()).await.unwrap();
+                    let mut offer = serde_json::from_value(sdp.clone()).unwrap();
+                    let rejected = reject_sections(&mut offer);
+                    pc.set_remote_description(offer).await.unwrap();
                     if trickle && !host.t7 {
                         for candidate in early.drain(..) {
                             pc.add_ice_candidate(candidate).await.unwrap();
@@ -1076,7 +1092,7 @@ async fn connect_with_channels(
                     }
                     let answer = pc.create_answer(None).await.unwrap();
                     if high{assert!(answer.sdp.contains("profile-level-id=42e02a"));}
-                    let answer = if trickle {
+                    let mut answer = if trickle {
                         if host.t7 {
                             assert!(!answer.sdp.contains("a=candidate:"));
                         }
@@ -1090,6 +1106,7 @@ async fn connect_with_channels(
                         gathered.recv().await;
                         pc.local_description().await.unwrap()
                     };
+                    answer.sdp.push_str(&rejected);
                     host.handle_signal(name, json!({"sdp": answer})).await;
                     for candidate in early.drain(..) {
                         pc.add_ice_candidate(candidate).await.unwrap();
@@ -1221,6 +1238,15 @@ impl ic::RTPWriter for Block {
 
 fn limits_for(configured: u32) -> PolicyLimits {
     PolicyLimits { configured, common: 32000, light_rate: 2000, min_main_for_fps: 2000 }
+}
+
+// Uma cópia de uma geração removida ainda ocupa a saída, sem Peer nem
+// concessão ativa. Restam 32 Mbps físicos para o cenário de pressão.
+fn hold_retiring_copy(host: &Host) -> impl FnOnce() + '_ {
+    host.data_kbps.fetch_add(18000, Ordering::Relaxed);
+    move || {
+        assert!(host.data_kbps.fetch_sub(18000, Ordering::Relaxed) >= 18000);
+    }
 }
 
 // Nos controles de promoção só os IDRs de transição vão à fila RTP.

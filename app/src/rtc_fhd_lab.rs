@@ -1,4 +1,4 @@
-//! B2: transporte de teste, sem vínculo com autorização de mídia RTP.
+//! Protocolo v1 compartilhado. A oferta de dados nunca autoriza um formato RTP.
 use super::*;
 use anyhow::ensure;
 use webrtc::data_channel::{
@@ -9,12 +9,19 @@ const HEADER: usize = 26;
 const FRAME: usize = 2 * 1024 * 1024;
 const MESSAGE: usize = 16 * 1024;
 
+#[path = "rtc_fhd_live.rs"]
+mod live;
+#[cfg(test)]
 #[path = "rtc_fhd_route.rs"]
 mod route;
 #[path = "rtc_fhd_switch.rs"]
 mod switch;
+pub(super) use live::Live;
+#[cfg(test)]
 pub(super) use route::{LEASE as ROUTE_LEASE, Route};
-pub(super) use switch::{Switch, loopback};
+pub(super) use switch::Switch;
+#[cfg(test)]
+pub(super) use switch::loopback;
 
 #[derive(Default, PartialEq)]
 enum Phase {
@@ -96,17 +103,23 @@ impl Session {
         Ok(text)
     }
 
+    #[cfg(test)]
     fn receive(&mut self, text: &[u8], now: Instant) {
-        if text.len() > 512.min(self.limit) {
+        if let Ok(reply) = serde_json::from_slice::<Value>(text) {
+            self.message(reply, text.len(), now);
+        }
+    }
+
+    fn message(&mut self, reply: Value, size: usize, now: Instant) {
+        if size > 512.min(self.limit) {
             return;
         }
-        let Ok(reply) = serde_json::from_slice::<Value>(text) else { return };
         let Some(epoch) = self.epoch else { return };
         if reply["epoch"] != epoch {
             return;
         }
         match reply["type"].as_str() {
-            Some("reject") => self.phase = Phase::Closed,
+            Some("reject" | "stop") => self.phase = Phase::Closed,
             Some("need_idr") if self.ready(epoch) => self.need_idr = true,
             Some("presented") if self.ready(epoch) => {
                 if let Some(index) = self
@@ -163,7 +176,7 @@ impl Session {
                 let mut expected = self.offer.clone();
                 expected["type"] = json!("ready");
                 expected["maxMessage"] = json!(limit);
-                if (text.len()..=self.limit).contains(&limit) && reply == expected {
+                if (size..=self.limit).contains(&limit) && reply == expected {
                     self.limit = limit;
                     self.phase = Phase::Ready;
                 }
@@ -194,6 +207,8 @@ impl Channels {
     pub(super) async fn create(
         pc: &Arc<RTCPeerConnection>,
         host: std::sync::Weak<Host>,
+        viewer: &str,
+        generation: u64,
     ) -> Result<Arc<Self>> {
         let control = pc.create_data_channel("keep-fhd-control-v1", None).await?;
         let video = pc
@@ -209,13 +224,22 @@ impl Channels {
         let pair =
             Arc::new(Self { pc: Arc::downgrade(pc), control, video, session: Mutex::default() });
         let weak = Arc::downgrade(&pair);
+        let id = viewer.to_owned();
         pair.control.on_message(Box::new(move |msg| {
             if msg.is_string
+                && msg.data.len() <= 512
+                && let Ok(reply) = serde_json::from_slice::<Value>(&msg.data)
                 && let Some(pair) = weak.upgrade()
                 && let Some(host) = host.upgrade()
             {
-                let now = host.video_now();
-                pair.session.lock().unwrap().receive(&msg.data, now);
+                // A prova é da conexão, inclusive antes do hello e após stop.
+                // Não adquirir peers enquanto se detém o mutex da sessão.
+                if reply["type"] == "route_status" {
+                    host.route_status(&id, generation, &reply);
+                } else {
+                    let now = host.video_now();
+                    pair.session.lock().unwrap().message(reply, msg.data.len(), now);
+                }
             }
             Box::pin(async {})
         }));
@@ -248,17 +272,20 @@ impl Channels {
         session.epoch == Some(epoch) && session.phase == Phase::Closed
     }
 
+    #[cfg(test)]
     pub(super) fn take_idr(&self, epoch: u32) -> bool {
         let mut session = self.session.lock().unwrap();
         session.ready(epoch) && std::mem::take(&mut session.need_idr)
     }
 
     // Sincronizar o ensaio de loopback sem consumir o pedido do escritor.
+    #[cfg(test)]
     pub(super) fn idr_pending(&self) -> bool {
         self.session.lock().unwrap().need_idr
     }
 
     // Um único escritor. A admissão aqui só verifica o protocolo de dados.
+    #[cfg(test)]
     pub(super) async fn send(&self, au: Au<'_>) -> Result<()> {
         let packets = self.session.lock().unwrap().admit(au)?;
         for packet in packets {
@@ -329,6 +356,7 @@ fn advertised(sdp: &str) -> Result<usize> {
     ceiling(value.unwrap_or(65536))
 }
 
+#[cfg(test)]
 pub(super) fn sample(seq: u32) -> Au<'static> {
     Au { epoch: 7, seq, pts_us: 100 + u64::from(seq), key: seq == 0, bytes: &[0xaa, 0xbb, 0xcc] }
 }

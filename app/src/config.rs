@@ -48,7 +48,7 @@ impl Resolution {
         }
     }
 
-    /// Caixa máxima do vídeo. A proporção da fonte é mantida dentro dela.
+    /// Caixa máxima do vídeo.
     pub fn bounds(self) -> (u32, u32) {
         match self {
             Self::P720 => (1280, 720),
@@ -168,8 +168,6 @@ pub struct Config {
     /// Teto do vídeo por espectador.
     pub max_bitrate_kbps: u32,
     pub audio: AudioSelection,
-    /// Estica imagens mais estreitas que 16:9 até preencher a tela.
-    pub stretch: bool,
     /// Mostra a transmissão no perfil do Discord aberto neste computador.
     pub discord_status: bool,
     /// Põe no status um botão com o link da sala, visível a quem abrir o perfil.
@@ -219,7 +217,6 @@ impl Default for Config {
             legacy_capture: None,
             max_bitrate_kbps: 8_000,
             audio: AudioSelection::default(),
-            stretch: false,
             discord_status: true,
             discord_watch_button: false,
             hotkey: true,
@@ -579,12 +576,32 @@ mod tests {
     fn a_valid_config_is_left_alone() {
         let root = fresh_dir("valid-config");
         let path = root.join("config.toml");
-        let saved = Config { fps: 30, stretch: true, ..Default::default() };
+        let saved = Config { fps: 30, sounds: false, ..Default::default() };
         fs::write(&path, toml::to_string_pretty(&saved).unwrap()).unwrap();
         assert_eq!(Config::load_from(&path), saved);
         assert!(path.exists());
         assert!(!root.join(INVALID_NAME).exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_stretch_is_ignored_and_not_saved_again() {
+        let preferences =
+            "resolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500\n[audio]\nvolume = 175";
+        for field in ["stretch = false", "stretch = true", ""] {
+            let root = fresh_dir("legacy-stretch");
+            let path = root.join("config.toml");
+            fs::write(&path, format!("{field}\n{preferences}")).unwrap();
+            let config = Config::load_from(&path);
+            assert!(!root.join(INVALID_NAME).exists());
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!((config.resolution, config.fps), (Resolution::Source, 30));
+            assert_eq!((config.max_bitrate_kbps, config.audio.volume), (7_500, 175));
+            let saved = toml::to_string_pretty(&config).unwrap();
+            let fields: toml::Table = toml::from_str(&saved).unwrap();
+            assert!(!fields.contains_key("stretch"), "{field}");
+            assert_eq!(toml::from_str::<Config>(&saved).unwrap(), config);
+        }
     }
 
     #[test]

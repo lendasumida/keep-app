@@ -1,11 +1,11 @@
-// B3. Switch pertence ao PeerVideo e só é consultado sob Host::peers.
+// Switch pertence ao PeerVideo e só é consultado sob Host::peers.
 // O escritor sobrevive à remoção do Peer até terminar a escrita residente.
 use super::*;
 use VideoProfile::{Light, Main};
 use tokio::time::{sleep, timeout};
 
 pub(super) const LAG: Duration = Duration::from_millis(250);
-// Prazo de remontagem da T9, a partir do primeiro fragmento no receptor.
+// Prazo de remontagem a partir do primeiro fragmento no receptor.
 const ASSEMBLY: Duration = Duration::from_millis(100);
 const STALL: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(5);
@@ -34,9 +34,11 @@ enum Delay {
 
 #[derive(Default)]
 pub(in crate::rtc) struct Switch {
+    #[cfg(test)]
     pub(in crate::rtc) remote_timing: bool,
     pub(in crate::rtc) cut: bool,
     pub(in crate::rtc) light_epoch: Option<u64>,
+    #[cfg(test)]
     pub(in crate::rtc) light_accepted: u64,
     pub(in crate::rtc) configured: u32,
     mode: LabMode,
@@ -49,35 +51,77 @@ pub(in crate::rtc) struct Switch {
     queue: VecDeque<Pending>,
     chain: u64,
     key: bool,
+    // Há um único escritor. Uma chave já iniciada independe dos próximos
+    // deltas, mas não de um atraso, revogação ou pedido de recuperação.
+    resident_key: bool,
+    // Por época, só após o envio bem-sucedido do último fragmento de um IDR.
+    pub(in crate::rtc) key_sent: bool,
     wake: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
     peak: usize,
+    #[cfg(test)]
     peak_age: Duration,
+    #[cfg(test)]
     buffered: usize,
     slow: bool,
     // Idade do trabalho ainda sem saída, independente da cadeia de IDR.
     waiting_since: Option<Instant>,
     delayed: Option<Instant>,
     delays: u32,
+    #[cfg(test)]
     queue_delays: u32,
+    #[cfg(test)]
     ack_delays: u32,
+    #[cfg(test)]
     pending_delays: u32,
+    #[cfg(test)]
     peak_ack_age: Option<Duration>,
+    #[cfg(test)]
     peak_pending: Option<Duration>,
+    #[cfg(test)]
     drops: u32,
+    #[cfg(test)]
     sent: u32,
+    #[cfg(test)]
     ack: Option<u32>,
+    #[cfg(test)]
     ack_age: Option<Duration>,
     progress: Option<Instant>,
     reason: Option<&'static str>,
 }
 
 impl Switch {
+    fn track_progress(&self) -> bool {
+        #[cfg(test)]
+        return self.remote_timing;
+        #[cfg(not(test))]
+        true
+    }
+
+    pub(in crate::rtc) fn active_rate(&self) -> u32 {
+        if self.mode == LabMode::Data { self.rate } else { 0 }
+    }
+
+    fn required_rate(&self) -> u32 {
+        self.main_rate.max(self.configured)
+    }
+
+    pub(super) fn accepts(&self, channels: &Channels) -> bool {
+        match self.mode {
+            LabMode::Rtp => true,
+            LabMode::Preparing => !channels.rejected(self.epoch),
+            LabMode::Data => channels.ready(self.epoch),
+            LabMode::Returning => false,
+        }
+    }
+
     pub(in crate::rtc) fn observe_pair(&mut self, pair: &RTCIceCandidatePair) {
         if self.pair.as_ref() != Some(pair) {
             self.cancel("route");
         }
     }
 
+    #[cfg(test)]
     pub(in crate::rtc) fn snapshot(&self, now: Instant) -> Value {
         let mut row = json!({"mode":format!("{:?}",self.mode),"epoch":self.epoch,"kbps":self.rate,
             "queued":self.queue.len(),"peakQueue":self.peak,"peakAgeMs":self.peak_age.as_millis(),
@@ -104,17 +148,26 @@ impl Switch {
     }
 
     fn recover(&mut self, host: &Host) {
-        self.drops += self.queue.len() as u32;
+        self.resident_key = false;
+        self.discard_queue(host);
+    }
+
+    fn discard_queue(&mut self, host: &Host) {
+        #[cfg(test)]
+        {
+            self.drops += self.queue.len() as u32;
+        }
         self.queue.clear();
         self.chain += 1;
         self.key = true;
         host.request_keyframe(Main);
     }
 
-    fn late(&mut self, host: &Host, now: Instant, source: Delay) {
+    fn late(&mut self, host: &Host, now: Instant, _source: Delay) {
         self.waiting_since = None;
         self.delays += 1;
-        match source {
+        #[cfg(test)]
+        match _source {
             Delay::Queue => self.queue_delays += 1,
             Delay::Ack => self.ack_delays += 1,
             Delay::Pending => self.pending_delays += 1,
@@ -131,7 +184,10 @@ impl Switch {
     fn expired(&mut self, host: &Host, now: Instant) -> bool {
         let Some(since) = self.waiting_since else { return false };
         let age = now.saturating_duration_since(since);
-        self.peak_age = self.peak_age.max(age);
+        #[cfg(test)]
+        {
+            self.peak_age = self.peak_age.max(age);
+        }
         if age <= LAG {
             return false;
         }
@@ -155,7 +211,7 @@ impl Switch {
         if format != Some((1920, 1080, 60))
             || (changed && sets != self.sps)
             || frame.data.len() > FRAME
-            || frame.bitrate_kbps > self.rate
+            || (self.mode == LabMode::Data && frame.bitrate_kbps > self.rate)
             || frame.bitrate_kbps < crate::bitrate::FLOOR_KBPS
             || (!changed && !h264::nal_types(&frame.data).any(|t| t == 1))
         {
@@ -170,16 +226,19 @@ impl Switch {
         if self.expired(host, now) && self.mode != LabMode::Data {
             return;
         }
-        // A T9 pode aguardar o portão do IDR sem nada para escrever. Um
+        // Aguardar o portão do IDR sem nada para escrever é normal. Um
         // delta descartado nessa espera não cria pressão, nem zera a anterior.
-        if !self.remote_timing || !self.key || frame.keyframe {
+        if !self.track_progress() || !self.key || frame.keyframe {
             self.waiting_since.get_or_insert(now);
         }
         if self.queue.len() == 2 {
-            self.recover(host);
+            self.discard_queue(host);
         }
         if self.key && !frame.keyframe {
-            self.drops += 1;
+            #[cfg(test)]
+            {
+                self.drops += 1;
+            }
             return;
         }
         self.key = false;
@@ -191,11 +250,15 @@ impl Switch {
             chain: self.chain,
             delay_round: self.delays,
         });
-        self.peak = self.peak.max(self.queue.len());
+        #[cfg(test)]
+        {
+            self.peak = self.peak.max(self.queue.len());
+        }
         self.wake.notify_one();
     }
 }
 
+#[cfg(test)]
 pub(in crate::rtc) fn loopback(pair: &RTCIceCandidatePair) -> bool {
     [&pair.local, &pair.remote].into_iter().all(|c| {
         c.typ == RTCIceCandidateType::Host
@@ -205,30 +268,53 @@ pub(in crate::rtc) fn loopback(pair: &RTCIceCandidatePair) -> bool {
 }
 
 impl Channels {
-    async fn selected(&self) -> Option<RTCIceCandidatePair> {
+    pub(super) async fn selected(&self) -> Option<RTCIceCandidatePair> {
         let pc = self.pc.upgrade()?;
         pc.dtls_transport().ice_transport().get_selected_candidate_pair().await
+    }
+}
+
+impl PeerVideo {
+    // A mesma condição na reserva inicial, no hello e na retirada de RTP.
+    fn can_leave_light(&self, host: &Host) -> bool {
+        self.profile == Light
+            && self.active(&host.light_generation)
+            && self.lab.light_epoch == Some(self.epoch.load(Ordering::Acquire))
+            && self.can_request(Light)
+            && self.pending.is_none()
+            && self.loan_until.is_none()
+            && self.live.as_ref().is_none_or(|live| {
+                live.ready(Instant::now())
+                    && self.incompatible
+                    && !self.can_request(Main)
+                    && !self.evidence.suspect()
+                    && !self.full_in_window
+                    && self.negative_until.is_none_or(|end| host.video_now() >= end)
+            })
     }
 }
 
 impl Host {
     // A concessão vale para mídia ativa. Um escritor em retirada continua
     // integralmente em charged_kbps, inclusive se seu Peer já saiu da sala.
-    // As duas condições são simultâneas: total <= 32.000 e
+    // As duas condições são simultâneas: total <= teto da sala e
     // total - retiradas <= concessão. Não aumentar a concessão dos peers.
     pub(in crate::rtc) fn retiring_data(&self, peers: &HashMap<String, Peer>) -> u32 {
-        let active = self
-            .fhd_viewer
-            .as_ref()
-            .and_then(|id| peers.get(id))
-            .and_then(|p| p.video.as_ref())
-            .filter(|v| v.lab.mode == LabMode::Data)
-            .map_or(0, |v| v.lab.rate);
-        self.data_kbps.load(Ordering::Relaxed) - active
+        let total = self.data_kbps.load(Ordering::Relaxed);
+        if total == 0 {
+            return 0;
+        }
+        let active: u32 =
+            peers.values().filter_map(|p| p.video.as_ref()).map(|v| v.lab.active_rate()).sum();
+        total - active
     }
 
     pub(in crate::rtc) fn rtp_budget(&self, peers: &HashMap<String, Peer>, common: u32) -> u32 {
-        (common + self.retiring_data(peers)).min(UPLOAD_BUDGET_KBPS)
+        if common >= UPLOAD_BUDGET_KBPS {
+            UPLOAD_BUDGET_KBPS
+        } else {
+            (common + self.retiring_data(peers)).min(UPLOAD_BUDGET_KBPS)
+        }
     }
 
     // Não reaproveitar a folga transitória entre a autorização e o próximo
@@ -252,9 +338,23 @@ impl Host {
     }
 
     fn fhd_spare(&self, peers: &HashMap<String, Peer>, id: &str) -> u32 {
-        self.spare_after_grants(peers, id, self.common_kbps.load(Ordering::Relaxed))
+        let budget = self.rtp_budget(peers, self.common_kbps.load(Ordering::Relaxed));
+        let spare = self.spare_after_grants(peers, id, budget);
+        // Um Main via relay compartilha o mesmo encoder. Não expulsá-lo para
+        // instalar uma cópia de dados acima do seu teto.
+        if self.adaptive_delivery
+            && peers
+                .values()
+                .filter_map(|p| p.video.as_ref())
+                .any(|v| v.selected != Some(false) && v.grant[0] > 0)
+        {
+            spare.min(RELAY_CEILING_KBPS)
+        } else {
+            spare
+        }
     }
 
+    #[cfg(test)]
     pub(in crate::rtc) fn check_fhd_plan(
         &self,
         peers: &mut HashMap<String, Peer>,
@@ -312,9 +412,6 @@ impl Host {
             else {
                 return false;
             };
-            if !self.t7 && !loopback(&pair) {
-                return false;
-            }
             let allowed = peer.permits_data(&pair);
             let Some(v) = peer.video.as_mut() else { return false };
             let Some(stream) = v.router.streams[0] else {
@@ -323,16 +420,11 @@ impl Host {
                 }
                 return false;
             };
-            let rate = v.lab.main_rate.max(v.lab.configured);
+            let rate = v.lab.required_rate();
             if v.lab.mode != LabMode::Rtp
                 || v.lab.residual
                 || !allowed
-                || v.profile != Light
-                || !v.active(&self.light_generation)
-                || v.lab.light_epoch != Some(v.epoch.load(Ordering::Acquire))
-                || !v.can_request(Light)
-                || v.pending.is_some()
-                || v.loan_until.is_some()
+                || !v.can_leave_light(self)
                 || self.probe.lock().unwrap().owner().is_some()
                 || stream.format != (1920, 1080, 60)
                 || v.lab.main_rate < crate::bitrate::FLOOR_KBPS
@@ -342,7 +434,8 @@ impl Host {
             }
             let Some(epoch) = v.lab.epoch.checked_add(1) else { return false };
             v.lab = Switch {
-                remote_timing: self.remote_lab,
+                #[cfg(test)]
+                remote_timing: self.remote_lab || self.adaptive_delivery,
                 mode: LabMode::Preparing,
                 pair: Some(pair),
                 sps: Some(stream.sps),
@@ -361,6 +454,7 @@ impl Host {
                 epoch,
                 stream,
                 channels,
+                #[cfg(test)]
                 gate: self.gate.clone(),
                 wake: v.lab.wake.clone(),
                 light: v.grant[1],
@@ -379,6 +473,7 @@ struct DataWriter {
     epoch: u32,
     stream: Stream,
     channels: Arc<Channels>,
+    #[cfg(test)]
     gate: Arc<quality_test::Gate>,
     wake: Arc<tokio::sync::Notify>,
     light: u32,
@@ -416,11 +511,19 @@ impl DataWriter {
 
     async fn authorized(&self) -> bool {
         let Some(host) = self.host.upgrade() else { return false };
-        if !host.t7 {
-            return true;
-        }
         let Some(pair) = self.channels.selected().await else { return false };
-        self.current(&mut host.lock()).is_some_and(|p| p.connected() && p.permits_data(&pair))
+        let mut peers = host.lock();
+        let spare = host.fhd_spare(&peers, &self.id);
+        self.current(&mut peers).is_some_and(|p| {
+            p.connected()
+                && p.permits_data(&pair)
+                && p.video.as_ref().is_some_and(|v| {
+                    v.lab.mode == LabMode::Preparing
+                        && v.can_leave_light(&host)
+                        && v.lab.required_rate() <= spare
+                        && v.router.streams[0] == Some(self.stream)
+                })
+        })
     }
 
     async fn step(&mut self, host: &Host) -> Result<Option<Pending>> {
@@ -428,7 +531,10 @@ impl DataWriter {
         let pair = self.channels.selected().await.ok_or_else(|| anyhow::anyhow!("route"))?;
         let ready = self.channels.ready(self.epoch);
         let mut peers = host.lock();
-        ensure!(host.charged_kbps(&peers) <= host.common_kbps.load(Ordering::Relaxed));
+        ensure!(
+            host.charged_kbps(&peers)
+                <= host.rtp_budget(&peers, host.common_kbps.load(Ordering::Relaxed))
+        );
         let spare = host.fhd_spare(&peers, &self.id);
         let peer = self
             .current(&mut peers)
@@ -441,20 +547,16 @@ impl DataWriter {
             v.bound()
                 && v.router.streams[0] == Some(self.stream)
                 && v.lab.mode != LabMode::Returning
-                && v.lab.main_rate <= v.lab.rate
                 && host.probe.lock().unwrap().owner().is_none()
         );
         if v.lab.mode == LabMode::Preparing {
             ensure!(now.saturating_duration_since(v.lab.progress.unwrap()) < STALL, "preparo");
+            // O hello negocia o SPS, não congela a taxa. Conferir a rampa
+            // atual antes do corte e de novo se havia uma escrita RTP em voo.
+            v.lab.rate = v.lab.required_rate();
             ensure!(v.lab.rate <= spare);
             if !v.lab.cut {
-                ensure!(
-                    v.profile == Light
-                        && v.active(&host.light_generation)
-                        && v.loan_until.is_none()
-                        && v.pending.is_none()
-                        && v.can_request(Light)
-                );
+                ensure!(v.can_leave_light(host));
                 if !ready {
                     return Ok(None);
                 }
@@ -484,7 +586,7 @@ impl DataWriter {
             let au = batch.last;
             let received = batch.received;
             let previous = lab.progress.unwrap();
-            let gap = if lab.remote_timing {
+            let gap = if lab.track_progress() {
                 batch.max_gap.max(batch.first_received.saturating_duration_since(previous))
             } else {
                 received.saturating_duration_since(previous)
@@ -493,16 +595,21 @@ impl DataWriter {
                 lab.cancel("stall");
                 return;
             }
-            lab.ack = Some(au.seq);
             lab.progress = Some(received);
-            let age = received.saturating_duration_since(au.at);
-            lab.ack_age = Some(age);
-            lab.peak_ack_age = lab.peak_ack_age.max(Some(batch.max_age));
+            #[cfg(test)]
+            {
+                lab.ack = Some(au.seq);
+                lab.ack_age = Some(received.saturating_duration_since(au.at));
+                lab.peak_ack_age = lab.peak_ack_age.max(Some(batch.max_age));
+            }
             // Uma apresentação da rodada anterior ainda confirma progresso,
             // mas a captura ou o escritor já contabilizou aquela espera.
             if au.delay_round == lab.delays {
-                if lab.remote_timing {
-                    lab.peak_pending = lab.peak_pending.max(batch.expired_pending);
+                if lab.track_progress() {
+                    #[cfg(test)]
+                    {
+                        lab.peak_pending = lab.peak_pending.max(batch.expired_pending);
+                    }
                     skipped = batch.expired_pending.is_some();
                     late = batch.max_wait > LAG;
                 } else {
@@ -510,11 +617,15 @@ impl DataWriter {
                 }
             }
         }
+        let track_progress = lab.track_progress();
         let mut current = s.sent.iter().filter(|au| au.delay_round == lab.delays);
         let stalled_motion = current.next().is_some_and(|au| {
             let age = now.saturating_duration_since(au.at);
-            lab.peak_pending = lab.peak_pending.max(Some(age));
-            let wait = if lab.remote_timing { s.progress_wait(*au, now) } else { age };
+            #[cfg(test)]
+            {
+                lab.peak_pending = lab.peak_pending.max(Some(age));
+            }
+            let wait = if track_progress { s.progress_wait(*au, now) } else { age };
             wait > LAG && current.next().is_some()
         });
         if now.saturating_duration_since(lab.progress.unwrap()) >= STALL {
@@ -523,12 +634,12 @@ impl DataWriter {
             s.sent.clear();
             // O atraso já invalida a cadeia e solicita uma chave. Não deixar
             // o pedido simultâneo descartar a chave na próxima inspeção.
-            if lab.remote_timing {
+            if lab.track_progress() {
                 s.need_idr = false;
             }
             lab.late(host, now, if late { Delay::Ack } else { Delay::Pending });
         } else if std::mem::take(&mut s.need_idr)
-            && !(lab.remote_timing
+            && !(lab.track_progress()
                 && (writing_key || lab.queue.front().is_some_and(|p| p.frame.keyframe)))
         {
             // A captura pode ter recuperado a fila ou o escritor já estar
@@ -538,11 +649,10 @@ impl DataWriter {
     }
 
     async fn buffered(&self) -> usize {
-        self.channels
-            .video
-            .buffered_amount()
-            .await
-            .max(self.gate.data_buffer.load(Ordering::Acquire) as usize)
+        let amount = self.channels.video.buffered_amount().await;
+        #[cfg(test)]
+        let amount = amount.max(self.gate.data_buffer.load(Ordering::Acquire) as usize);
+        amount
     }
 
     async fn write(&self, host: &Host, pending: Pending) -> Result<()> {
@@ -559,7 +669,10 @@ impl DataWriter {
             ensure!(self.channels.ready(self.epoch));
             let slow = {
                 let mut peers = host.lock();
-                ensure!(host.charged_kbps(&peers) <= host.common_kbps.load(Ordering::Relaxed));
+                ensure!(
+                    host.charged_kbps(&peers)
+                        <= host.rtp_budget(&peers, host.common_kbps.load(Ordering::Relaxed))
+                );
                 let v = self
                     .current(&mut peers)
                     .filter(|p| p.connected() && p.permits_data(&pair))
@@ -580,18 +693,22 @@ impl DataWriter {
                 // ter vencido esta chave. Depois, atender ao pedido mesmo
                 // se o escritor ainda estiver com os últimos fragmentos.
                 let writing_key = frame.keyframe
-                    && pending.chain == lab.chain
+                    && (pending.chain == lab.chain || lab.resident_key)
                     && first_write.is_none_or(|at| now.saturating_duration_since(at) < ASSEMBLY);
                 self.progress(host, lab, now, writing_key);
                 ensure!(lab.mode == LabMode::Data);
-                if lab.expired(host, now) || pending.chain != lab.chain {
+                if lab.expired(host, now) || (pending.chain != lab.chain && !lab.resident_key) {
                     return Ok(());
                 }
-                lab.buffered = amount;
+                #[cfg(test)]
+                {
+                    lab.buffered = amount;
+                }
                 lab.slow = amount >= if lab.slow { 64 * 1024 } else { 256 * 1024 };
                 if !lab.slow && parts.is_none() {
                     ensure!(v.last_queued.is_none_or(|last| frame.time > last));
                     parts = Some(self.channels.session.lock().unwrap().admit(au)?);
+                    lab.resident_key = v.live.is_some() && frame.keyframe;
                     first_write = Some(now);
                     v.last_queued = Some(frame.time);
                 }
@@ -618,6 +735,7 @@ impl DataWriter {
                 });
             }
             ensure!(timeout(LAG, self.channels.video.send(&packet)).await?? == packet.len());
+            #[cfg(test)]
             if host.gate.data_hold.swap(false, Ordering::AcqRel) {
                 host.gate.data_entered.notify_one();
                 timeout(STALL, host.gate.data_release.notified()).await?;
@@ -625,8 +743,13 @@ impl DataWriter {
             if last {
                 let mut peers = host.lock();
                 if let Some(v) = self.current(&mut peers).and_then(|p| p.video.as_mut()) {
-                    v.lab.sent += 1;
-                    if pending.chain == v.lab.chain {
+                    v.lab.key_sent |= frame.keyframe;
+                    #[cfg(test)]
+                    {
+                        v.lab.sent += 1;
+                    }
+                    let completed_key = std::mem::take(&mut v.lab.resident_key);
+                    if pending.chain == v.lab.chain || completed_key {
                         v.lab.waiting_since = v.lab.queue.front().map(|p| p.at);
                     }
                 }
@@ -641,7 +764,7 @@ impl DataWriter {
             && let Some(v) = self.current(&mut host.lock()).and_then(|p| p.video.as_mut())
         {
             v.lab.cancel("stopped");
-            if v.lab.remote_timing
+            if v.lab.track_progress()
                 && let Some(reason @ ("lag" | "stall")) = v.lab.reason
             {
                 stop["reason"] = json!(reason);
@@ -665,6 +788,9 @@ impl DataWriter {
             }
             if let Some(peer) = self.current(&mut peers) {
                 let v = peer.video.as_mut().unwrap();
+                if let Some(live) = &mut v.live {
+                    live.finished(Instant::now());
+                }
                 v.lab.mode = LabMode::Rtp;
                 v.lab.residual = !drained;
                 v.lab.rate = 0;

@@ -1,0 +1,286 @@
+//! Autorização bilateral da conexão normal. A resposta é somente a metade
+//! remota da prova: o escritor sempre consulta o transporte local de novo.
+use super::*;
+use tokio::time::{MissedTickBehavior, interval, timeout};
+use webrtc::{
+    dtls_transport::dtls_transport_state::RTCDtlsTransportState,
+    ice_transport::{ice_protocol::RTCIceProtocol, ice_transport_state::RTCIceTransportState},
+};
+
+const PERIOD: Duration = Duration::from_millis(500);
+const LEASE: Duration = Duration::from_millis(1500);
+
+pub(in crate::rtc) struct Live {
+    generation: u64,
+    round: u64,
+    pair: Option<RTCIceCandidatePair>,
+    pending: VecDeque<(u64, Instant)>,
+    verified: Option<Instant>,
+    pub(in crate::rtc) economy: bool,
+    retry: Retry,
+    stable_since: Option<Instant>,
+}
+
+fn direct(pair: &RTCIceCandidatePair) -> bool {
+    [&pair.local, &pair.remote].iter().all(|c| {
+        matches!(c.typ, RTCIceCandidateType::Host | RTCIceCandidateType::Srflx)
+            && c.protocol == RTCIceProtocol::Udp
+            && c.component == 1
+            && c.port != 0
+            && !c.address.is_empty()
+    })
+}
+
+impl Live {
+    pub(in crate::rtc) fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            round: 0,
+            pair: None,
+            pending: VecDeque::new(),
+            verified: None,
+            economy: false,
+            retry: Retry::default(),
+            stable_since: None,
+        }
+    }
+
+    pub(in crate::rtc) fn invalidate(&mut self) {
+        self.pending.clear();
+        self.verified = None;
+        self.stable_since = None;
+        self.pair = None;
+    }
+
+    pub(in crate::rtc) fn observe(&mut self, pair: Option<&RTCIceCandidatePair>) {
+        if self.pair.as_ref() != pair {
+            self.invalidate();
+            self.pair = pair.cloned();
+        }
+    }
+
+    // Até três desafios podem estar simultaneamente dentro da validade.
+    // Trocar o par invalida todos, inclusive se o ICE voltar ao par anterior.
+    pub(in crate::rtc) fn check(
+        &mut self,
+        pair: Option<&RTCIceCandidatePair>,
+        now: Instant,
+    ) -> Option<u64> {
+        self.observe(pair);
+        if self.round >= (1 << 53) - 1 {
+            self.invalidate();
+            return None;
+        }
+        self.round += 1;
+        while self.pending.len() >= 3
+            || self.pending.front().is_some_and(|&(_, at)| now - at >= LEASE)
+        {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((self.round, now));
+        Some(self.round)
+    }
+
+    pub(in crate::rtc) fn reply(&mut self, generation: u64, msg: &Value, now: Instant) {
+        if self.generation != generation || msg["type"] != "route_status" {
+            return;
+        }
+        let Some(round) = msg["round"].as_u64() else { return };
+        let Some(i) = self.pending.iter().position(|&(n, _)| n == round) else { return };
+        let sent = self.pending[i].1;
+        self.pending.drain(..=i);
+        if now - sent >= LEASE {
+            return;
+        }
+        let preference = msg["preference"].as_str();
+        if matches!(preference, Some("light" | "auto"))
+            && msg["direct"].is_boolean()
+            && msg["full"].is_boolean()
+        {
+            self.economy = preference == Some("light");
+        }
+        let authorized = preference == Some("auto")
+            && msg["direct"] == true
+            && msg["full"] == true
+            && self.pair.as_ref().is_some_and(direct);
+        if !authorized || self.verified.is_none_or(|at| now - at >= LEASE) {
+            self.stable_since = authorized.then_some(now);
+        }
+        self.verified = authorized.then_some(sent);
+    }
+
+    pub(in crate::rtc) fn allowed(
+        &self,
+        generation: u64,
+        pair: &RTCIceCandidatePair,
+        now: Instant,
+    ) -> bool {
+        self.generation == generation
+            && !self.economy
+            && self.verified.is_some_and(|at| now - at < LEASE)
+            && self.pair.as_ref() == Some(pair)
+            && direct(pair)
+    }
+
+    pub(super) fn ready(&self, now: Instant) -> bool {
+        self.retry.ready(now) && self.stable_since.is_some_and(|at| now - at >= PERIOD)
+    }
+
+    pub(super) fn finished(&mut self, now: Instant) {
+        if self.stable_since.is_some_and(|at| now - at >= Duration::from_secs(30)) {
+            self.retry.recovered();
+        }
+        self.retry.failed(now, VideoProfile::Main);
+        self.invalidate();
+    }
+
+    // A cópia participa da audiência Main, mas sua reserva é do escritor.
+    pub(in crate::rtc) fn candidate(
+        id: &str,
+        generation: u64,
+        rate: u32,
+    ) -> rtc_priority::Candidate {
+        rtc_priority::Candidate {
+            id: id.into(),
+            generation,
+            fixed_main_kbps: rate,
+            direct: true,
+            main: true,
+            known_main: true,
+            light: Some(false),
+            active: Some(VideoProfile::Main),
+            protected: true,
+            stable: true,
+            prefer_light: false,
+            negative: false,
+            target: None,
+            proof: 0,
+            main_block: None,
+            probe_block: None,
+        }
+    }
+}
+
+impl Peer {
+    pub(super) fn transport_connected(
+        &self,
+        connection: &std::sync::Weak<RTCPeerConnection>,
+    ) -> bool {
+        let Some(pc) = &self.pc else { return false };
+        let dtls = pc.dtls_transport();
+        self.connected()
+            && Arc::as_ptr(pc) == connection.as_ptr()
+            && dtls.state() == RTCDtlsTransportState::Connected
+            && matches!(
+                dtls.ice_transport().state(),
+                RTCIceTransportState::Connected | RTCIceTransportState::Completed
+            )
+    }
+
+    pub(in crate::rtc) fn permits_data(&self, pair: &RTCIceCandidatePair) -> bool {
+        let Some(video) = &self.video else { return false };
+        if let Some(live) = &video.live {
+            return video.selected == Some(false)
+                && live.allowed(self.generation, pair, Instant::now())
+                && video.fhd.as_ref().is_some_and(|c| {
+                    c.open() && self.transport_connected(&c.pc) && video.lab.accepts(c)
+                })
+                && video.binding.lock().unwrap().paused.as_ref().is_some_and(|paused| !paused());
+        }
+        #[cfg(test)]
+        return self.permits_lab_data(pair);
+        #[cfg(not(test))]
+        false
+    }
+}
+
+impl Host {
+    pub(crate) fn enable_adaptive_delivery(&mut self) {
+        self.adaptive_delivery = true;
+    }
+
+    pub(in crate::rtc) fn revoke_excess_data(&self, peers: &mut HashMap<String, Peer>) {
+        if !self.adaptive_delivery || self.data_kbps.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut used = self.charged_kbps(peers) - self.retiring_data(peers);
+        let common = self.common_kbps.load(Ordering::Relaxed);
+        if used > common {
+            let mut active: Vec<_> = peers
+                .values_mut()
+                .filter_map(|p| {
+                    let v = p.video.as_mut()?;
+                    (v.lab.active_rate() > 0).then_some((p.generation, &mut v.lab))
+                })
+                .collect();
+            active.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
+            for (_, switch) in active {
+                used -= switch.active_rate();
+                switch.cancel("budget");
+                if used <= common {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn route_status(&self, id: &str, generation: u64, reply: &Value) {
+        let mut peers = self.lock();
+        let Some(peer) = peers.get_mut(id).filter(|p| p.generation == generation) else { return };
+        let Some(v) = &mut peer.video else { return };
+        let Some(live) = &mut v.live else { return };
+        live.reply(generation, reply, Instant::now());
+        if live.verified.is_none() {
+            v.lab.cancel("route");
+        }
+    }
+
+    // O Peer guarda o JoinHandle e encerra a rotina na substituição ou saída.
+    // Não esperar a consulta ICE dentro de callbacks da própria pilha.
+    pub(in crate::rtc) fn monitor_delivery(
+        self: &Arc<Self>,
+        id: String,
+        generation: u64,
+        channels: Arc<Channels>,
+    ) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticks = interval(PERIOD);
+            ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                match channels.control.ready_state() {
+                    RTCDataChannelState::Open => {}
+                    RTCDataChannelState::Closing | RTCDataChannelState::Closed => break,
+                    _ => continue,
+                }
+                let pair = channels.selected().await;
+                let Some(host) = weak.upgrade() else { break };
+                let (round, attempt) = {
+                    let mut peers = host.lock();
+                    let Some(peer) = peers.get_mut(&id).filter(|p| p.generation == generation)
+                    else {
+                        break;
+                    };
+                    let pair = pair.as_ref().filter(|_| peer.transport_connected(&channels.pc));
+                    let Some(v) = &mut peer.video else { break };
+                    let Some(live) = &mut v.live else { break };
+                    let now = Instant::now();
+                    let Some(round) = live.check(pair, now) else { break };
+                    let attempt = !v.lab.cut
+                        && v.incompatible
+                        && live.ready(now)
+                        && pair.is_some_and(|p| live.allowed(generation, p, now));
+                    (round, attempt)
+                };
+                let text = json!({"type":"route_check","round":round}).to_string();
+                if matches!(timeout(PERIOD, channels.control.send_text(text)).await, Ok(Ok(_)))
+                    && attempt
+                    && host.is_current(&id, generation)
+                {
+                    host.start_fhd(&id).await;
+                }
+            }
+        })
+    }
+}
