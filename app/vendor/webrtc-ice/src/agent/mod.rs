@@ -275,6 +275,9 @@ impl Agent {
             return Ok(());
         }
 
+        // Resolution may finish after a restart. Never associate that old
+        // announcement with an endpoint selected by the next ICE generation.
+        let generation = self.internal.remote_generation.load(Ordering::SeqCst);
         // If we have a mDNS Candidate lets fully resolve it before adding it locally
         if c.candidate_type() == CandidateType::Host && c.address().ends_with(".local") {
             if self.mdns_mode == MulticastDnsMode::Disabled {
@@ -297,7 +300,7 @@ impl Agent {
                     if let Ok(candidate) =
                         Self::resolve_and_add_multicast_candidate(mdns_conn, host_candidate).await
                     {
-                        ai.add_remote_candidate(&candidate).await;
+                        ai.add_announced_candidate(&candidate, generation).await;
                     }
                 }
             });
@@ -305,7 +308,7 @@ impl Agent {
             let ai = Arc::clone(&self.internal);
             let candidate = Arc::clone(c);
             tokio::spawn(async move {
-                ai.add_remote_candidate(&candidate).await;
+                ai.add_announced_candidate(&candidate, generation).await;
             });
         }
 
@@ -359,7 +362,7 @@ impl Agent {
 
     /// Returns the selected pair or nil if there is none
     pub fn get_selected_candidate_pair(&self) -> Option<Arc<CandidatePair>> {
-        self.internal.agent_conn.get_selected_pair()
+        self.internal.reported_pair.load_full()
     }
 
     /// Sets the credentials of the remote agent.

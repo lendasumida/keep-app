@@ -24,6 +24,46 @@ use crate::priority::PriorityAttr;
 use crate::use_candidate::UseCandidateAttr;
 
 #[tokio::test]
+async fn resolved_mdns_host_matches_only_its_own_udp_endpoint() -> Result<()> {
+    let (agent, _channels) = AgentInternal::new(&AgentConfig::default());
+    let config = CandidateHostConfig {
+        base_config: CandidateBaseConfig {
+            network: "udp".into(),
+            address: "keep-test.local".into(),
+            port: 32000,
+            component: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let host: Arc<dyn Candidate + Send + Sync> = Arc::new(config.new_candidate_host()?);
+    let endpoint: SocketAddr = "127.0.0.1:32000".parse().unwrap();
+    host.set_ip(&endpoint.ip())?;
+    assert_eq!(host.address(), "keep-test.local");
+    assert_eq!(host.addr(), endpoint);
+    agent.add_remote_candidate(&host).await;
+
+    let found = agent
+        .find_remote_candidate(NetworkType::Udp4, 1, endpoint)
+        .await
+        .expect("a resolved mDNS host should match the incoming UDP endpoint");
+    assert!(Arc::ptr_eq(&found, &host));
+    let rtcp = self::endpoint(CandidateType::Host, "127.0.0.1", 31000, "udp", 2);
+    assert!(!agent.validate_non_stun_traffic(&rtcp, endpoint).await);
+    for (network, addr) in [
+        (NetworkType::Udp4, "127.0.0.2:32000"),
+        (NetworkType::Udp4, "127.0.0.1:32001"),
+        (NetworkType::Tcp4, "127.0.0.1:32000"),
+    ] {
+        assert!(agent
+            .find_remote_candidate(network, 1, addr.parse().unwrap())
+            .await
+            .is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_pair_search() -> Result<()> {
     let config = AgentConfig::default();
     let a = Agent::new(config).await?;
@@ -2252,5 +2292,161 @@ async fn test_add_candidate_after_close_is_rejected() -> Result<()> {
         "socket still referenced after the rejected candidate was closed"
     );
 
+    Ok(())
+}
+
+type IceEndpoint = Arc<dyn Candidate + Send + Sync>;
+
+fn endpoint(
+    kind: CandidateType,
+    address: &str,
+    port: u16,
+    network: &str,
+    component: u16,
+) -> IceEndpoint {
+    let base_config = CandidateBaseConfig {
+        network: network.into(),
+        address: address.into(),
+        port,
+        component,
+        ..Default::default()
+    };
+    match kind {
+        CandidateType::Host => Arc::new(
+            CandidateHostConfig {
+                base_config,
+                ..Default::default()
+            }
+            .new_candidate_host()
+            .unwrap(),
+        ),
+        CandidateType::PeerReflexive => Arc::new(
+            CandidatePeerReflexiveConfig {
+                base_config,
+                ..Default::default()
+            }
+            .new_candidate_peer_reflexive()
+            .unwrap(),
+        ),
+        CandidateType::ServerReflexive => Arc::new(
+            CandidateServerReflexiveConfig {
+                base_config,
+                ..Default::default()
+            }
+            .new_candidate_server_reflexive()
+            .unwrap(),
+        ),
+        CandidateType::Relay => Arc::new(
+            CandidateRelayConfig {
+                base_config,
+                ..Default::default()
+            }
+            .new_candidate_relay()
+            .unwrap(),
+        ),
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn keep_late_udp_candidate_identifies_the_selected_endpoint_without_rerouting() -> Result<()>
+{
+    use CandidateType::{Host, PeerReflexive, Relay, ServerReflexive};
+    for kind in [Host, ServerReflexive] {
+        let agent = Agent::new(AgentConfig {
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            ..Default::default()
+        })
+        .await?;
+        let a = &agent.internal;
+        let local = endpoint(Host, "127.0.0.1", 34000, "udp", 1);
+        let seen = endpoint(PeerReflexive, "127.0.0.1", 31000, "udp", 1);
+        a.add_remote_candidate(&seen).await;
+        let selected = Arc::new(CandidatePair::new(local.clone(), seen.clone(), true));
+        a.set_selected_pair(Some(selected.clone())).await;
+        let reported = || agent.get_selected_candidate_pair().unwrap().remote.clone();
+        for other in [
+            endpoint(Host, "127.0.0.2", 31000, "udp", 1),
+            endpoint(Host, "127.0.0.1", 31001, "udp", 1),
+            endpoint(Host, "127.0.0.1", 31000, "tcp", 1),
+            endpoint(Host, "other.local", 31000, "udp", 2),
+        ] {
+            if other.address().ends_with(".local") {
+                other.set_ip(&seen.addr().ip())?;
+            }
+            a.add_remote_candidate(&other).await;
+            assert_eq!(reported().candidate_type(), PeerReflexive);
+        }
+        let named = if kind == Host {
+            let c = endpoint(Host, "keep-test.local", 31000, "udp", 1);
+            c.set_ip(&seen.addr().ip())?;
+            c
+        } else {
+            endpoint(kind, "127.0.0.1", 31000, "udp", 1)
+        };
+        a.add_remote_candidate(&named).await;
+        assert!(
+            Arc::ptr_eq(&reported(), &named),
+            "late {kind:?} must be correlated"
+        );
+        assert!(Arc::ptr_eq(
+            &a.agent_conn.get_selected_pair().unwrap(),
+            &selected
+        ));
+        let conflict = endpoint(Host, "different.local", 31000, "udp", 1);
+        conflict.set_ip(&seen.addr().ip())?;
+        a.add_remote_candidate(&conflict).await;
+        assert_eq!(
+            reported().candidate_type(),
+            PeerReflexive,
+            "ambiguous endpoints"
+        );
+        let relay = endpoint(Relay, "127.0.0.1", 31000, "udp", 1);
+        a.add_remote_candidate(&relay).await;
+        assert_eq!(reported().candidate_type(), Relay);
+        let changed = Arc::new(CandidatePair::new(
+            local,
+            endpoint(PeerReflexive, "127.0.0.2", 31500, "udp", 1),
+            true,
+        ));
+        a.set_selected_pair(Some(changed.clone())).await;
+        assert!(Arc::ptr_eq(&reported(), &changed.remote));
+        let old_generation = a.remote_generation.load(Ordering::SeqCst);
+        agent.restart(String::new(), String::new()).await?;
+        assert!(agent.get_selected_candidate_pair().is_none());
+        a.add_announced_candidate(&named, old_generation).await;
+        assert!(a.remote_candidates.lock().await.is_empty());
+        agent.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn keep_late_relay_takes_priority_over_a_previously_direct_candidate() -> Result<()> {
+    use CandidateType::{Host, Relay};
+    let agent = Agent::new(AgentConfig {
+        multicast_dns_mode: MulticastDnsMode::Disabled,
+        ..Default::default()
+    })
+    .await?;
+    let local = endpoint(Host, "127.0.0.1", 34000, "udp", 1);
+    let host = endpoint(Host, "keep-test.local", 31000, "udp", 1);
+    host.set_ip(&"127.0.0.1".parse().unwrap())?;
+    agent.internal.add_remote_candidate(&host).await;
+    agent
+        .internal
+        .set_selected_pair(Some(Arc::new(CandidatePair::new(local, host, true))))
+        .await;
+    let relay = endpoint(Relay, "127.0.0.1", 31000, "udp", 1);
+    agent.internal.add_remote_candidate(&relay).await;
+    assert_eq!(
+        agent
+            .get_selected_candidate_pair()
+            .unwrap()
+            .remote
+            .candidate_type(),
+        Relay
+    );
+    agent.close().await?;
     Ok(())
 }

@@ -56,9 +56,22 @@ impl Viewer {
         name: &str,
         high: bool,
     ) -> Self {
+        Self::connect_with_ice(host, signals, name, high, false).await
+    }
+
+    async fn connect_with_ice(
+        host: &Arc<Host>,
+        signals: &mut mpsc::UnboundedReceiver<Value>,
+        name: &str,
+        high: bool,
+        withhold: bool,
+    ) -> Self {
         let (tx, messages) = mpsc::channel(64);
         let (dc, mut control) = mpsc::channel(1);
-        let (pc, rtp) = connect_with_channels(host, signals, name, high, false, |pc| {
+        let (pc, rtp) = connect_with_channels(host, signals, name, high, withhold, |pc| {
+            if withhold {
+                pc.on_ice_candidate(Box::new(|_| Box::pin(async {})));
+            }
             pc.on_data_channel(Box::new(move |channel| {
                 let tx = tx.clone();
                 channel.on_message(Box::new(move |msg| {
@@ -1394,4 +1407,38 @@ async fn fhd_live_changed_source_updates_sps_while_rtp_is_cut() {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn fhd_live_only_recovers_after_matching_late_announcement() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect_with_ice(&host, &mut signals, FIRST, false, true).await;
+        let pc = host.lock()[FIRST].pc.clone().unwrap();
+        let dtls = pc.dtls_transport();
+        let ice = dtls.ice_transport();
+        let selected = ice.get_selected_candidate_pair().await.unwrap();
+        assert_eq!(selected.remote.typ, RTCIceCandidateType::Prflx);
+        host.send_video(Main, main_idr(0, 12000));
+        host.quality_feedback(12000, 12000, true, limits_for(15000)).await;
+        light(&host, 100);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+        for _ in 0..3 {
+            viewer.answer_check(true, "auto", true).await;
+        }
+        assert_eq!(host.data_kbps.load(Ordering::Relaxed), 0);
+        let answer = viewer.pc.local_description().await.unwrap();
+        let line = answer.sdp.lines().find_map(|s| s.strip_prefix("a=candidate:")).unwrap();
+        host.handle_signal(FIRST, json!({"candidate":{"candidate":format!("candidate:{line}")}}))
+            .await;
+        let hello = timeout(Duration::from_secs(4), viewer.hello()).await;
+        let after = ice.get_selected_candidate_pair().await.unwrap();
+        assert_eq!(after.remote.typ, RTCIceCandidateType::Host);
+        assert_eq!(after.remote.port, selected.remote.port);
+        assert!(hello.is_ok(), "rota direta comprovada deve habilitar a oferta");
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
 }

@@ -1,12 +1,27 @@
 # webrtc-ice 0.17.3 (cópia ajustada)
 
-Origem: crates.io, `webrtc-ice` 0.17.3, licença MIT OU Apache-2.0 (arquivos nesta pasta).
+Origem em crates.io, pacote `webrtc-ice` 0.17.3, sob licença MIT ou Apache-2.0.
+Os exemplos foram removidos do Cargo.toml.
 
-Única mudança no código, em `src/agent/agent_internal.rs` (procure por `keep-app`): no
-Windows, a leitura de um soquete UDP falha depois que um envio anterior gera um erro ICMP
-(porta fechada). A biblioteca encerrava a leitura de vez e a conexão nunca se completava, o
-que impedia o Firefox de assistir. Agora esses erros são ignorados. Os exemplos foram
-removidos do `Cargo.toml`.
+## Leitura UDP no Windows
 
-O teste `tests/closed_port.rs` cobre o caso. Ao atualizar o `webrtc`, remova esta pasta e o
-`[patch.crates-io]` se o teste passar sem eles.
+Uma porta fechada pode produzir um erro ICMP numa leitura UDP posterior.
+A biblioteca encerrava a leitura e o Firefox não conseguia conectar.
+O ajuste em agent_internal.rs ignora esse erro. O teste tests/closed_port.rs
+do app cobre o caso.
+
+## Identidade da rota selecionada
+
+Na busca, comparar o endereço já resolvido, a porta, a rede e o componente.
+Um nome mDNS preserva seu texto original mesmo depois de set_ip. Uma
+sondagem que chega antes do anúncio pode formar um par peer reflexive.
+
+O seletor e a escrita mantêm o par original. A consulta de rota e seu callback
+passam a reportar a identidade sinalizada quando houver correspondência única
+para o mesmo destino UDP. Um relay coincidente prevalece. Reiniciar o ICE
+descarta a associação e invalida resoluções assíncronas anteriores.
+
+Ao atualizar a dependência, verificar o teste de porta fechada, os testes
+keep_ e resolved_mdns_host no módulo agent_test da cópia e o teste
+fhd_live_only_recovers_after_matching_late_announcement no app antes de
+remover esta pasta ou a substituição em [patch.crates-io].

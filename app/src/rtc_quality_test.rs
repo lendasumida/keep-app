@@ -1019,7 +1019,6 @@ async fn connect_receiver(
     }
     let api = builder.build();
     let pc = api.new_peer_connection(RTCConfiguration::default()).await.unwrap();
-    setup(&pc);
     let (packets, stream) = mpsc::unbounded_channel();
     let (at, video_at) = mpsc::unbounded_channel();
     let (sound, audio) = mpsc::unbounded_channel();
@@ -1062,6 +1061,8 @@ async fn connect_receiver(
         Box::pin(async {})
     }));
 
+    // Permite ao receptor reter o anúncio ICE sem atrasar a conexão.
+    setup(&pc);
     let before = host.connected();
     host.offer_to(name.to_owned());
     let mut early = Vec::new();
