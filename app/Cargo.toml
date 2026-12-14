@@ -80,6 +80,7 @@ features = [
 # CorreÃ§Ã£o para o Windows; veja vendor/webrtc-ice/KEEP.md.
 [patch.crates-io]
 webrtc-ice = { path = "vendor/webrtc-ice" }
+webrtc-mdns = { path = "vendor/webrtc-mdns" }
 
 [profile.release]
 codegen-units = 1

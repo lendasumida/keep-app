@@ -388,6 +388,10 @@ async fn run(
     // There might be more than MAX_MESSAGE_RECORDS questions, so skip the rest
     let _ = p.skip_all_questions();
 
+    let header = p.header.header();
+    if !header.response || header.op_code != 0 || header.rcode != RCode::Success {
+        return;
+    }
     for _ in 0..=MAX_MESSAGE_RECORDS {
         let a = match p.answer_header() {
             Ok(a) => a,
@@ -399,9 +403,25 @@ async fn run(
             }
         };
 
-        if a.typ != DnsType::A && a.typ != DnsType::Aaaa {
+        // keep-app: answer_header leaves the cursor at RDATA. Consume every
+        // record, including unrelated answers. The response can arrive on a
+        // different interface (or address family) from the advertised endpoint.
+        let start = p.off;
+        if p.skip_answer().is_err() {
+            return;
+        }
+        if a.class.0 & 0x7fff != DNSCLASS_INET.0 || a.ttl == 0 {
             continue;
         }
+        let data = &p.msg[start..p.off];
+        let ip = match a.typ {
+            DnsType::A => <[u8; 4]>::try_from(data).ok().map(IpAddr::from),
+            DnsType::Aaaa => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),
+            _ => None,
+        };
+        let Some(ip) = ip.filter(|ip| !ip.is_unspecified() && !ip.is_multicast()) else {
+            continue;
+        };
 
         let mut qs = queries.lock().await;
         for j in (0..qs.len()).rev() {
@@ -410,7 +430,7 @@ async fn run(
                     .query_result_chan
                     .send(QueryResult {
                         answer: a.clone(),
-                        addr: src,
+                        addr: SocketAddr::new(ip, src.port()),
                     })
                     .await;
                 qs.remove(j);
