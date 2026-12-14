@@ -280,7 +280,12 @@ impl KeepApp {
             self.source_choices.retain(|(source, _)| source.id != closed);
         }
         let rejected = session.rejected_switches();
+        let switch_problem = session.video_switch_problem();
         let requested = session.video_choice();
+        let (_, quality) = session.quality();
+        self.config.resolution = quality.resolution;
+        self.config.fps = quality.fps;
+        self.config.max_bitrate_kbps = quality.max_bitrate_kbps;
         let (active, expected) = session.active_source();
         if let Some(index) = self.source_choices.iter().position(|(source, _)| {
             source.id == active && expected.as_ref().is_none_or(|s| s == source)
@@ -297,6 +302,6 @@ impl KeepApp {
             return;
         }
         self.live_stretch = self.config.stretch;
-        self.notify(SWITCH_FAILED);
+        self.notify(switch_problem.unwrap_or(SWITCH_FAILED));
     }
 }

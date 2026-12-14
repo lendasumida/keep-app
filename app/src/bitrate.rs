@@ -1,4 +1,4 @@
-//! Escolhe o bitrate do vídeo. Um único encode serve a todos, então vale o pior caso.
+//! Escolhe o bitrate de cada perfil e reparte a banda entre as cópias enviadas.
 
 /// Banda de envio dividida entre os espectadores (mesmo valor da versão web).
 pub const UPLOAD_BUDGET_KBPS: u32 = 32_000;
@@ -7,6 +7,140 @@ pub const FLOOR_KBPS: u32 = 1_200;
 /// Teto do vídeo enquanto alguém assiste por um relay TURN, que gasta a franquia da
 /// Cloudflare. É o valor do vídeo: áudio, protocolos e reenvios vão além dele.
 pub const RELAY_CEILING_KBPS: u32 = 8_000;
+pub(crate) const LIGHT_START_KBPS: u32 = 1_500;
+pub(crate) const LIGHT_CEILING_KBPS: u32 = 2_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum VideoProfile {
+    #[default]
+    Main,
+    Light,
+}
+
+impl VideoProfile {
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Main => 0,
+            Self::Light => 1,
+        }
+    }
+}
+
+/// Controle hist?rico para os testes de compara??o.
+#[cfg(test)]
+pub(crate) fn profile_ceilings(main: u32, light: u32) -> [u32; 2] {
+    let fair = UPLOAD_BUDGET_KBPS / main.saturating_add(light).max(1);
+    let light_ceiling = LIGHT_CEILING_KBPS.min(fair);
+    let remaining = UPLOAD_BUDGET_KBPS - light_ceiling.saturating_mul(light);
+    [remaining / main.max(1), light_ceiling]
+}
+
+#[derive(Default)]
+pub(crate) struct ProfileHealth {
+    low_rate: u8,
+    high_loss: u8,
+    healthy: u8,
+    next_trial: Option<std::time::Instant>,
+    last_estimate: Option<std::time::Instant>,
+    last_loss: Option<std::time::Instant>,
+    light_estimate: Option<u32>,
+}
+
+impl ProfileHealth {
+    pub(crate) fn report(
+        &mut self,
+        profile: VideoProfile,
+        estimate: Option<u32>,
+        loss: Option<f32>,
+        offer_kbps: u32,
+        now: std::time::Instant,
+    ) -> Option<VideoProfile> {
+        let expired = |at| now - at > std::time::Duration::from_secs(5);
+        if self.last_estimate.is_some_and(expired) {
+            self.low_rate = 0;
+            self.light_estimate = None;
+        }
+        if self.last_loss.is_some_and(expired) {
+            self.high_loss = 0;
+            self.healthy = 0;
+        }
+        // Sem carga leve, um REMB não mede capacidade e uma janela
+        // sem perda não prova recuperação. Perdas reais continuam válidas.
+        let silent = profile == VideoProfile::Light && offer_kbps == 0;
+        if silent && estimate.is_some_and(|rate| rate < LIGHT_START_KBPS) {
+            self.healthy = 0;
+        }
+        let estimate = estimate.filter(|_| !silent);
+        let loss = loss.filter(|&value| !silent || value >= 0.02);
+        if estimate.is_some() {
+            self.last_estimate = Some(now);
+        }
+        if loss.is_some() {
+            self.last_loss = Some(now);
+        }
+        let reference = match profile {
+            VideoProfile::Main => offer_kbps,
+            VideoProfile::Light => offer_kbps.min(LIGHT_START_KBPS),
+        };
+        let bad_rate = estimate.map(|kbps| u64::from(kbps) * 10 < u64::from(reference) * 7);
+        let bad_loss = loss.map(|loss| loss > 0.10);
+        if let Some(bad) = bad_rate {
+            self.low_rate = if bad { self.low_rate.saturating_add(1) } else { 0 };
+        }
+        if let Some(bad) = bad_loss {
+            self.high_loss = if bad { self.high_loss.saturating_add(1) } else { 0 };
+        }
+        if profile == VideoProfile::Light
+            && let Some(kbps) = estimate
+        {
+            self.light_estimate = Some(kbps);
+        }
+        if self.low_rate > 0 || self.light_estimate.is_some_and(|kbps| kbps < LIGHT_START_KBPS) {
+            self.healthy = 0;
+        } else if let Some(loss) = loss {
+            self.healthy = if loss < 0.02 { self.healthy.saturating_add(1) } else { 0 };
+        }
+        match profile {
+            VideoProfile::Main => self.failed(profile).then_some(VideoProfile::Light),
+            VideoProfile::Light => self.can_try_main(now).then_some(VideoProfile::Main),
+        }
+    }
+
+    pub(crate) fn degraded(&self) -> bool {
+        self.low_rate != 0 || self.high_loss != 0
+    }
+
+    pub(crate) fn failed(&self, profile: VideoProfile) -> bool {
+        // No leve, pausar só pelo REMB corta a carga que permitiria à
+        // estimativa subir. A taxa baixa ainda impede a promoção.
+        match profile {
+            VideoProfile::Main => self.high_loss >= 2 || self.low_rate >= 3,
+            VideoProfile::Light => self.high_loss >= 3,
+        }
+    }
+
+    pub(crate) fn stable(&self, now: std::time::Instant) -> bool {
+        self.healthy >= 15
+            && self.last_loss.is_some_and(|at| now - at <= std::time::Duration::from_secs(5))
+    }
+
+    pub(crate) fn can_try_main(&self, now: std::time::Instant) -> bool {
+        self.stable(now) && self.next_trial.is_none_or(|at| now >= at)
+    }
+
+    pub(crate) fn without_samples(&self) -> Self {
+        Self { next_trial: self.next_trial, ..Self::default() }
+    }
+
+    pub(crate) fn defer_trial(&mut self, now: std::time::Instant) {
+        self.next_trial = Some(now + std::time::Duration::from_secs(30));
+    }
+
+    pub(crate) fn reset(&mut self, now: std::time::Instant) {
+        *self = Self::default();
+        self.defer_trial(now);
+    }
+}
 const START_KBPS: u32 = 4_000;
 
 /// Abaixo disto por alguns segundos, o vídeo passa para menos quadros.
@@ -23,14 +157,26 @@ pub struct Feedback {
     pub viewers: u32,
     /// Novo teto de um navegador que percebeu congestionamento desde a última leitura.
     pub backoff_kbps: Option<u32>,
-    /// Maior fração de pacotes perdidos, de 0 a 1.
+    /// Maior fração de pacotes perdidos desde a última leitura, de 0 a 1.
     pub loss: f32,
+    /// Perda recente impede aumento, mas não justifica outro corte.
+    pub hold_increase: bool,
+    /// Fração dos quadros codificados que se perderam enquanto a fila de envio local
+    /// estava cheia desde a última leitura. É o aviso mais direto de que o envio não
+    /// está dando conta, mesmo sem perda na rede.
+    pub sender_drops: f32,
     /// Algum espectador conectado recebe o vídeo por um relay TURN.
     pub relayed: bool,
 }
 
-/// Cada sinal de congestionamento reduz no máximo até esta fração.
+pub(crate) const HOLD_LOSS: f32 = 0.02;
+
+/// O recuo pedido por um espectador reduz no máximo até esta fração do alvo de uma vez.
 const MAX_STEP_DOWN: f32 = 0.7;
+/// Quanto da fração descartada vira corte de bitrate, com limites por segundo.
+const DROP_STEP: f32 = 0.4;
+const MIN_DROP_STEP: f32 = 0.01;
+const MAX_DROP_STEP: f32 = 0.10;
 
 pub struct Controller {
     /// O limite escolhido por quem transmite; os tetos temporários não o alteram.
@@ -38,25 +184,45 @@ pub struct Controller {
     /// O teto da última leitura.
     ceiling: u32,
     current: f32,
+    upload_ceiling: u32,
 }
 
 impl Controller {
     pub fn new(max_kbps: u32) -> Self {
-        Self { max_kbps, ceiling: max_kbps, current: max_kbps.min(START_KBPS) as f32 }
+        Self {
+            max_kbps,
+            ceiling: max_kbps,
+            current: max_kbps.min(START_KBPS) as f32,
+            upload_ceiling: u32::MAX,
+        }
+    }
+
+    pub fn set_max_kbps(&mut self, max_kbps: u32) {
+        self.max_kbps = max_kbps;
+    }
+
+    pub(crate) fn set_upload_ceiling(&mut self, ceiling: u32) {
+        self.upload_ceiling = ceiling;
     }
 
     /// Chamado uma vez por segundo.
     pub fn update(&mut self, feedback: Feedback) -> u32 {
         let relay = if feedback.relayed { RELAY_CEILING_KBPS } else { u32::MAX };
         let ceiling = self.max_kbps.min(UPLOAD_BUDGET_KBPS / feedback.viewers.max(1)).min(relay);
-        let floor = FLOOR_KBPS.min(self.max_kbps);
-        self.ceiling = ceiling.max(floor);
+        let floor = FLOOR_KBPS.min(self.max_kbps).min(self.upload_ceiling);
+        self.ceiling = ceiling.max(floor).min(self.upload_ceiling);
         let ceiling = self.ceiling as f32;
 
         let limit = feedback.backoff_kbps.map(|kbps| kbps as f32).filter(|&l| l < self.current);
-        if feedback.loss > 0.10 {
-            self.current *= 1.0 - 0.5 * feedback.loss.min(1.0);
-        } else if feedback.loss < 0.02 && limit.is_none() {
+        let drops = feedback.sender_drops.clamp(0.0, 1.0);
+        let loss_cut = if feedback.loss > 0.10 { 0.5 * feedback.loss.min(1.0) } else { 0.0 };
+        let drop_cut =
+            if drops > 0.0 { (drops * DROP_STEP).clamp(MIN_DROP_STEP, MAX_DROP_STEP) } else { 0.0 };
+        // Os dois sinais descrevem o mesmo congestionamento: vale o corte maior, uma vez.
+        let cut = loss_cut.max(drop_cut);
+        if cut > 0.0 {
+            self.current *= 1.0 - cut;
+        } else if !feedback.hold_increase && feedback.loss < HOLD_LOSS && limit.is_none() {
             self.current *= 1.08;
         }
         if let Some(limit) = limit {
@@ -81,14 +247,32 @@ impl Controller {
 /// dois lados.
 #[derive(Default)]
 pub struct FrameRate {
+    format: (u32, u32, u32),
     reduced: bool,
     streak: u32,
 }
 
 impl FrameRate {
+    pub(crate) fn probe_floor(&self, width: u32, height: u32, fps: u32) -> u32 {
+        if self.probe_safe(FLOOR_KBPS, width, height, fps) { FLOOR_KBPS } else { REDUCE_BELOW_KBPS }
+    }
+    pub(crate) fn probe_safe(&self, kbps: u32, width: u32, height: u32, fps: u32) -> bool {
+        kbps >= FLOOR_KBPS
+            && (fps <= REDUCED_FPS
+                || kbps >= REDUCE_BELOW_KBPS
+                || (self.format == (width, height, fps) && self.reduced))
+    }
+
     /// Chamado uma vez por segundo. Devolve o teto de quadros por segundo; 0 usa o
     /// configurado.
-    pub fn update(&mut self, kbps: u32) -> u32 {
+    pub fn limit(&mut self, kbps: u32, width: u32, height: u32, configured_fps: u32) -> u32 {
+        let format = (width, height, configured_fps);
+        if self.format != format {
+            *self = Self { format, ..Self::default() };
+        }
+        if configured_fps <= REDUCED_FPS {
+            return 0;
+        }
         let (crossed, needed) = if self.reduced {
             (kbps >= RESTORE_FROM_KBPS, RESTORE_AFTER_SECONDS)
         } else {
@@ -107,6 +291,86 @@ impl FrameRate {
 mod tests {
     use super::*;
 
+    #[test]
+    fn profile_budget_accounts_for_copies_without_exceeding_the_upload() {
+        assert_eq!(profile_ceilings(2, 1), [15_000, 2_000]);
+        assert_eq!(profile_ceilings(3, 0), [10_666, 2_000]);
+        for main in 0..=50 {
+            for light in 0..=50 {
+                let [high, low] = profile_ceilings(main, light);
+                assert!(high * main + low * light <= UPLOAD_BUDGET_KBPS);
+            }
+        }
+    }
+
+    #[test]
+    fn a_poor_viewer_needs_fresh_reports_to_leave_the_main_profile() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let now = Instant::now();
+        let at = |second| now + Duration::from_secs(second);
+        assert_eq!(health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(0)), None);
+        assert_eq!(health.report(VideoProfile::Main, None, None, 8_000, at(1)), None);
+        assert_eq!(health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(2)), None);
+        assert_eq!(
+            health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(3)),
+            Some(VideoProfile::Light)
+        );
+        assert_eq!(health.report(VideoProfile::Main, None, None, 8_000, at(10)), None);
+    }
+
+    #[test]
+    fn fresh_bandwidth_reports_do_not_keep_old_loss_evidence_alive() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let now = Instant::now();
+        assert_eq!(health.report(VideoProfile::Main, None, Some(0.2), 8_000, now), None);
+        for second in 1..12 {
+            let at = now + Duration::from_secs(second);
+            assert_eq!(health.report(VideoProfile::Main, Some(8_000), None, 8_000, at), None);
+        }
+        assert_eq!(
+            health.report(
+                VideoProfile::Main,
+                None,
+                Some(0.2),
+                8_000,
+                now + Duration::from_secs(12)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_light_viewer_can_try_main_without_reporting_main_bandwidth() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let now = Instant::now();
+        health.reset(now);
+        for second in 1..30 {
+            assert_eq!(
+                health.report(
+                    VideoProfile::Light,
+                    Some(1_500),
+                    Some(0.0),
+                    10_000,
+                    now + Duration::from_secs(second),
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            health.report(
+                VideoProfile::Light,
+                Some(1_500),
+                Some(0.0),
+                10_000,
+                now + Duration::from_secs(30),
+            ),
+            Some(VideoProfile::Main)
+        );
+    }
+
     fn run(controller: &mut Controller, feedback: Feedback, seconds: u32) -> u32 {
         (0..seconds).map(|_| controller.update(feedback)).last().unwrap()
     }
@@ -114,7 +378,8 @@ mod tests {
     #[test]
     fn fewer_frames_only_after_a_lasting_drop() {
         let mut rate = FrameRate::default();
-        let mut feed = |kbps, seconds| (0..seconds).map(|_| rate.update(kbps)).last().unwrap();
+        let mut feed =
+            |kbps, seconds| (0..seconds).map(|_| rate.limit(kbps, 1280, 720, 60)).last().unwrap();
         assert_eq!(feed(1_500, 4), 0);
         assert_eq!(feed(5_000, 1), 0, "uma melhora zera a contagem");
         assert_eq!(feed(1_500, 5), 30);
@@ -122,6 +387,57 @@ mod tests {
         assert_eq!(feed(2_500, 60), 30);
         assert_eq!(feed(4_000, 9), 30);
         assert_eq!(feed(4_000, 1), 0);
+    }
+
+    #[test]
+    fn film_rate_hysteresis() {
+        let mut rate = FrameRate::default();
+        let (down, up) = (2_000, 3_200);
+        for _ in 0..4 {
+            assert_eq!(rate.limit(down - 1, 1920, 1080, 60), 0);
+        }
+        assert_eq!(rate.limit(down, 1920, 1080, 60), 0);
+        for _ in 0..4 {
+            assert_eq!(rate.limit(down - 1, 1920, 1080, 60), 0);
+        }
+        assert_eq!(rate.limit(down - 1, 1920, 1080, 60), 30);
+        for _ in 0..9 {
+            assert_eq!(rate.limit(up, 1920, 1080, 60), 30);
+        }
+        assert_eq!(rate.limit(up - 1, 1920, 1080, 60), 30);
+        for _ in 0..9 {
+            assert_eq!(rate.limit(up, 1920, 1080, 60), 30);
+        }
+        assert_eq!(rate.limit(up, 1920, 1080, 60), 0);
+    }
+
+    #[test]
+    fn manual_rate_change_resets_history() {
+        let mut rate = FrameRate::default();
+        for _ in 0..5 {
+            rate.limit(1200, 1920, 1080, 60);
+        }
+        for _ in 0..9 {
+            assert_eq!(rate.limit(4000, 1920, 1080, 60), 30);
+        }
+        for _ in 0..6 {
+            assert_eq!(rate.limit(1200, 1920, 1080, 30), 0);
+        }
+        for _ in 0..4 {
+            assert_eq!(rate.limit(1200, 1920, 1080, 60), 0);
+        }
+        assert_eq!(rate.limit(1200, 1920, 1080, 60), 30);
+    }
+
+    #[test]
+    fn rate_window_belongs_to_the_active_format() {
+        let mut rate = FrameRate::default();
+        for (w, h, fps) in [(1920, 1080, 60), (1280, 1080, 60), (1280, 720, 60), (1280, 720, 50)] {
+            for _ in 0..4 {
+                assert_eq!(rate.limit(1200, w, h, fps), 0);
+            }
+            assert_eq!(rate.limit(1200, w, h, fps), 30);
+        }
     }
 
     #[test]
@@ -167,7 +483,14 @@ mod tests {
         assert_eq!(run(&mut c, feedback, 30), 8_000);
     }
 
-    const DIRECT: Feedback = Feedback { viewers: 1, backoff_kbps: None, loss: 0.0, relayed: false };
+    const DIRECT: Feedback = Feedback {
+        viewers: 1,
+        backoff_kbps: None,
+        loss: 0.0,
+        hold_increase: false,
+        sender_drops: 0.0,
+        relayed: false,
+    };
     const RELAYED: Feedback = Feedback { relayed: true, ..DIRECT };
 
     #[test]
@@ -195,6 +518,19 @@ mod tests {
     }
 
     #[test]
+    fn a_new_limit_keeps_relay_and_does_not_restart_the_rate_controller() {
+        let mut c = Controller::new(12_000);
+        run(&mut c, RELAYED, 40);
+        c.set_max_kbps(7_000);
+        assert_eq!(c.update(RELAYED), 7_000);
+        assert_eq!(c.adjustment(8_000), Some(7_000));
+        c.set_max_kbps(20_000);
+        let first = c.update(RELAYED);
+        assert!(first > 7_000 && first < RELAY_CEILING_KBPS);
+        assert_eq!(run(&mut c, RELAYED, 30), RELAY_CEILING_KBPS);
+    }
+
+    #[test]
     fn congestion_and_the_upload_budget_still_apply_through_a_relay() {
         let mut c = Controller::new(20_000);
         let crowd = Feedback { viewers: 10, ..RELAYED };
@@ -203,6 +539,45 @@ mod tests {
         assert!(c.update(Feedback { loss: 0.3, ..RELAYED }) < 7_000);
         run(&mut c, RELAYED, 40);
         assert_eq!(c.update(Feedback { backoff_kbps: Some(100), ..RELAYED }), 5_600);
+    }
+
+    #[test]
+    fn local_send_drops_lower_the_rate_and_hold_the_climb() {
+        let mut c = Controller::new(20_000);
+        let clean = Feedback { viewers: 1, ..Default::default() };
+        assert_eq!(run(&mut c, clean, 40), 20_000);
+        let dropping = Feedback { viewers: 1, sender_drops: 0.5, ..Default::default() };
+        let first = c.update(dropping);
+        assert_eq!(first, 18_000, "meio descarte corta o máximo de 10%, sem subir antes");
+        let second = c.update(dropping);
+        assert_eq!(second, 16_200, "enquanto a fila descarta, continua descendo");
+        assert!(c.update(clean) > second, "sem descarte, volta a subir");
+    }
+
+    #[test]
+    fn loss_and_local_drops_use_the_stronger_cut_once() {
+        let mut c = Controller::new(20_000);
+        let clean = Feedback { viewers: 1, ..Default::default() };
+        assert_eq!(run(&mut c, clean, 40), 20_000);
+        let both = Feedback { viewers: 1, loss: 0.11, sender_drops: 1.0, ..Default::default() };
+        assert_eq!(c.update(both), 18_000, "o descarte local era maior que a perda");
+    }
+
+    #[test]
+    fn a_single_discarded_frame_cuts_little() {
+        let mut c = Controller::new(20_000);
+        let clean = Feedback { viewers: 1, ..Default::default() };
+        assert_eq!(run(&mut c, clean, 40), 20_000);
+        let single = Feedback { viewers: 1, sender_drops: 1.0 / 60.0, ..Default::default() };
+        let after = c.update(single);
+        assert_eq!(after, 19_800, "um quadro descartado corta o mínimo de 1%");
+    }
+
+    #[test]
+    fn local_send_drops_respect_the_floor() {
+        let mut c = Controller::new(20_000);
+        let dropping = Feedback { viewers: 1, sender_drops: 1.0, ..Default::default() };
+        assert_eq!(run(&mut c, dropping, 60), FLOOR_KBPS);
     }
 
     #[test]

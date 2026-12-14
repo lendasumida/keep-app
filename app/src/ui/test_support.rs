@@ -205,7 +205,10 @@ pub(super) fn sign_in(app: &mut KeepApp) {
 #[derive(Default)]
 pub(super) struct TrayLog {
     pub states: Vec<tray::State>,
+    pub viewers: Vec<Option<usize>>,
+    pub icon_missing: bool,
     pub hotkeys: Vec<Option<Hotkey>>,
+    pub microphone_hotkeys: Vec<Option<Hotkey>>,
     pub notices: Vec<String>,
     /// Se cada um dos avisos veio sem o som do Windows.
     pub quiet: Vec<bool>,
@@ -220,10 +223,23 @@ impl TrayControl for FakeTray {
         self.0.borrow_mut().states.push(state);
     }
 
+    fn set_viewers(&self, viewers: Option<usize>) {
+        self.0.borrow_mut().viewers.push(viewers);
+    }
+
+    fn is_available(&self) -> bool {
+        !self.0.borrow().icon_missing
+    }
+
     fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
         let mut log = self.0.borrow_mut();
         log.hotkeys.push(hotkey);
         !log.taken
+    }
+
+    fn set_microphone_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
+        self.0.borrow_mut().microphone_hotkeys.push(hotkey);
+        true
     }
 
     fn notify(&self, text: &str, silent: bool) {

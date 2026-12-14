@@ -1,0 +1,1236 @@
+use super::{FEEDBACK_TTL, ProfileHealth, Reports, VideoProfile};
+use crate::bitrate::{FLOOR_KBPS, LIGHT_CEILING_KBPS, LIGHT_START_KBPS, UPLOAD_BUDGET_KBPS};
+use std::time::{Duration, Instant};
+
+/// Uma instância por geração e perfil efetivo. Não transferir amostras entre perfis.
+pub(super) struct Evidence {
+    profile: VideoProfile,
+    health: ProfileHealth,
+    rates: [Option<u32>; 3],
+    last_rate: Option<Instant>,
+    last_loss: Option<Instant>,
+    full_cycles: u8,
+}
+
+impl Evidence {
+    pub(super) fn new(profile: VideoProfile) -> Self {
+        Self {
+            profile,
+            health: ProfileHealth::default(),
+            rates: [None; 3],
+            last_rate: None,
+            last_loss: None,
+            full_cycles: 0,
+        }
+    }
+
+    /// A oferta local só calibra a falha. A prova usa os REMBs e a parcela em qualified.
+    pub(super) fn observe(
+        &mut self,
+        now: Instant,
+        estimate: Option<u32>,
+        loss: Option<f32>,
+        full: bool,
+        offer: u32,
+    ) {
+        self.sample(now, estimate, loss, offer);
+        self.full_cycles = if full { self.full_cycles.saturating_add(1) } else { 0 };
+    }
+
+    fn sample(&mut self, at: Instant, estimate: Option<u32>, loss: Option<f32>, offer: u32) {
+        let estimate = estimate.filter(|_| self.last_rate.is_none_or(|last| at > last));
+        let loss = loss.filter(|_| self.last_loss.is_none_or(|last| at > last));
+        if let Some(rate) = estimate {
+            if self.last_rate.is_some_and(|last| at - last > FEEDBACK_TTL) {
+                self.rates = [None; 3];
+            }
+            self.last_rate = Some(at);
+            self.rates.rotate_left(1);
+            self.rates[2] = (self.profile != VideoProfile::Light || offer > 0).then_some(rate);
+        }
+        if loss.is_some() {
+            self.last_loss = Some(at);
+        }
+        self.health.report(self.profile, estimate, loss, offer, at);
+    }
+
+    /// Consumidor único de RTCP. Intercala a pior perda da janela por hora de chegada;
+    /// a fila só é avaliada uma vez, mesmo com vários REMBs no ciclo.
+    pub(super) fn consume(
+        &mut self,
+        reports: &mut Reports,
+        now: Instant,
+        full: bool,
+        offer: impl Fn(Instant) -> u32,
+    ) -> (Option<u32>, Option<f32>) {
+        let mut loss = reports.fresh_loss.take().filter(|&(_, at)| {
+            now - at <= FEEDBACK_TTL && self.last_loss.is_none_or(|last| at > last)
+        });
+        let window_loss = loss.map(|(value, _)| value);
+        let mut latest = None;
+        let transitions = [reports.light_drop.take(), reports.light_recovery.take()];
+        let estimates = std::mem::take(&mut reports.estimates);
+        if reports.fresh_estimate.take().is_some() {
+            for (rate, at) in transitions.into_iter().chain(estimates).flatten() {
+                if now - at > FEEDBACK_TTL || self.last_rate.is_some_and(|last| at <= last) {
+                    continue;
+                }
+                if loss.is_some_and(|(_, time)| time < at)
+                    && let Some((value, time)) = loss.take()
+                {
+                    self.sample(time, None, Some(value), offer(time));
+                }
+                self.sample(at, Some(rate), None, offer(at));
+                latest = Some(rate);
+            }
+        }
+        if let Some((value, at)) = loss {
+            self.sample(at, None, Some(value), offer(at));
+        }
+        self.observe(now, None, None, full, offer(now));
+        (latest, window_loss)
+    }
+
+    pub(super) fn qualified(&self, now: Instant, required: u32) -> bool {
+        required > 0
+            && self.can_promote(now)
+            && self.last_rate.is_some_and(|at| now - at <= FEEDBACK_TTL)
+            && self.rates.iter().all(|rate| rate.is_some_and(|kbps| kbps >= required))
+    }
+
+    pub(super) fn can_promote(&self, now: Instant) -> bool {
+        self.stable(now) && self.health.can_try_main(now)
+    }
+
+    pub(super) fn stable(&self, now: Instant) -> bool {
+        self.profile == VideoProfile::Light && self.recovered(now)
+    }
+
+    pub(super) fn recovered(&self, now: Instant) -> bool {
+        !self.suspect() && self.health.stable(now)
+    }
+
+    /// A carência pertence à geração; os relatórios, à entrega contínua.
+    pub(super) fn clear_samples(&mut self, profile: VideoProfile) {
+        *self = Self { health: self.health.without_samples(), ..Self::new(profile) };
+    }
+
+    pub(super) fn defer_trial(&mut self, now: Instant) {
+        self.health.defer_trial(now);
+    }
+
+    pub(super) fn promotion_failed(&mut self, now: Instant) {
+        *self = Self::new(VideoProfile::Light);
+        self.health.reset(now);
+    }
+
+    pub(super) fn suspect(&self) -> bool {
+        self.full_cycles > 0 || self.health.degraded()
+    }
+
+    pub(super) fn light_failed(&self) -> bool {
+        self.profile == VideoProfile::Light && self.failed()
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.full_cycles >= 2 || self.health.failed(self.profile)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Retry {
+    failures: usize,
+    until: Option<Instant>,
+}
+
+impl Retry {
+    pub(super) fn ready(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    pub(super) fn failed(&mut self, now: Instant, profile: VideoProfile) {
+        let delays = match profile {
+            VideoProfile::Main => [5, 10, 20, 30],
+            VideoProfile::Light => [1, 2, 3, 5],
+        };
+        self.until = Some(now + Duration::from_secs(delays[self.failures]));
+        self.failures = (self.failures + 1).min(delays.len() - 1);
+    }
+
+    pub(super) fn recovered(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BudgetInput {
+    pub(super) main: u32,
+    pub(super) light: u32,
+    pub(super) cap: u32,
+    pub(super) common: u32,
+    pub(super) loan: u32,
+}
+
+pub(super) struct Allocation {
+    pub(super) main_kbps: u32,
+    pub(super) light_kbps: u32,
+    pub(super) light_slots: u32,
+}
+
+pub(super) fn allocate(input: BudgetInput) -> Allocation {
+    let common = input.common.min(UPLOAD_BUDGET_KBPS);
+    // O chamador já autorizou apenas o déficit da sondagem.
+    let loan = input.loan.min(LIGHT_CEILING_KBPS);
+    let main_kbps = common
+        .saturating_sub(loan)
+        .checked_div(input.main)
+        .map(|share| share.min(input.cap))
+        .filter(|&rate| rate >= FLOOR_KBPS)
+        .unwrap_or(0);
+
+    // A divisão limita o produto a common e deixa o resto para o leve.
+    let remaining = common - main_kbps * input.main;
+    let light_slots = input.light.min(remaining / LIGHT_START_KBPS);
+    let light_kbps = remaining.checked_div(light_slots).unwrap_or(0).min(LIGHT_CEILING_KBPS);
+    Allocation { main_kbps, light_kbps, light_slots }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ProbeAccess {
+    Blocked(&'static str),
+    DiscoverLight,
+    Eligible,
+}
+
+pub(super) fn probe_access(
+    direct: bool,
+    main_ok: bool,
+    light_ok: Option<bool>,
+    recent_failure: bool,
+) -> ProbeAccess {
+    if !direct {
+        return ProbeAccess::Blocked("route");
+    }
+    if recent_failure {
+        return ProbeAccess::Blocked("health");
+    }
+    if !main_ok {
+        return ProbeAccess::Blocked("capacity");
+    }
+    match light_ok {
+        None => ProbeAccess::DiscoverLight,
+        Some(false) => ProbeAccess::Blocked("capacity"),
+        Some(true) => ProbeAccess::Eligible,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ProbeInput {
+    pub(super) generation: u64,
+    pub(super) eligible: bool,
+    pub(super) spare: u32,
+    pub(super) light_rate: u32,
+    pub(super) cadence_safe: bool,
+    pub(super) common_pressure: bool,
+}
+
+impl ProbeInput {
+    /// Simula antes de consultar FrameRate. Zero no principal veta a redução.
+    pub(super) fn preview(self, mut input: BudgetInput) -> Allocation {
+        input.loan = 0;
+        let normal = allocate(input);
+        let Some(loan) = self.deficit() else { return normal };
+        // Descontar do grupo protegido, não do limite comum: o cap pode
+        // já deixar parte do orçamento para leves e sobra normal.
+        input.cap = allocate(BudgetInput {
+            common: normal.main_kbps * input.main,
+            light: 0,
+            loan,
+            ..input
+        })
+        .main_kbps;
+        input.light = input.light.saturating_add(1);
+        let mut allocation = allocate(input);
+        allocation.light_kbps = allocation.light_kbps.min(self.rate());
+        allocation
+    }
+    // Zero indica a primeira cópia, não um formato ainda desconhecido.
+    fn rate(self) -> u32 {
+        if self.light_rate == 0 { LIGHT_START_KBPS } else { self.light_rate }
+    }
+
+    fn deficit(self) -> Option<u32> {
+        (self.eligible
+            && self.cadence_safe
+            && !self.common_pressure
+            && (LIGHT_START_KBPS..=LIGHT_CEILING_KBPS).contains(&self.rate())
+            && self.spare < self.rate())
+        .then(|| self.rate() - self.spare)
+    }
+}
+
+pub(super) enum ProbeOutcome {
+    Pending,
+    Qualified,
+    Cancelled,
+}
+
+#[derive(Default)]
+pub(super) struct RoomProbe {
+    started: Option<Instant>,
+    discovery_started: Option<Instant>,
+    active: Option<ProbeInput>,
+    waiting: Vec<u64>,
+}
+
+impl RoomProbe {
+    pub(super) fn discover(&mut self, now: Instant) -> bool {
+        if self.discovery_started.is_none_or(|t| now - t >= Duration::from_secs(60)) {
+            self.discovery_started = Some(now);
+        }
+        self.discovery_started.is_some_and(|t| now - t < Duration::from_secs(5))
+    }
+
+    /// Visão completa do ciclo, inclusive o dono, antes de processar qualificação.
+    pub(super) fn sync(&mut self, now: Instant, candidates: &[ProbeInput]) {
+        let mut ready: std::collections::BTreeMap<_, _> = candidates
+            .iter()
+            .copied()
+            .filter(|p| p.deficit().is_some())
+            .map(|p| (p.generation, p))
+            .collect();
+        if let Some(owner) = self.owner() {
+            self.finish(now, owner, ProbeOutcome::Pending);
+            if self.active.is_some() {
+                self.active = ready.remove(&owner);
+            }
+        }
+        self.waiting.retain(|g| ready.remove(g).is_some());
+        self.waiting.extend(ready.into_keys());
+    }
+
+    fn start_block(&self, now: Instant) -> Option<&'static str> {
+        if self.active.is_some() {
+            Some("occupied")
+        } else if self.started.is_some_and(|t| now.duration_since(t) < Duration::from_secs(60)) {
+            Some("cooldown")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn start(&mut self, now: Instant, input: ProbeInput) -> Option<u32> {
+        let loan = input.deficit()?;
+        if self.start_block(now).is_some()
+            || self.waiting.first().is_some_and(|&g| g != input.generation)
+        {
+            return None;
+        }
+        self.waiting.retain(|&g| g != input.generation);
+        self.started = Some(now);
+        self.active = Some(input);
+        Some(loan)
+    }
+
+    /// Só `true` autoriza considerar promoção. `owner` distingue pendência de revogação.
+    pub(super) fn finish(&mut self, now: Instant, generation: u64, outcome: ProbeOutcome) -> bool {
+        if self.owner() != Some(generation) {
+            return false;
+        }
+        let expired =
+            self.started.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(20));
+        if expired || !matches!(outcome, ProbeOutcome::Pending) {
+            self.active = None;
+        }
+        !expired && matches!(outcome, ProbeOutcome::Qualified)
+    }
+
+    pub(super) fn owner(&self) -> Option<u64> {
+        self.active.map(|p| p.generation)
+    }
+
+    pub(super) fn loan_kbps(&self) -> u32 {
+        self.active.and_then(ProbeInput::deficit).unwrap_or(0)
+    }
+
+    /// Grupo protegido e leves já admitidos, sem a cópia temporária.
+    pub(super) fn budget(&self, mut input: BudgetInput) -> Allocation {
+        input.loan = 0;
+        match self.active {
+            Some(p) => p.preview(input),
+            None => allocate(input),
+        }
+    }
+}
+
+// Retrato de uma geração. A ordem de entrada no HashMap nunca decide uma vaga.
+pub(super) struct Candidate {
+    pub main_block: Option<&'static str>,
+    pub probe_block: Option<&'static str>,
+    pub id: String,
+    pub generation: u64,
+    pub direct: bool,
+    pub main: bool,
+    pub known_main: bool,
+    pub light: Option<bool>,
+    pub active: Option<VideoProfile>,
+    pub protected: bool,
+    pub stable: bool,
+    pub prefer_light: bool,
+    pub negative: bool,
+    pub target: Option<VideoProfile>,
+    pub proof: u32,
+}
+
+pub(super) struct Plan {
+    pub ceilings: [u32; 2],
+    pub discovery: bool,
+    pub loan: Option<(u64, Instant)>,
+}
+
+impl RoomProbe {
+    pub(super) fn decide(
+        &mut self,
+        now: Instant,
+        room: &mut [Candidate],
+        limits: super::PolicyLimits,
+        pressure: bool,
+        qualified: impl Fn(&str, u32) -> bool,
+    ) -> Plan {
+        use VideoProfile::{Light, Main};
+        let common = limits.common.min(UPLOAD_BUDGET_KBPS);
+        let cap = limits.configured.min(common);
+        room.sort_by_key(|c| (!c.protected, c.active != Some(Main), c.generation));
+        let mut group = BudgetInput { main: 0, light: 0, cap, common, loan: 0 };
+        let mut spare = common;
+        // Um SPS desconhecido pode iniciar a sala, mas não tomar o lugar
+        // de um fluxo ativo. O Host solicita IDR mesmo sem conceder vaga.
+        let fallback_active = room.iter().any(|c| c.active == Some(Main) && !c.direct);
+        let light_active = room.iter().any(|c| c.active == Some(Light));
+        let protect = fallback_active || light_active;
+        let admit_main = |c: &Candidate| c.main && !c.prefer_light && (!protect || c.known_main);
+        for c in room.iter_mut() {
+            c.probe_block = None;
+            if c.main {
+                c.main_block = Some(if protect && !c.known_main {
+                    "format_unknown"
+                } else if c.prefer_light {
+                    "health"
+                } else {
+                    "budget"
+                });
+            }
+        }
+        // Somente participantes já confirmados ou a primeira tentativa.
+        for c in room.iter_mut().filter(|c| c.direct && admit_main(c)) {
+            if cap < FLOOR_KBPS || common / (group.main + 1) < FLOOR_KBPS {
+                continue;
+            }
+            let post = cap.min(common / (group.main + 1));
+            if !c.protected && spare < cap {
+                let veto = if pressure {
+                    Some("pressure")
+                } else if c.negative {
+                    Some("health")
+                } else if !c.known_main {
+                    Some("format_unknown")
+                } else if !qualified(&c.id, post) {
+                    Some("proof")
+                } else {
+                    None
+                };
+                if veto.is_some() {
+                    c.main_block = veto;
+                    continue;
+                }
+                if self.owner() == Some(c.generation)
+                    && !self.finish(now, c.generation, ProbeOutcome::Qualified)
+                {
+                    c.main_block = Some("expired");
+                    continue;
+                }
+                c.proof = post;
+            }
+            c.target = Some(Main);
+            c.main_block = None;
+            group.main += 1;
+            spare = common - post * group.main;
+        }
+        if group.main == 0 {
+            // Primeiro atender quem só aceita o principal e reservar o piso dos
+            // demais. A taxa das cópias Main é sempre única.
+            room.sort_by_key(|c| (c.light != Some(false), c.active != Some(Main), c.generation));
+            let reserve_light =
+                |c: &Candidate| c.light == Some(true) || (!protect && c.light.is_none());
+            let mut lights = room.iter().filter(|c| reserve_light(c)).count() as u32;
+            group.cap = cap.min(crate::bitrate::RELAY_CEILING_KBPS);
+            for c in room.iter_mut().filter(|c| admit_main(c)) {
+                if group.cap < FLOOR_KBPS || common / (group.main + 1) < FLOOR_KBPS {
+                    break;
+                }
+                if reserve_light(c) {
+                    lights -= 1;
+                }
+                group.main += 1;
+                c.target = Some(Main);
+                c.main_block = None;
+            }
+            if group.main > 0 {
+                let slots = lights.min((common - group.main * FLOOR_KBPS) / LIGHT_START_KBPS);
+                group.cap = group.cap.min((common - slots * LIGHT_START_KBPS) / group.main);
+            }
+        } else if cap <= crate::bitrate::RELAY_CEILING_KBPS {
+            for c in room.iter_mut().filter(|c| !c.direct && admit_main(c)) {
+                if spare < cap {
+                    break;
+                }
+                spare -= cap;
+                group.main += 1;
+                c.target = Some(Main);
+                c.main_block = None;
+            }
+        } else {
+            for c in room.iter_mut().filter(|c| !c.direct && admit_main(c)) {
+                c.main_block = Some("route");
+            }
+        }
+        let base = allocate(group);
+        spare = common - base.main_kbps * group.main;
+        room.sort_by_key(|c| {
+            (self.owner() == Some(c.generation), !c.stable, c.active != Some(Light), c.generation)
+        });
+        // Descobrir no encoder compartilhado antes de reduzir os leves ativos.
+        let mut discovery = false;
+        for c in room.iter_mut().filter(|c| c.target.is_none() && c.light != Some(false)) {
+            if spare < LIGHT_START_KBPS {
+                break;
+            }
+            if light_active && c.light.is_none() {
+                discovery = true;
+                continue;
+            }
+            spare -= LIGHT_START_KBPS;
+            group.light += 1;
+            c.target = Some(Light);
+        }
+        let ordinary = allocate(group);
+        debug_assert_eq!(ordinary.light_slots, group.light);
+        let rate = if group.light == 0 {
+            0
+        } else {
+            limits.light_rate.clamp(LIGHT_START_KBPS, ordinary.light_kbps)
+        };
+        spare = common - ordinary.main_kbps * group.main - rate * group.light;
+        discovery |= fallback_active
+            && !pressure
+            && room
+                .iter()
+                .any(|c| c.target.is_none() && (!c.main || c.prefer_light) && c.light.is_none());
+        let mut candidates = Vec::new();
+        for c in room.iter_mut().filter(|c| c.target.is_none() && group.main > 0) {
+            let access = probe_access(c.direct, c.known_main && c.main, c.light, c.negative);
+            if access == ProbeAccess::DiscoverLight
+                && !pressure
+                && self.started.is_none_or(|t| now - t >= Duration::from_secs(60))
+            {
+                discovery = true;
+            }
+            let mut p = ProbeInput {
+                generation: c.generation,
+                eligible: access == ProbeAccess::Eligible,
+                spare,
+                light_rate: rate,
+                cadence_safe: true,
+                common_pressure: pressure,
+            };
+            p.cadence_safe = p.preview(group).main_kbps >= limits.min_main_for_fps.max(FLOOR_KBPS);
+            c.probe_block = match access {
+                ProbeAccess::Blocked(reason) => Some(reason),
+                _ if pressure => Some("pressure"),
+                ProbeAccess::DiscoverLight => Some("discovery"),
+                _ if !p.cadence_safe => Some("cadence"),
+                _ if p.deficit().is_none() => Some("budget"),
+                _ => None,
+            };
+            candidates.push(p);
+        }
+        if let Some(owner) = self.owner()
+            && room.iter().any(|c| c.generation == owner && c.negative)
+        {
+            self.finish(now, owner, ProbeOutcome::Cancelled);
+        }
+        self.sync(now, &candidates);
+        for p in candidates {
+            if self.start(now, p).is_some() {
+                break;
+            }
+        }
+        let allocation = self.budget(group);
+        let loan = self.owner().map(|g| {
+            room.iter_mut().find(|c| c.generation == g).unwrap().target = Some(Light);
+            (g, self.started.unwrap() + Duration::from_secs(20))
+        });
+        // Só depois da escolha: o dono já tem destino, e os vetos individuais prevalecem.
+        if group.main > 0
+            && let Some(block) = self.start_block(now)
+        {
+            for c in room.iter_mut().filter(|c| c.target.is_none()) {
+                c.probe_block.get_or_insert(block);
+            }
+        }
+        let light = if discovery && group.light == 0 && loan.is_none() {
+            LIGHT_START_KBPS
+        } else {
+            allocation.light_kbps
+        };
+        Plan { ceilings: [allocation.main_kbps, light], discovery, loan }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use VideoProfile::{Light, Main};
+
+    fn candidate(generation: u64) -> ProbeInput {
+        ProbeInput {
+            generation,
+            eligible: true,
+            spare: 0,
+            light_rate: 0,
+            cadence_safe: true,
+            common_pressure: false,
+        }
+    }
+
+    #[test]
+    fn priority_probe_deficit_and_normal_retry() {
+        let now = Instant::now();
+        let p = candidate(1);
+        for (light_rate, spare, loan) in
+            [(2000, 500, 1500), (0, 0, 1500), (2000, 0, 2000), (1750, 100, 1650)]
+        {
+            let mut room = RoomProbe::default();
+            for blocked in [
+                ProbeInput { eligible: false, ..p },
+                ProbeInput { common_pressure: true, ..p },
+                ProbeInput { cadence_safe: false, ..p },
+                ProbeInput { spare: 1500, ..p },
+                ProbeInput { light_rate: 2000, spare: 2000, ..p },
+                ProbeInput { light_rate: 1499, ..p },
+                ProbeInput { light_rate: 2001, ..p },
+            ] {
+                assert_eq!(room.start(now, blocked), None);
+            }
+            assert_eq!(room.start(now, ProbeInput { light_rate, spare, ..p }), Some(loan));
+            assert_eq!(room.start(now, candidate(2)), None);
+            assert!(room.finish(now, 1, ProbeOutcome::Qualified));
+            assert_eq!(room.owner(), None);
+        }
+    }
+
+    #[test]
+    fn priority_probe_deadline_and_reconnection() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        for (ms, outcome, qualified) in [
+            (19999, ProbeOutcome::Qualified, true),
+            (20000, ProbeOutcome::Qualified, false),
+            (20001, ProbeOutcome::Qualified, false),
+            (20000, ProbeOutcome::Pending, false),
+            (100, ProbeOutcome::Cancelled, false),
+        ] {
+            let mut room = RoomProbe::default();
+            assert_eq!(room.start(now, candidate(1)), Some(1500));
+            assert!(!room.finish(at((ms - 1).min(19999)), 1, ProbeOutcome::Pending));
+            assert_eq!(room.owner(), Some(1));
+            assert_eq!(room.finish(at(ms), 1, outcome), qualified);
+            assert_eq!(room.owner(), None);
+            assert_eq!(room.start(at(59999), candidate(2)), None);
+            assert_eq!(room.start(at(60000), candidate(2)), Some(1500));
+            assert!(!room.finish(at(60001), 1, ProbeOutcome::Qualified));
+            assert_eq!(room.owner(), Some(2));
+        }
+    }
+
+    #[test]
+    fn priority_probe_queue_rotates_and_drops_disconnected_generations() {
+        let mut room = RoomProbe::default();
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        let [a, b, c, d] = [3, 4, 5, 6].map(candidate);
+        room.sync(now, &[c, b, a]);
+        assert_eq!(room.start(now, c), None);
+        assert_eq!(room.start(now, a), Some(1500));
+        assert!(!room.finish(at(20), 3, ProbeOutcome::Pending));
+        room.sync(at(20), &[a, c, d]);
+        room.sync(at(60), &[d, c, a]);
+        assert_eq!(room.start(at(60), a), None);
+        assert_eq!(room.start(at(60), c), Some(1500));
+        room.sync(at(61), &[a, d]);
+        assert_eq!(room.owner(), None);
+        assert_eq!(room.start(at(61), a), None);
+        assert_eq!(room.start(at(120), a), Some(1500));
+    }
+
+    #[test]
+    fn priority_probe_restore_current_group_and_preserve_existing_light() {
+        let now = Instant::now();
+        let p = candidate(1);
+        let budget = |main, cap, light| BudgetInput { main, cap, light, common: 32000, loan: 0 };
+        for changed in [
+            ProbeInput { eligible: false, ..p },
+            ProbeInput { common_pressure: true, ..p },
+            ProbeInput { cadence_safe: false, ..p },
+            ProbeInput { spare: 1500, ..p },
+        ] {
+            let mut room = RoomProbe::default();
+            room.start(now, p);
+            let a = room.budget(budget(2, 20000, 0));
+            assert_eq!((a.main_kbps, a.light_kbps, a.light_slots), (15250, 1500, 1));
+            room.sync(now, &[changed]);
+            assert_eq!(room.owner(), None);
+            assert_eq!(room.budget(budget(2, 20000, 0)).main_kbps, 16000);
+            assert_eq!(room.budget(budget(3, 20000, 0)).main_kbps, 10666);
+        }
+        let mut room = RoomProbe::default();
+        room.start(now, ProbeInput { light_rate: 2000, spare: 500, ..p });
+        let a = room.budget(budget(2, 14750, 1));
+        assert_eq!((a.main_kbps, a.light_kbps, a.light_slots), (14000, 2000, 2));
+    }
+
+    #[test]
+    fn priority_room_mixed_routes_reserve_main_only_first() {
+        let mut room: Vec<_> = (0..6)
+            .map(|g| Candidate {
+                main_block: None,
+                probe_block: None,
+                id: g.to_string(),
+                generation: g,
+                direct: false,
+                main: g != 0,
+                known_main: true,
+                light: Some(g != 5),
+                active: None,
+                protected: false,
+                stable: false,
+                prefer_light: false,
+                negative: false,
+                target: None,
+                proof: 0,
+            })
+            .collect();
+        let limits = super::super::PolicyLimits {
+            configured: 20000,
+            common: 32000,
+            light_rate: 1500,
+            min_main_for_fps: 2000,
+        };
+        let plan =
+            RoomProbe::default().decide(Instant::now(), &mut room, limits, false, |_, _| false);
+        assert_eq!(plan.ceilings, [6100, 1500]);
+        for c in room {
+            assert_eq!(c.target, Some(if c.generation == 0 { Light } else { Main }));
+        }
+    }
+
+    #[test]
+    fn priority_diagnostics_probe_queue() {
+        let mut probe = RoomProbe::default();
+        let t = Instant::now();
+        let limits = super::super::PolicyLimits {
+            configured: 20000,
+            common: 32000,
+            light_rate: 1500,
+            min_main_for_fps: 2000,
+        };
+        let minute = Duration::from_secs(60);
+        for (elapsed, owner, first, second) in [
+            (Duration::ZERO, Some(2), None, Some("occupied")),
+            (Duration::from_secs(1), Some(2), None, Some("occupied")),
+            (Duration::from_secs(5), None, Some("health"), Some("cooldown")),
+            (minute - Duration::from_nanos(1), None, Some("cooldown"), Some("cooldown")),
+            (minute, Some(3), Some("occupied"), None),
+        ] {
+            // O antigo dono volta à fila atrás de quem já aguardava.
+            let mut room = [4, 3, 2, 1, 0].map(|g| Candidate {
+                id: g.to_string(),
+                generation: g,
+                direct: g != 4,
+                main: true,
+                known_main: true,
+                light: Some(true),
+                active: (g < 2).then_some(Main),
+                protected: g < 2,
+                stable: false,
+                prefer_light: false,
+                negative: g == 2 && elapsed == Duration::from_secs(5),
+                target: None,
+                proof: 0,
+                main_block: None,
+                probe_block: None,
+            });
+            let plan = probe.decide(t + elapsed, &mut room, limits, false, |_, _| false);
+            let block = |g| room.iter().find(|c| c.generation == g).unwrap().probe_block;
+            assert_eq!(plan.loan.map(|(g, _)| g), owner);
+            assert_eq!(plan.ceilings, if owner.is_some() { [15250, 1500] } else { [16000, 0] });
+            assert_eq!(
+                (block(2), block(3), block(4)),
+                (first, second, Some("route")),
+                "{elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_room_retries_inconclusive_and_protects_normal_lights() {
+        let mut room: Vec<_> = (0..5)
+            .map(|g| Candidate {
+                main_block: None,
+                probe_block: None,
+                id: g.to_string(),
+                generation: g,
+                direct: true,
+                main: g < 2 || g == 4,
+                known_main: true,
+                light: Some(true),
+                active: if g < 2 {
+                    Some(Main)
+                } else if g < 4 {
+                    Some(Light)
+                } else {
+                    None
+                },
+                protected: g < 2,
+                stable: false,
+                prefer_light: false,
+                negative: false,
+                target: None,
+                proof: 0,
+            })
+            .collect();
+        let mut probe = RoomProbe::default();
+        let t = Instant::now();
+        let limits = super::super::PolicyLimits {
+            configured: 14125,
+            common: 32000,
+            light_rate: 1750,
+            min_main_for_fps: 2000,
+        };
+        for s in [0, 1, 20, 59, 60] {
+            for c in &mut room {
+                c.target = None;
+                if s > 0 && c.generation == 4 {
+                    c.prefer_light = true;
+                    c.active = (s <= 20).then_some(Light);
+                }
+            }
+            let plan =
+                probe.decide(t + Duration::from_secs(s), &mut room, limits, false, |_, _| false);
+            let running = s < 20 || s == 60;
+            assert_eq!(plan.ceilings, if running { [13375, 1750] } else { [14125, 1875] }, "t={s}");
+            assert_eq!(probe.owner(), running.then_some(4));
+            assert!(
+                room.iter()
+                    .filter(|c| (2..4).contains(&c.generation))
+                    .all(|c| c.target == Some(Light))
+            );
+        }
+    }
+
+    #[test]
+    fn priority_room_distributions_in_both_orders() {
+        for (cap, n, high, lights) in
+            [(15000, 2, 15000, 1), (10000, 3, 10000, 1), (20000, 2, 16000, 0), (20000, 4, 8000, 0)]
+        {
+            for reverse in [false, true] {
+                let mut room: Vec<_> = (0..n + 2)
+                    .map(|g| Candidate {
+                        main_block: None,
+                        probe_block: None,
+                        id: g.to_string(),
+                        generation: g,
+                        direct: true,
+                        main: g < n,
+                        known_main: true,
+                        light: Some(true),
+                        active: if g < n { Some(Main) } else { None },
+                        protected: g < n,
+                        stable: false,
+                        prefer_light: false,
+                        negative: false,
+                        target: None,
+                        proof: 0,
+                    })
+                    .collect();
+                if reverse {
+                    room.reverse();
+                }
+                let limits = super::super::PolicyLimits {
+                    configured: cap,
+                    common: 32000,
+                    light_rate: 2000,
+                    min_main_for_fps: 2000,
+                };
+                let plan = RoomProbe::default().decide(
+                    Instant::now(),
+                    &mut room,
+                    limits,
+                    false,
+                    |_, _| false,
+                );
+                assert_eq!(plan.ceilings, [high, if lights == 0 { 0 } else { 2000 }]);
+                for c in room {
+                    assert_eq!(
+                        c.target,
+                        if c.generation < n {
+                            Some(Main)
+                        } else if c.generation < n + lights {
+                            Some(Light)
+                        } else {
+                            None
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn priority_room_probe_partial_multiple_lights_and_group_change() {
+        let budget = |main, cap, light| BudgetInput { main, cap, light, common: 32000, loan: 0 };
+        let t = Instant::now();
+        let mut room = RoomProbe::default();
+        let p = ProbeInput { light_rate: 1750, spare: 250, ..candidate(9) };
+        room.sync(t, &[p]);
+        assert_eq!(room.start(t, p), Some(1500));
+        let a = room.budget(budget(2, 14125, 2));
+        assert_eq!((a.main_kbps, a.light_kbps, a.light_slots), (13375, 1750, 3));
+        room.sync(t + Duration::from_secs(1), &[ProbeInput { spare: 10000, ..p }]);
+        assert_eq!(room.owner(), None);
+        let a = room.budget(budget(1, 14125, 3));
+        assert_eq!((a.main_kbps, a.light_slots), (14125, 3));
+    }
+
+    #[test]
+    fn priority_probe_discovery_and_floor() {
+        use ProbeAccess::*;
+        for light in [None, Some(false), Some(true)] {
+            assert_eq!(probe_access(false, true, light, false), Blocked("route"));
+            assert_eq!(probe_access(true, false, light, false), Blocked("capacity"));
+            assert_eq!(probe_access(true, true, light, true), Blocked("health"));
+        }
+        assert_eq!(probe_access(true, true, None, false), DiscoverLight);
+        assert_eq!(probe_access(true, true, Some(false), false), Blocked("capacity"));
+        assert_eq!(probe_access(true, true, Some(true), false), Eligible);
+        let mut p = candidate(1);
+        let group = BudgetInput { main: 2, light: 0, cap: 20000, common: 3898, loan: 0 };
+        let proposed = p.preview(group);
+        assert_eq!(proposed.main_kbps, 0);
+        p.cadence_safe =
+            crate::bitrate::FrameRate::default().probe_safe(proposed.main_kbps, 1920, 1080, 30);
+        assert_eq!(RoomProbe::default().start(Instant::now(), p), None);
+        assert_eq!(candidate(1).preview(BudgetInput { common: 3900, ..group }).main_kbps, 1200);
+    }
+
+    #[test]
+    fn priority_probe_cadence_does_not_advance_streak() {
+        let mut rate = crate::bitrate::FrameRate::default();
+        for _ in 0..4 {
+            assert_eq!(rate.limit(1999, 1920, 1080, 60), 0);
+        }
+        assert!(!rate.probe_safe(1999, 1920, 1080, 60));
+        assert!(rate.probe_safe(2000, 1920, 1080, 60));
+        assert!(rate.probe_safe(1200, 1920, 1080, 30));
+        assert!(!rate.probe_safe(1199, 1920, 1080, 30));
+        assert_eq!(rate.limit(1999, 1920, 1080, 60), 30);
+        assert!(rate.probe_safe(1500, 1920, 1080, 60));
+        assert!(!rate.probe_safe(1500, 1280, 720, 60));
+    }
+
+    #[test]
+    fn priority_evidence() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut e = Evidence::new(Light);
+        for s in 0..15 {
+            e.observe(at(s), None, Some(0.019), false, 10666);
+        }
+        assert!(e.stable(at(14)));
+        assert!(e.can_promote(at(14)));
+        assert!(!e.qualified(at(14), 10666));
+        for (s, rate) in (15..).zip([10666, 10666, 10665, 10666, 10666, 10666]) {
+            e.observe(at(s), Some(rate), Some(0.0), false, 10666);
+            assert_eq!(e.qualified(at(s), 10666), s == 20);
+        }
+        assert!(!e.qualified(at(20), 10667));
+        assert!(e.qualified(at(25), 10666));
+        assert!(!e.qualified(at(25) + Duration::from_millis(1), 10666));
+        assert!(!Evidence::new(Light).qualified(at(20), 10666));
+        e.observe(at(26), Some(10666), Some(0.0), false, 10666);
+        assert!(!e.qualified(at(26), 10666));
+    }
+
+    #[test]
+    fn priority_evidence_missing_duplicate_and_cooldown() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut e = Evidence::new(Light);
+        e.promotion_failed(start);
+        for s in 1..=29 {
+            e.observe(at(s), Some(12000), Some(0.0), false, 10666);
+        }
+        assert!(e.stable(at(29)));
+        assert!(!e.can_promote(at(29)));
+        assert!(!e.qualified(at(29), 10666));
+        assert!(e.qualified(at(30), 10666));
+        e.observe(at(30), None, Some(0.02), false, 10666);
+        for s in 31..45 {
+            e.observe(at(s), Some(12000), Some(0.0), false, 10666);
+        }
+        e.observe(at(44), Some(12000), Some(0.0), false, 10666);
+        e.observe(at(45), Some(12000), None, false, 10666);
+        assert!(!e.qualified(at(45), 10666));
+        e.observe(at(46), None, Some(0.0), false, 10666);
+        assert!(e.qualified(at(46), 10666));
+    }
+
+    #[test]
+    fn priority_evidence_consumes_remb_once_at_arrival() {
+        let mut reports = Reports::default();
+        let mut e = Evidence::new(Light);
+        let start = Instant::now();
+        for s in 0..15 {
+            let at = start - Duration::from_secs(14 - s);
+            reports.record_loss(0.0, at);
+            e.consume(&mut reports, at, false, |_| 10666);
+        }
+        assert!(e.stable(start));
+        let at = |ms| start + Duration::from_millis(ms);
+        reports.estimate_at(10666, start);
+        for _ in 0..3 {
+            e.consume(&mut reports, start, false, |_| 10666);
+        }
+        assert!(!e.qualified(start, 10666));
+        for (ms, rate) in (1..).zip([10666, 10665, 10666, 10666]) {
+            reports.estimate_at(rate, at(ms));
+        }
+        e.consume(&mut reports, at(4), false, |_| 10666);
+        assert!(!e.qualified(at(4), 10666));
+        reports.estimate_at(10666, at(5));
+        let arrival = reports.fresh_estimate.unwrap();
+        let delayed = arrival + Duration::from_secs(4);
+        reports.record_loss(0.0, delayed);
+        e.consume(&mut reports, delayed, false, |_| 10666);
+        assert!(reports.fresh_estimate.is_none() && reports.fresh_loss.is_none());
+        assert!(e.qualified(arrival + Duration::from_secs(5), 10666));
+        assert!(!e.qualified(arrival + Duration::from_secs(6), 10666));
+    }
+
+    #[test]
+    fn priority_evidence_overflow_resets_light_until_fifteen_new_reports() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (loss_ms, good_in_window) in [(None, 0), (Some(16), 0), (Some(19), 0), (Some(21), 1)] {
+            let mut reports = Reports::default();
+            let mut e = Evidence::new(Light);
+            for ms in 0..15 {
+                reports.record_loss(0.0, at(ms));
+                e.consume(&mut reports, at(ms), false, |_| 10666);
+            }
+            assert!(e.stable(at(14)));
+            for ms in 16..=22 {
+                if Some(ms) == loss_ms {
+                    reports.record_loss(0.0, at(ms));
+                }
+                if ms == 18 {
+                    reports.estimate_at(1000, at(ms));
+                }
+                // Nas variantes com perda, a primeira recuperação também sai do histórico.
+                if loss_ms.is_some() && ms == 20 {
+                    reports.estimate_at(1500, at(ms));
+                }
+                if loss_ms.is_some() && ms == 22 {
+                    reports.estimate_at(10666, at(ms));
+                }
+            }
+            for ms in [24, 26, 28] {
+                reports.estimate_at(10666, at(ms));
+            }
+            e.consume(&mut reports, at(30), false, |_| 10666);
+            assert!(!e.qualified(at(30), 10666), "perda em {loss_ms:?}");
+            assert!(!e.stable(at(30)));
+            assert_eq!(e.consume(&mut reports, at(31), false, |_| 10666), (None, None));
+            for n in 1..=15 - good_in_window {
+                let now = at(31 + n);
+                reports.record_loss(0.0, now);
+                e.consume(&mut reports, now, false, |_| 10666);
+                assert_eq!(
+                    e.qualified(now, 10666),
+                    n + good_in_window == 15,
+                    "perda em {loss_ms:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn priority_evidence_overflow_expires_by_arrival() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (age, expected) in [(5000, false), (5001, true)] {
+            let mut reports = Reports::default();
+            let mut e = Evidence::new(Light);
+            for ms in 0..15 {
+                reports.record_loss(0.0, at(ms));
+                e.consume(&mut reports, at(ms), false, |_| 10666);
+            }
+            reports.estimate_at(1499, at(20));
+            reports.record_loss(0.0, at(4900));
+            for ms in [4901, 4902, 4903] {
+                reports.estimate_at(10666, at(ms));
+            }
+            let now = at(20 + age);
+            e.consume(&mut reports, now, false, |_| 10666);
+            assert_eq!(e.qualified(now, 10666), expected, "idade {age}");
+        }
+    }
+
+    #[test]
+    fn priority_evidence_one_window_for_health_and_feedback() {
+        let mut reports = Reports::default();
+        let mut e = Evidence::new(Main);
+        let now = Instant::now();
+        let old = now - Duration::from_secs(6);
+        reports.record_loss(0.3, old);
+        reports.estimate_at(100, old);
+        assert_eq!(e.consume(&mut reports, now, false, |_| 10000), (None, None));
+        assert!(!e.suspect());
+        reports.record_loss(0.15, now);
+        reports.estimate_at(6900, now);
+        assert_eq!(e.consume(&mut reports, now, true, |_| 10000), (Some(6900), Some(0.15)));
+        assert!(e.suspect() && !e.failed());
+        assert_eq!(e.consume(&mut reports, now, false, |_| 10000), (None, None));
+        assert!(!e.failed());
+    }
+
+    #[test]
+    fn priority_evidence_individual_signals() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (profile, boundary) in [(Light, 1050), (Main, 7000)] {
+            for (estimate, loss, full, n) in [
+                (Some(boundary - 1), None, false, 3),
+                (None, Some(0.101), false, if profile == Light { 3 } else { 2 }),
+                (None, None, true, 2),
+            ] {
+                let mut e = Evidence::new(profile);
+                e.observe(start, Some(boundary), Some(0.10), false, 10000);
+                assert!(!e.suspect());
+                e.observe(at(1), estimate, loss, full, 10000);
+                assert!(e.suspect() && !e.failed());
+                e.observe(at(2), Some(boundary), Some(0.10), false, 10000);
+                assert!(!e.suspect());
+                for s in 1..=n {
+                    e.observe(at(2 + s), estimate, loss, full, 10000);
+                    assert!(e.suspect());
+                    let failure = s == n && (profile == Main || estimate.is_none());
+                    assert_eq!(e.failed(), failure);
+                    assert_eq!(e.light_failed(), failure && profile == Light);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn priority_light_loss_windows() {
+        let mut e = Evidence::new(Light);
+        let start = Instant::now();
+        let mut reports = Reports::default();
+        let mut tick = |s, losses: &[f32]| {
+            let now = start + Duration::from_secs(s);
+            for (i, &loss) in losses.iter().enumerate() {
+                reports.record_loss(loss, now - Duration::from_millis((losses.len() - i) as u64));
+            }
+            e.consume(&mut reports, now, false, |_| 1500);
+            (e.suspect(), e.failed())
+        };
+        assert_eq!(tick(1, &[0.11]), (true, false));
+        assert_eq!(tick(2, &[0.27]), (true, false));
+        assert_eq!(tick(3, &[0.10]), (false, false));
+        assert_eq!(tick(4, &[0.30, 0.40, 0.50]), (true, false));
+        assert_eq!(tick(5, &[]), (true, false));
+        assert_eq!(tick(6, &[0.25]), (true, false));
+        // A série anterior venceu. Só três novas leituras causam pausa.
+        assert_eq!(tick(12, &[0.15]), (true, false));
+        assert_eq!(tick(13, &[0.20]), (true, false));
+        assert_eq!(tick(14, &[0.25]), (true, true));
+    }
+
+    #[test]
+    fn priority_retry() {
+        for (profile, delays) in [(Main, [5, 10, 20, 30, 30, 5]), (Light, [1, 2, 3, 5, 5, 1])] {
+            let mut retry = Retry::default();
+            let mut now = Instant::now();
+            assert!(retry.ready(now));
+            for (i, delay) in delays.into_iter().enumerate() {
+                if i == 5 {
+                    retry.recovered();
+                }
+                retry.failed(now, profile);
+                now += Duration::from_secs(delay);
+                assert!(!retry.ready(now - Duration::from_millis(1)));
+                assert!(retry.ready(now), "{profile:?}, tentativa {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn priority_budget() {
+        let cases = [
+            ((2, 2, 15000, 32000, 0), (15000, 2000, 1)),
+            ((3, 1, 10000, 32000, 0), (10000, 2000, 1)),
+            ((2, 1, 20000, 32000, 0), (16000, 0, 0)),
+            ((2, 1, 20000, 32000, 1500), (15250, 1500, 1)),
+            ((4, 1, 20000, 32000, 0), (8000, 0, 0)),
+            ((0, 5, 20000, 32000, 0), (0, 2000, 5)),
+            ((0, 0, 20000, 32000, 0), (0, 0, 0)),
+            ((2, 2, 20000, 32001, u32::MAX), (15000, 2000, 1)),
+            ((2, 1, 20000, 32000, 1499), (15250, 1500, 1)),
+            ((2, 2, 14250, 32000, 0), (14250, 1750, 2)),
+            ((2, 1, 20000, 2399, 0), (0, 2000, 1)),
+            ((2, 1, 1200, 2400, 0), (1200, 0, 0)),
+            ((1, 1, 1199, 32000, 0), (0, 2000, 1)),
+            ((u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0), (0, 1523, 21)),
+        ];
+        for (args, expected) in cases.into_iter().chain(cases.into_iter().rev()) {
+            let (main, light, cap, common, loan) = args;
+            let a = allocate(BudgetInput { main, light, cap, common, loan });
+            assert_eq!((a.main_kbps, a.light_kbps, a.light_slots), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn priority_budget_respects_balance_and_floors() {
+        for main in 0..=32 {
+            for light in 0..=32 {
+                for common in [0, 1499, 1500, 8000, 32000] {
+                    for loan in [0, 1500, 2000, u32::MAX] {
+                        let a = allocate(BudgetInput { main, light, cap: 20000, common, loan });
+                        assert!(a.main_kbps == 0 || (1200..=20000).contains(&a.main_kbps));
+                        assert_eq!(
+                            a.main_kbps > 0,
+                            main > 0 && main * 1200 + loan.min(2000) <= common
+                        );
+                        assert!(a.light_slots <= light);
+                        assert_eq!(a.light_slots == 0, a.light_kbps == 0);
+                        assert!(a.light_kbps == 0 || (1500..=2000).contains(&a.light_kbps));
+                        let used = main * a.main_kbps + a.light_slots * a.light_kbps;
+                        assert!(used <= common);
+                        assert!(a.light_slots == light || common - used < 1500);
+                    }
+                }
+            }
+        }
+    }
+}

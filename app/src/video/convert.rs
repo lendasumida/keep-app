@@ -8,7 +8,7 @@ use windows::{
         Foundation::RECT,
         Graphics::{
             Direct3D11::*,
-            Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL},
+            Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_RATIONAL},
         },
     },
     core::Interface,
@@ -22,7 +22,7 @@ const OUTPUTS: usize = 8;
 const CACHED_INPUTS: usize = 4;
 
 struct Processor {
-    input: (u32, u32),
+    input: (u32, u32, DXGI_FORMAT),
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     outputs: Vec<ID3D11VideoProcessorOutputView>,
@@ -79,18 +79,22 @@ pub struct Converter {
 
 impl Converter {
     pub fn new(gpu: &Gpu, width: u32, height: u32, stretch: bool) -> Result<Self> {
-        let textures = (0..OUTPUTS)
-            .map(|_| {
-                gpu.texture(
-                    width,
-                    height,
-                    DXGI_FORMAT_NV12,
-                    D3D11_USAGE_DEFAULT,
-                    D3D11_BIND_RENDER_TARGET.0 as u32,
-                    0,
-                )
-            })
-            .collect::<Result<_>>()?;
+        let textures =
+            (0..OUTPUTS).map(|_| Self::nv12(gpu, width, height)).collect::<Result<_>>()?;
+        Self::with_outputs(gpu, width, height, stretch, textures)
+    }
+
+    pub(super) fn new_owned(gpu: &Gpu, width: u32, height: u32, stretch: bool) -> Result<Self> {
+        Self::with_outputs(gpu, width, height, stretch, Vec::new())
+    }
+
+    fn with_outputs(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        stretch: bool,
+        textures: Vec<ID3D11Texture2D>,
+    ) -> Result<Self> {
         Ok(Self {
             gpu: gpu.clone(),
             video: gpu.device.cast().context("a placa não oferece processamento de vídeo")?,
@@ -104,6 +108,17 @@ impl Converter {
         })
     }
 
+    fn nv12(gpu: &Gpu, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        gpu.texture(
+            width,
+            height,
+            DXGI_FORMAT_NV12,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        )
+    }
+
     /// Um quadro preto no tamanho do vídeo.
     pub fn black(&mut self) -> Result<ID3D11Texture2D> {
         let black = Picture::black(&self.gpu)?;
@@ -111,40 +126,73 @@ impl Converter {
     }
 
     pub fn convert(&mut self, picture: &Picture) -> Result<ID3D11Texture2D> {
+        self.next = (self.next + 1) % OUTPUTS;
+        let texture = self.textures[self.next].clone();
+        self.blit(&picture.texture, (picture.width, picture.height), &texture, Some(self.next))?;
+        Ok(texture)
+    }
+
+    /// A textura é imutável depois do blit. O MFT pode conservá-la além de `encode`.
+    pub(super) fn convert_owned(
+        &mut self,
+        input: &ID3D11Texture2D,
+        area: (u32, u32),
+    ) -> Result<ID3D11Texture2D> {
+        let texture = Self::nv12(&self.gpu, self.width, self.height)?;
+        self.blit(input, area, &texture, None)?;
+        Ok(texture)
+    }
+
+    fn blit(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        area: (u32, u32),
+        output: &ID3D11Texture2D,
+        output_index: Option<usize>,
+    ) -> Result<()> {
         let mut description = D3D11_TEXTURE2D_DESC::default();
-        unsafe { picture.texture.GetDesc(&mut description) };
-        let input = (description.Width, description.Height);
+        unsafe { texture.GetDesc(&mut description) };
+        let input = (description.Width, description.Height, description.Format);
         if self.processor.as_ref().is_none_or(|p| p.input != input) {
             self.processor = Some(self.processor(input)?);
         }
         let state = self.processor.as_mut().expect("criado acima");
-        let view = match state.input_view(&self.video, &picture.texture) {
+        let view = match state.input_view(&self.video, texture) {
             Ok(view) => view,
             Err(error) => {
                 let copy = match &state.copy {
                     Some(copy) => copy.clone(),
                     None => {
                         log::info!("convertendo a partir de uma cópia: {error}");
-                        let copy = self.gpu.bgra_texture(input.0, input.1)?;
+                        let copy = if input.2 == DXGI_FORMAT_NV12 {
+                            Self::nv12(&self.gpu, input.0, input.1)?
+                        } else {
+                            self.gpu.bgra_texture(input.0, input.1)?
+                        };
                         state.copy = Some(copy.clone());
                         copy
                     }
                 };
-                unsafe { self.gpu.context.CopyResource(&copy, &picture.texture) };
+                unsafe { self.gpu.context.CopyResource(&copy, texture) };
                 state.input_view(&self.video, &copy)?
             }
         };
-        self.next = (self.next + 1) % OUTPUTS;
+        let owned_view;
+        let output = if let Some(index) = output_index {
+            &state.outputs[index]
+        } else {
+            owned_view = Self::output_view(&self.video, &state.enumerator, output)?;
+            &owned_view
+        };
 
         unsafe {
-            let source = RECT {
-                left: 0,
-                top: 0,
-                right: picture.width as i32,
-                bottom: picture.height as i32,
-            };
-            let target =
-                placement((picture.width, picture.height), (self.width, self.height), self.stretch);
+            let source = RECT { left: 0, top: 0, right: area.0 as i32, bottom: area.1 as i32 };
+            // O NV12 principal já foi enquadrado e esticado quando necessário.
+            let target = placement(
+                area,
+                (self.width, self.height),
+                self.stretch && input.2 != DXGI_FORMAT_NV12,
+            );
             let whole =
                 RECT { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 };
             self.context.VideoProcessorSetStreamSourceRect(
@@ -161,19 +209,14 @@ impl Converter {
                 pInputSurface: ManuallyDrop::new(Some(view)),
                 ..Default::default()
             }];
-            let result = self.context.VideoProcessorBlt(
-                &state.processor,
-                &state.outputs[self.next],
-                0,
-                &streams,
-            );
+            let result = self.context.VideoProcessorBlt(&state.processor, output, 0, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             result?;
         }
-        Ok(self.textures[self.next].clone())
+        Ok(())
     }
 
-    fn processor(&self, input: (u32, u32)) -> Result<Processor> {
+    fn processor(&self, input: (u32, u32, DXGI_FORMAT)) -> Result<Processor> {
         let rate = DXGI_RATIONAL { Numerator: 60, Denominator: 1 };
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -191,7 +234,8 @@ impl Converter {
             // Entrada RGB completa; saída BT.709 em faixa de TV (bits: matriz=709, faixa=16–235).
             let rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
             let bt709 = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
-            self.context.VideoProcessorSetStreamColorSpace(&processor, 0, &rgb);
+            let source = if input.2 == DXGI_FORMAT_NV12 { &bt709 } else { &rgb };
+            self.context.VideoProcessorSetStreamColorSpace(&processor, 0, source);
             self.context.VideoProcessorSetOutputColorSpace(&processor, &bt709);
             let black = D3D11_VIDEO_COLOR {
                 Anonymous: D3D11_VIDEO_COLOR_0 {
@@ -200,25 +244,33 @@ impl Converter {
             };
             self.context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
 
-            let description = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
             let outputs = self
                 .textures
                 .iter()
-                .map(|texture| {
-                    let mut view = None;
-                    self.video.CreateVideoProcessorOutputView(
-                        texture,
-                        &enumerator,
-                        &description,
-                        Some(&mut view),
-                    )?;
-                    view.context("a placa não criou a saída de vídeo")
-                })
+                .map(|texture| Self::output_view(&self.video, &enumerator, texture))
                 .collect::<Result<_>>()?;
             Ok(Processor { input, enumerator, processor, outputs, inputs: Vec::new(), copy: None })
         }
+    }
+
+    fn output_view(
+        video: &ID3D11VideoDevice,
+        enumerator: &ID3D11VideoProcessorEnumerator,
+        texture: &ID3D11Texture2D,
+    ) -> Result<ID3D11VideoProcessorOutputView> {
+        let description = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut view = None;
+        unsafe {
+            video.CreateVideoProcessorOutputView(
+                texture,
+                enumerator,
+                &description,
+                Some(&mut view),
+            )?
+        };
+        view.context("a placa não criou a saída de vídeo")
     }
 }

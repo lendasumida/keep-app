@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
@@ -18,7 +18,7 @@ use windows::Win32::{
 
 use super::{
     black::BlackWatch,
-    capture::{Grabber, rebuild_method},
+    capture::{Grabber, Picture, rebuild_method},
     convert::Converter,
     desktop::{MonitorRecoveryExhausted, device_lost},
     encoder::{self, Encoder, Format, Packet},
@@ -31,19 +31,26 @@ use crate::{
     config::{MonitorCapture, Resolution},
 };
 
+#[path = "pipeline_light.rs"]
+mod light_output;
+use light_output::{LightProducer, LightSink};
+
+#[cfg(test)]
+#[path = "pipeline_idle_test.rs"]
+mod idle_test;
+
 /// Quanto a captura e o encoder podem levar para ficar prontos.
 const START_LIMIT: Duration = Duration::from_secs(20);
 /// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(500);
+/// A espera pela recuperação local congela a imagem. Limita só as novas tentativas.
+const RECOVERY_KEYFRAME_SPACING: Duration = Duration::from_millis(100);
 /// Falhas seguidas antes de desistir do encoder da placa.
 const FAILURE_LIMIT: u32 = 3;
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+const FORMAT_PROBE_LIMIT: Duration = Duration::from_secs(1);
 const SOFTWARE_BOUNDS: (u32, u32) = (1280, 720);
 const SOFTWARE_FPS: u32 = 30;
-/// Depois da última mudança, continua codificando para a imagem ganhar nitidez.
-const SETTLE: Duration = Duration::from_millis(250);
-/// Com a imagem parada, um quadro de tempos em tempos.
-const KEEPALIVE: Duration = Duration::from_secs(1);
 /// Tempo sem mudar para um tamanho novo da fonte valer.
 const RESIZE_SETTLE: Duration = Duration::from_secs(1);
 /// Espera antes de tentar de novo um tamanho em que o vídeo não abriu.
@@ -78,22 +85,80 @@ pub struct VideoSettings {
     pub force_software: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoQuality {
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub max_bitrate_kbps: u32,
+}
+
 pub struct VideoFrame {
+    pub(crate) encoder_format: Option<Format>,
     pub data: Vec<u8>,
-    /// Instante da captura, contado do início do vídeo. Os intervalos variam: com a
-    /// tela parada quase nada é enviado.
+    /// Instante em que o quadro entrou no encoder, contado do início do vídeo.
     pub time: Duration,
     pub keyframe: bool,
+    pub(crate) light_generation: Option<u64>,
+    pub(crate) bitrate_kbps: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct LightControl {
+    #[cfg(test)]
+    pub(crate) pattern_paced: bool,
+    #[cfg(test)]
+    pub(crate) published: AtomicU64,
+    #[cfg(test)]
+    pub(crate) encoded: AtomicU64,
+    #[cfg(test)]
+    pub(crate) suppressed: AtomicU64,
+    #[cfg(test)]
+    pub(crate) queue_refused: AtomicU64,
+    /// Zero desliga o codificador. Os demais valores pedem a variante leve.
+    pub bitrate_kbps: AtomicU32,
+    pub keyframe_wanted: Arc<AtomicBool>,
+    /// Só um worker de hardware vivo admite uma nova tentativa.
+    pub retryable: AtomicBool,
+    pub unavailable: AtomicBool,
+    pub generation: Arc<AtomicU64>,
+    pub idle_generation: Arc<AtomicU64>,
+}
+
+impl LightControl {
+    pub(crate) fn deactivate(&self) {
+        // Publicar o motivo antes da geração. Uma revogação concorrente por
+        // falha avança além dessa marca e permite reavaliar a compatibilidade.
+        let next = self.generation.load(Ordering::Acquire).wrapping_add(1);
+        self.idle_generation.store(next, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn suspend(&self) -> bool {
+        if self.unavailable.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.bitrate_kbps.store(0, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.keyframe_wanted.store(false, Ordering::Release);
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct VideoStatus {
+    #[cfg(test)]
+    pub(crate) synthetic_input: Option<(SourceId, u32, u32)>,
+    #[cfg(test)]
+    pub(crate) flash: Option<(Instant, Duration, u32)>,
     pub encoder: String,
     pub hardware: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub frames: u64,
+    pub dropped_frames: u64,
+    /// Soma dos bytes aceitos pela fila de envio, não o tamanho atual dela.
+    pub enqueued_bytes: u64,
     /// Aviso que não interrompe a transmissão.
     pub problem: Option<String>,
     /// O vídeo parou de vez.
@@ -114,7 +179,7 @@ pub struct VideoControl {
     /// Teto temporário de quadros por segundo; 0 usa o configurado.
     pub fps_limit: AtomicU32,
     pub keyframe_wanted: Arc<AtomicBool>,
-    /// A fonte e o formato (esticado ou não) pedidos, sob uma trava só.
+    /// A fonte e a qualidade pedidas, sob uma trava só.
     choice: Mutex<CaptureChoice>,
     active: Mutex<ActiveChoice>,
     status: Mutex<VideoStatus>,
@@ -126,6 +191,7 @@ struct CaptureChoice {
     source: SourceId,
     stretch: bool,
     expected: Option<Source>,
+    quality: VideoQuality,
 }
 
 struct ActiveChoice {
@@ -157,7 +223,9 @@ impl VideoControl {
     /// Pedidos sem vídeo por trás, para os testes da janela.
     #[cfg(debug_assertions)]
     pub(crate) fn inert(source: SourceId) -> Self {
-        let choice = CaptureChoice { source, stretch: false, expected: None };
+        let quality =
+            VideoQuality { resolution: Resolution::P1080, fps: 60, max_bitrate_kbps: 8_000 };
+        let choice = CaptureChoice { source, stretch: false, expected: None, quality };
         Self {
             bitrate_kbps: AtomicU32::new(0),
             fps_limit: AtomicU32::new(0),
@@ -183,6 +251,53 @@ impl VideoControl {
 
     pub fn set_stretch(&self, stretch: bool) {
         lock(&self.choice).stretch = stretch;
+    }
+
+    pub(crate) fn set_quality(&self, quality: VideoQuality) {
+        lock(&self.choice).quality = quality;
+    }
+
+    pub(crate) fn quality(&self) -> (VideoQuality, VideoQuality) {
+        let wanted = lock(&self.choice);
+        (wanted.quality, lock(&self.active).choice.quality)
+    }
+
+    pub(crate) fn switch_problem(&self) -> Option<&'static str> {
+        lock(&self.status).switch_problem
+    }
+
+    /// Um teto de bitrate não requer trocar o encoder nem a captura.
+    fn apply_bitrate_only(
+        &self,
+        wanted: &CaptureChoice,
+        apply: impl FnOnce(u32) -> Result<()>,
+    ) -> bool {
+        let ceiling = wanted.quality.max_bitrate_kbps;
+        if let Err(error) = apply(ceiling) {
+            log::warn!("limite de bitrate recusado: {error:#}");
+            self.reject_switch(wanted, RATE_REFUSED);
+            return false;
+        }
+        let latest = lock(&self.choice);
+        let mut active = lock(&self.active);
+        if *latest != *wanted || active.frozen {
+            return false;
+        }
+        active.choice.quality.max_bitrate_kbps = ceiling;
+        lock(&self.status).switch_problem = None;
+        true
+    }
+
+    fn reject_switch(&self, wanted: &CaptureChoice, message: &'static str) {
+        let mut choice = lock(&self.choice);
+        // Um pedido mais novo, feito enquanto este falhava, não é desfeito.
+        let active = lock(&self.active);
+        if *choice != *wanted || active.frozen {
+            return;
+        }
+        choice.clone_from(&active.choice);
+        lock(&self.status).switch_problem = Some(message);
+        self.rejected.fetch_add(1, Ordering::Release);
     }
 
     pub fn status(&self) -> VideoStatus {
@@ -250,7 +365,7 @@ impl VideoPipeline {
         bitrate_kbps: u32,
         sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
     ) -> Result<Self> {
-        Self::start_verified(settings, source, None, bitrate_kbps, sink)
+        Self::start_verified(settings, source, None, bitrate_kbps, u32::MAX, sink)
     }
 
     pub(crate) fn start_verified(
@@ -258,9 +373,46 @@ impl VideoPipeline {
         source: SourceId,
         expected: Option<Source>,
         bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
         sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
     ) -> Result<Self> {
-        let choice = CaptureChoice { source, stretch: settings.stretch, expected };
+        Self::start_outputs(settings, source, expected, bitrate_kbps, max_bitrate_kbps, sink, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_light(
+        settings: VideoSettings,
+        source: SourceId,
+        expected: Option<Source>,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+        sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
+        light: Arc<LightControl>,
+        light_sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_outputs(
+            settings,
+            source,
+            expected,
+            bitrate_kbps,
+            max_bitrate_kbps,
+            sink,
+            Some((light, Box::new(light_sink))),
+        )
+    }
+
+    fn start_outputs(
+        settings: VideoSettings,
+        source: SourceId,
+        expected: Option<Source>,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+        sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
+        light: Option<(Arc<LightControl>, LightSink)>,
+    ) -> Result<Self> {
+        let quality =
+            VideoQuality { resolution: settings.resolution, fps: settings.fps, max_bitrate_kbps };
+        let choice = CaptureChoice { source, stretch: settings.stretch, expected, quality };
         let control = Arc::new(VideoControl {
             bitrate_kbps: AtomicU32::new(bitrate_kbps),
             fps_limit: AtomicU32::new(0),
@@ -275,7 +427,7 @@ impl VideoPipeline {
         let thread = {
             let (control, stop) = (control.clone(), stop.clone());
             std::thread::Builder::new().name("video".into()).spawn(move || {
-                if let Err(error) = run(settings, &control, &stop, sink, &ready_tx) {
+                if let Err(error) = run(settings, &control, &stop, sink, light, &ready_tx) {
                     log::error!("vídeo interrompido: {error:#}");
                     lock(&control.status).failure = Some(format!("{error:#}"));
                     let _ = ready_tx.send(Err(error));
@@ -312,17 +464,29 @@ impl Drop for VideoPipeline {
 /// Aplica uma troca de fonte ou formato pedida pela pessoa. Se a nova imagem não abrir, o
 /// pedido volta a ser o que está no ar: a tela nunca pode mostrar uma janela enquanto
 /// outra é transmitida.
+#[cfg(any(test, debug_assertions))]
 fn switch<S>(
     control: &VideoControl,
     stage: &mut S,
     wanted: &CaptureChoice,
     open: impl FnOnce(&S, &CaptureChoice) -> Result<(S, Option<Arc<AtomicBool>>)>,
 ) -> bool {
+    switch_committing(control, stage, wanted, open, || {})
+}
+
+fn switch_committing<S>(
+    control: &VideoControl,
+    stage: &mut S,
+    wanted: &CaptureChoice,
+    open: impl FnOnce(&S, &CaptureChoice) -> Result<(S, Option<Arc<AtomicBool>>)>,
+    committing: impl FnOnce(),
+) -> bool {
     match open(stage, wanted) {
         Ok((new, closed_signal)) => {
             let choice = lock(&control.choice);
             let mut active = lock(&control.active);
             if !active.frozen && *choice == *wanted {
+                committing();
                 active.observe_closed();
                 let old = std::mem::replace(stage, new);
                 active.choice.clone_from(wanted);
@@ -336,15 +500,7 @@ fn switch<S>(
         }
         Err(error) => {
             log::warn!("troca de fonte ou formato falhou: {error:#}");
-            let mut choice = lock(&control.choice);
-            // Um pedido mais novo, feito enquanto este falhava, não é desfeito.
-            let active = lock(&control.active);
-            if *choice != *wanted || active.frozen {
-                return false;
-            }
-            choice.clone_from(&active.choice);
-            lock(&control.status).switch_problem = Some(SWITCH_FAILED);
-            control.rejected.fetch_add(1, Ordering::Release);
+            control.reject_switch(wanted, SWITCH_FAILED);
         }
     }
     false
@@ -352,6 +508,8 @@ fn switch<S>(
 
 /// Tudo que depende da fonte e do tamanho do vídeo.
 struct Stage {
+    #[cfg(test)]
+    synthetic_input: Option<(SourceId, u32, u32)>,
     source: SourceId,
     grabber: Grabber,
     closed: bool,
@@ -367,35 +525,12 @@ struct Stage {
     made_for: (u32, u32),
     /// Última imagem convertida, para repetir quando preciso.
     latest: Option<ID3D11Texture2D>,
-    cadence: Cadence,
     black: Option<BlackWatch>,
     /// A janela estava minimizada ao abrir, quando o Windows informa um tamanho mínimo e
     /// não entrega imagem: vai uma tela preta, e o vídeo é refeito depois que ela voltar.
     opened_minimized: bool,
     /// O que vai no ar é a tela preta da espera.
     black_on_air: bool,
-}
-
-/// Decide quando vale a pena codificar.
-#[derive(Default)]
-struct Cadence {
-    changed: Option<Instant>,
-    encoded: Option<Instant>,
-}
-
-impl Cadence {
-    fn due(&mut self, now: Instant, changed: bool, forced: bool) -> bool {
-        if changed {
-            self.changed = Some(now);
-        }
-        let settling = self.changed.is_some_and(|at| now.duration_since(at) < SETTLE);
-        let stale = self.encoded.is_none_or(|at| now.duration_since(at) >= KEEPALIVE);
-        let due = changed || forced || settling || stale;
-        if due {
-            self.encoded = Some(now);
-        }
-        due
-    }
 }
 
 /// Avisa uma vez quando o tamanho da fonte para de mudar, para não refazer o vídeo
@@ -450,16 +585,29 @@ fn loses_card(before: bool, after: bool) -> bool {
 
 /// Atende pedidos de quadro completo, sem exagerar.
 #[derive(Default)]
-struct KeyframeGate(Option<Instant>);
+struct KeyframeGate {
+    last_request: Option<Instant>,
+    last_recovery: Option<Instant>,
+    recovering: bool,
+}
 
 impl KeyframeGate {
-    fn take(&mut self, wanted: &AtomicBool) -> bool {
-        let allowed = self.0.is_none_or(|at| at.elapsed() >= KEYFRAME_SPACING)
-            && wanted.swap(false, Ordering::AcqRel);
-        if allowed {
-            self.0 = Some(Instant::now());
+    fn take(&mut self, now: Instant, wanted: &AtomicBool) -> bool {
+        if self.recovering {
+            if self.last_recovery.is_some_and(|at| now - at < RECOVERY_KEYFRAME_SPACING) {
+                return false;
+            }
+            self.last_recovery = Some(now);
+            self.last_request = Some(now);
+            return true;
         }
-        allowed
+        if self.last_request.is_none_or(|at| now - at >= KEYFRAME_SPACING)
+            && wanted.swap(false, Ordering::AcqRel)
+        {
+            self.last_request = Some(now);
+            return true;
+        }
+        false
     }
 }
 
@@ -526,6 +674,14 @@ impl Stage {
             } else {
                 grabber.size()
             };
+            // Nos testes 1080p, amplie o padrão sintético de 720p no conversor da GPU
+            // para exercitar o encoder no tamanho solicitado.
+            #[cfg(test)]
+            let picture = if source == SourceId::TestPattern && bounds == (1920, 1080) {
+                bounds
+            } else {
+                picture
+            };
             let (width, height) = video_size(picture, bounds, settings.stretch);
             Format { width, height, fps, bitrate_kbps }
         };
@@ -560,6 +716,8 @@ impl Stage {
         grabber.limit_rate(format.fps);
         let made_for = grabber.size();
         Ok(Self {
+            #[cfg(test)]
+            synthetic_input: None,
             made_for,
             source,
             grabber,
@@ -572,7 +730,6 @@ impl Stage {
             bounds,
             latest,
             black_on_air: opened_minimized,
-            cadence: Cadence::default(),
             black: BlackWatch::new(gpu)
                 .inspect_err(|error| log::warn!("sem aviso de tela preta: {error:#}"))
                 .ok(),
@@ -582,6 +739,10 @@ impl Stage {
 
     fn report_format(&self, control: &VideoControl) {
         let mut status = lock(&control.status);
+        #[cfg(test)]
+        {
+            status.synthetic_input = self.synthetic_input;
+        }
         status.encoder.clone_from(&self.encoder.name);
         status.hardware = self.encoder.is_hardware();
         (status.width, status.height) = self.size;
@@ -628,19 +789,80 @@ impl Stage {
         });
     }
 
+    /// O teto só vira preferência ativa se o encoder já o respeitar ou aceitar a redução.
+    fn confirm_bitrate_ceiling(&mut self, ceiling: u32, fps: u32) -> Result<()> {
+        let max_at_encoder_rate = ceiling.saturating_mul(self.fps) / fps.max(1);
+        if self.encoder.bitrate_kbps() > max_at_encoder_rate {
+            self.encoder.set_bitrate(max_at_encoder_rate)?;
+        }
+        Ok(())
+    }
+
+    /// Antes de descartar a etapa antiga, exige um quadro completo da nova. Envia o
+    /// resultado da prova após a troca, para que quadros seguintes tenham essa referência.
+    fn probe_format(
+        &mut self,
+        started: Instant,
+        stop: &AtomicBool,
+        fps_limit: &AtomicU32,
+    ) -> Result<Vec<Packet>> {
+        let deadline = Instant::now() + FORMAT_PROBE_LIMIT;
+        let mut keyframes = KeyframeGate::default();
+        let wanted = AtomicBool::new(true);
+        let mut now = Instant::now();
+        while now < deadline && !stop.load(Ordering::Acquire) {
+            // Uma recusa do encoder não pode condenar a troca: pede de novo na
+            // próxima tentativa (o portão limita a um pedido a cada 500 ms).
+            wanted.store(true, Ordering::Release);
+            let mut packets = self.step(now - started, &mut keyframes, &wanted, false)?;
+            if let Some(index) = packets.iter().position(|packet| packet.keyframe) {
+                packets.drain(..index);
+                return Ok(packets);
+            }
+            let limit = fps_limit.load(Ordering::Relaxed);
+            let fps = if limit == 0 { self.fps } else { self.fps.min(limit) };
+            let next = (now + Duration::from_secs(1) / fps).min(deadline);
+            pause(stop, next.saturating_duration_since(Instant::now()));
+            now = Instant::now();
+        }
+        Err(anyhow!("o novo formato não produziu um quadro completo"))
+    }
+
     /// Um passo do vídeo. Não devolve nada se não houver o que enviar.
     fn step(
         &mut self,
         time: Duration,
         keyframes: &mut KeyframeGate,
         wanted: &AtomicBool,
+        refresh_desktop: bool,
     ) -> Result<Vec<Packet>> {
+        self.update_picture(refresh_desktop)?;
+        self.encode_latest(
+            || time,
+            keyframes,
+            wanted,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn update_picture(&mut self, refresh_desktop: bool) -> Result<Option<Picture>> {
         // Lida mesmo na espera: é por ela que se sabe o tamanho quando a janela volta.
-        let changed = match self.grabber.picture()? {
+        let mut picture = self.grabber.picture()?;
+        if refresh_desktop && picture.is_none() {
+            // Uma candidata descartada pode ter lido o último quadro da duplicação
+            // compartilhada, inclusive o preto que sinaliza uma interrupção.
+            picture = self.grabber.cached_desktop_picture();
+        }
+        match picture {
             Some(picture) if !(self.opened_minimized && self.source.is_minimized()) => {
+                #[cfg(test)]
+                {
+                    self.synthetic_input = self.grabber.synthetic_input(&picture)?;
+                }
                 self.latest = Some(self.converter.convert(&picture)?);
                 self.black_on_air = false;
-                true
+                return Ok(Some(picture));
             }
             // Minimizada enquanto o vídeo abria: sem isto, nada seria enviado, e a
             // imagem anterior ficaria na tela de quem assiste.
@@ -648,21 +870,53 @@ impl Stage {
                 self.latest = Some(self.converter.black()?);
                 self.opened_minimized = true;
                 self.black_on_air = true;
-                true
             }
-            _ => false,
-        };
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn encode_latest(
+        &mut self,
+        timestamp: impl FnOnce() -> Duration,
+        keyframes: &mut KeyframeGate,
+        wanted: &AtomicBool,
+        #[cfg(test)] test_clock: Option<Instant>,
+    ) -> Result<Vec<Packet>> {
+        // Ainda que a captura não entregue nada novo, o encoder segue no ritmo do laço.
         let Some(image) = &self.latest else {
             return Ok(Vec::new());
         };
-        let keyframe = keyframes.take(wanted);
-        if !self.cadence.due(Instant::now(), changed, keyframe) {
-            return Ok(Vec::new());
-        }
-        if keyframe {
+        if keyframes.take(Instant::now(), wanted) {
+            log::debug!("Main: pedido de IDR ao encoder");
             self.encoder.force_keyframe();
         }
+        #[cfg(test)]
+        let ready = test_clock.map(|start| start.elapsed());
+        let time = timestamp();
+        #[cfg(test)]
+        assert!(ready.is_none_or(|at| time >= at), "PTS anterior ao preparo ou ao pedido de IDR");
         self.encoder.encode(image, time)
+    }
+}
+
+/// Depois de uma recusa, só um quadro completo aceito encerra a recuperação.
+fn record_send(
+    keyframes: &mut KeyframeGate,
+    status: &mut VideoStatus,
+    bytes: u64,
+    queued: bool,
+    keyframe: bool,
+) {
+    status.frames += 1;
+    if queued {
+        status.enqueued_bytes += bytes;
+        if keyframe {
+            keyframes.recovering = false;
+        }
+    } else {
+        status.dropped_frames += 1;
+        keyframes.recovering = true;
     }
 }
 
@@ -680,6 +934,7 @@ fn run(
     control: &VideoControl,
     stop: &AtomicBool,
     mut sink: impl FnMut(VideoFrame) -> bool,
+    light: Option<(Arc<LightControl>, LightSink)>,
     ready: &mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let _com = ComGuard::new()?;
@@ -706,7 +961,11 @@ fn run(
     }
 
     let started = Instant::now();
+    let mut light = light.and_then(|(control, sink)| {
+        LightProducer::spawn(control, sink, started, settings.force_software)
+    });
     let mut next = started;
+    let mut rate_epoch = (bitrate, Duration::ZERO);
     let mut keyframes = KeyframeGate::default();
     let mut checked = started;
     let mut resized = Settled::default();
@@ -766,45 +1025,110 @@ fn run(
             // Atrasado: pula quadros em vez de tentar recuperar.
             next = now;
         }
+        if let Some(light) = &mut light {
+            light.poll();
+        }
 
         if stage.grabber.is_closed() {
             stage.report_closure(control);
         }
+        let mut first_packets = None;
+        let mut refresh_desktop = false;
         let wanted = lock(&control.choice).clone();
         if wanted != on_air {
             let changing_source =
                 wanted.source != on_air.source || wanted.expected != on_air.expected;
-            if switch(control, stage, &wanted, |stage, wanted| {
-                // Não se sabe quando uma janela escondida voltará a ter imagem. A recusa é
-                // só aqui, para a recuperação do encoder poder reabri-la; minimizada passa,
-                // com a tela preta.
-                if changing_source && wanted.source.is_hidden() {
-                    return Err(anyhow!("a janela escolhida está escondida"));
-                }
-                let grabber = if !changing_source {
-                    stage.grabber.reopen(&gpu)?
-                } else if let Some(grabber) =
-                    stage.grabber.reuse_desktop(wanted.source, wanted.expected.as_ref())
+            let changing_quality = wanted.quality.resolution != on_air.quality.resolution
+                || wanted.quality.fps != on_air.quality.fps;
+            let changing_stretch = wanted.stretch != on_air.stretch;
+            let changing_format = changing_stretch || changing_quality;
+            if !changing_source && !changing_format {
+                if control
+                    .apply_bitrate_only(&wanted, |kbps| stage.confirm_bitrate_ceiling(kbps, fps))
                 {
-                    grabber
-                } else {
-                    Grabber::open_verified(
+                    on_air = wanted;
+                }
+            } else if switch_committing(
+                control,
+                stage,
+                &wanted,
+                |stage, wanted| {
+                    // Não se sabe quando uma janela escondida voltará a ter imagem. A recusa é
+                    // só aqui, para a recuperação do encoder poder reabri-la; minimizada passa,
+                    // com a tela preta.
+                    if changing_source && wanted.source.is_hidden() {
+                        return Err(anyhow!("a janela escolhida está escondida"));
+                    }
+                    let grabber = if !changing_source {
+                        stage.grabber.reopen(&gpu)?
+                    } else if let Some(grabber) =
+                        stage.grabber.reuse_desktop(wanted.source, wanted.expected.as_ref())
+                    {
+                        grabber
+                    } else {
+                        Grabber::open_verified(
+                            &gpu,
+                            wanted.source,
+                            wanted.expected.as_ref(),
+                            settings.monitor_capture,
+                        )?
+                    };
+                    let settings = VideoSettings {
+                        stretch: wanted.stretch,
+                        resolution: wanted.quality.resolution,
+                        fps: wanted.quality.fps,
+                        ..settings
+                    };
+                    let closed = grabber.closed_signal();
+                    let mut stage = Stage::new(
                         &gpu,
                         wanted.source,
-                        wanted.expected.as_ref(),
-                        settings.monitor_capture,
-                    )?
-                };
-                let settings = VideoSettings { stretch: wanted.stretch, ..settings };
-                let closed = grabber.closed_signal();
-                let stage =
-                    Stage::new(&gpu, wanted.source, grabber, settings, recovery.software, bitrate)?;
-                anyhow::ensure!(!stage.grabber.is_closed(), "a tela ou janela foi fechada");
-                Ok((stage, closed))
-            }) {
+                        grabber,
+                        settings,
+                        recovery.software,
+                        bitrate.min(wanted.quality.max_bitrate_kbps),
+                    )?;
+                    anyhow::ensure!(!stage.grabber.is_closed(), "a tela ou janela foi fechada");
+                    if changing_quality {
+                        first_packets =
+                            Some(stage.probe_format(started, stop, &control.fps_limit)?);
+                    }
+                    Ok((stage, closed))
+                },
+                || {
+                    if (changing_source || changing_stretch)
+                        && let Some(light) = &light
+                    {
+                        light.revoke();
+                    }
+                },
+            ) {
+                if let Some(light) = &mut light {
+                    if changing_source || changing_stretch {
+                        light.reset_image();
+                    } else {
+                        light.image_changed();
+                    }
+                }
                 on_air = wanted;
                 settings.stretch = on_air.stretch;
+                settings.resolution = on_air.quality.resolution;
+                settings.fps = on_air.quality.fps;
+                keyframes = KeyframeGate::default();
+                resized = Settled::default();
+                // A prova de formato já começa com um quadro completo; pedir outro
+                // agora só geraria um pico. Sem prova (troca de fonte), ele é preciso.
+                control.keyframe_wanted.store(first_packets.is_none(), Ordering::Release);
+                if first_packets.is_some() {
+                    next = Instant::now();
+                }
                 stage.report_format(control);
+            } else {
+                first_packets = None;
+                if changing_quality {
+                    refresh_desktop = true;
+                    next = Instant::now();
+                }
             }
         } else if !stage.closed
             && resized.check_restored(
@@ -827,6 +1151,9 @@ fn run(
             match reopened {
                 Ok(new) => {
                     *stage = new;
+                    if let Some(light) = &mut light {
+                        light.image_changed();
+                    }
                     stage.made_for = source_size;
                     stage.report_format(control);
                     resized.succeeded();
@@ -848,8 +1175,12 @@ fn run(
             lock(&control.status).notice = notice;
         }
 
-        bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
+        bitrate = control.bitrate_kbps.load(Ordering::Relaxed).min(on_air.quality.max_bitrate_kbps);
+        let fps = if limit == 0 { stage.fps } else { stage.fps.min(limit) };
         stage.set_rate(bitrate, fps);
+        if stage.rate.accepted_kbps != rate_epoch.0 {
+            rate_epoch = (stage.rate.accepted_kbps, started.elapsed());
+        }
         {
             let mut status = lock(&control.status);
             status.fps = fps;
@@ -857,20 +1188,68 @@ fn run(
             status.rate_problem = stage.rate.problem();
         }
 
-        match stage.step(started.elapsed(), &mut keyframes, &control.keyframe_wanted) {
+        let packets = match first_packets {
+            Some(packets) => {
+                if let Some(light) = &mut light {
+                    light.publish(&gpu, stage, false);
+                }
+                Ok(packets)
+            }
+            None => stage.update_picture(refresh_desktop).and_then(|picture| {
+                if let Some(light) = &mut light {
+                    light.publish(&gpu, stage, picture.is_some());
+                }
+                drop(picture);
+                // Como no leve, datar a entrada no encoder. Durante a captura
+                // e a conversão, o worker leve pode avançar o PTS da trilha.
+                #[cfg(test)]
+                let flash = stage.grabber.last_fhd_flash();
+                stage.encode_latest(
+                    #[cfg(not(test))]
+                    || started.elapsed(),
+                    #[cfg(test)]
+                    || {
+                        let pts = started.elapsed();
+                        if let Some(seq) = flash {
+                            lock(&control.status).flash = Some((started + pts, pts, seq));
+                        }
+                        pts
+                    },
+                    &mut keyframes,
+                    &control.keyframe_wanted,
+                    #[cfg(test)]
+                    Some(started),
+                )
+            }),
+        };
+        match packets {
             Ok(packets) => {
                 for packet in packets {
                     recovery.succeeded();
                     device_recovery.succeeded();
-                    lock(&control.status).frames += 1;
+                    let bytes = packet.data.len() as u64;
+                    let keyframe = packet.keyframe;
+                    if keyframe && super::h264::can_start_track(&packet.data) {
+                        log::debug!("Main: IDR emitido em {:?}", packet.time);
+                    }
+                    let bitrate_kbps =
+                        if packet.time >= rate_epoch.1 { rate_epoch.0 } else { u32::MAX };
                     let frame = VideoFrame {
+                        // O limite ativo de cadência pode ser menor que o FPS nominal do MFT.
+                        encoder_format: Some(Format { fps, ..stage.encoder.format() }),
                         data: packet.data,
                         time: packet.time,
-                        keyframe: packet.keyframe,
+                        keyframe,
+                        light_generation: None,
+                        bitrate_kbps,
                     };
-                    if !sink(frame) {
-                        control.keyframe_wanted.store(true, Ordering::Release);
+                    #[cfg(test)]
+                    {
+                        lock(&control.status).synthetic_input = stage.synthetic_input;
                     }
+                    let queued = sink(frame);
+                    let mut status = lock(&control.status);
+                    record_send(&mut keyframes, &mut status, bytes, queued, keyframe);
                 }
             }
             Err(error) => {
@@ -883,6 +1262,9 @@ fn run(
                     // mesma saída. O laço recria no começo da próxima volta.
                     lost = format!("{error:#}");
                     lost_desktop = stage.grabber.is_desktop();
+                    if let Some(light) = &mut light {
+                        light.device_lost();
+                    }
                     slot = None;
                     continue;
                 }
@@ -894,6 +1276,9 @@ fn run(
                     Stage::new(&gpu, stage.source, grabber, settings, software, bitrate)
                 })? {
                     stage.report_format(control);
+                    if let Some(light) = &mut light {
+                        light.image_changed();
+                    }
                 } else {
                     // Um respiro para o driver antes da próxima tentativa.
                     std::thread::sleep(RETRY_PAUSE);
@@ -1021,7 +1406,9 @@ mod tests {
     use super::*;
 
     fn control(source: SourceId) -> VideoControl {
-        let choice = CaptureChoice { source, stretch: false, expected: None };
+        let quality =
+            VideoQuality { resolution: Resolution::P1080, fps: 60, max_bitrate_kbps: 8_000 };
+        let choice = CaptureChoice { source, stretch: false, expected: None, quality };
         VideoControl {
             bitrate_kbps: AtomicU32::new(4_000),
             fps_limit: AtomicU32::new(0),
@@ -1036,6 +1423,392 @@ mod tests {
     const OLD: SourceId = SourceId::Monitor(1);
     const NEW: SourceId = SourceId::Window(2);
     const OTHER: SourceId = SourceId::Window(3);
+
+    #[test]
+    #[ignore = "requer dois encoders de hardware no Windows"]
+    fn hardware_annex_b_sps_for_both_profiles() {
+        let (tx, rx) = mpsc::channel();
+        let observe = |label: &'static str| {
+            let tx = tx.clone();
+            move |frame: VideoFrame| {
+                if frame.keyframe && super::super::h264::can_start_track(&frame.data) {
+                    let sps = super::super::h264::sps_triplet(&frame.data).unwrap();
+                    let _ = tx.send((label, sps));
+                }
+                true
+            }
+        };
+        let light = Arc::new(LightControl::default());
+        light.bitrate_kbps.store(1_500, Ordering::Release);
+        let video = VideoPipeline::start_with_light(
+            VideoSettings {
+                resolution: Resolution::P1080,
+                fps: 60,
+                monitor_capture: MonitorCapture::Standard,
+                stretch: false,
+                force_software: false,
+            },
+            SourceId::TestPattern,
+            None,
+            8_000,
+            8_000,
+            observe("Main"),
+            light,
+            observe("Light"),
+        )
+        .unwrap();
+        assert!(video.control.status().hardware);
+        let mut seen = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while seen.len() < 2 {
+            let (label, sps) =
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            eprintln!("{label}: {sps:02x?}");
+            let [profile, constraints, level] = sps;
+            assert!(
+                super::super::h264::constrained_baseline([profile, constraints]),
+                "{label} incompatível com Constrained Baseline: {sps:02x?}"
+            );
+            if label == "Light" {
+                // 960×540 a 30 exige 2040 MB/quadro e 61200 MB/s. O nível 3.0
+                // só admite 1620 e 40500; 3.1 é também o teto negociado.
+                assert_eq!(level, 31, "Light precisa de nível 3.1: {sps:02x?}");
+            }
+            seen.insert(label);
+        }
+    }
+
+    #[test]
+    #[ignore = "T9 offline: dois encoders de hardware e padrão sintético, sem transporte"]
+    fn dual_pattern_light_cadence_offline() {
+        let light = Arc::new(LightControl { pattern_paced: true, ..LightControl::default() });
+        let (tx, rx) = mpsc::channel();
+        let mut refuse_first = true;
+        let video = VideoPipeline::start_with_light(
+            VideoSettings {
+                resolution: Resolution::P1080,
+                fps: 60,
+                monitor_capture: MonitorCapture::Standard,
+                stretch: false,
+                force_software: false,
+            },
+            SourceId::FhdPattern,
+            None,
+            20_000,
+            20_000,
+            |_| true,
+            light.clone(),
+            move |frame| {
+                // Perder o primeiro IDR só no aquecimento e exigir recuperação.
+                if std::mem::take(&mut refuse_first) {
+                    assert!(frame.keyframe);
+                    return false;
+                }
+                tx.send(frame.time).is_ok()
+            },
+        )
+        .unwrap();
+        assert!(video.control.status().hardware);
+        light.bitrate_kbps.store(1_500, Ordering::Release);
+        let warm = rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(light.queue_refused.load(Ordering::Relaxed), 1);
+        let skipped = light.suppressed.load(Ordering::Relaxed);
+        assert!(skipped > 0, "esperava deltas retidos até a próxima chave");
+        assert!(light.encoded.load(Ordering::Relaxed) >= skipped + 2);
+        eprintln!("Aquecimento: uma recusa, {skipped} saídas retidas até o IDR");
+        let cutoff = Instant::now() + Duration::from_secs(10);
+        let mut times = Vec::new();
+        while Instant::now() < cutoff {
+            let t = rx.recv_timeout(Duration::from_millis(500)).unwrap();
+            if t < warm + Duration::from_secs(1) {
+                continue;
+            }
+            times.push(t);
+            if t >= times[0] + Duration::from_secs(6) {
+                break;
+            }
+        }
+        let elapsed = *times.last().unwrap() - times[0];
+        let rate = (times.len() - 1) as f64 / elapsed.as_secs_f64();
+        let max_gap = times.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        let published = light.published.load(Ordering::Relaxed);
+        eprintln!(
+            "Leve: {rate:.2} FPS; maior intervalo {max_gap:?}; {published} imagens enviadas ao worker"
+        );
+        assert!(published >= times.len() as u64);
+        assert!(elapsed >= Duration::from_secs(6) && rate >= 28.5);
+        assert!(times.windows(2).all(|w| w[1] > w[0]) && max_gap < Duration::from_millis(250));
+    }
+
+    #[test]
+    #[ignore = "usa dois encoders de hardware no Windows com imagem sintética"]
+    fn the_light_encoder_runs_on_demand_at_30_fps() {
+        let (main_tx, main_rx) = mpsc::sync_channel(100);
+        let (light_tx, light_rx) = mpsc::sync_channel(100);
+        let (stalled_tx, stalled_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let stall = Arc::new(AtomicBool::new(false));
+        let stall_output = stall.clone();
+        let light = Arc::new(LightControl::default());
+        let video = VideoPipeline::start_with_light(
+            VideoSettings {
+                resolution: Resolution::P720,
+                fps: 30,
+                monitor_capture: MonitorCapture::Standard,
+                stretch: false,
+                force_software: false,
+            },
+            SourceId::TestPattern,
+            None,
+            4_000,
+            4_000,
+            move |frame| main_tx.try_send(frame.time).is_ok(),
+            light.clone(),
+            move |frame| {
+                if stall_output.swap(false, Ordering::AcqRel) {
+                    let _ = stalled_tx.send(());
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }
+                light_tx.try_send((frame.time, frame.keyframe)).is_ok()
+            },
+        )
+        .unwrap();
+        if !video.control.status().hardware {
+            return super::super::skipped(
+                "the_light_encoder_runs_on_demand_at_30_fps",
+                "sem MFT principal de hardware",
+            );
+        }
+        let main_time = main_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(light_rx.try_recv().is_err());
+
+        // A saída leve repete a última imagem mesmo quando o principal só recebe 1 Hz.
+        video.control.fps_limit.store(1, Ordering::Release);
+        light.bitrate_kbps.store(900, Ordering::Release);
+        let Ok((first, keyframe)) = light_rx.recv_timeout(Duration::from_secs(4)) else {
+            if light.unavailable.load(Ordering::Acquire) {
+                return super::super::skipped(
+                    "the_light_encoder_runs_on_demand_at_30_fps",
+                    "segundo MFT indisponível",
+                );
+            }
+            panic!("a saída leve não entregou o primeiro quadro");
+        };
+        assert!(keyframe);
+        assert!(first > main_time);
+        let mut previous = first;
+        for _ in 0..25 {
+            let (time, _) = light_rx.recv_timeout(Duration::from_millis(250)).unwrap();
+            assert!(time > previous);
+            previous = time;
+        }
+        assert!(
+            (Duration::from_millis(750)..Duration::from_millis(1100)).contains(&(previous - first)),
+            "25 quadros leves ocuparam {:?}",
+            previous - first
+        );
+
+        stall.store(true, Ordering::Release);
+        stalled_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let last_main = main_rx.try_iter().last().unwrap_or(main_time);
+        assert!(main_rx.recv_timeout(Duration::from_secs(2)).unwrap() > last_main);
+
+        light.bitrate_kbps.store(0, Ordering::Release);
+        release_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        while light_rx.try_recv().is_ok() {}
+        assert!(light_rx.recv_timeout(Duration::from_millis(150)).is_err());
+    }
+
+    #[test]
+    #[ignore = "usa dois encoders de hardware no Windows com uma imagem sintética parada"]
+    fn light_demand_can_start_on_a_cached_picture() {
+        let _com = ComGuard::new().unwrap();
+        encoder::startup().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let settings = VideoSettings {
+            resolution: Resolution::P720,
+            fps: 30,
+            monitor_capture: MonitorCapture::Standard,
+            stretch: false,
+            force_software: false,
+        };
+        let source = SourceId::TestPattern;
+        let grabber = Grabber::open(&gpu, source).unwrap();
+        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 4_000).unwrap();
+        if !stage.encoder.is_hardware() {
+            return super::super::skipped(
+                "light_demand_can_start_on_a_cached_picture",
+                "sem MFT principal de hardware",
+            );
+        }
+        assert!(stage.update_picture(false).unwrap().is_some());
+        let Grabber::Test(pattern) = &mut stage.grabber else { unreachable!() };
+        pattern.paused = true;
+
+        let (tx, rx) = mpsc::sync_channel(4);
+        let control = Arc::new(LightControl::default());
+        let mut producer = LightProducer::spawn(
+            control.clone(),
+            Box::new(move |frame| tx.try_send(frame).is_ok()),
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+        control.bitrate_kbps.store(900, Ordering::Release);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            producer.poll();
+            let picture = stage.update_picture(false).unwrap();
+            assert!(picture.is_none());
+            producer.publish(&gpu, &stage, false);
+            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(33)) {
+                assert!(frame.keyframe);
+                break;
+            }
+            assert!(
+                !control.unavailable.load(Ordering::Acquire),
+                "MFT leve ou conversão NV12 recusou a imagem parada"
+            );
+            assert!(Instant::now() < deadline, "sem quadro de partida da saída leve");
+        }
+
+        // Falha injetada depois da primeira saída real, sem nova captura.
+        let old = control.generation.load(Ordering::Acquire);
+        assert!(control.suspend());
+        producer.poll();
+        let mut retry = crate::session::LightRecovery::default();
+        let t = Instant::now();
+        retry.update(&control, t, true, 1);
+        std::thread::sleep(Duration::from_millis(100));
+        while rx.try_recv().is_ok() {}
+        retry.update(&control, t + Duration::from_secs(5), true, 1);
+        assert!(!control.unavailable.load(Ordering::Acquire));
+        control.bitrate_kbps.store(900, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            producer.poll();
+            producer.publish(&gpu, &stage, false);
+            if let Ok(frame) = rx.recv_timeout(Duration::from_millis(33)) {
+                assert_eq!(frame.light_generation, Some(old + 1));
+                assert!(frame.keyframe && crate::video::h264::can_start_track(&frame.data));
+                eprintln!("leve: IDR após reabertura de hardware, geração {old} → {}", old + 1);
+                break;
+            }
+            assert!(Instant::now() < deadline, "sem IDR após reabertura do leve");
+        }
+    }
+
+    #[test]
+    fn a_refused_frame_requests_a_keyframe_and_counts_the_drop() {
+        let mut gate = KeyframeGate::default();
+        let mut status = VideoStatus::default();
+
+        record_send(&mut gate, &mut status, 120, false, false);
+        assert_eq!(status.frames, 1);
+        assert_eq!(status.dropped_frames, 1);
+        assert_eq!(status.enqueued_bytes, 0);
+        assert!(gate.recovering);
+
+        record_send(&mut gate, &mut status, 120, true, true);
+        assert_eq!(status.frames, 2);
+        assert_eq!(status.dropped_frames, 1);
+        assert_eq!(status.enqueued_bytes, 120);
+        assert!(!gate.recovering);
+    }
+
+    #[test]
+    fn a_failed_format_change_keeps_the_old_encoder_and_bitrate_ceiling() {
+        let control = control(OLD);
+        let (_, initial) = control.quality();
+        let quality =
+            VideoQuality { resolution: Resolution::P720, fps: 30, max_bitrate_kbps: 3_000 };
+        control.set_quality(quality);
+        assert_eq!(control.quality(), (quality, initial));
+        let wanted = lock(&control.choice).clone();
+        let mut stage = "encoder atual";
+        assert!(!switch(&control, &mut stage, &wanted, |_, _| Err(anyhow!("recusa simulada"))));
+        assert_eq!(stage, "encoder atual");
+        assert_eq!(control.quality(), (initial, initial));
+        assert_eq!(control.rejected_switches(), 1);
+    }
+
+    #[test]
+    fn the_bitrate_ceiling_can_be_accepted_without_opening_a_new_capture() {
+        let control = control(OLD);
+        let (_, initial) = control.quality();
+        let quality = VideoQuality { max_bitrate_kbps: 3_000, ..initial };
+        control.set_quality(quality);
+        let wanted = lock(&control.choice).clone();
+        assert!(control.apply_bitrate_only(&wanted, |kbps| {
+            assert_eq!(kbps, 3_000);
+            Ok(())
+        }));
+        assert_eq!(control.quality(), (quality, quality));
+        assert_eq!(control.active_source().0, OLD);
+    }
+
+    #[test]
+    fn a_refused_bitrate_ceiling_is_not_applied_or_saved() {
+        let control = control(OLD);
+        let (_, initial) = control.quality();
+        control.set_quality(VideoQuality { max_bitrate_kbps: 3_000, ..initial });
+        let wanted = lock(&control.choice).clone();
+        assert!(!control.apply_bitrate_only(&wanted, |_| Err(anyhow!("recusado"))));
+        assert_eq!(control.quality(), (initial, initial));
+        assert_eq!(control.switch_problem(), Some(RATE_REFUSED));
+    }
+
+    #[test]
+    #[ignore = "usa encoder do Windows e apenas imagem sintética"]
+    fn changing_live_quality_keeps_sending_and_produces_a_new_keyframe() {
+        let (sent, frames) = mpsc::sync_channel(2);
+        let video = VideoPipeline::start(
+            VideoSettings {
+                resolution: Resolution::P1080,
+                fps: 60,
+                monitor_capture: MonitorCapture::Standard,
+                stretch: false,
+                force_software: false,
+            },
+            SourceId::TestPattern,
+            6_000,
+            move |frame| {
+                let _ = sent.try_send((frame.time, frame.keyframe));
+                true
+            },
+        )
+        .unwrap();
+        let (mut before, _) = frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        let original_fps = video.control.status().fps;
+        for (quality, fps) in [
+            (VideoQuality { resolution: Resolution::P720, fps: 30, max_bitrate_kbps: 3_000 }, 30),
+            (
+                VideoQuality { resolution: Resolution::P1080, fps: 60, max_bitrate_kbps: 6_000 },
+                original_fps,
+            ),
+        ] {
+            video.control.set_quality(quality);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let (time, keyframe) = frames.recv_timeout(wait).expect("o vídeo deixou de enviar");
+                assert_eq!(video.control.rejected_switches(), 0);
+                let status = video.control.status();
+                if time > before
+                    && keyframe
+                    && video.control.quality().1 == quality
+                    && status.fps == fps
+                    && status.bitrate_kbps <= quality.max_bitrate_kbps
+                {
+                    before = time;
+                    break;
+                }
+                assert!(Instant::now() < deadline, "novo formato não confirmado: {status:?}");
+            }
+        }
+    }
 
     #[test]
     #[ignore = "precisa de um monitor local; codifica sem gravar ou enviar o vídeo"]
@@ -1054,6 +1827,7 @@ mod tests {
             monitor.id,
             Some(monitor),
             4_000,
+            8_000,
             move |frame| {
                 let _ = sent.try_send((frame.time, frame.keyframe));
                 true
@@ -1201,10 +1975,16 @@ mod tests {
         let mut stage = 1;
         control.set_source(NEW);
         let wanted = lock(&control.choice).clone();
-        switch(&control, &mut stage, &wanted, |_, _| {
-            control.set_source(OLD);
-            Ok((2, None))
-        });
+        assert!(!switch_committing(
+            &control,
+            &mut stage,
+            &wanted,
+            |_, _| {
+                control.set_source(OLD);
+                Ok((2, None))
+            },
+            || panic!("a geração do leve não pode mudar numa troca não confirmada"),
+        ));
         assert_eq!((stage, control.active_source().0), (1, OLD));
     }
 
@@ -1446,19 +2226,100 @@ mod tests {
     }
 
     #[test]
-    fn a_still_picture_is_encoded_only_to_settle_and_keep_alive() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let mut cadence = Cadence::default();
-        assert!(cadence.due(at(0), true, false));
-        assert!(cadence.due(at(100), false, false), "ganhando nitidez");
-        assert!(!cadence.due(at(300), false, false));
-        assert!(!cadence.due(at(1000), false, false));
-        assert!(cadence.due(at(1100), false, false), "um quadro por segundo");
-        assert!(!cadence.due(at(1200), false, false));
-        assert!(cadence.due(at(1300), false, true), "espectador novo");
-        assert!(cadence.due(at(1400), true, false), "a tela mudou");
-        assert!(cadence.due(at(1600), false, false));
+    #[ignore = "usa encoder do Windows e imagens sintéticas"]
+    fn a_rejected_format_probe_reuses_the_current_desktop_picture() {
+        let _com = ComGuard::new().unwrap();
+        encoder::startup().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let source = SourceId::TestPattern;
+        let settings = VideoSettings {
+            resolution: Resolution::P720,
+            fps: 30,
+            monitor_capture: MonitorCapture::Standard,
+            stretch: false,
+            force_software: false,
+        };
+        let grabber = Grabber::open_verified(&gpu, source, None, settings.monitor_capture).unwrap();
+        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 6_000).unwrap();
+        let wanted = AtomicBool::new(false);
+        let mut gate = KeyframeGate::default();
+        stage.step(Duration::ZERO, &mut gate, &wanted, false).unwrap();
+        let old = stage.latest.clone().unwrap();
+
+        // A candidata já consumiu o quadro preto da interrupção e foi rejeitada.
+        let desktop = super::super::desktop::tests::interrupted_desktop(gpu);
+        stage.grabber = Grabber::Desktop(std::rc::Rc::new(std::cell::RefCell::new(desktop)));
+        assert!(stage.grabber.monitor_waiting());
+        stage.step(Duration::from_millis(33), &mut gate, &wanted, true).unwrap();
+        assert_ne!(stage.latest.as_ref(), Some(&old), "não volta à imagem anterior à interrupção");
+    }
+
+    #[test]
+    #[ignore = "usa encoder H.264 com suporte a 60 fps no Windows e imagem sintética"]
+    fn stationary_source_keeps_encoding_at_30_and_60_fps() {
+        let _com = ComGuard::new().unwrap();
+        encoder::startup().unwrap();
+        let gpu = Gpu::new().unwrap();
+        let source = SourceId::TestPattern;
+
+        for fps in [30, 60] {
+            let settings = VideoSettings {
+                resolution: Resolution::P720,
+                fps,
+                monitor_capture: MonitorCapture::Standard,
+                stretch: false,
+                force_software: false,
+            };
+            let grabber =
+                Grabber::open_verified(&gpu, source, None, settings.monitor_capture).unwrap();
+            let mut stage = Stage::new(&gpu, source, grabber, settings, false, 6_000).unwrap();
+            assert_eq!(stage.fps, fps, "a prova precisa do encoder na taxa solicitada");
+            let set_paused = |stage: &mut Stage, paused| {
+                let Grabber::Test(pattern) = &mut stage.grabber else { unreachable!() };
+                pattern.paused = paused;
+            };
+            let wanted = AtomicBool::new(false);
+            let mut gate = KeyframeGate::default();
+            set_paused(&mut stage, true);
+            assert!(stage.step(Duration::ZERO, &mut gate, &wanted, false).unwrap().is_empty());
+            assert!(stage.latest.is_none());
+
+            set_paused(&mut stage, false);
+            stage.step(Duration::ZERO, &mut gate, &wanted, false).unwrap();
+            let original = stage.latest.clone().unwrap();
+            set_paused(&mut stage, true);
+
+            let period = Duration::from_secs(1) / fps;
+            let started = Instant::now();
+            let window = Duration::from_secs(2);
+            let mut times = Vec::new();
+            for tick in 1..=fps * 2 {
+                let deadline = started + period * tick;
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                let elapsed = started.elapsed();
+                if elapsed >= window {
+                    break;
+                }
+                let packets = stage.step(elapsed, &mut gate, &wanted, false).unwrap();
+                if started.elapsed() >= window {
+                    break;
+                }
+                times.extend(packets.into_iter().map(|packet| packet.time));
+            }
+            assert_eq!(stage.latest.as_ref(), Some(&original));
+            assert!(
+                times.len() >= (fps * 2 * 95 / 100) as usize,
+                "{fps} fps: só {} quadros codificados em dois segundos de imagem parada",
+                times.len()
+            );
+            assert!(times
+                .windows(2)
+                .all(|pair| pair[1] > pair[0] && pair[1] - pair[0] < Duration::from_millis(250)));
+
+            set_paused(&mut stage, false);
+            stage.step(started.elapsed(), &mut gate, &wanted, false).unwrap();
+            assert_ne!(stage.latest.as_ref(), Some(&original), "usa a primeira imagem nova");
+        }
     }
 
     #[test]
@@ -1534,11 +2395,35 @@ mod tests {
     fn keyframes_are_spaced() {
         let wanted = AtomicBool::new(false);
         let mut gate = KeyframeGate::default();
-        assert!(!gate.take(&wanted));
+        let now = Instant::now();
+        assert!(!gate.take(now, &wanted));
         wanted.store(true, Ordering::Release);
-        assert!(gate.take(&wanted));
+        assert!(gate.take(now, &wanted));
         wanted.store(true, Ordering::Release);
-        assert!(!gate.take(&wanted));
+        assert!(!gate.take(now + Duration::from_millis(499), &wanted));
         assert!(wanted.load(Ordering::Acquire), "o pedido continua pendente");
+        assert!(gate.take(now + Duration::from_millis(500), &wanted));
+    }
+
+    #[test]
+    fn a_local_drop_can_request_a_keyframe_right_after_a_normal_request() {
+        let wanted = AtomicBool::new(true);
+        let mut gate = KeyframeGate::default();
+        let mut status = VideoStatus::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(gate.take(at(0), &wanted));
+
+        record_send(&mut gate, &mut status, 120, false, false);
+        assert!(gate.take(at(17), &wanted), "a recuperação local não espera 500 ms");
+        record_send(&mut gate, &mut status, 120, false, true);
+        wanted.store(true, Ordering::Release);
+        assert!(!gate.take(at(116), &wanted), "não força quadros-chave em rajada");
+        assert!(gate.take(at(117), &wanted), "o quadro-chave anterior foi recusado");
+        assert!(wanted.load(Ordering::Acquire), "o pedido normal continua pendente");
+
+        record_send(&mut gate, &mut status, 120, true, true);
+        assert!(!gate.take(at(217), &wanted), "o quadro aceito encerrou a recuperação");
+        assert!(gate.take(at(617), &wanted), "o pedido normal respeita seu intervalo");
     }
 }

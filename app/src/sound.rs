@@ -1,5 +1,4 @@
-//! Os sons que avisam que a transmissão abriu, fechou ou falhou. São montados aqui, sem
-//! arquivo de áudio, e tocados pela saída padrão do Windows.
+//! Sons do Keep, tocados pela saída padrão do Windows.
 
 use std::{f64::consts::TAU, sync::OnceLock};
 
@@ -16,6 +15,10 @@ pub enum Sound {
     Closed,
     /// A transmissão não abriu ou caiu sozinha.
     Failed,
+    /// Alguém entrou na sala enquanto a transmissão estava no ar.
+    Joined,
+    MicrophoneMuted,
+    MicrophoneUnmuted,
 }
 
 const RATE: u32 = 48_000;
@@ -30,7 +33,7 @@ pub fn play(sound: Sound) {
 fn start(sound: Sound) -> bool {
     // Com `SND_ASYNC` o Windows continua lendo a memória depois da chamada: os arquivos
     // ficam guardados até o programa fechar.
-    static FILES: [OnceLock<Vec<u8>>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    static FILES: [OnceLock<Vec<u8>>; 6] = [const { OnceLock::new() }; 6];
     let file = FILES[sound as usize].get_or_init(|| wav(sound));
     let flags = SND_MEMORY | SND_ASYNC | SND_NODEFAULT;
     // SAFETY: com `SND_MEMORY` o ponteiro é o de um arquivo WAV inteiro, e não um texto.
@@ -76,8 +79,9 @@ fn note(freq: f64, seconds: f64, volume: f64, harmonic: f64) -> impl Iterator<It
     })
 }
 
-fn track(sound: Sound) -> Vec<f64> {
-    match sound {
+/// O arquivo WAV inteiro: PCM, mono, 16 bits.
+fn wav(sound: Sound) -> Vec<u8> {
+    let track = match sound {
         // Dois encaixes, com a nota subindo.
         Sound::Opened => {
             let mut track = vec![0.0; samples(0.36)];
@@ -102,12 +106,20 @@ fn track(sound: Sound) -> Vec<f64> {
             add(&mut track, note(220.0, 0.30, 0.38, 0.45), 0.170);
             track
         }
-    }
-}
-
-/// O arquivo WAV inteiro: PCM, mono, 16 bits.
-fn wav(sound: Sound) -> Vec<u8> {
-    let track = track(sound);
+        // Uma campainha curta, distinta dos estalos de ligar e desligar.
+        Sound::Joined => {
+            let mut track = vec![0.0; samples(0.25)];
+            add(&mut track, note(659.3, 0.10, 0.25, 0.12), 0.000);
+            add(&mut track, note(880.0, 0.16, 0.27, 0.12), 0.080);
+            track
+        }
+        Sound::MicrophoneMuted => {
+            return include_bytes!("../assets/sound/microphone-muted.wav").to_vec();
+        }
+        Sound::MicrophoneUnmuted => {
+            return include_bytes!("../assets/sound/microphone-unmuted.wav").to_vec();
+        }
+    };
     let data = track.len() as u32 * 2;
     let mut file = Vec::with_capacity(44 + data as usize);
     file.extend_from_slice(b"RIFF");
@@ -141,7 +153,14 @@ mod tests {
     #[test]
     #[ignore = "toca de verdade pela saída de som"]
     fn hear_the_sounds() {
-        for sound in [Sound::Opened, Sound::Closed, Sound::Failed] {
+        for sound in [
+            Sound::Opened,
+            Sound::Closed,
+            Sound::Failed,
+            Sound::Joined,
+            Sound::MicrophoneMuted,
+            Sound::MicrophoneUnmuted,
+        ] {
             assert!(start(sound), "{sound:?}");
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
@@ -149,7 +168,14 @@ mod tests {
 
     #[test]
     fn each_sound_is_a_short_wave_file() {
-        let cases = [(Sound::Opened, 0.36), (Sound::Closed, 0.34), (Sound::Failed, 0.50)];
+        let cases = [
+            (Sound::Opened, 0.36),
+            (Sound::Closed, 0.34),
+            (Sound::Failed, 0.50),
+            (Sound::Joined, 0.25),
+            (Sound::MicrophoneMuted, 0.407),
+            (Sound::MicrophoneUnmuted, 0.45825),
+        ];
         for (sound, seconds) in cases {
             let file = wav(sound);
             assert_eq!(file.get(0..4), Some(&b"RIFF"[..]), "{sound:?}");
@@ -174,5 +200,6 @@ mod tests {
         }
         assert_ne!(wav(Sound::Opened), wav(Sound::Closed));
         assert_ne!(wav(Sound::Closed), wav(Sound::Failed));
+        assert_ne!(wav(Sound::MicrophoneMuted), wav(Sound::MicrophoneUnmuted));
     }
 }

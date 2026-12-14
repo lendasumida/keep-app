@@ -1,0 +1,20 @@
+:root{color-scheme:dark;background:#101314;color:#f5f5ea;font:17px/1.5 system-ui,sans-serif;--signal:#d4fa6f}
+body{margin:0}
+main{width:min(90%,76rem);margin:auto}
+header,button{display:flex;align-items:center;justify-content:space-between}
+header{padding:1rem 0;border-bottom:1px solid #39413d}
+strong{font-size:2rem;letter-spacing:-.08em}
+small,output{font:600 .78rem/1.6 ui-monospace,monospace;letter-spacing:.06em}
+span,output{color:var(--signal)}
+#intro{max-width:34rem;margin:clamp(2rem,10vh,7rem) auto}
+.bars{height:1rem;background:linear-gradient(90deg,#efefda 16%,#d4fa6f 16% 33%,#60dfd6 33% 50%,#91b38d 50% 66%,#bc90bc 66% 83%,#f58e69 83%)}
+h1{font-size:clamp(2rem,6vw,3.4rem);letter-spacing:-.05em;line-height:1.07}
+p,footer{color:#bdc7c4}
+button{width:100%;cursor:pointer;font:inherit;font-weight:700;color:#121712;background:var(--signal);padding:.8rem 1.3rem;border:none;border-radius:.5rem;margin-top:2rem}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible{outline:3px solid white;outline-offset:5px}
+button span{color:inherit;font-size:1.5rem}
+output{display:block;padding:1rem 0}
+canvas,video{display:block;width:100%;max-height:65dvh;object-fit:contain;aspect-ratio:16/9;background:black}
+footer{padding:1rem 0;border-top:1px solid #39413d;font-size:.82rem}
+@media(max-height:500px){header,footer{display:none}}

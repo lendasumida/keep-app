@@ -16,14 +16,31 @@ use super::{
     assets::{PixelAssets, PixelIcon},
     server_bar,
     widgets::{
-        ACCENT, ACCENT_DARK, ACCENT_GLOW, COPPER, COPPER_LIGHT, FOCUS, GREEN, INK, KEY_HEIGHT,
-        LIVE_LED, PIXEL_RADIUS, RED, RED_DARK, SECTION_GAP, SURFACE_ELEVATED, SURFACE_SUNKEN,
-        TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text, focus_ring, fold_row, help,
-        keys_width, mono_font, paint_keys, paint_step_box, pixel_avatar, pixel_button, pixel_font,
-        pixel_icon_button, pixel_segmented, pixel_switch, pixel_text, section,
-        segmented_progress_bar, shorten,
+        ACCENT, ACCENT_DARK, ACCENT_GLOW, COPPER, COPPER_LIGHT, FOCUS, GREEN, ICON_BUTTON, INK,
+        KEY_HEIGHT, LIVE_LED, PIXEL_RADIUS, RED, RED_DARK, SECTION_GAP, SURFACE_ELEVATED,
+        SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text, focus_ring,
+        fold_row, help, keys_width, mono_font, paint_keys, paint_step_box, pixel_avatar,
+        pixel_button, pixel_font, pixel_icon_button, pixel_segmented, pixel_switch, pixel_text,
+        section as pixel_section, segmented_progress_bar, shorten,
     },
 };
+
+fn section<R>(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    icon: Option<PixelIcon>,
+    title: &str,
+    badge: Option<(&str, egui::Color32)>,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let result = pixel_section(ui, assets, icon, title, badge, |ui| {
+        ui.spacing_mut().item_spacing.y -= 1.0;
+        contents(ui)
+    });
+    ui.add_space(1.0);
+    result
+}
+
 impl KeepApp {
     pub(super) fn settings_header(&mut self, ui: &mut Ui) {
         if self.screen_header(ui, "CONFIGURAÇÕES", false, true) {
@@ -109,7 +126,8 @@ impl KeepApp {
             });
         });
         let rect = block.response.rect;
-        let line = egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height() - SECTION_GAP));
+        let line =
+            egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height() - SECTION_GAP - 1.0));
         ui.painter().rect_filled(line, CornerRadius::ZERO, COPPER);
     }
 
@@ -148,7 +166,7 @@ impl KeepApp {
                         })
                         .inner;
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         let name = body_text(&name, 16.0, TEXT_PRIMARY).strong();
                         ui.add(egui::Label::new(name).truncate());
                         ui.label(body_text("Entrou com Discord", 12.5, TEXT_MUTED));
@@ -227,7 +245,17 @@ impl KeepApp {
                          quando ela começa.",
                     );
                 });
-                self.hotkey_picker(ui);
+                self.hotkey_picker(ui, false);
+                ui.horizontal(|ui| {
+                    pixel_switch(
+                        ui,
+                        &mut self.config.microphone_hotkey,
+                        "Atalho do microfone",
+                        ACCENT_GLOW,
+                    );
+                    help(ui, "Liga ou desliga o microfone sem tirar o foco do jogo.");
+                });
+                self.hotkey_picker(ui, true);
             });
         });
     }
@@ -235,18 +263,19 @@ impl KeepApp {
     fn window_settings(&mut self, ui: &mut Ui) {
         let assets = Arc::clone(&self.assets);
         section(ui, &assets, Some(PixelIcon::Window), "JANELA E SONS", None, |ui| {
-            ui.add_enabled_ui(self.tray.is_some(), |ui| {
+            ui.add_enabled_ui(self.tray_available(), |ui| {
                 ui.horizontal(|ui| {
                     pixel_switch(
                         ui,
                         &mut self.config.minimize_to_tray,
-                        "Minimizar para a bandeja",
+                        "Fechar vai para a bandeja",
                         COPPER,
                     );
                     help(
                         ui,
-                        "Ao minimizar, o Keep sai da barra de tarefas e fica no ícone perto \
-                         do relógio.",
+                        "Com esta opção ligada, o X e Alt+F4 recolhem o Keep para perto do \
+                         relógio. O botão − minimiza para a barra de tarefas. Para encerrar \
+                         pela bandeja, escolha Sair.",
                     );
                 });
             });
@@ -255,8 +284,8 @@ impl KeepApp {
                 pixel_switch(ui, &mut self.config.sounds, "Sons da transmissão", ACCENT_GLOW);
                 help(
                     ui,
-                    "Um som curto avisa que a live abriu, fechou ou falhou, mesmo com o Keep \
-                     escondido.",
+                    "Um som curto avisa que a live abriu, fechou, falhou ou que alguém entrou \
+                     para assistir, mesmo com o Keep escondido.",
                 );
             });
             ui.horizontal(|ui| {
@@ -319,21 +348,32 @@ impl KeepApp {
     }
 
     /// Mostra a combinação atual em teclas; um clique espera a nova.
-    fn hotkey_picker(&mut self, ui: &mut Ui) {
-        let keys = self.config.hotkey_keys;
-        ui.add_enabled_ui(self.config.hotkey, |ui| {
+    fn hotkey_picker(&mut self, ui: &mut Ui, microphone: bool) {
+        let (keys, default, enabled, registered) = if microphone {
+            (
+                self.config.microphone_hotkey_keys,
+                Hotkey::microphone_default(),
+                self.config.microphone_hotkey,
+                self.microphone_hotkey,
+            )
+        } else {
+            (self.config.hotkey_keys, Hotkey::default(), self.config.hotkey, self.hotkey)
+        };
+        let capturing = self.capturing && self.capturing_microphone == microphone;
+        ui.add_enabled_ui(enabled, |ui| {
             // Com uma combinação comprida numa janela estreita, o botão desce uma linha.
             let (mut restore, mut below) = (false, false);
             ui.horizontal(|ui| {
                 ui.add_space(KEYS_INDENT);
-                let response = hotkey_field(ui, &keys.to_string(), self.capturing);
+                let response = hotkey_field(ui, &keys.to_string(), capturing, microphone);
                 if response.clicked() {
-                    self.capturing = !self.capturing;
+                    self.capturing = !capturing;
+                    self.capturing_microphone = microphone;
                     self.capture_problem = None;
                 }
-                if self.capturing {
+                if self.capturing && self.capturing_microphone == microphone {
                     ui.label(body_text("Esc cancela", 12.0, FOCUS));
-                } else if keys != Hotkey::default() {
+                } else if keys != default {
                     if ui.available_width() < RESTORE_WIDTH {
                         below = true;
                     } else {
@@ -350,20 +390,44 @@ impl KeepApp {
                 });
             }
             if restore {
-                self.config.hotkey_keys = Hotkey::default();
+                self.apply_hotkey(default, microphone);
             }
         });
-        if self.capturing {
+        if self.capturing && self.capturing_microphone == microphone {
             if let Some(problem) = self.capture_problem {
                 ui.colored_label(YELLOW, problem);
             }
-        } else if matches!(self.hotkey, Some((Some(_), false))) {
-            ui.colored_label(YELLOW, "Outro programa já usa essa combinação. Escolha outra.");
+        } else if microphone && self.microphone_hotkey_conflicts() {
+            ui.colored_label(
+                YELLOW,
+                "A transmissão usa essa combinação. Escolha outra para o microfone.",
+            );
+        } else if matches!(registered, Some((Some(_), false))) {
+            let text = if microphone {
+                "O atalho do microfone já está em uso. Escolha outra combinação."
+            } else {
+                "Outro programa já usa essa combinação. Escolha outra."
+            };
+            ui.colored_label(YELLOW, text);
         }
     }
+
+    fn apply_hotkey(&mut self, keys: Hotkey, microphone: bool) {
+        if microphone {
+            self.config.microphone_hotkey_keys = keys;
+        } else {
+            self.config.hotkey_keys = keys;
+        }
+    }
+
     /// Enquanto espera o novo atalho, as teclas são dele e de mais ninguém.
     pub(super) fn capture_hotkey(&mut self, ui: &mut Ui) {
-        self.capturing &= self.screen == Screen::Settings && self.config.hotkey;
+        let enabled = if self.capturing_microphone {
+            self.config.microphone_hotkey
+        } else {
+            self.config.hotkey
+        };
+        self.capturing &= self.screen == Screen::Settings && enabled;
         if !self.capturing {
             return;
         }
@@ -376,7 +440,17 @@ impl KeepApp {
         }
         match Hotkey::new(modifiers.ctrl, modifiers.alt, modifiers.shift, key) {
             Ok(keys) => {
-                self.config.hotkey_keys = keys;
+                let microphone = self.capturing_microphone;
+                let (other_enabled, other_keys) = if microphone {
+                    (self.config.hotkey, self.config.hotkey_keys)
+                } else {
+                    (self.config.microphone_hotkey, self.config.microphone_hotkey_keys)
+                };
+                if other_enabled && keys == other_keys {
+                    self.capture_problem = Some("Este atalho já está em uso no Keep.");
+                    return;
+                }
+                self.apply_hotkey(keys, microphone);
                 self.capturing = false;
             }
             Err(problem) => self.capture_problem = Some(problem),
@@ -391,7 +465,8 @@ impl KeepApp {
         };
         let summary = summary.as_deref().map(|text| (text, TEXT_SECONDARY));
         fold_row(ui, "owner-usage", "Cloudflare TURN", summary, |ui| {
-            ui.horizontal(|ui| {
+            let row = vec2(ui.available_width(), ICON_BUTTON);
+            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                 ui.label(body_text("Franquia de retransmissão", 13.0, TEXT_SECONDARY));
                 help(
                     ui,
@@ -593,7 +668,7 @@ fn restore_button(ui: &mut Ui, assets: &PixelAssets) -> bool {
 }
 
 /// O campo do atalho: as teclas como as do botão grande, ou o pedido da nova combinação.
-fn hotkey_field(ui: &mut Ui, keys: &str, capturing: bool) -> egui::Response {
+fn hotkey_field(ui: &mut Ui, keys: &str, capturing: bool, microphone: bool) -> egui::Response {
     const WAITING: &str = "Pressione a combinação…";
     let enabled = ui.is_enabled();
     let color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
@@ -602,7 +677,13 @@ fn hotkey_field(ui: &mut Ui, keys: &str, capturing: bool) -> egui::Response {
     let width = waiting.as_ref().map_or_else(|| keys_width(ui, keys), |text| text.size().x);
     let (rect, response) = ui.allocate_exact_size(vec2(width + 18.0, 25.0), egui::Sense::click());
     response.widget_info(|| {
-        let name = if capturing { WAITING.to_owned() } else { format!("Teclas do atalho: {keys}") };
+        let name = if capturing {
+            WAITING.to_owned()
+        } else if microphone {
+            format!("Teclas do atalho do microfone: {keys}")
+        } else {
+            format!("Teclas do atalho: {keys}")
+        };
         egui::WidgetInfo::labeled(egui::Role::Button, enabled, name)
     });
     let (fill, border) = if capturing { (ACCENT_DARK, FOCUS) } else { (SURFACE_SUNKEN, INK) };

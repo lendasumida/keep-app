@@ -396,7 +396,7 @@ pub(super) fn monitor_test_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -507,5 +507,12 @@ mod tests {
             recovery_attempts: None,
             latest: None,
         }
+    }
+
+    pub(in crate::video) fn interrupted_desktop(gpu: Gpu) -> DesktopCapture {
+        let mut desktop = waiting_desktop(gpu);
+        assert!(desktop.interrupt(anyhow::anyhow!("interrupção simulada")).unwrap().is_some());
+        desktop.retry_at = Instant::now() + Duration::from_secs(60);
+        desktop
     }
 }

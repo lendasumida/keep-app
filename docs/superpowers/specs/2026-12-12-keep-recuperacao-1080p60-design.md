@@ -1,0 +1,54 @@
+# Keep — recuperação de 1080p60 em H.264
+
+**Desenho aprovado para planejamento:** validar primeiro a recepção WebRTC nativa. Se a negociação ou a reprodução nativa não atender ao objetivo, testar localmente os mesmos quadros H.264 por WebCodecs e, só depois, por DataChannel. Os limites experimentais são parâmetros técnicos a validar. [Plano de execução](../plans/2026-12-12-keep-recuperacao-1080p60.md). A implementação e as rodadas de medição ficam para outra etapa.
+
+## O que conta como recuperação
+
+Um espectador em navegador real precisa **decodificar 1920×1080 a pelo menos 57 FPS em cada uma de três janelas visíveis consecutivas de pelo menos 60 s**, após 30 s de aquecimento. Uma única sessão, com H.264, sem congelamento, envio incompatível, troca de geração ou interrupção do áudio. A cadência é medida por quadros distintos e tempo observado no receptor. Conferir também apresentação: progresso de imagens distintas, sem pausa ≥250 ms durante a cena em movimento; publicar FPS de apresentação separadamente. Resolução do canvas, configuração do encoder, FPS instantâneo ou média das três janelas não bastam. 1920×1080 a ≥28,5 FPS com alvo 30 é parcial. 1920×1078 não é 1080p.
+
+Separar quatro vereditos: **compatibilidade**, **entrega local**, **convivência com outros espectadores** e **adoção**. Êxito da bancada local não significa recuperação no `/share`. Para adoção, é preciso validar a rota utilizada pelo produto, áudio sincronizado, carga real e recuperação de falhas. Medição ausente ou descontínua é inconclusiva, não zero.
+
+Receptor prioritário: Chromium temporário da T84 (159.0.8154.6; registrar eventual troca). Um sucesso em outro receptor vale para aquele ambiente e não encerra a investigação no Chromium. Para convivência, começar com peers controlados e rotas simuladas; a aprovação com usuários reais exige posteriormente pelo menos dois receptores reais simultâneos, um no principal e outro limitado. Sem autorização para essa rodada, marcar convivência real como pendente.
+
+## Evidência de partida
+
+| Evidência | Consequência |
+|---|---|
+| [T84](../plans/2026-12-12-keep-prioridade-principal-resultados.md): principal 1920×1080p60 gerado; resposta `42e01f`; 60/60 estados Light. Recepção 960×540 a 29,98 FPS, 1.812 quadros, 3.022 pacotes de silêncio Opus sem perda em 60,432 s. | Manter T84 como controle de entrega leve. A janela mediu o emissor de testes, não o aplicativo em live. |
+| [Negociação](../plans/2026-12-12-keep-negociacao-resultados.md): ofertar `42e02a` não mudou a resposta 3.1 no Chromium. [Outros receptores](../plans/2026-12-12-keep-entrega-share-resultados.md): Edge e Firefox também responderam 3.1; Firefox não completou ICE. | Não repetir a matriz sem uma hipótese nova. Não atribuir falha de transporte ao codec. |
+| [Regressão A/B](../plans/2026-12-12-keep-regressao-1080p60-resultados.md): A entregou 1920×1078 a quase 60 FPS acima do limite negociado. | Não restaurar o comportamento de A. A reprodução naquele receptor não prova conformidade nem portabilidade. |
+| WebCodecs local decodificou 180/180 quadros gerados por `VideoEncoder` no próprio navegador. | Sinal favorável, sem prova sobre o fluxo do Media Foundation, duração sustentada, transmissão ou sincronismo. |
+
+## Abordagens e decisões
+
+1. **A — WebRTC nativo, prioridade.** Mantém trilhas RTP, sincronização, feedback e o receptor atual. Fazer uma auditoria finita da seleção de payload e capacidade de recepção; só experimentar variantes com evidência nova. Se cumprir a meta, não construir B para esse caso.
+2. **B — H.264 sobre DataChannel com WebCodecs, alternativa local.** Mantém os encoders e o áudio RTP. Exige receptor e controle próprios para vídeo: fragmentação, prazos, apresentação e sincronização. Uma página experimental isolada testa a viabilidade; exposição no site exige projeto e aprovação posteriores. DataChannel continua sendo WebRTC, mas a mídia enviada como dados não é uma trilha RTP.
+3. **Descartadas nesta etapa:** aplicativo receptor separado, novo codec, terceiro encoder, aumento indiscriminado de bitrate ou falsificação de nível. Nenhuma dessas opções corrige o contrato de recepção do navegador atual dentro do escopo escolhido.
+
+## A — localizar o primeiro impedimento verificável
+
+Correlacionar por geração oferta, resposta, direção, MID, PT efetivamente vinculado, modo de empacotamento, assimetria, limites de recepção, SPS ativo e dimensões. Para o principal medido (`42c02a`), exigir nível efetivo ≥4.2 e capacidade para 8.160 macroblocos/quadro e 489.600/s. O 3.1 sem extensões aceita 3.600 e 108.000/s. `max-recv-level` válido com assimetria bilateral pode mudar o nível; `max-fs`/`max-mbps` isolados não liberam SPS superior. Aplicar [RFC 6184 §§8.1 e 8.2.2](https://www.rfc-editor.org/rfc/rfc6184#section-8.2.2) e as verificações de `ReceiverCaps`. Nem o nome do navegador nem WebCodecs autorizam RTP.
+
+Usar evidência existente para o negativo. Procurar uma diferença verificável: outro PT válido realmente associado ao fluxo, parâmetro válido ignorado pelo parser, ou receptor/versão que anuncie capacidade suficiente naturalmente. Conferir o SPS e o PT do pacote recebido, não só a oferta. Corrigir apenas divergência reproduzida. Sem hipótese nova, registrar A bloqueada e seguir para B. Se o contrato é suficiente mas a entrega falha, localizar primeiro o estágio: entrada, encoder, autorização, orçamento, fila, transporte, decodificação ou apresentação. Um gargalo comum aos dois caminhos precisa de correção antes de prosseguir.
+
+## B — validar antes de integrar
+
+**B1. Decodificação isolada.** Na bancada loopback da T84, produzir H.264 1920×1080p60 pelo Media Foundation. Alimentar `VideoDecoder` com amostras Annex B reais, completas e sem reescrever o SPS. Usar um canal binário local de teste apenas para isolar o decodificador; não é a prova de transporte. Derivar `avc1.PPCCLL` do SPS ativo, verificar suporte, iniciar em IDR com SPS/PPS, usar PTS em microssegundos, liberar cada `VideoFrame`. Exigir 180 quadros distintos com dimensão e PTS corretos e reinício em novo IDR. Sem sucesso, parar antes de B2.
+
+**B2. Transporte experimental.** Apenas em teste, na conexão local da bancada, manter Opus em RTP e a trilha de vídeo RTP permitida como retorno. Criar antes da oferta um canal confiável de controle e um canal binário de vídeo não ordenado sem retransmissão. O receptor precisa aceitar explicitamente versão, formato e geração antes de receber dados. Nenhuma mensuração de capacidade em B altera `ReceiverCaps`. Usar a mesma saída do principal, sem recodificação. Na primeira prova, um único espectador, rota direta local confirmada e banda disponível; sem empréstimo ou redução dos ativos.
+
+**B3. Integridade e recuperação.** Uma unidade de acesso por quadro, fragmentos limitados ao menor entre o limite negociado e 16 KiB incluindo cabeçalho, máximo 2 MiB por quadro. Carregar versão, geração, sequência, PTS, tipo e índices. Rejeitar excesso, conflito, duplicação e dados vencidos. No máximo quatro quadros em remontagem por receptor, prazo de 100 ms desde o primeiro fragmento. Descartar a cadeia incompleta, solicitar IDR coalescido e ignorar deltas até recuperação. Escrita independente, sem espera sob trava global nem fila sem limite. Reduzir demanda ou voltar ao RTP leve ao congestionar; não copiar a estimativa REMB de RTP para o canal de dados. Medir fila, idade, lacunas e progresso no receptor. SCTP não substitui essa decisão de aplicação.
+
+**B4. Reserva e reversão.** Um modo de vídeo por geração: `RTP → preparo → dados → retorno RTP`. Preparar sem enviar vídeo duplicado. No corte invalidar fila anterior, aguardar drenagem ou contabilizar integralmente o tráfego ainda residente; reservar antes do novo envio. Cancelar em rejeição, troca de rota, expiração, pressão ou falha. Confirmar o primeiro quadro apresentado, não apenas a aceitação da API. No retorno exigir IDR atual e validar novamente a autorização RTP. Se não couber, manter só áudio. Não permitir que falha do caminho novo derrube espectadores saudáveis. Sem controle de congestionamento e sincronismo comprovados, B fica no laboratório.
+
+**B5. Áudio e exibição.** Preservar áudio RTP na mesma conexão. Silêncio comprova progresso de pacotes, não sincronismo. Usar uma cena sintética com flashes e pulsos Opus gerados a partir do mesmo relógio. No receptor comparar instantes de apresentação do vídeo e amostras de áudio numa base monotônica comum, com saída local silenciada após a medição. Meta experimental: diferença absoluta p95 ≤100 ms, máxima ≤200 ms e variação do desvio entre início e fim ≤50 ms. Se não houver referência confiável, declarar sincronismo inconclusivo. Para B contar callbacks de saída e apresentações distintas; `getStats` da trilha RTP leve não mede vídeo recebido por dados.
+
+## Limites e operação
+
+O `TestPattern` existente nasce em 1280×720 (`video/capture.rs`) e a bancada o amplia no conversor (`video/pipeline.rs`). Ele permite comparar com a T84 e verificar formato de saída; não demonstra detalhe nativo. Para o aceite das duas vias, usar também uma origem de teste 1920×1080 nativa, com movimento, padrão de detalhe fino e marcadores temporais. Medir separadamente dimensões de entrada, saída do encoder e quadro apresentado. Preservar o padrão original como controle.
+
+- Branch `ajustes-interface`, sem commits, instalação ou promoção. H.264 exclusivo, Media Foundation, máximo dois encoders de hardware (principal compartilhado e leve sob demanda até 960×540p30, 1.500–2.000 kbps). Manter Opus estéreo 48 kHz/128 kbps, mixer, ganhos, bandeja, atalhos e cadência em repouso.
+- Limite de vídeo 32.000 kbps na sala; rota incerta ou TURN ≤8.000 kbps por cópia. Aplicar a prioridade T84 inclusive a dados. O protótipo B começa restrito a loopback direto; em rota incerta ou TURN usar o caminho T84. Não usar banda temporariamente ociosa como prova de capacidade. Preservar o limite de sondagem de 2.000 kbps por até 20 s e o intervalo de 60 s no caminho existente.
+- Nada de alterações em `/share`, site, servidor ou `bitrate-upload`. Sem telas pessoais, câmera, microfone, gravação de mídia, IPs, tokens ou SDP bruto em relatórios. Autorizações anteriores encerradas. Cada rodada em navegador ou live exige autorização específica. Interromper se a bancada sair do loopback.
+- Validar com movimento sustentado e uma cena de baixa demanda, queda e retorno individual, orçamento cheio, entrada tardia, degradação coletiva e desconexão. Preservar controles TURN e a correção de estimativas da T84. Isolar falhas de negociação, conectividade e desempenho.
+- Decisões deixadas à implementação: organização interna dos módulos, relógio injetável e representação das métricas. Parâmetros experimentais podem ser calibrados com evidência registrada; não afrouxar o aceite para fazer uma rodada passar.

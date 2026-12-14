@@ -4,9 +4,12 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Popup, Rect, RectAlign, Sense, Stroke, Ui, pos2, vec2,
+};
 use keep::{
     account::Account,
+    config::{AudioMode, MAX_VOLUME},
     lives::{Live, Update, Watcher},
     server::Server,
 };
@@ -17,7 +20,8 @@ use super::{
     widgets::{
         ACCENT, ACCENT_GLOW, BORDER_STEEL, COPPER, GREEN, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED,
         SIDEBAR, SURFACE, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, YELLOW,
-        focus_ring, paint_pixel_box, paint_sprite, pixel_avatar, pixel_font, strong_font, watching,
+        body_text, focus_ring, mono_font, paint_pixel_box, paint_sprite, pixel_avatar, pixel_fader,
+        pixel_font, pixel_toggle, strong_font, watching,
     },
 };
 
@@ -141,9 +145,9 @@ impl KeepApp {
         self.live_list.apply(update);
     }
 
-    /// Aparece para quem entrou na conta, mesmo sem ninguém ao vivo.
-    pub(super) fn sidebar(&mut self, ui: &mut Ui) {
-        if self.account.is_none() {
+    /// As Configurações oferecem áudio mesmo antes de entrar na conta.
+    pub(super) fn sidebar(&mut self, ui: &mut Ui, show: bool) {
+        if !show {
             return;
         }
         let side = ((WIDTH - PHOTO) / 2.0) as i8;
@@ -157,28 +161,56 @@ impl KeepApp {
             .show_separator_line(false)
             .exact_size(WIDTH)
             .show(ui, |ui| {
-                self.rail_home_button(ui);
-                paint_copper_divider(ui);
-
-                // Reserva espaço inferior para o botão de configurações e LED de conexão.
-                let footer_reserve = 64.0;
-                let list_h = (ui.available_height() - footer_reserve).max(80.0);
-                ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
-                    egui::ScrollArea::vertical()
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            self.live_buttons(ui);
-                            if let Some(placeholder) = self.live_list.placeholder() {
-                                placeholder_icon(ui, &self.assets, &placeholder);
-                            }
-                        });
-                });
+                // Três botões, LED de conexão e os intervalos entre a lista e o rodapé.
+                let signed_in = self.account.is_some();
+                if signed_in {
+                    self.rail_home_button(ui);
+                    paint_copper_divider(ui);
+                    let footer_reserve =
+                        3.0 * PHOTO + 8.0 + 4.0 + 4.0 * ui.spacing().item_spacing.y;
+                    let list_h = (ui.available_height() - footer_reserve).max(80.0);
+                    ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
+                        egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                self.live_buttons(ui);
+                                if let Some(placeholder) = self.live_list.placeholder() {
+                                    placeholder_icon(ui, &self.assets, &placeholder);
+                                }
+                            });
+                    });
+                }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    self.rail_status_led(ui);
-                    ui.add_space(4.0);
+                    if signed_in {
+                        self.rail_status_led(ui);
+                        ui.add_space(4.0);
+                    }
                     self.rail_settings_button(ui);
+                    let audio = &mut self.config.audio;
+                    let mut microphone_on = audio.microphone;
+                    rail_audio_button(
+                        ui,
+                        &self.assets,
+                        AudioControl::Microphone,
+                        &mut microphone_on,
+                        &mut audio.microphone_volume,
+                        false,
+                    );
+                    let mut programs_on = !audio.programs_muted;
+                    rail_audio_button(
+                        ui,
+                        &self.assets,
+                        AudioControl::Programs,
+                        &mut programs_on,
+                        &mut audio.volume,
+                        audio.mode == AudioMode::Off,
+                    );
+                    audio.programs_muted = !programs_on;
+                    self.set_microphone(microphone_on);
                 });
             });
     }
@@ -228,7 +260,8 @@ impl KeepApp {
         let border = if active { COPPER } else { INK };
         let light = if active || hovered { ACCENT_GLOW } else { BORDER_STEEL };
         paint_pixel_box(ui, rect, fill, border, Some(light), Some(PIXEL_SHADOW), None);
-        paint_dog(ui, rect.center());
+        let sprite = Rect::from_center_size(rect.center(), vec2(32.0, 36.0));
+        paint_sprite(ui, sprite, self.assets.icon(PixelIcon::KeepDogBack), Color32::WHITE);
         focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
 
         let resp =
@@ -380,51 +413,150 @@ pub(super) fn watch_lives(
     )
 }
 
-/// O mascote de costas, em blocos de 2 px: `K` contorno, `T`, `S` e `L` o pelo, `H` e `h` o
-/// chapéu, `R` o lenço.
-const DOG: [&str; 18] = [
-    "......KKKKKK......",
-    ".....KhhHHHHK.....",
-    ".....KKKKKKKK.....",
-    "..KKKKHHHHHHKKKK..",
-    "..KhhhhHHHHHHHHK..",
-    "...KKKKKKKKKKKK...",
-    "...KSKTTTTTTKSK...",
-    ".....KRRRRRRK.....",
-    "....KTTRRRRTTK....",
-    "...KTTTTRRTTTTK...",
-    "..KTTTTKLLKTTTTK..",
-    ".KTTTTTKLTKTTTTTK.",
-    ".KTTLLLTKKTLLLTTK.",
-    ".KTLLLLLSSLLLLLTK.",
-    ".KSTLLLTSSTLLLTSK.",
-    "..KSSTTSKKSTTSSK..",
-    "..KTTTK....KTTTK..",
-    "..KKKKK....KKKKK..",
-];
+#[derive(Clone, Copy)]
+enum AudioControl {
+    Programs,
+    Microphone,
+}
 
-fn paint_dog(ui: &Ui, center: egui::Pos2) {
-    let origin = center - vec2(18.0, 18.0);
-    for (y, row) in DOG.iter().enumerate() {
-        for (x, cell) in row.chars().enumerate() {
-            let color = match cell {
-                'K' => INK,
-                'T' => Color32::from_rgb(232, 178, 108),
-                'S' => COPPER,
-                'L' => Color32::from_rgb(250, 228, 192),
-                'H' => Color32::from_rgb(160, 96, 58),
-                'h' => Color32::from_rgb(214, 148, 98),
-                'R' => Color32::from_rgb(168, 38, 54),
-                _ => continue,
-            };
-            let at = origin + vec2(x as f32 * 2.0, y as f32 * 2.0);
-            ui.painter().rect_filled(
-                Rect::from_min_size(at, vec2(2.0, 2.0)),
-                CornerRadius::ZERO,
-                color,
-            );
-        }
+fn rail_audio_button(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    control: AudioControl,
+    enabled: &mut bool,
+    volume: &mut u32,
+    programs_off_in_panel: bool,
+) {
+    let sending = *enabled && !programs_off_in_panel;
+    let transmitting = sending && *volume > 0;
+    let (title, switch_name, slider_name, icon) = match control {
+        AudioControl::Programs => (
+            "Som dos programas",
+            "Enviar som dos programas",
+            "Volume dos programas",
+            PixelIcon::Speaker,
+        ),
+        AudioControl::Microphone => (
+            "Microfone",
+            "Incluir meu microfone",
+            "Volume do microfone",
+            if transmitting { PixelIcon::MicOn } else { PixelIcon::MicOff },
+        ),
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(PHOTO, PHOTO), Sense::click());
+    let popup = Popup::default_response_id(&response);
+    let open = Popup::is_id_open(ui.ctx(), popup);
+    let state = match (sending, *volume) {
+        (false, _) => "desligado",
+        (true, 0) => "sem som",
+        (true, _) => "ligado",
+    };
+    let percent = format!("{volume}%");
+    let description = format!("{title}: {state}, {percent}");
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &description)
+    });
+    let active = open || response.hovered();
+    let border = if active { ACCENT_GLOW } else { INK };
+    let fill = if active { SURFACE_ELEVATED } else { SURFACE };
+    paint_pixel_box(ui, rect, fill, border, Some(BORDER_STEEL), None, None);
+    let color = if transmitting { TEXT_PRIMARY } else { TEXT_MUTED };
+    ui.painter().text(
+        pos2(rect.center().x, rect.top() + 10.0),
+        Align2::CENTER_CENTER,
+        percent,
+        mono_font(11.0),
+        color,
+    );
+    // Centraliza o desenho opaco, pois os três sprites têm margens transparentes diferentes.
+    let icon_offset = match icon {
+        PixelIcon::MicOff => vec2(-0.625, 0.0),
+        PixelIcon::Speaker => vec2(0.0, 0.625),
+        _ => egui::Vec2::ZERO,
+    };
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.center().x, rect.top() + 27.0) + icon_offset,
+        egui::Vec2::splat(20.0),
+    );
+    let tint = if transmitting { Color32::WHITE } else { Color32::from_gray(155) };
+    paint_sprite(ui, icon_rect, assets.icon(icon), tint);
+    if !transmitting && matches!(control, AudioControl::Programs) {
+        let slash = icon_rect.shrink(3.0);
+        let points = [slash.left_bottom(), slash.right_top()];
+        ui.painter().line_segment(points, Stroke::new(3.0, fill));
+        ui.painter().line_segment(points, Stroke::new(1.5, TEXT_MUTED));
     }
+    focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
+    let response =
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(description);
+    if response.double_clicked() {
+        if !programs_off_in_panel {
+            *enabled = !*enabled;
+        }
+        Popup::close_id(ui.ctx(), popup);
+        return;
+    }
+    let popup_frame = egui::Frame::new()
+        .fill(SURFACE_ELEVATED)
+        .stroke(Stroke::new(1.0, BORDER_STEEL))
+        .corner_radius(CornerRadius::same(PIXEL_RADIUS))
+        .inner_margin(8);
+    let shown = Popup::from_toggle_button_response(&response)
+        .align(RectAlign::RIGHT_END)
+        .gap(6.0)
+        .width(112.0)
+        .frame(popup_frame)
+        .accessible_name(title)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(112.0);
+            ui.horizontal(|ui| {
+                let mut sending = *enabled && !programs_off_in_panel;
+                ui.add_enabled_ui(!programs_off_in_panel, |ui| {
+                    pixel_toggle(ui, &mut sending, switch_name, GREEN);
+                });
+                if !programs_off_in_panel {
+                    *enabled = sending;
+                }
+                let (text, color) = match (sending, *volume) {
+                    (false, _) => ("Desligado", TEXT_MUTED),
+                    (true, 0) => ("Sem som", TEXT_MUTED),
+                    (true, _) => ("Ligado", GREEN),
+                };
+                ui.label(body_text(text, 13.0, color));
+            });
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 34.0 - ui.spacing().item_spacing.x;
+                ui.allocate_ui_with_layout(
+                    vec2(width, 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        pixel_fader(ui, volume, 0..=MAX_VOLUME, Some(100), slider_name)
+                            .on_hover_text("Ajusta só o que quem assiste ouve.");
+                    },
+                );
+                let volume_color = if *volume > 100 { YELLOW } else { TEXT_PRIMARY };
+                ui.label(
+                    egui::RichText::new(format!("{volume}%"))
+                        .font(mono_font(13.0))
+                        .color(volume_color),
+                );
+            });
+            if programs_off_in_panel {
+                ui.label(body_text(
+                    "O painel Áudio está configurado para não enviar som de apps.",
+                    12.0,
+                    TEXT_MUTED,
+                ));
+            }
+        });
+    if shown.is_some_and(|popup| popup.response.should_close())
+        && ui.input(|input| input.key_pressed(egui::Key::Escape))
+    {
+        response.request_focus();
+    }
+    let open = Popup::is_id_open(ui.ctx(), popup);
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
 }
 
 fn paint_left_indicator(ui: &Ui, item_rect: Rect, height: f32, color: Color32) {

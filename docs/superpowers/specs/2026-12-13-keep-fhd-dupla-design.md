@@ -1,0 +1,9 @@
+# Keep — dois receptores simultâneos na bancada T8
+
+O usuário aprovou adaptar a bancada, testar, revisar e executar **uma** rodada local de até cinco minutos com duas janelas visíveis do Chromium. Um Host, mesma cena sintética 1920×1080 e mesmo áudio Opus, no máximo dois encoders H.264. Duas cópias do ensaio individual criariam emissores independentes; duas abas alternadas invalidariam a apresentação. Usar duas janelas isoladas, lado a lado, cada uma com prova de rota local própria.
+
+O principal por DataChannel/WebCodecs começa sozinho. O leve entra depois por RTP 960×540p30 compatível com nível 3.1. Após o aquecimento dos dois, medir três janelas simultâneas de pelo menos um minuto, confirmar a saída do leve e observar o progresso do principal. Verificar reservas da sala ≤32.000 kbps, rota incerta ou TURN ≤8.000 por cópia, sem liberar dados em rota não comprovada. Manter T7 individual e a negociação original.
+
+Decisões de implementação: medir interseção das janelas no Host com margem acima de um minuto. No leve, observar a borda de um flash sintético mantido por alguns quadros e confirmar a sequência visual no vídeo apresentado. O pulso continua na origem do flash. Sem usar horário de sinalização como substituto. Medir A/V separadamente: referências completas, p95 absoluto ≤100 ms (ideal ≤50), máximo ≤200 ms, variação entre pontas ≤50 ms. Exigir ≥57 FPS no principal e ≥28,5 no leve, sem intervalo de 250 ms ou mais, áudio contínuo. Distinguir falta de evidência de reprovação.
+
+Exclusivo de teste. Sem gravação, tela pessoal, câmera, microfone, publicação de identificadores ou detalhes da conexão. Perfis temporários, áudio silenciado e encerramento automático. `ajustes-interface` sem commits, preservar `973F7AC4`, `47BDCFA5`, T84, controles e evidências. Sem mudança no site, `/share`, serviço de produção ou `bitrate-upload`.

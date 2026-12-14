@@ -250,6 +250,7 @@ fn run(
         let _ = ready.send(Ok(id));
 
         let mut samples = Vec::<f32>::new();
+        let mut previous = None;
         while !stop.load(Ordering::Acquire) {
             WaitForSingleObject(event.0, 20);
             while capture.GetNextPacketSize()? > 0 {
@@ -257,6 +258,15 @@ fn run(
                 let mut frames = 0u32;
                 let mut packet_flags = 0u32;
                 capture.GetBuffer(&mut data, &mut frames, &mut packet_flags, None, None)?;
+                if let Some(p) = buffer.probe.get() {
+                    let now = std::time::Instant::now();
+                    let gap = previous.replace(now).map(|last| now.duration_since(last));
+                    p.observe(
+                        crate::diagnostics::AudioStage::Capture,
+                        gap.unwrap_or_default(),
+                        false,
+                    );
+                }
                 let len = frames as usize * CHANNELS;
                 if packet_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     buffer.push_silence(len);
