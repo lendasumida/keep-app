@@ -20,6 +20,9 @@ O seletor e a escrita mantêm o par original. A consulta de rota e seu callback
 passam a reportar a identidade sinalizada quando houver correspondência única
 para o mesmo destino UDP. Um relay coincidente prevalece. Reiniciar o ICE
 descarta a associação e invalida resoluções assíncronas anteriores.
+A inclusão de um par confere a geração sob a trava da lista de pares. O
+reinício limpa essa lista depois de invalidar a geração antiga, inclusive
+quando um anúncio já havia copiado os candidatos locais.
 
 Ao atualizar a dependência, verificar o teste de porta fechada, os testes
 keep_ e resolved_mdns_host no módulo agent_test da cópia e o teste

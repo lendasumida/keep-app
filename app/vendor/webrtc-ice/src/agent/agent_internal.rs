@@ -531,13 +531,26 @@ impl AgentInternal {
         local: Arc<dyn Candidate + Send + Sync>,
         remote: Arc<dyn Candidate + Send + Sync>,
     ) {
+        let generation = self.remote_generation.load(Ordering::SeqCst);
+        self.add_pair_for_generation(local, remote, generation)
+            .await;
+    }
+
+    async fn add_pair_for_generation(
+        &self,
+        local: Arc<dyn Candidate + Send + Sync>,
+        remote: Arc<dyn Candidate + Send + Sync>,
+        generation: u64,
+    ) {
         let p = Arc::new(CandidatePair::new(
             local,
             remote,
             self.is_controlling.load(Ordering::SeqCst),
         ));
         let mut checklist = self.agent_conn.checklist.lock().await;
-        checklist.push(p);
+        if self.remote_generation.load(Ordering::SeqCst) == generation {
+            checklist.push(p);
+        }
     }
 
     pub(crate) async fn find_pair(
@@ -676,7 +689,8 @@ impl AgentInternal {
         }
 
         for cand in local_cands {
-            self.add_pair(cand, c.clone()).await;
+            self.add_pair_for_generation(cand, c.clone(), generation)
+                .await;
         }
 
         self.request_connectivity_check();
@@ -726,15 +740,18 @@ impl AgentInternal {
         }
 
         let mut remote_cands = vec![];
+        let generation;
         {
             let remote_candidates = self.remote_candidates.lock().await;
+            generation = self.remote_generation.load(Ordering::SeqCst);
             if let Some(cands) = remote_candidates.get(&network_type) {
                 remote_cands.clone_from(cands);
             }
         }
 
         for cand in remote_cands {
-            self.add_pair(c.clone(), cand).await;
+            self.add_pair_for_generation(c.clone(), cand, generation)
+                .await;
         }
 
         self.request_connectivity_check();

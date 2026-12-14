@@ -427,13 +427,11 @@ impl Agent {
             *pending_binding_requests = vec![];
         }
 
-        {
-            let mut checklist = self.internal.agent_conn.checklist.lock().await;
-            *checklist = vec![];
-        }
-
         self.internal.set_selected_pair(None).await;
         self.internal.delete_all_candidates().await;
+        // Finish invalidating the old generation before clearing the pairs.
+        // A concurrent add must either precede this clear or see the new generation.
+        self.internal.agent_conn.checklist.lock().await.clear();
         self.internal.start().await;
 
         // Restart is used by NewAgent. Accept/Connect should be used to move to checking

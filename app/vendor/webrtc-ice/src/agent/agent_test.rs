@@ -2349,6 +2349,53 @@ fn endpoint(
 }
 
 #[tokio::test]
+async fn keep_restart_does_not_reinsert_a_pair_from_a_pending_announcement() -> Result<()> {
+    let agent = Agent::new(AgentConfig {
+        multicast_dns_mode: MulticastDnsMode::Disabled,
+        ..Default::default()
+    })
+    .await?;
+    let a = &agent.internal;
+    let local = endpoint(CandidateType::Host, "127.0.0.1", 34000, "udp", 1);
+    let remote = endpoint(CandidateType::Host, "127.0.0.1", 31000, "udp", 1);
+    a.local_candidates
+        .lock()
+        .await
+        .insert(local.network_type(), vec![local]);
+    let generation = a.remote_generation.load(Ordering::SeqCst);
+    // Restart is first in line for the checklist, followed by a resolution
+    // that has already read the previous local sockets.
+    let held = a.agent_conn.checklist.lock().await;
+    let (restarted, _, _) = tokio::join!(
+        biased;
+        agent.restart(String::new(), String::new()),
+        a.add_remote_candidate_for_generation(&remote, generation),
+        async { drop(held) }
+    );
+    restarted?;
+    assert!(a.remote_candidates.lock().await.is_empty());
+    assert!(a.agent_conn.checklist.lock().await.is_empty());
+    // The opposite ordering: the announcement is first in line, but the
+    // generation changes while insertion is waiting for the checklist.
+    let local = endpoint(CandidateType::Host, "127.0.0.1", 34001, "udp", 1);
+    let remote = endpoint(CandidateType::Host, "127.0.0.1", 31001, "udp", 1);
+    a.local_candidates
+        .lock()
+        .await
+        .insert(local.network_type(), vec![local]);
+    let held = a.agent_conn.checklist.lock().await;
+    tokio::join!(
+        biased;
+        a.add_remote_candidate(&remote),
+        a.delete_all_candidates(),
+        async { drop(held) }
+    );
+    assert!(a.agent_conn.checklist.lock().await.is_empty());
+    agent.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn keep_late_udp_candidate_identifies_the_selected_endpoint_without_rerouting() -> Result<()>
 {
     use CandidateType::{Host, PeerReflexive, Relay, ServerReflexive};
