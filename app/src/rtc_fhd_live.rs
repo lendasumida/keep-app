@@ -157,8 +157,10 @@ impl Live {
         self.retry.ready(now) && self.stable_since.is_some_and(|at| now - at >= PERIOD)
     }
 
-    pub(super) fn finished(&mut self, now: Instant) {
-        if self.stable_since.is_some_and(|at| now - at >= Duration::from_secs(30)) {
+    pub(super) fn finished(&mut self, now: Instant, playback: Duration) {
+        // A rota continua respondendo durante o recuo em 540p. Só a
+        // apresentação sustentada do principal comprova a recuperação.
+        if playback >= Duration::from_secs(30) {
             self.retry.recovered();
         }
         self.retry.failed(now, VideoProfile::Main);
@@ -319,6 +321,40 @@ impl Host {
 mod proof_tests {
     use super::*;
     use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+
+    #[test]
+    fn fhd_live_a_stable_route_without_presentations_does_not_reset_the_retry_delay() {
+        let direct = RTCIceCandidate {
+            address: "192.0.2.10".into(),
+            port: 2000,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            component: 1,
+            ..Default::default()
+        };
+        let pair = RTCIceCandidatePair::new(direct.clone(), direct);
+        let mut live = Live::new(1);
+        let mut now = Instant::now();
+        for wait in [5, 10, 20, 30, 30] {
+            // Autorização renovada a cada meio segundo mesmo em RTP leve.
+            for _ in 0..=wait * 2 {
+                let round = live.check(Some(&pair), now).unwrap();
+                let msg = json!({"type":"route_status","round":round,"preference":"auto",
+                    "direct":true,"full":true});
+                live.reply(1, &msg, now);
+                now += PERIOD;
+            }
+            assert!(live.ready(now));
+            live.finished(now, Duration::ZERO);
+            assert!(!live.retry.ready(now + Duration::from_secs(wait) - PERIOD));
+            assert!(live.retry.ready(now + Duration::from_secs(wait)));
+        }
+        live.finished(now, Duration::from_millis(29999));
+        assert!(!live.retry.ready(now + Duration::from_secs(29)));
+        live.finished(now, Duration::from_secs(30));
+        assert!(!live.retry.ready(now + Duration::from_secs(4)));
+        assert!(live.retry.ready(now + Duration::from_secs(5)));
+    }
 
     #[test]
     fn fhd_live_proof_matches_the_player_only_for_known_direct_routes() {

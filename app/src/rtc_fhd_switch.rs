@@ -9,6 +9,7 @@ pub(super) const LAG: Duration = Duration::from_millis(250);
 const ASSEMBLY: Duration = Duration::from_millis(100);
 const STALL: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(5);
+const BUFFER_LOW: usize = 64 * 1024;
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 enum LabMode {
@@ -87,10 +88,26 @@ pub(in crate::rtc) struct Switch {
     #[cfg(test)]
     ack_age: Option<Duration>,
     progress: Option<Instant>,
+    first_presented: Option<Instant>,
+    retry_rtt: Option<Duration>,
     reason: Option<&'static str>,
 }
 
 impl Switch {
+    // O SCTP inclui no buffer os bytes em trânsito. Descontar uma janela
+    // inteira à taxa reservada, usando o tempo de ida e volta de hello/ready.
+    // Quatro quadros a 60 Hz e duas viagens dão tempo para o player confirmar
+    // a recuperação. Uma chave grande sozinha não caracteriza congestionamento.
+    fn retry_backlogged(&self, sent: &VecDeque<Sent>, now: Instant, buffered: usize) -> bool {
+        let Some(rtt) = self.retry_rtt else { return false };
+        if self.first_presented.is_some() || sent.len() < 4 || buffered <= BUFFER_LOW {
+            return false;
+        }
+        let in_flight = u128::from(self.rate) * rtt.as_micros() / 8000;
+        (buffered - BUFFER_LOW) as u128 > in_flight
+            && now.saturating_duration_since(sent[0].at) >= rtt * 2 + Duration::from_millis(67)
+    }
+
     fn track_progress(&self) -> bool {
         #[cfg(test)]
         return self.remote_timing;
@@ -256,6 +273,26 @@ impl Switch {
         }
         self.wake.notify_one();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_retry_accounts_for_flight_time_and_requires_several_unconfirmed_frames() {
+    let at = Instant::now();
+    let frame = Sent { seq: 0, pts_us: 0, at, delay_round: 0 };
+    let mut sent = VecDeque::from([frame; 3]);
+    let mut trial = Switch { rate: 12000, ..Default::default() };
+    let now = at + Duration::from_millis(200);
+    let bytes = BUFFER_LOW + 75001; // 50 ms a 12 Mbps + um byte além da margem.
+    assert!(!trial.retry_backlogged(&sent, now, bytes));
+    trial.retry_rtt = Some(Duration::from_millis(50));
+    assert!(!trial.retry_backlogged(&sent, now, bytes));
+    sent.push_back(frame);
+    assert!(!trial.retry_backlogged(&sent, at + Duration::from_millis(166), bytes));
+    assert!(!trial.retry_backlogged(&sent, now, bytes - 1));
+    assert!(trial.retry_backlogged(&sent, now, bytes));
+    trial.first_presented = Some(now);
+    assert!(!trial.retry_backlogged(&sent, now, bytes));
 }
 
 #[cfg(test)]
@@ -560,6 +597,9 @@ impl DataWriter {
                 if !ready {
                     return Ok(None);
                 }
+                if v.live.is_some() && v.lab.epoch > 1 {
+                    v.lab.retry_rtt = Some(now.saturating_duration_since(v.lab.progress.unwrap()));
+                }
                 v.pause_video();
                 v.lab.cut = true;
             }
@@ -573,12 +613,19 @@ impl DataWriter {
             v.lab.recover(host);
         }
         ensure!(ready && self.charged == v.lab.rate && v.paused);
-        self.progress(host, &mut v.lab, now, false);
+        self.progress(host, &mut v.lab, now, false, 0);
         ensure!(v.lab.mode == LabMode::Data);
         Ok(v.lab.queue.pop_front())
     }
 
-    fn progress(&self, host: &Host, lab: &mut Switch, now: Instant, writing_key: bool) {
+    fn progress(
+        &self,
+        host: &Host,
+        lab: &mut Switch,
+        now: Instant,
+        writing_key: bool,
+        buffered: usize,
+    ) {
         let mut s = self.channels.session.lock().unwrap();
         let mut late = false;
         let mut skipped = false;
@@ -595,6 +642,7 @@ impl DataWriter {
                 lab.cancel("stall");
                 return;
             }
+            lab.first_presented.get_or_insert(batch.first_received);
             lab.progress = Some(received);
             #[cfg(test)]
             {
@@ -630,6 +678,8 @@ impl DataWriter {
         });
         if now.saturating_duration_since(lab.progress.unwrap()) >= STALL {
             lab.cancel("stall");
+        } else if lab.retry_backlogged(&s.sent, now, buffered) {
+            lab.cancel("lag");
         } else if late || skipped || stalled_motion {
             s.sent.clear();
             // O atraso já invalida a cadeia e solicita uma chave. Não deixar
@@ -695,7 +745,7 @@ impl DataWriter {
                 let writing_key = frame.keyframe
                     && (pending.chain == lab.chain || lab.resident_key)
                     && first_write.is_none_or(|at| now.saturating_duration_since(at) < ASSEMBLY);
-                self.progress(host, lab, now, writing_key);
+                self.progress(host, lab, now, writing_key, amount);
                 ensure!(lab.mode == LabMode::Data);
                 if lab.expired(host, now) || (pending.chain != lab.chain && !lab.resident_key) {
                     return Ok(());
@@ -704,7 +754,7 @@ impl DataWriter {
                 {
                     lab.buffered = amount;
                 }
-                lab.slow = amount >= if lab.slow { 64 * 1024 } else { 256 * 1024 };
+                lab.slow = amount >= if lab.slow { BUFFER_LOW } else { 256 * 1024 };
                 if !lab.slow && parts.is_none() {
                     ensure!(v.last_queued.is_none_or(|last| frame.time > last));
                     parts = Some(self.channels.session.lock().unwrap().admit(au)?);
@@ -772,16 +822,54 @@ impl DataWriter {
         }
         self.channels.session.lock().unwrap().phase = Phase::Closed;
         let _ = timeout(LAG, self.channels.control.send_text(stop.to_string())).await;
-        let drained = self.charged == 0
-            || timeout(LAG, async {
+        let drained = self.charged == 0 || self.buffered().await == 0;
+        if !self.restore_rtp(drained, false) {
+            let drained = timeout(LAG, async {
                 while self.buffered().await > 0 {
                     sleep(POLL).await;
                 }
             })
             .await
             .is_ok();
+            self.restore_rtp(drained, true);
+        }
+        // Mesmo após retomar o RTP, contabilizar os dados antigos até
+        // esvaziar ou encerrar o transporte dessa geração.
+        if self.charged > 0 {
+            while self.host.strong_count() != 0
+                && self
+                    .channels
+                    .pc
+                    .upgrade()
+                    .is_some_and(|pc| pc.connection_state() != RTCPeerConnectionState::Closed)
+                && self.buffered().await > 0
+            {
+                sleep(Duration::from_millis(50)).await;
+            }
+            if let Some(host) = self.host.upgrade() {
+                let mut peers = host.lock();
+                host.data_kbps.fetch_sub(self.charged, Ordering::Relaxed);
+                if let Some(v) = self.current(&mut peers).and_then(|p| p.video.as_mut()) {
+                    v.lab.residual = false;
+                }
+            }
+        }
+    }
+
+    fn restore_rtp(&mut self, drained: bool, deadline: bool) -> bool {
         if let Some(host) = self.host.upgrade() {
             let mut peers = host.lock();
+            // Não atrasar o leve por dados que já foram enviados. Conferir
+            // ambas as reservas e efetivar o retorno sob a mesma trava.
+            if !drained && !deadline {
+                let budget = host.rtp_budget(&peers, host.common_kbps.load(Ordering::Relaxed));
+                if !host.adaptive_delivery
+                    || self.light == 0
+                    || host.spare_after_grants(&peers, &self.id, budget) < self.light
+                {
+                    return false;
+                }
+            }
             if drained {
                 host.data_kbps.fetch_sub(self.charged, Ordering::Relaxed);
                 self.charged = 0;
@@ -789,7 +877,14 @@ impl DataWriter {
             if let Some(peer) = self.current(&mut peers) {
                 let v = peer.video.as_mut().unwrap();
                 if let Some(live) = &mut v.live {
-                    live.finished(Instant::now());
+                    let playback = v
+                        .lab
+                        .first_presented
+                        .zip(v.lab.progress)
+                        .map_or(Duration::ZERO, |(first, last)| {
+                            last.saturating_duration_since(first)
+                        });
+                    live.finished(Instant::now(), playback);
                 }
                 v.lab.mode = LabMode::Rtp;
                 v.lab.residual = !drained;
@@ -817,26 +912,6 @@ impl DataWriter {
                 }
             }
         }
-        // O retorno não espera indefinidamente a drenagem. Contabilizar a
-        // cópia antiga até esvaziar ou encerrar o transporte dessa geração.
-        if self.charged > 0 {
-            while self.host.strong_count() != 0
-                && self
-                    .channels
-                    .pc
-                    .upgrade()
-                    .is_some_and(|pc| pc.connection_state() != RTCPeerConnectionState::Closed)
-                && self.buffered().await > 0
-            {
-                sleep(Duration::from_millis(50)).await;
-            }
-            if let Some(host) = self.host.upgrade() {
-                let mut peers = host.lock();
-                host.data_kbps.fetch_sub(self.charged, Ordering::Relaxed);
-                if let Some(v) = self.current(&mut peers).and_then(|p| p.video.as_mut()) {
-                    v.lab.residual = false;
-                }
-            }
-        }
+        true
     }
 }

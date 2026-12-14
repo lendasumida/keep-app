@@ -8,6 +8,31 @@ const FIRST: &str = "primeiro";
 const SECOND: &str = "segundo";
 const TIMEOUT: Duration = Duration::from_secs(12);
 
+#[tokio::test]
+async fn fhd_live_the_offer_precedes_its_candidates_even_if_gathering_wins_the_race() {
+    let (host, mut signals) = room().await;
+    // Sem ceder a execução para as tarefas de conexão, reproduzir a ordem
+    // dos callbacks quando uma oferta pendente é substituída.
+    host.offer_to(FIRST.into());
+    let old = host.lock()[FIRST].generation;
+    host.signal(FIRST, old, json!({"candidate":"discard"}));
+    host.offer_to(FIRST.into());
+    let current = host.lock()[FIRST].generation;
+    host.signal(FIRST, current, json!({"candidate":"one"}));
+    host.signal(FIRST, old, json!({"sdp":"stale"}));
+    host.signal(FIRST, old, json!({"candidate":"stale"}));
+    host.signal(FIRST, current, json!({"candidate":"two"}));
+    assert!(signals.try_recv().is_err());
+    host.signal(FIRST, current, json!({"sdp":"offer"}));
+    host.signal(FIRST, current, json!({"candidate":"three"}));
+    assert_eq!(signals.try_recv().unwrap()["data"]["sdp"], "offer");
+    for expected in ["one", "two", "three"] {
+        assert_eq!(signals.try_recv().unwrap()["data"]["candidate"], expected);
+    }
+    assert!(signals.try_recv().is_err());
+    host.close().await;
+}
+
 async fn room() -> (Arc<Host>, mpsc::UnboundedReceiver<Value>) {
     let (tx, signals) = mpsc::unbounded_channel();
     let mut host = browser_test::local_host(tx, Arc::default(), OfferCase::R3).await.unwrap();
@@ -629,6 +654,74 @@ async fn last_writer_draining(cap: u32, residual: bool) {
 }
 
 #[tokio::test]
+async fn fhd_live_aborts_a_backlogged_retry_without_waiting_for_two_late_rounds() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = start(&host, &mut viewer).await;
+        viewer.send(json!({"type":"reject","epoch":epoch})).await;
+        assert_eq!(viewer.text().await["type"], "stop");
+        wait_for(|| host.charged_kbps(&host.lock()) == 2000).await;
+        light(&host, 200);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+        let retry = viewer.ready().await;
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) != 0).await;
+        let start = Instant::now();
+        let clock = |ms| *host.gate.clock.lock().unwrap() = Some(start + Duration::from_millis(ms));
+        host.gate.data_buffer.store(130000, Ordering::Release);
+        for i in 0..4 {
+            clock(16 * i);
+            host.send_video(Main, main_idr(300 + 16 * i, 12000));
+            assert_eq!(viewer.packet().await[1], 1);
+        }
+        clock(200);
+        host.send_video(Main, main_idr(500, 12000));
+        let msg = viewer.messages.recv().await.unwrap();
+        assert!(msg.is_string, "não enfileirar mais vídeo em uma tentativa já congestionada");
+        let stop: Value = serde_json::from_slice(&msg.data).unwrap();
+        assert_eq!(stop, json!({"type":"stop","epoch":retry,"reason":"lag"}));
+        host.gate.data_buffer.store(0, Ordering::Release);
+        wait_for(|| host.charged_kbps(&host.lock()) == 2000).await;
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn fhd_live_returns_to_light_while_still_charging_an_undrained_writer() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = start_at(&host, &mut viewer, 16000).await;
+        host.send_video(Main, main_idr(200, 16000));
+        viewer.packet().await;
+        host.gate.data_buffer.store(262144, Ordering::Release);
+        viewer.send(json!({"type":"reject","epoch":epoch})).await;
+        assert_eq!(viewer.text().await["type"], "stop");
+        timeout(
+            Duration::from_millis(150),
+            wait_for(|| !host.lock()[FIRST].video.as_ref().unwrap().lab.cut),
+        )
+        .await
+        .expect("o RTP não precisa aguardar o prazo de drenagem quando cabe no orçamento");
+        light(&host, 300);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+        assert_eq!(host.retiring_data(&host.lock()), 16000);
+        assert_eq!(host.charged_kbps(&host.lock()), 18000);
+        assert!(!host.start_fhd(FIRST).await);
+        host.gate.data_buffer.store(0, Ordering::Release);
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
+        assert_eq!(host.charged_kbps(&host.lock()), 2000);
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
 async fn fhd_live_draining_keeps_turn_main_and_light_through_the_last_release() {
     timeout(TIMEOUT, indirect_during_drain(Some(true), 1)).await.unwrap();
 }
@@ -1228,7 +1321,7 @@ async fn fhd_live_four_data_copies_share_the_full_upload_budget() {
         }
         // A última troca substitui o próprio leve, sem tomar banda de outra cópia.
         let [a, b, c, d] = &mut viewers[..] else { unreachable!() };
-        tokio::join!(a.ready(), b.ready(), c.ready(), d.ready());
+        let (epoch, _, _, _) = tokio::join!(a.ready(), b.ready(), c.ready(), d.ready());
         wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 50000).await;
         host.send_video(Main, main_idr(200, 12500));
         for viewer in &mut viewers {
@@ -1237,6 +1330,18 @@ async fn fhd_live_four_data_copies_share_the_full_upload_budget() {
         let q = host.quality_feedback(12500, 12500, true, limits).await;
         assert_eq!((q.profiles[0].viewers, q.profiles[1].viewers), (4, 0));
         assert_eq!((q.ceilings[0], q.charged_kbps), (12500, 50000));
+        // Sem espaço para o RTP, aguardar a saída dos dados. A drenagem
+        // libera só a reserva deste espectador.
+        host.gate.data_buffer.store(262144, Ordering::Release);
+        viewers[0].send(json!({"type":"reject","epoch":epoch})).await;
+        assert_eq!(viewers[0].text().await["type"], "stop");
+        assert!(host.lock()["a"].video.as_ref().unwrap().lab.cut);
+        assert_eq!(host.charged_kbps(&host.lock()), 50000);
+        host.gate.data_buffer.store(0, Ordering::Release);
+        wait_for(|| !host.lock()["a"].video.as_ref().unwrap().lab.cut).await;
+        light(&host, 300);
+        assert_eq!(next_marker(&mut viewers[0].rtp).await, 84);
+        assert_eq!(host.charged_kbps(&host.lock()), 39500);
         for viewer in viewers {
             viewer.pc.close().await.unwrap();
         }

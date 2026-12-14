@@ -190,6 +190,8 @@ struct Peer {
     video: Option<PeerVideo>,
     /// Candidatos que chegaram antes da resposta.
     pending: Vec<RTCIceCandidateInit>,
+    /// Candidatos locais até o envio da oferta desta tentativa.
+    ice_before_offer: Option<Vec<Value>>,
     /// Identidade ICE da resposta aceita para esta tentativa BUNDLE.
     viewer_ufrag: Option<String>,
     answered: bool,
@@ -1810,6 +1812,7 @@ impl Host {
                 audio: None,
                 audio_track: None,
                 pending: Vec::new(),
+                ice_before_offer: Some(Vec::new()),
                 viewer_ufrag: None,
                 answered: false,
                 reports: Arc::default(),
@@ -1936,7 +1939,7 @@ impl Host {
         pc.on_ice_candidate(Box::new(move |candidate| {
             if let (Some(host), Some(candidate)) = (weak.upgrade(), candidate) {
                 match candidate.to_json() {
-                    Ok(init) => host.signal(&id, json!({ "candidate": init })),
+                    Ok(init) => host.signal(&id, generation, json!({ "candidate": init })),
                     Err(error) => log::warn!("candidato ICE inválido: {error}"),
                 }
             }
@@ -2000,9 +2003,7 @@ impl Host {
 
         let offer = pc.create_offer(None).await?;
         pc.set_local_description(offer.clone()).await?;
-        if self.is_current(viewer, generation) {
-            self.signal(viewer, json!({ "sdp": offer }));
-        }
+        self.signal(viewer, generation, json!({ "sdp": offer }));
         Ok(())
     }
 
@@ -2717,8 +2718,28 @@ impl Host {
         self.lock().get(viewer).is_some_and(|p| p.generation == generation)
     }
 
-    fn signal(&self, viewer: &str, data: Value) {
-        let _ = self.outgoing.send(json!({ "type": "signal", "to": viewer, "data": data }));
+    fn signal(&self, viewer: &str, generation: u64, data: Value) {
+        let mut peers = self.lock();
+        let Some(peer) = peers.get_mut(viewer).filter(|p| p.generation == generation) else {
+            return;
+        };
+        // set_local_description já pode produzir candidatos. Se chegarem
+        // antes da nova oferta, o player pode associá-los ao peer antigo.
+        if let Some(queue) = &mut peer.ice_before_offer
+            && data.get("candidate").is_some()
+        {
+            queue.push(data);
+            return;
+        }
+        let send = |data: Value| {
+            let _ = self.outgoing.send(json!({ "type": "signal", "to": viewer, "data": data }));
+        };
+        send(data);
+        if let Some(queue) = peer.ice_before_offer.take() {
+            for candidate in queue {
+                send(candidate);
+            }
+        }
     }
 
     async fn ice_servers(&self) -> Vec<RTCIceServer> {
@@ -3412,6 +3433,7 @@ mod tests {
             audio: None,
             audio_track: None,
             pending: Vec::new(),
+            ice_before_offer: Some(Vec::new()),
             viewer_ufrag: None,
             answered: false,
             reports: Arc::default(),
@@ -3666,6 +3688,7 @@ mod tests {
             audio: None,
             audio_track: None,
             pending: Vec::new(),
+            ice_before_offer: Some(Vec::new()),
             viewer_ufrag: None,
             answered: false,
             reports: Arc::default(),
