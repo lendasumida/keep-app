@@ -13,7 +13,6 @@ const LEASE: Duration = Duration::from_millis(1500);
 
 pub(in crate::rtc) struct Live {
     generation: u64,
-    viewer_ufrag: Option<String>,
     round: u64,
     pair: Option<RTCIceCandidatePair>,
     pending: VecDeque<(u64, Instant)>,
@@ -56,7 +55,6 @@ impl Live {
     pub(in crate::rtc) fn new(generation: u64) -> Self {
         Self {
             generation,
-            viewer_ufrag: None,
             round: 0,
             pair: None,
             pending: VecDeque::new(),
@@ -67,24 +65,10 @@ impl Live {
         }
     }
 
-    pub(in crate::rtc) fn bind_answer(&mut self, sdp: &str) {
-        // O Keep usa um único transporte BUNDLE. Não escolher entre
-        // credenciais de transportes diferentes.
-        let mut fragments = sdp.lines().filter_map(|line| line.strip_prefix("a=ice-ufrag:"));
-        self.viewer_ufrag = fragments
-            .next()
-            .filter(|first| {
-                (4..=256).contains(&first.len())
-                    && first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-                    && fragments.all(|other| other == *first)
-            })
-            .map(str::to_owned);
-    }
-
-    fn challenge(&self, round: u64) -> String {
+    fn challenge(&self, round: u64, viewer_ufrag: Option<&str>) -> String {
         let mut message = json!({"type":"route_check","round":round});
         if let Some(pair) = &self.pair
-            && let Some(fragment) = &self.viewer_ufrag
+            && let Some(fragment) = viewer_ufrag
             && let Some(proof) = route_proof(pair, fragment, round)
         {
             message["proof"] = Value::String(proof);
@@ -318,7 +302,7 @@ impl Host {
                         && v.incompatible
                         && live.ready(now)
                         && pair.is_some_and(|p| live.allowed(generation, p, now));
-                    (live.challenge(round), attempt)
+                    (live.challenge(round, peer.viewer_ufrag.as_deref()), attempt)
                 };
                 if matches!(timeout(PERIOD, channels.control.send_text(text)).await, Ok(Ok(_)))
                     && attempt
@@ -351,15 +335,15 @@ mod proof_tests {
             endpoint("keep-test.local", 1001),
         );
         let mut live = Live::new(1);
-        live.bind_answer("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA1\r\n");
+        let fragment = answer_ufrag("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA1\r\n");
         live.observe(Some(&pair));
-        let message: Value = serde_json::from_str(&live.challenge(1)).unwrap();
+        let message: Value = serde_json::from_str(&live.challenge(1, fragment)).unwrap();
         assert_eq!(
             message["proof"],
             "e08af60f312913a41f4b5eaedc71688c2546612c680503d86a796d3dce965f5b"
         );
-        live.bind_answer("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA2\r\n");
-        assert!(!live.challenge(1).contains("proof"));
+        let ambiguous = answer_ufrag("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA2\r\n");
+        assert!(!live.challenge(1, ambiguous).contains("proof"));
         pair.remote.address = "203.0.113.15".into();
         pair.remote.typ = RTCIceCandidateType::Srflx;
         assert_eq!(

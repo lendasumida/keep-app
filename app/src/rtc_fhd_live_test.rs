@@ -1432,6 +1432,22 @@ async fn fhd_live_only_recovers_after_matching_late_announcement() {
         assert_eq!(host.data_kbps.load(Ordering::Relaxed), 0);
         let answer = viewer.pc.local_description().await.unwrap();
         let line = answer.sdp.lines().find_map(|s| s.strip_prefix("a=candidate:")).unwrap();
+        let current = answer.sdp.lines().find_map(|s| s.strip_prefix("a=ice-ufrag:")).unwrap();
+        // Mesma porta após uma reconexão não basta. Tanto o JSON quanto a linha
+        // do candidato podem identificar explicitamente a tentativa antiga.
+        for old in [
+            json!({"candidate":format!("candidate:{line}"),"usernameFragment":"old1"}),
+            json!({"candidate":format!("candidate:{line} ufrag old1"),"usernameFragment":current}),
+        ] {
+            host.handle_signal(FIRST, json!({"candidate":old})).await;
+            let check = viewer.text().await;
+            assert_eq!(check["type"], "route_check");
+            assert!(check.get("proof").is_none(), "a tentativa antiga não deve liberar prova");
+            viewer.send(status(&check["round"], true, "auto", true)).await;
+            let pair = ice.get_selected_candidate_pair().await.unwrap();
+            assert_eq!(pair.remote.typ, RTCIceCandidateType::Prflx);
+        }
+        // Alguns clientes legados não enviam o fragmento.
         host.handle_signal(FIRST, json!({"candidate":{"candidate":format!("candidate:{line}")}}))
             .await;
         let hello = timeout(Duration::from_secs(4), viewer.hello()).await;
@@ -1441,6 +1457,62 @@ async fn fhd_live_only_recovers_after_matching_late_announcement() {
         assert!(hello.is_ok(), "rota direta comprovada deve habilitar a oferta");
         viewer.pc.close().await.unwrap();
         host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_live_stale_candidates_before_and_after_answer_do_not_mark_relay() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        host.offer_to(FIRST.to_owned());
+        let offer = loop {
+            let msg = signals.recv().await.unwrap();
+            if let Some(sdp) = msg["data"].get("sdp") {
+                break serde_json::from_value(sdp.clone()).unwrap();
+            }
+        };
+        let mut media = MediaEngine::default();
+        media.register_default_codecs().unwrap();
+        let pc = APIBuilder::new()
+            .with_media_engine(media)
+            .with_setting_engine(browser_test::local_settings())
+            .build()
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .unwrap();
+        pc.set_remote_description(offer).await.unwrap();
+        let mut answer = pc.create_answer(None).await.unwrap();
+        let current =
+            answer.sdp.lines().find_map(|s| s.strip_prefix("a=ice-ufrag:")).unwrap().to_owned();
+        let relay = |port| {
+            format!(
+                "candidate:1 1 udp 123456 127.0.0.1 {port} typ relay raddr 127.0.0.1 rport 31999"
+            )
+        };
+        let send =
+            |port, id: &str| json!({"candidate":{"candidate":relay(port),"usernameFragment":id}});
+        host.handle_signal(FIRST, send(31001, "old1")).await;
+        host.handle_signal(FIRST, send(31002, &current)).await;
+        answer.sdp.push_str(&format!("a={} ufrag old1\r\n", relay(31003)));
+        host.handle_signal(FIRST, json!({"sdp":answer})).await;
+        host.handle_signal(FIRST, send(31004, "old1")).await;
+        host.handle_signal(
+            FIRST,
+            json!({"candidate":{"candidate":format!("{} ufrag {current}",relay(31005))}}),
+        )
+        .await;
+        let saved = host.lock()[FIRST].relays.clone();
+        pc.close().await.unwrap();
+        host.close().await;
+        assert_eq!(
+            saved,
+            [31002, 31005]
+                .into_iter()
+                .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+                .collect::<std::collections::HashSet<_>>()
+        );
     })
     .await
     .unwrap();

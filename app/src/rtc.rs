@@ -190,6 +190,8 @@ struct Peer {
     video: Option<PeerVideo>,
     /// Candidatos que chegaram antes da resposta.
     pending: Vec<RTCIceCandidateInit>,
+    /// Identidade ICE da resposta aceita para esta tentativa BUNDLE.
+    viewer_ufrag: Option<String>,
     answered: bool,
     reports: Arc<Mutex<Reports>>,
     /// Relays que este espectador anunciou nesta tentativa.
@@ -1134,6 +1136,18 @@ impl Peer {
                 .is_some_and(|pc| pc.connection_state() == RTCPeerConnectionState::Connected)
     }
 
+    fn accept_candidate(&mut self, candidate: &RTCIceCandidateInit) -> bool {
+        if !matches_ice_generation(
+            &candidate.candidate,
+            candidate.username_fragment.as_deref(),
+            self.viewer_ufrag.as_deref(),
+        ) {
+            return false;
+        }
+        self.note_candidate(&candidate.candidate);
+        true
+    }
+
     /// Guarda o endereço de um candidato, se for de relay.
     fn note_candidate(&mut self, line: &str) {
         if self.relays.len() < MAX_RELAYS
@@ -1796,6 +1810,7 @@ impl Host {
                 audio: None,
                 audio_track: None,
                 pending: Vec::new(),
+                viewer_ufrag: None,
                 answered: false,
                 reports: Arc::default(),
                 relays: HashSet::new(),
@@ -2023,7 +2038,8 @@ impl Host {
     /// Resposta ou candidato vindos de um espectador.
     pub async fn handle_signal(&self, viewer: &str, data: Value) {
         if let Some(sdp) = data.get("sdp") {
-            let Ok(answer) = serde_json::from_value::<RTCSessionDescription>(sdp.clone()) else {
+            let Ok(mut answer) = serde_json::from_value::<RTCSessionDescription>(sdp.clone())
+            else {
                 log::warn!("resposta SDP inválida");
                 return;
             };
@@ -2031,18 +2047,27 @@ impl Host {
                 log::warn!("SDP inesperado ignorado: {:?}", answer.sdp_type);
                 return;
             }
-            let target = self.lock().get_mut(viewer).and_then(|peer| {
+            let target = self.lock().get(viewer).and_then(|peer| {
                 // Uma segunda resposta para a mesma tentativa não vale.
                 if peer.answered {
                     return None;
                 }
-                // Sem trickle, os candidatos vêm na própria resposta.
-                answer.sdp.lines().for_each(|line| peer.note_candidate(line));
                 peer.pc.clone().map(|pc| (pc, peer.generation))
             });
             let Some((pc, generation)) = target else {
                 return;
             };
+            let fragment = answer_ufrag(&answer.sdp).map(str::to_owned);
+            // Sem trickle, a própria resposta já contém candidatos. A pilha
+            // descarta o ufrag ao importá-los, por isso a conferência é aqui.
+            answer.sdp = answer
+                .sdp
+                .split_inclusive('\n')
+                .filter(|line| {
+                    !line.starts_with("a=candidate:")
+                        || matches_ice_generation(line, None, fragment.as_deref())
+                })
+                .collect();
             let accepts_video = answer_accepts_video(&answer.sdp);
             if let Err(error) = pc.set_remote_description(answer.clone()).await {
                 log::warn!("resposta recusada: {error}");
@@ -2052,14 +2077,13 @@ impl Host {
             // Só vale para a tentativa a que a resposta se destinava.
             let pending = match self.lock().get_mut(viewer) {
                 Some(peer) if peer.generation == generation => {
+                    peer.viewer_ufrag = fragment;
+                    answer.sdp.lines().for_each(|line| peer.note_candidate(line));
                     peer.answered = true;
                     let connected = peer.connected();
                     if !accepts_video {
                         peer.video = None;
                     } else if let Some(video) = &mut peer.video {
-                        if let Some(live) = &mut video.live {
-                            live.bind_answer(&answer.sdp);
-                        }
                         let mut b = video.binding.lock().unwrap();
                         b.negotiation = offer.map(|o| (o.sdp, answer.sdp));
                         b.validate();
@@ -2068,6 +2092,9 @@ impl Host {
                         }
                     }
                     std::mem::take(&mut peer.pending)
+                        .into_iter()
+                        .filter(|candidate| peer.accept_candidate(candidate))
+                        .collect::<Vec<_>>()
                 }
                 _ => return,
             };
@@ -2086,8 +2113,10 @@ impl Host {
                 return;
             }
             let ready = self.lock().get_mut(viewer).and_then(|peer| {
-                peer.note_candidate(&candidate.candidate);
                 if peer.answered {
+                    if !peer.accept_candidate(&candidate) {
+                        return None;
+                    }
                     return peer.pc.clone().map(|pc| (pc, candidate));
                 }
                 if peer.pending.len() < 100 {
@@ -3043,6 +3072,33 @@ fn usable_ice_servers(list: Vec<IceServer>) -> Vec<RTCIceServer> {
         .collect()
 }
 
+/// O Keep usa um único transporte BUNDLE. Não escolher entre credenciais
+/// de transportes diferentes.
+fn answer_ufrag(sdp: &str) -> Option<&str> {
+    let mut fragments = sdp.lines().filter_map(|line| line.strip_prefix("a=ice-ufrag:"));
+    fragments.next().filter(|first| {
+        (4..=256).contains(&first.len())
+            && first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+            && fragments.all(|other| other == *first)
+    })
+}
+
+/// Clientes legados podem omitir o fragmento. Quando presente, cada
+/// identificação explícita deve corresponder à resposta desta tentativa.
+fn matches_ice_generation(line: &str, username: Option<&str>, expected: Option<&str>) -> bool {
+    if username.is_some() && username != expected {
+        return false;
+    }
+    let mut extensions = line.split_ascii_whitespace().skip(8);
+    while let Some(key) = extensions.next() {
+        let value = extensions.next();
+        if key.eq_ignore_ascii_case("ufrag") && (value.is_none() || value != expected) {
+            return false;
+        }
+    }
+    true
+}
+
 /// O terceiro campo de um candidato é o protocolo.
 fn is_udp(candidate: &str) -> bool {
     candidate.split_whitespace().nth(2).is_none_or(|protocol| protocol.eq_ignore_ascii_case("udp"))
@@ -3356,6 +3412,7 @@ mod tests {
             audio: None,
             audio_track: None,
             pending: Vec::new(),
+            viewer_ufrag: None,
             answered: false,
             reports: Arc::default(),
             relays: HashSet::new(),
@@ -3609,6 +3666,7 @@ mod tests {
             audio: None,
             audio_track: None,
             pending: Vec::new(),
+            viewer_ufrag: None,
             answered: false,
             reports: Arc::default(),
             relays: HashSet::new(),
