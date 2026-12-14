@@ -10,6 +10,8 @@ const ASSEMBLY: Duration = Duration::from_millis(100);
 const STALL: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(5);
 const BUFFER_LOW: usize = 64 * 1024;
+const BUFFER_START: usize = 128 * 1024;
+const BUFFER_HIGH: usize = 256 * 1024;
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 enum LabMode {
@@ -754,15 +756,25 @@ impl DataWriter {
                 {
                     lab.buffered = amount;
                 }
-                lab.slow = amount >= if lab.slow { BUFFER_LOW } else { 256 * 1024 };
-                if !lab.slow && parts.is_none() {
+                lab.slow = amount >= if lab.slow { BUFFER_LOW } else { BUFFER_HIGH };
+                // A janela inicial do SCTP ainda está crescendo. Antes do
+                // primeiro desenho, evitar que a próxima chave fique atrás
+                // de uma rajada de deltas. Nunca interromper uma unidade
+                // iniciada por causa desse limite temporário.
+                let starting = v.live.is_some()
+                    && lab.epoch == 1
+                    && lab.key_sent
+                    && lab.first_presented.is_none()
+                    && parts.is_none()
+                    && amount >= BUFFER_START;
+                if !lab.slow && !starting && parts.is_none() {
                     ensure!(v.last_queued.is_none_or(|last| frame.time > last));
                     parts = Some(self.channels.session.lock().unwrap().admit(au)?);
                     lab.resident_key = v.live.is_some() && frame.keyframe;
                     first_write = Some(now);
                     v.last_queued = Some(frame.time);
                 }
-                lab.slow
+                lab.slow || starting
             };
             if slow {
                 sleep(POLL).await;

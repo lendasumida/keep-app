@@ -654,6 +654,33 @@ async fn last_writer_draining(cap: u32, residual: bool) {
 }
 
 #[tokio::test]
+async fn fhd_live_startup_limits_the_initial_burst_until_the_first_presentation() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = start(&host, &mut viewer).await;
+        host.send_video(Main, main_idr(200, 12000));
+        assert_eq!(viewer.packet().await[1], 1);
+        host.gate.data_buffer.store(140000, Ordering::Release);
+        delta(&host, 217, 12000);
+        assert!(
+            timeout(Duration::from_millis(55), viewer.packet()).await.is_err(),
+            "a primeira rajada já ocupa a fila e a entrega ainda não foi confirmada"
+        );
+        // O mesmo volume em voo é normal depois de o player começar a desenhar.
+        viewer.send(json!({"type":"presented","epoch":epoch,"seq":0,"ptsUs":200000})).await;
+        let packet = timeout(Duration::from_millis(150), viewer.packet()).await.unwrap();
+        assert_eq!(packet[1], 0);
+        assert_eq!(u64::from_be_bytes(packet[10..18].try_into().unwrap()), 217000);
+        host.gate.data_buffer.store(0, Ordering::Release);
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
 async fn fhd_live_aborts_a_backlogged_retry_without_waiting_for_two_late_rounds() {
     timeout(TIMEOUT, async {
         let (host, mut signals) = room().await;
