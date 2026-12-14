@@ -104,7 +104,10 @@ impl Viewer {
     async fn answer_check(&mut self, direct: bool, preference: &str, full: bool) {
         let check = self.text().await;
         assert_eq!(check["type"], "route_check");
-        assert_eq!(check.as_object().unwrap().len(), 2);
+        assert_eq!(
+            check.as_object().unwrap().len(),
+            if check["proof"].is_string() { 3 } else { 2 }
+        );
         assert!(check["round"].as_u64().is_some_and(|n| n > 0 && n < (1 << 53)));
         self.send(status(&check["round"], direct, preference, full)).await;
     }
@@ -1436,6 +1439,29 @@ async fn fhd_live_only_recovers_after_matching_late_announcement() {
         assert_eq!(after.remote.typ, RTCIceCandidateType::Host);
         assert_eq!(after.remote.port, selected.remote.port);
         assert!(hello.is_ok(), "rota direta comprovada deve habilitar a oferta");
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_live_proof_changes_per_round_and_keeps_endpoints_private() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let first = viewer.text().await;
+        let second = viewer.text().await;
+        for msg in [&first, &second] {
+            assert_eq!(msg["type"], "route_check");
+            let proof = msg["proof"].as_str().expect("prova da rota no modo adaptativo");
+            assert_eq!(proof.len(), 64);
+            assert!(proof.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert_eq!(msg.as_object().unwrap().len(), 3);
+            assert!(msg.to_string().len() <= 512);
+        }
+        assert_ne!(first["proof"], second["proof"]);
         viewer.pc.close().await.unwrap();
         host.close().await;
     })

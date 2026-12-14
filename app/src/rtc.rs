@@ -2053,13 +2053,17 @@ impl Host {
             let pending = match self.lock().get_mut(viewer) {
                 Some(peer) if peer.generation == generation => {
                     peer.answered = true;
+                    let connected = peer.connected();
                     if !accepts_video {
                         peer.video = None;
-                    } else if let Some(video) = &peer.video {
+                    } else if let Some(video) = &mut peer.video {
+                        if let Some(live) = &mut video.live {
+                            live.bind_answer(&answer.sdp);
+                        }
                         let mut b = video.binding.lock().unwrap();
                         b.negotiation = offer.map(|o| (o.sdp, answer.sdp));
                         b.validate();
-                        if b.caps.is_some() && peer.connected() {
+                        if b.caps.is_some() && connected {
                             self.request_keyframe(video.profile);
                         }
                     }

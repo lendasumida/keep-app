@@ -1,6 +1,7 @@
 //! Autorização bilateral da conexão normal. A resposta é somente a metade
 //! remota da prova: o escritor sempre consulta o transporte local de novo.
 use super::*;
+use sha2::{Digest, Sha256};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use webrtc::{
     dtls_transport::dtls_transport_state::RTCDtlsTransportState,
@@ -12,6 +13,7 @@ const LEASE: Duration = Duration::from_millis(1500);
 
 pub(in crate::rtc) struct Live {
     generation: u64,
+    viewer_ufrag: Option<String>,
     round: u64,
     pair: Option<RTCIceCandidatePair>,
     pending: VecDeque<(u64, Instant)>,
@@ -31,10 +33,30 @@ fn direct(pair: &RTCIceCandidatePair) -> bool {
     })
 }
 
+// Identifica somente um endereço que o próprio receptor já sinalizou.
+// A prova é opcional e vale só para esta rodada da mesma conexão ICE.
+// A autorização continua exigindo o par local e a resposta ao desafio.
+fn route_proof(pair: &RTCIceCandidatePair, ufrag: &str, round: u64) -> Option<String> {
+    if !direct(pair) {
+        return None;
+    }
+    let remote = &pair.remote;
+    let kind = match remote.typ {
+        RTCIceCandidateType::Host => "host",
+        RTCIceCandidateType::Srflx => "srflx",
+        _ => return None,
+    };
+    let address = remote.address.to_ascii_lowercase();
+    let port = remote.port;
+    let input = format!("keep-ice-v1|{ufrag}|{round}|udp|1|{kind}|{address}|{port}");
+    Some(Sha256::digest(input.as_bytes()).iter().map(|b| format!("{b:02x}")).collect())
+}
+
 impl Live {
     pub(in crate::rtc) fn new(generation: u64) -> Self {
         Self {
             generation,
+            viewer_ufrag: None,
             round: 0,
             pair: None,
             pending: VecDeque::new(),
@@ -43,6 +65,31 @@ impl Live {
             retry: Retry::default(),
             stable_since: None,
         }
+    }
+
+    pub(in crate::rtc) fn bind_answer(&mut self, sdp: &str) {
+        // O Keep usa um único transporte BUNDLE. Não escolher entre
+        // credenciais de transportes diferentes.
+        let mut fragments = sdp.lines().filter_map(|line| line.strip_prefix("a=ice-ufrag:"));
+        self.viewer_ufrag = fragments
+            .next()
+            .filter(|first| {
+                (4..=256).contains(&first.len())
+                    && first.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+                    && fragments.all(|other| other == *first)
+            })
+            .map(str::to_owned);
+    }
+
+    fn challenge(&self, round: u64) -> String {
+        let mut message = json!({"type":"route_check","round":round});
+        if let Some(pair) = &self.pair
+            && let Some(fragment) = &self.viewer_ufrag
+            && let Some(proof) = route_proof(pair, fragment, round)
+        {
+            message["proof"] = Value::String(proof);
+        }
+        message.to_string()
     }
 
     pub(in crate::rtc) fn invalidate(&mut self) {
@@ -256,7 +303,7 @@ impl Host {
                 }
                 let pair = channels.selected().await;
                 let Some(host) = weak.upgrade() else { break };
-                let (round, attempt) = {
+                let (text, attempt) = {
                     let mut peers = host.lock();
                     let Some(peer) = peers.get_mut(&id).filter(|p| p.generation == generation)
                     else {
@@ -271,9 +318,8 @@ impl Host {
                         && v.incompatible
                         && live.ready(now)
                         && pair.is_some_and(|p| live.allowed(generation, p, now));
-                    (round, attempt)
+                    (live.challenge(round), attempt)
                 };
-                let text = json!({"type":"route_check","round":round}).to_string();
                 if matches!(timeout(PERIOD, channels.control.send_text(text)).await, Ok(Ok(_)))
                     && attempt
                     && host.is_current(&id, generation)
@@ -282,5 +328,51 @@ impl Host {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+
+    #[test]
+    fn fhd_live_proof_matches_the_player_only_for_known_direct_routes() {
+        let endpoint = |address: &str, port| RTCIceCandidate {
+            address: address.into(),
+            port,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            component: 1,
+            ..Default::default()
+        };
+        let mut pair = RTCIceCandidatePair::new(
+            endpoint("192.0.2.10", 2000),
+            endpoint("keep-test.local", 1001),
+        );
+        let mut live = Live::new(1);
+        live.bind_answer("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA1\r\n");
+        live.observe(Some(&pair));
+        let message: Value = serde_json::from_str(&live.challenge(1)).unwrap();
+        assert_eq!(
+            message["proof"],
+            "e08af60f312913a41f4b5eaedc71688c2546612c680503d86a796d3dce965f5b"
+        );
+        live.bind_answer("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA2\r\n");
+        assert!(!live.challenge(1).contains("proof"));
+        pair.remote.address = "203.0.113.15".into();
+        pair.remote.typ = RTCIceCandidateType::Srflx;
+        assert_eq!(
+            route_proof(&pair, "viewerA1", 1).unwrap(),
+            "c89e78f043332b9d92a09f6ae7a72dce9bb1b1cd20f6ea9ac88223af453a9e5a"
+        );
+        for kind in [RTCIceCandidateType::Prflx, RTCIceCandidateType::Relay] {
+            pair.remote.typ = kind;
+            assert!(route_proof(&pair, "viewerA1", 1).is_none());
+            pair.remote.typ = RTCIceCandidateType::Host;
+            pair.local.typ = kind;
+            assert!(route_proof(&pair, "viewerA1", 1).is_none());
+            pair.local.typ = RTCIceCandidateType::Host;
+        }
     }
 }
