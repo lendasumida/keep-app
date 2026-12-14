@@ -4,6 +4,7 @@
 // KEEP_TEST_COLD=1 also limits B from its very first packet through the initial trial.
 // KEEP_TEST_GOP=1 sends moving H.264 sequences and enables periodic feedback.
 // KEEP_TEST_RTT_MS sets the second peer's round-trip propagation delay with KEEP_TEST_NET=1.
+// KEEP_TEST_TRACE=1 records startup and observes retries for up to 30s after an unexpected fallback.
 const fs = require("node:fs");
 const path = require("node:path");
 const { stripTypeScriptTypes } = require("node:module");
@@ -155,6 +156,9 @@ async function client({ late, stun, mapped }) {
       const message = JSON.parse(data);
       if (message.type === "ready") lastReady = { epoch: message.epoch, at: performance.now() };
       if (message.type === "presented") {
+        if (lastReady?.epoch === message.epoch && lastReady.draw === undefined) {
+          lastReady.draw = Math.round(performance.now() - lastReady.at);
+        }
         info.acks++;
         lastFrame = null;
       }
@@ -219,7 +223,11 @@ async function client({ late, stun, mapped }) {
     const local = stats.get(pair?.localCandidateId);
     const remote = stats.get(pair?.remoteCandidateId);
     const rtp = kind => rows.find(row => row.type === "inbound-rtp" && row.kind === kind);
+    const inbound = rtp("video");
     return {
+      trial: lastReady, rttMs: Math.round((pair?.currentRoundTripTime ?? 0) * 1000),
+      pli: inbound?.pliCount ?? 0, nack: inbound?.nackCount ?? 0, keys: inbound?.keyFramesDecoded ?? 0,
+      missing: inbound?.packetsLost ?? 0, lostAudio: rtp("audio")?.packetsLost ?? 0,
       ...info, gaps, nativeFrames, maxResponseMs, routeIssues, at: performance.now(), state: pc.connectionState, canvas: !canvas.hidden,
       width: canvas.hidden ? video.videoWidth : canvas.width,
       height: canvas.hidden ? video.videoHeight : canvas.height,
@@ -255,6 +263,7 @@ async function viewer(browser, name, late, network) {
 
 async function measure(pages, network) {
   const routeOnly = process.env.KEEP_ROUTE_ONLY === "1";
+  const trace = process.env.KEEP_TEST_TRACE === "1";
   const snapshot = () => Promise.all(pages.map(page => page.evaluate(() => snapshot())));
   const valid = (row, full) => row.state === "connected" && row.canvas === full &&
     row.width === (full ? 1920 : 960) && row.height === (full ? 1080 : 540);
@@ -278,7 +287,7 @@ async function measure(pages, network) {
       await pause();
       const rows = await snapshot();
       const [a, b] = rows;
-      if (Date.now() - previous > 5000) {
+      if (Date.now() - previous > (trace ? 200 : 5000)) {
         write({ phase, status: rows, network: network?.snapshot() });
         previous = Date.now();
       }
@@ -300,6 +309,14 @@ async function measure(pages, network) {
       }
       if (!valid(b, full)) {
         write({ phase, status: rows });
+        if (trace) {
+          // Preserve the failure even if a later attempt succeeds.
+          const end = Date.now() + 30000;
+          while (Date.now() < end) {
+            await pause();
+            write({ phase, status: await snapshot(), network: network?.snapshot() });
+          }
+        }
         throw Error("unexpected-B-state-" + phase);
       }
       if (limited && b.acks !== baseline[1].acks) throw Error("flashed-FHD-on-limited-link");
@@ -312,16 +329,21 @@ async function measure(pages, network) {
         return { height: row.height, frames, elapsed: Math.round(elapsed), fps: +(frames * 1000 / elapsed).toFixed(2),
           maxResponseMs: row.maxResponseMs, nativeFrames: row.nativeFrames - prev.nativeFrames,
           gaps: row.gaps.slice(prev.gaps.length).filter(gap => gap.at - gap.ms >= prev.at),
-          audio: row.audio - prev.audio, pair: row.pair, proofs: row.proofs - prev.proofs, dropped: row.dropped - prev.dropped };
+          audio: row.audio - prev.audio, pair: row.pair, proofs: row.proofs - prev.proofs, dropped: row.dropped - prev.dropped,
+          nack: row.nack - prev.nack, pli: row.pli - prev.pli, keys: row.keys - prev.keys, missing: row.missing - prev.missing,
+          lostAudio: row.lostAudio - prev.lostAudio };
       });
       const after = network?.snapshot();
       const kbps = after && Math.round((after.bytes - before.bytes) * 8 / results[1].elapsed);
       const lost = after && after.dropped - before.dropped;
+      const losses = after && Object.fromEntries(Object.keys(after.losses)
+        .map(key => [key, after.losses[key] - before.losses[key]]));
+      if (losses && Object.values(losses).reduce((total, n) => total + n, 0) !== lost) throw Error("invalid-loss-count");
       if (cold) {
-        write({ phase, limitedJoin: results, kbps, lost, transitionMs, initialFullFrames: baseline[1].acks });
+        write({ phase, limitedJoin: results, kbps, lost, losses, transitionMs, initialFullFrames: baseline[1].acks });
         if (results[0].fps < 57 || results[1].fps < 28.5) throw Error("limited-join-cadence");
       } else {
-        write({ phase, results, kbps, lost, transitionMs });
+        write({ phase, results, kbps, lost, losses, transitionMs });
       }
       if (network && (!kbps || (limited && kbps > 3600))) throw Error("invalid-network-rate");
       if (results.some(row => !row.audio || !row.frames || !row.proofs)) throw Error("no-media-or-proof-" + phase);

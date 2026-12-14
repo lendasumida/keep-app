@@ -66,6 +66,17 @@ module.exports = async function network() {
 
   let limited = false;
   let bytes = 0, dropped = 0, queued = 0, tokens = 0, last = 0;
+  const losses = { video: 0, audio: 0, data: 0, other: 0 };
+  function recordLoss(packet) {
+    // Only count the outer datagram headers. The local host uses PT 102
+    // for H.264 and 111 for Opus. DTLS application data also carries control.
+    const pt = packet.length >= 12 && (packet[0] >> 6) === 2 ? packet[1] & 127 : -1;
+    if (pt === 102) losses.video++;
+    else if (pt === 111) losses.audio++;
+    else if (packet[0] === 23) losses.data++;
+    else losses.other++;
+    dropped++;
+  }
   const queue = [];
   const bytesPerMs = 3500 / 8;
   const send = packet => {
@@ -87,7 +98,7 @@ module.exports = async function network() {
   hostSide.on("message", (packet, from) => {
     if (from.address !== address || from.port !== hostPort || !viewerPort) return;
     if (!limited) return send(packet);
-    if (queued + packet.length > 24000) { dropped++; return; }
+    if (queued + packet.length > 24000) return recordLoss(packet);
     queue.push(packet);
     queued += packet.length;
     drain();
@@ -100,7 +111,7 @@ module.exports = async function network() {
   return {
     url: "stun:" + address + ":" + stun.address().port,
     limit(value) { limited = value; drain(); },
-    snapshot() { return { bytes, dropped, rtt, kbps: limited ? 3500 : null }; },
+    snapshot() { return { bytes, dropped, losses: { ...losses }, rtt, kbps: limited ? 3500 : null }; },
     // Restrict signaling to the two mapped endpoints, so no direct shortcut
     // between local processes can bypass the bandwidth limit.
     signal(data, toHost) {
