@@ -159,15 +159,37 @@ async fn edge_adaptive_two_viewers() {
     assert!(status.success() && success, "a bancada não completou a sequência");
     let route_only = std::env::var("KEEP_ROUTE_ONLY").as_deref() == Ok("1");
     assert_eq!(samples.len(), if route_only { 1 } else { 5 });
-    for (sample, height) in samples.iter().zip([1080, 540, 1080, 540, 1080]) {
+    let duration = std::env::var("KEEP_SAMPLE_MS").map(|s| s.parse().unwrap()).unwrap_or(4000);
+    for (index, (sample, height)) in samples.iter().zip([1080, 540, 1080, 540, 1080]).enumerate() {
         let results = &sample["results"];
         assert_eq!(results[0]["height"], 1080);
         assert_eq!(results[1]["height"], height);
         for row in results.as_array().unwrap() {
-            if row["elapsed"].as_u64().unwrap() >= 60000 {
-                let minimum = if row["height"] == 1080 { 57.0 } else { 28.5 };
-                assert!(row["fps"].as_f64().unwrap() >= minimum, "cadência insuficiente {row}");
-            }
+            assert!(
+                valid_sample(row, if index < 3 { duration } else { 3000 }),
+                "amostra insuficiente {row}"
+            );
         }
     }
+}
+
+fn valid_sample(row: &Value, duration: u64) -> bool {
+    let minimum = if row["height"] == 1080 { 57.0 } else { 28.5 };
+    row["elapsed"].as_u64().unwrap() >= duration
+        && (duration < 60000 || row["fps"].as_f64().unwrap() >= minimum)
+}
+
+#[test]
+fn edge_window_requires_both_viewers_to_complete_the_requested_duration() {
+    let a = json!({"height":1080, "elapsed":60001, "fps":60});
+    let mut b = json!({"height":540, "elapsed":59999, "fps":10});
+    assert!(valid_sample(&a, 60000));
+    assert!(!valid_sample(&b, 60000));
+    b["fps"] = json!(30);
+    assert!(!valid_sample(&b, 60000));
+    b["elapsed"] = json!(60000);
+    assert!(valid_sample(&b, 60000));
+    b["fps"] = json!(28);
+    assert!(!valid_sample(&b, 60000));
+    assert!(valid_sample(&b, 3000));
 }

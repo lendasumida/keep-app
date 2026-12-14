@@ -197,7 +197,7 @@ async function measure(pages) {
         write({ phase, status: rows });
         throw Error("unexpected-B-state-" + phase);
       }
-      if (a.at - baseline[0].at < duration) continue;
+      if (rows.some((row, i) => row.at - baseline[i].at < duration)) continue;
       const results = rows.map((row, i) => {
         const prev = baseline[i];
         const elapsed = row.at - prev.at;
