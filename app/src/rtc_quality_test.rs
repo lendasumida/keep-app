@@ -2,6 +2,8 @@ use super::*;
 
 use webrtc::rtp::packet::Packet;
 
+#[path = "rtc_fhd_edge_test.rs"]
+mod fhd_edge_test;
 #[path = "rtc_fhd_live_test.rs"]
 mod fhd_live_test;
 #[path = "rtc_fhd_switch_test.rs"]
