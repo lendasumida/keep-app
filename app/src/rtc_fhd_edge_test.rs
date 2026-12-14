@@ -1,5 +1,6 @@
 //! Bancada opcional. KEEP_WEB_TEST aponta para o checkout do player com as dependências instaladas.
 //! KEEP_SAMPLE_MS=60000 pede três janelas de um minuto e verifica a cadência após cada transição.
+//! KEEP_TEST_LOAD=1 completa os quadros com NAL de preenchimento para transmitir 12 e 2 Mbps.
 use super::*;
 use VideoProfile::{Light, Main};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,6 +10,15 @@ use std::{
 };
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use webrtc::stats::StatsReportType;
+
+fn payload(mut frame: Vec<u8>, bytes: usize) -> Vec<u8> {
+    if std::env::var("KEEP_TEST_LOAD").as_deref() == Ok("1") && frame.len() + 6 <= bytes {
+        frame.extend_from_slice(&[0, 0, 0, 1, 12]);
+        frame.resize(bytes - 1, 0xff);
+        frame.push(0x80);
+    }
+    frame
+}
 
 async fn route_details(host: &Host, name: &str) {
     let Some(pc) = host.lock().get(name).and_then(|peer| peer.pc.clone()) else { return };
@@ -29,6 +39,9 @@ async fn route_details(host: &Host, name: &str) {
         "EDGE-ICE {name} {:?}/{:?} mdns={mdns} same_port={same_port}",
         pair.local.typ, pair.remote.typ
     );
+    if let Some(video) = host.lock().get(name).and_then(|peer| peer.video.as_ref()) {
+        eprintln!("EDGE-VIDEO {name} {}", video.lab.snapshot(Instant::now()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -54,8 +67,9 @@ async fn edge_adaptive_two_viewers() {
     });
     let boot = timeout(Duration::from_secs(30), replies.recv()).await.unwrap().unwrap();
     assert_eq!(boot["boot"], true, "falha no Edge {:?}", boot["failure"]);
-    let big = STANDARD.decode(boot["big"].as_str().unwrap()).unwrap();
-    let small = STANDARD.decode(boot["small"].as_str().unwrap()).unwrap();
+    let big = payload(STANDARD.decode(boot["big"].as_str().unwrap()).unwrap(), 25000);
+    let small = payload(STANDARD.decode(boot["small"].as_str().unwrap()).unwrap(), 8333);
+    eprintln!("EDGE-LOAD bytes por quadro {} / {}", big.len(), small.len());
     assert!(h264::active_sps(&big, 1920, 1080).is_some());
     assert!(h264::active_sps(&small, 960, 540).is_some());
 

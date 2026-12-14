@@ -42,7 +42,8 @@ async function client({ late, stun }) {
   const iceServers = stun ? (await import("/rtc")).DEFAULT_ICE_SERVERS : [];
   const pc = new RTCPeerConnection({ iceServers });
   const remoteRelays = new Set();
-  const info = { checks: 0, direct: 0, proofs: 0, mdns: 0, srflx: 0, hello: 0, acks: 0, heldChecks: 0, earlyHello: 0, dropped: 0 };
+  const info = { checks: 0, direct: 0, proofs: 0, mdns: 0, srflx: 0, hello: 0, acks: 0, heldChecks: 0,
+    earlyHello: 0, dropped: 0, stops: 0, reject: 0, needIdr: 0, full: 0 };
   const offered = [];
   const pending = [];
   let hold = late;
@@ -58,6 +59,10 @@ async function client({ late, stun }) {
       if (typeof event.data !== "string") return;
       const message = JSON.parse(event.data);
       if (message.type === "route_check" && message.proof) info.proofs++;
+      if (message.type === "stop") {
+        info.stops++;
+        info.stopReason = ["lag", "stall"].includes(message.reason) ? message.reason : "other";
+      }
       if (message.type === "hello") {
         info.hello++;
         if (hold) info.earlyHello++;
@@ -69,9 +74,12 @@ async function client({ late, stun }) {
     if (typeof data === "string") {
       const message = JSON.parse(data);
       if (message.type === "presented") info.acks++;
+      if (message.type === "reject") info.reject++;
+      if (message.type === "need_idr") info.needIdr++;
       if (message.type === "route_status") {
         info.checks++;
         if (message.direct) info.direct++;
+        if (message.full) info.full++;
         if (hold && ++info.heldChecks === 3) {
           hold = false;
           for (const candidate of pending.splice(0)) sendToHost({ candidate });
@@ -172,7 +180,10 @@ async function measure(pages) {
         write({ phase, status: rows });
         previous = Date.now();
       }
-      if (started && !valid(a, true)) throw Error("peer-A-lost-FHD");
+      if (started && !valid(a, true)) {
+        write({ phase, status: rows });
+        throw Error("peer-A-lost-FHD");
+      }
       if (!baseline) {
         if (Date.now() - requested > (routeOnly ? 12000 : 30000)) throw Error("timeout-" + phase);
         if (!valid(a, true) || !valid(b, full) || (phase === "loss" && !b.dropped)) continue;
@@ -182,7 +193,10 @@ async function measure(pages) {
         started = true;
         continue;
       }
-      if (!valid(b, full)) throw Error("unexpected-B-state-" + phase);
+      if (!valid(b, full)) {
+        write({ phase, status: rows });
+        throw Error("unexpected-B-state-" + phase);
+      }
       if (a.at - baseline[0].at < duration) continue;
       const results = rows.map((row, i) => {
         const prev = baseline[i];
