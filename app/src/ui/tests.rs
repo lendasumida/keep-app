@@ -674,6 +674,7 @@ mod controls {
         let mut app = ready();
         let vps = keep::whip::GUILD_ID;
         let toggle = "Modo VPS";
+        let busy = "Modo VPS: VPS em uso";
         let password = "Senha da live (opcional)";
         set_guilds(
             &mut app,
@@ -688,8 +689,8 @@ mod controls {
         app.vps_availability = Some(false);
         assert!(has_button(&mut app, START));
         assert!(shows(&mut app, "VPS em uso"));
-        assert!(shows(&mut app, toggle));
-        click(&mut app, toggle);
+        assert!(shows(&mut app, busy));
+        click(&mut app, busy);
         assert!(!app.vps_mode);
         assert!(!shows(&mut app, password));
 
@@ -702,7 +703,7 @@ mod controls {
 
         app.vps_availability = Some(false);
         assert!(!is_enabled(&mut app, START));
-        click(&mut app, toggle);
+        click(&mut app, busy);
         assert!(!app.vps_mode);
         assert!(!shows(&mut app, password));
     }
@@ -770,7 +771,7 @@ mod controls {
         app.receive(&context);
         assert_eq!(app.vps_availability, Some(false));
         assert!(shows(&mut app, busy));
-        assert!(!switch_enabled(&mut app, "Modo VPS"));
+        assert!(!switch_enabled(&mut app, "Modo VPS: VPS em uso"));
 
         // Uma resposta antiga não apaga a consulta pendente nem libera a chave.
         switch(&mut app, "Havaiana com Prego", "Servidor A");
@@ -782,11 +783,35 @@ mod controls {
         assert!(app.vps_check_pending);
         assert_eq!(app.vps_availability, None);
         assert!(shows(&mut app, asking));
-        assert!(!switch_enabled(&mut app, "Modo VPS"));
+        assert!(!switch_enabled(&mut app, "Modo VPS: Consultando a VPS…"));
         app.mailbox.post(Event::VpsAvailability(third, Some(true)));
         app.receive(&context);
         assert!(!app.vps_check_pending);
         assert!(switch_enabled(&mut app, "Modo VPS"));
+
+        // Com o modo ligado, uma resposta antiga "livre" não libera o botão principal
+        // enquanto a consulta atual está pendente.
+        click(&mut app, "Modo VPS");
+        assert!(app.vps_mode);
+        assert!(is_enabled(&mut app, START));
+        app.stream = Stream::Starting;
+        app.receive(&context);
+        app.stream = Stream::Idle;
+        app.receive(&context);
+        assert_eq!(started(), ["vps-status"]);
+        let fourth = app.vps_check_generation;
+        assert_ne!(third, fourth);
+        app.mailbox.post(Event::VpsAvailability(third, Some(true)));
+        app.receive(&context);
+        assert!(app.vps_mode);
+        assert!(app.vps_check_pending);
+        assert_eq!(app.vps_availability, None);
+        assert!(!is_enabled(&mut app, START));
+        app.mailbox.post(Event::VpsAvailability(fourth, Some(true)));
+        app.receive(&context);
+        assert!(is_enabled(&mut app, START));
+        click(&mut app, "Modo VPS");
+        assert!(!app.vps_mode);
 
         // A conta e a sessão também invalidam a consulta em andamento.
         for change in [0, 1] {
@@ -811,6 +836,29 @@ mod controls {
             set_guilds(&mut app, vec![approved(keep::whip::GUILD_ID, "Havaiana com Prego")]);
             started();
         }
+    }
+
+    #[test]
+    fn ux_footer_names_the_unavailable_vps_for_screen_readers() {
+        let mut app = vps_ready();
+        let named = |app: &mut KeepApp, name: &str| {
+            let names: Vec<_> =
+                texts(app).into_iter().filter(|text| text.starts_with("Modo VPS")).collect();
+            assert_eq!(names, [name]);
+        };
+        named(&mut app, "Modo VPS");
+        app.vps_availability = Some(false);
+        named(&mut app, "Modo VPS: VPS em uso");
+        app.vps_availability = None;
+        app.vps_check_pending = true;
+        named(&mut app, "Modo VPS: Consultando a VPS…");
+        app.vps_check_pending = false;
+        named(&mut app, "Modo VPS: VPS indisponível");
+        // Ligado com a VPS ocupada: ainda dá para desligar, e o nome diz por quê.
+        app.vps_mode = true;
+        app.vps_availability = Some(false);
+        named(&mut app, "Modo VPS: VPS em uso");
+        assert!(switch_enabled(&mut app, "Modo VPS: VPS em uso"));
     }
 
     #[test]

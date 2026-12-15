@@ -772,8 +772,13 @@ impl KeepApp {
                     // Uma VPS ocupada bloqueia a ativação, mas permite voltar ao P2P.
                     ui.add_enabled_ui(free || self.vps_mode, |ui| {
                         let toggle = toggle_chip_sized(ui, &mut self.vps_mode, VPS_CHIP, chip);
-                        // O leitor de tela diz por que a chave não liga.
+                        // O leitor de tela diz, já no nome, por que a VPS não está disponível;
+                        // a legenda à vista continua "Modo VPS".
                         if let Some(status) = status {
+                            let name = vps_toggle_name(Some(status));
+                            ui.ctx().accesskit_node_builder(toggle.id, |node| {
+                                node.set_label(name);
+                            });
                             toggle.on_hover_text(status);
                         }
                     });
@@ -1428,6 +1433,11 @@ fn megabits(value: f32) -> String {
 fn parse_megabits(text: &str) -> Option<f64> {
     let number = text.split_whitespace().next()?;
     number.replace(',', ".").parse().ok()
+}
+
+/// O nome da chave da VPS no leitor de tela: com o motivo quando ela não está disponível.
+fn vps_toggle_name(status: Option<&str>) -> String {
+    status.map_or_else(|| VPS_CHIP.to_owned(), |status| format!("{VPS_CHIP}: {status}"))
 }
 
 /// O que a linha "Qualidade" mostra fechada, com o limite que a sessão aplica (`vps`: no
