@@ -95,6 +95,8 @@ pub(in crate::rtc) struct Live {
     verified_round: Option<u64>,
     pub(in crate::rtc) economy: bool,
     retry: Retry,
+    #[cfg(any(test, feature = "capacity-probe"))]
+    remeasure_at: Option<Instant>,
     stable_since: Option<Instant>,
     offer: Extensions,
     pub(super) negotiated: Extensions,
@@ -145,6 +147,8 @@ impl Live {
             verified_round: None,
             economy: false,
             retry: Retry::default(),
+            #[cfg(any(test, feature = "capacity-probe"))]
+            remeasure_at: None,
             stable_since: None,
             offer: Extensions::supported(),
             negotiated: Extensions::default(),
@@ -179,17 +183,21 @@ impl Live {
 
     pub(super) fn revoke(&mut self) {
         #[cfg(any(test, feature = "capacity-probe"))]
-        self.probing.revoke();
+        {
+            self.remeasure_at = None;
+            self.probing.revoke();
+        }
         self.pending.clear();
         self.verified = None;
         self.verified_round = None;
-        self.capacity = capacity::Capacity::default();
+        self.capacity.suspend();
         self.stable_since = None;
         self.resumed_until = None;
     }
 
     pub(in crate::rtc) fn invalidate(&mut self) {
         self.revoke();
+        self.capacity = capacity::Capacity::default();
         self.negotiated = Extensions::default();
         self.pair = None;
         self.resume_until = None;
@@ -268,9 +276,15 @@ impl Live {
             && msg["full"] == true
             && self.pair.as_ref().is_some_and(direct);
         #[cfg(any(test, feature = "capacity-probe"))]
-        if !self.negotiated.probe || !authorized || self.verified.is_none_or(|at| now - at >= LEASE)
         {
-            self.probing.revoke();
+            let expired = self.verified.is_some_and(|at| now - at >= LEASE);
+            let withdrawn = !self.negotiated.probe || !authorized || expired;
+            if withdrawn {
+                self.remeasure_at = None;
+            }
+            if withdrawn || self.verified.is_none() {
+                self.probing.revoke();
+            }
         }
         if !authorized || self.verified.is_none_or(|at| now - at >= LEASE) {
             self.stable_since = authorized.then_some(now);
@@ -295,7 +309,7 @@ impl Live {
         let before = self.verified_round;
         self.reply(generation, msg, now);
         if !self.negotiated.capacity || self.verified.is_none() {
-            self.capacity = capacity::Capacity::default();
+            self.capacity.suspend();
             return;
         }
         if before == self.verified_round {
@@ -407,7 +421,19 @@ impl Live {
         if !self.probing.retry_ready(now, self.verified_round) {
             return false;
         }
-        self.retry.ready(now)
+        let ready = self.retry.ready(now);
+        // Só antecipar a medição no mesmo par. Na admissão, probe_or_admit
+        // exige confirmação nova para a taxa atual. As duas saídas sem
+        // confirmação (retorno da aba e dúvidas) esperam o prazo integral.
+        #[cfg(any(test, feature = "capacity-probe"))]
+        let ready = ready
+            || self.remeasure_at.is_some_and(|at| now >= at)
+                && self.probe_round(now).is_some()
+                && self.resumed_until.is_none()
+                && !self.probing.needs_trial()
+                && self.capacity.healthy_light(now)
+                && self.can_start_probe(now);
+        ready
             && self
                 .stable_since
                 .is_some_and(|at| now - at >= PERIOD || self.resumed_until.is_some())
@@ -435,7 +461,24 @@ impl Live {
             self.retry.recovered();
         }
         self.retry.failed(now, VideoProfile::Main);
+        // No último degrau de 30 s, deixar até 10 s para medir e preparar.
+        // Reter apenas a identidade do par. Troca, pausa ou perda de suporte
+        // extinguem a antecipação. Nenhuma autorização atravessa a falha.
+        #[cfg(any(test, feature = "capacity-probe"))]
+        let remeasure = {
+            let at = now + Duration::from_secs(20);
+            if cause == EndCause::Delivery && self.negotiated.probe && !self.retry.ready(at) {
+                self.pair.take().map(|pair| (at, pair))
+            } else {
+                None
+            }
+        };
         self.invalidate();
+        #[cfg(any(test, feature = "capacity-probe"))]
+        if let Some((at, pair)) = remeasure {
+            self.pair = Some(pair);
+            self.remeasure_at = Some(at);
+        }
     }
 
     // A cópia participa da audiência Main, mas sua reserva é do escritor.
@@ -595,7 +638,16 @@ impl Host {
                 _ => "accepted",
             },
         );
-        if live.verified.is_none() {
+        let authorized = live.verified.is_some();
+        // A admissão durante o recuo depende da sonda também entre o
+        // ready e o primeiro desenho. A apresentação estabelecida segue
+        // os critérios de entrega, independentemente de novas sondagens.
+        #[cfg(any(test, feature = "capacity-probe"))]
+        let authorized = authorized
+            && (!v.lab.preparing_overlap()
+                || live.retry.ready(now)
+                || live.negotiated.probe && live.remeasure_at.is_some());
+        if !authorized {
             v.lab.cancel(if live.economy { "economy" } else { "route" });
         } else if v.lab.preparing_overlap() && !live.admit_preparation(now) {
             v.lab.cancel("lag");
@@ -730,6 +782,144 @@ impl Host {
 mod proof_tests {
     use super::*;
     use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+
+    fn route_for_probe() -> (Live, RTCIceCandidatePair) {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.13".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let mut live = Live::new(1);
+        live.offer = Extensions { probe: true, prepare: true, capacity: true, pause: true };
+        (live, RTCIceCandidatePair::new(endpoint.clone(), endpoint))
+    }
+
+    fn light_proof(live: &mut Live, pair: &RTCIceCandidatePair, at: Instant, patch: &Value) {
+        let round = live.check(Some(pair), at).unwrap();
+        let mut status = json!({"type":"route_status","round":round,"preference":"auto","direct":true,"full":true,
+             "ext":{"pause":1,"prepare":1,"capacity":1,"probe":1},
+             "sample":{"ms":500,"video":125000,"data":0,"loss":0,"audioLoss":0,"concealed":0}});
+        if let Some(fields) = patch.as_object() {
+            for (k, value) in fields {
+                status[k] = value.clone();
+            }
+        }
+        live.measure(1, &status, at, &Switch::default());
+    }
+
+    #[test]
+    fn fhd_probe_same_pair_withdrawal_preserves_only_the_recent_damage() {
+        let t = Instant::now();
+        for reason in ["pause", "hidden", "support"] {
+            let (mut live, pair) = route_for_probe();
+            light_proof(
+                &mut live,
+                &pair,
+                t,
+                &json!({"sample":{"ms":500,"video":125000,"data":0,"loss":1}}),
+            );
+            assert!(!live.can_start_probe(t));
+            match reason {
+                "pause" => live.pause(t, false),
+                "hidden" => light_proof(&mut live, &pair, t + PERIOD, &json!({"full":false})),
+                _ => light_proof(
+                    &mut live,
+                    &pair,
+                    t + PERIOD,
+                    &json!({"ext":{"pause":1,"prepare":1}}),
+                ),
+            }
+            assert!(live.capacity.useful_light(t + PERIOD).is_none());
+            light_proof(&mut live, &pair, t + PERIOD * 2, &Value::Null);
+            assert!(!live.can_start_probe(t + PERIOD * 4 - Duration::from_millis(1)), "{reason}");
+            assert!(live.can_start_probe(t + PERIOD * 4));
+        }
+    }
+
+    fn delivery_retries(t: Instant, cause: EndCause) -> (Live, RTCIceCandidatePair) {
+        let (mut live, pair) = route_for_probe();
+        for seconds in [0, 5, 15, 35] {
+            let now = t + Duration::from_secs(seconds);
+            light_proof(&mut live, &pair, now, &Value::Null);
+            live.finished(now, Duration::ZERO, cause);
+            assert!(!live.allowed(1, &pair, now));
+        }
+        (live, pair)
+    }
+
+    #[test]
+    fn fhd_probe_remeasures_only_after_twenty_seconds_of_the_last_delivery_backoff() {
+        let t = Instant::now();
+        let (mut live, pair) = delivery_retries(t, EndCause::Delivery);
+        let at = t + Duration::from_secs(55);
+        light_proof(&mut live, &pair, at - PERIOD * 2, &Value::Null);
+        light_proof(&mut live, &pair, at - PERIOD, &Value::Null);
+        assert!(!live.ready(at - Duration::from_millis(1)));
+        light_proof(&mut live, &pair, at, &Value::Null);
+        assert!(!live.retry.ready(at));
+        assert!(live.ready(at));
+        for reason in [EndCause::Route, EndCause::Economy, EndCause::Other] {
+            let (mut other, pair) = delivery_retries(t, reason);
+            light_proof(&mut other, &pair, at - PERIOD, &Value::Null);
+            light_proof(&mut other, &pair, at, &Value::Null);
+            assert!(!other.ready(at));
+            assert!(other.ready(at + Duration::from_secs(10)));
+        }
+        live.finished(at, Duration::from_secs(30), EndCause::Delivery);
+        assert!(!live.retry.ready(at + Duration::from_secs(4)));
+        assert!(live.retry.ready(at + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn fhd_probe_no_early_retry_after_pause_pair_change_or_support_withdrawal() {
+        let t = Instant::now();
+        let at = t + Duration::from_secs(55);
+        for change in ["pair", "pause", "full", "support", "loss", "missing", "resume", "expired"] {
+            let (mut live, mut pair) = delivery_retries(t, EndCause::Delivery);
+            light_proof(&mut live, &pair, at - PERIOD, &Value::Null);
+            light_proof(&mut live, &pair, at, &Value::Null);
+            assert!(live.ready(at));
+            match change {
+                "pair" => {
+                    pair.remote.port += 1;
+                    live.observe(Some(&pair));
+                    pair.remote.port -= 1;
+                }
+                "pause" => live.pause(at, true),
+                "expired" => {
+                    light_proof(&mut live, &pair, at + LEASE, &Value::Null);
+                    light_proof(&mut live, &pair, at + LEASE + PERIOD, &Value::Null);
+                    assert!(!live.ready(at + LEASE + PERIOD));
+                    continue;
+                }
+                "full" => light_proof(&mut live, &pair, at + PERIOD, &json!({"full":false})),
+                "support" => light_proof(
+                    &mut live,
+                    &pair,
+                    at + PERIOD,
+                    &json!({"ext":{"pause":1,"prepare":1,"capacity":1}}),
+                ),
+                "loss" => light_proof(
+                    &mut live,
+                    &pair,
+                    at + PERIOD,
+                    &json!({"sample":{"ms":500,"video":125000,"data":0,"loss":1}}),
+                ),
+                "missing" => light_proof(&mut live, &pair, at + PERIOD, &json!({"sample":null})),
+                _ => live.resumed_until = Some(at + Duration::from_secs(5)),
+            }
+            assert!(!live.ready(at + PERIOD), "{change}");
+            if change != "missing" {
+                light_proof(&mut live, &pair, at + PERIOD * 2, &Value::Null);
+                light_proof(&mut live, &pair, at + PERIOD * 3, &Value::Null);
+                assert!(!live.ready(at + PERIOD * 3), "{change}");
+            }
+            assert!(live.ready(at + Duration::from_secs(10)), "{change}");
+        }
+    }
 
     #[test]
     fn fhd_probe_pair_loss_clears_damage_but_does_not_grant_permission() {

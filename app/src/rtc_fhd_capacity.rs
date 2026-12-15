@@ -112,6 +112,12 @@ fn fresh(sent: Instant, now: Instant) -> bool {
 }
 
 impl Capacity {
+    // Uma suspensão no mesmo par apaga a medição, sem adiantar uma
+    // sonda que deveria esperar a recuperação do leve.
+    pub(super) fn suspend(&mut self) {
+        *self = Self { last_light_damage: self.last_light_damage, ..Self::default() };
+    }
+
     pub(super) fn observe(&mut self, sample: Sample<'_>, now: Instant) -> Decision {
         let Sample { remote, sent, main_kbps, main_since, queue_bytes } = sample;
         let main_active = main_since.is_some();

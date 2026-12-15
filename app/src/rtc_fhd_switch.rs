@@ -1004,12 +1004,15 @@ impl Host {
                 let reason = match msg["reason"].as_str() {
                     Some("economy") => {
                         live.economy = true;
+                        live.pause(now, false);
                         "economy"
                     }
-                    Some("route") => "route",
+                    Some("route") => {
+                        live.invalidate();
+                        "route"
+                    }
                     _ => return,
                 };
-                live.invalidate();
                 v.lab.cancel(reason);
                 return;
             }
@@ -2679,6 +2682,59 @@ mod probe_stop {
         let msg = json!({"type":"pause", "round":round, "reason":reason});
         let len = msg.to_string().len();
         host.on_fhd_pause("B", generation, wire, msg, len);
+    }
+
+    #[tokio::test]
+    async fn fhd_probe_economy_before_any_probe_keeps_quiet_period() {
+        let t = Instant::now();
+        let (host, wire, pair) = setup(LabMode::Rtp, t);
+        let mut damaged = status(3);
+        damaged["sample"] = json!({"ms":500,"video":125000,"data":0,"loss":1});
+        host.route_status("B", 7, &damaged);
+        {
+            let mut peers = host.lock();
+            let live = peers.get_mut("B").unwrap().video.as_mut().unwrap().live.as_mut().unwrap();
+            assert!(!live.can_start_probe(t));
+            live.negotiated.probe = true;
+        }
+        pause(&host, &wire, 7, 3, "economy");
+        let peers = host.lock();
+        let live = peers["B"].video.as_ref().unwrap().live.as_ref().unwrap();
+        assert!(live.economy);
+        assert!(!live.allowed(7, &pair, t));
+        assert!(!live.can_start_probe(t + Duration::from_secs(1)));
+        assert!(live.can_start_probe(t + Duration::from_secs(2)));
+    }
+
+    #[tokio::test]
+    async fn fhd_probe_withdrawal_cancels_only_the_unfinished_early_switch() {
+        for (cut, elapsed, expected) in
+            [(false, 25, Some("route")), (true, 25, None), (false, 30, None)]
+        {
+            let t = Instant::now();
+            let (host, _wire, pair) = setup(LabMode::Data, t);
+            let round = {
+                let mut peers = host.lock();
+                let v = peers.get_mut("B").unwrap().video.as_mut().unwrap();
+                v.lab.overlap = true;
+                v.lab.cut = cut;
+                let live = v.live.as_mut().unwrap();
+                for offset in [35, 30, 20, 0] {
+                    let then = t - Duration::from_secs(elapsed + offset);
+                    live.check(Some(&pair), then).unwrap();
+                    live.negotiated.probe = true;
+                    live.finished(then, Duration::ZERO, super::super::live::EndCause::Delivery);
+                }
+                let previous = live.check(Some(&pair), t - Duration::from_millis(500)).unwrap();
+                live.reply(7, &status(previous), t - Duration::from_millis(500));
+                live.negotiated.probe = true;
+                live.check(Some(&pair), t).unwrap()
+            };
+            let mut withdrawn = status(round);
+            withdrawn["ext"]["probe"] = Value::Null;
+            host.route_status("B", 7, &withdrawn);
+            assert_eq!(host.lock()["B"].video.as_ref().unwrap().lab.reason, expected);
+        }
     }
 
     #[tokio::test]
