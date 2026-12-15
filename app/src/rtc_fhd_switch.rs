@@ -192,6 +192,14 @@ impl Switch {
             && now.saturating_duration_since(sent[0].at) >= rtt * 2 + Duration::from_millis(67)
     }
 
+    // Em rotas longas, o volume de um RTT à taxa gerada pode exceder
+    // 64 KiB mesmo sem fila. Evitar paradas no meio da mesma imagem.
+    fn resume_threshold(&self) -> usize {
+        let Some(rtt) = self.retry_rtt.filter(|_| self.overlap) else { return BUFFER_LOW };
+        let flight = u128::from(self.main_rate) * rtt.as_micros() / 8000;
+        flight.clamp(BUFFER_LOW as u128, (BUFFER_HIGH - 2 * MESSAGE) as u128) as usize
+    }
+
     fn track_progress(&self) -> bool {
         #[cfg(test)]
         return self.remote_timing;
@@ -767,6 +775,10 @@ impl Host {
                 return false;
             }
             let Some(epoch) = v.lab.epoch.checked_add(1) else { return false };
+            #[cfg(test)]
+            if let Some(live) = &mut v.live {
+                live.probing.consume();
+            }
             v.lab = Switch {
                 #[cfg(test)]
                 remote_timing: self.remote_lab || self.adaptive_delivery,
@@ -901,7 +913,7 @@ impl DataWriter {
                 if !ready {
                     return Ok(None);
                 }
-                if v.live.is_some() && v.lab.epoch > 1 {
+                if v.live.is_some() && (v.lab.epoch > 1 || v.lab.overlap) {
                     v.lab.retry_rtt = Some(now.saturating_duration_since(v.lab.progress.unwrap()));
                 }
                 if v.lab.overlap {
@@ -1089,9 +1101,12 @@ impl DataWriter {
                 {
                     lab.buffered = amount;
                 }
+                let low = lab.resume_threshold();
+                lab.slow = amount >= if lab.slow { low } else { BUFFER_HIGH };
                 if lab.overlap
                     && lab.cut
                     && parts.is_none()
+                    && !lab.slow
                     && let Some(progress) = lab.progress
                     && lab.first_presented.is_some()
                 {
@@ -1118,17 +1133,16 @@ impl DataWriter {
                         anyhow::bail!("janela de entrega esgotada");
                     }
                 }
-                lab.slow = amount >= if lab.slow { BUFFER_LOW } else { BUFFER_HIGH };
                 // A janela inicial do SCTP ainda está crescendo. Antes do
                 // primeiro desenho, evitar que a próxima chave fique atrás
                 // de uma rajada de deltas. Nunca interromper uma unidade
                 // iniciada por causa desse limite temporário.
                 let starting = v.live.is_some()
-                    && lab.epoch == 1
+                    && (lab.epoch == 1 || lab.overlap)
                     && lab.key_sent
                     && lab.first_presented.is_none()
                     && parts.is_none()
-                    && amount >= BUFFER_START;
+                    && amount >= BUFFER_START.max(low);
                 if !lab.slow && !starting && parts.is_none() {
                     if !lab.overlap {
                         ensure!(v.last_queued.is_none_or(|last| frame.time > last));
@@ -1463,4 +1477,22 @@ fn fhd_switch_large_idr_draining_or_a_new_stable_rtt_is_not_congestion() {
         ));
     }
     assert!(flow.baseline > 160000);
+}
+
+#[test]
+fn fhd_switch_long_paths_resume_before_the_transport_drains_below_a_normal_flight() {
+    let mut trial = Switch {
+        overlap: true,
+        main_rate: 12_000,
+        configured: 20_000,
+        retry_rtt: Some(Duration::from_millis(110)),
+        ..Default::default()
+    };
+    assert_eq!(trial.resume_threshold(), 165_000);
+    trial.retry_rtt = Some(Duration::from_millis(5));
+    assert_eq!(trial.resume_threshold(), BUFFER_LOW);
+    trial.retry_rtt = Some(Duration::from_millis(400));
+    assert!(trial.resume_threshold() <= BUFFER_HIGH - 2 * MESSAGE);
+    trial.overlap = false;
+    assert_eq!(trial.resume_threshold(), BUFFER_LOW);
 }

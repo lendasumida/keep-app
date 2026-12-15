@@ -142,12 +142,16 @@ impl Samples {
             return Err(Outcome::Unknown);
         }
         let rtt_up = self.rtt.zip(r.rtt).is_some_and(|(a, b)| b > a);
-        let queue_up = self.queue.is_some_and(|prev| queued > prev);
+        // O buffer SCTP inclui a taxa em voo. Comparar excesso no mesmo
+        // domínio também quando o próximo degrau dobra a carga oferecida.
+        let transit = r.rtt.unwrap_or_default() as usize * self.bytes_per_ms;
+        let excess = queued.saturating_sub(transit);
+        let queue_up = self.queue.is_some_and(|prev| excess > prev);
         if self.rtt_grew && rtt_up || self.queue_grew && queue_up {
             return Err(Outcome::Limited);
         }
         self.rtt = r.rtt;
-        self.queue = Some(queued);
+        self.queue = Some(excess);
         self.rtt_grew = rtt_up;
         self.queue_grew = queue_up;
         if r.ms == 1000 || r.ms == 2000 {
@@ -228,14 +232,14 @@ impl State {
     }
 
     pub(super) fn revoke(&mut self) {
-        self.confirmed = None;
+        self.consume();
         if let Some(active) = self.active.take() {
             self.retry =
                 Some((Instant::now() + RETRY, active.expected.map_or(0, |(key, _)| key.round)));
         }
     }
 
-    pub(super) fn delivered(&mut self) {
+    pub(super) fn consume(&mut self) {
         // O caminho de contingência após duas leituras inconclusivas vale
         // para uma promoção. Uma queda posterior exige nova evidência.
         self.unknowns = 0;
@@ -595,13 +599,8 @@ impl Attempt {
         for &rate in &plan.steps {
             let start = Instant::now();
             self.burst(&dc, rate, 100, &mut progress).await?;
-            if u64::from(progress.bytes) * 8 * 100 < u64::from(rate) * 100 * 90 {
-                return Ok(Outcome::Limited);
-            }
             tokio::time::sleep_until((start + WATCHDOG).into()).await;
-            if dc.buffered_amount().await > 0 {
-                return Ok(Outcome::Limited);
-            }
+            ramp(rate, progress.bytes, dc.buffered_amount().await)?;
         }
         self.burst(&dc, plan.extra_kbps, 2000, &mut progress).await?;
         self.validate(None).await?;
@@ -677,6 +676,19 @@ impl Attempt {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+// A primeira janela SCTP pode ser menor que um degrau de 100 ms.
+// Uma cauda que drenou sem perdas não mede um déficit sustentado e
+// também não autoriza dobrar a carga.
+fn ramp(kbps: u32, bytes: u32, queued: usize) -> Check<()> {
+    if queued > 0 {
+        Err(Outcome::Limited)
+    } else if u64::from(bytes) * 8 < u64::from(kbps) * 90 {
+        Err(Outcome::Unknown)
+    } else {
         Ok(())
     }
 }

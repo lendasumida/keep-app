@@ -370,10 +370,6 @@ impl Live {
         }
         // A rota continua respondendo durante o recuo em 540p. Só a
         // apresentação sustentada do principal comprova a recuperação.
-        #[cfg(test)]
-        if playback >= Duration::from_secs(1) {
-            self.probing.delivered();
-        }
         if playback >= Duration::from_secs(30) {
             self.retry.recovered();
         }

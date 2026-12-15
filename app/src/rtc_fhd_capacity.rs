@@ -398,12 +398,14 @@ mod tests {
         let start = Instant::now();
         let short = json!({"ms":490,"video":125000,"data":0,"audioLoss":1});
         let tail = json!({"ms":490,"video":125000,"data":0,"audioLoss":0});
-        assert_eq!(meter.observe(sample(&short, start), start), Measure);
+        assert_eq!(meter.observe(sample(&short, start), start), Hold);
+        assert_eq!(meter.snapshot(start)["lightKbps"], Value::Null);
         let end = start + TICK;
         assert_eq!(meter.observe(sample(&tail, end), end), Hold);
         for (gap, delta) in [(TICK, json!({"ms":511,"video":125000,"data":0})), (TICK * 3, tail)] {
             meter = Capacity::default();
-            assert_eq!(meter.observe(sample(&short, start), start), Measure);
+            assert_eq!(meter.observe(sample(&short, start), start), Hold);
+            assert_eq!(meter.snapshot(start)["lightKbps"], Value::Null);
             let end = start + gap;
             assert_eq!(meter.observe(sample(&delta, end), end), Measure);
         }
@@ -412,7 +414,9 @@ mod tests {
         for n in 0..5 {
             let now = start + TICK * n;
             let tiny = json!({"ms":100,"video":25000,"data":0,"loss":u32::from(n == 0)});
-            assert_eq!(meter.observe(sample(&tiny, now), now), Measure);
+            // A perda positiva impede sondar de imediato. Os 100 ms ainda
+            // não bastam para medir a taxa e a proteção expira com a prova.
+            assert_eq!(meter.observe(sample(&tiny, now), now), if n < 3 { Hold } else { Measure });
         }
         assert_eq!(meter.snapshot(start + TICK * 4)["lightKbps"], Value::Null);
     }

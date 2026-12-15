@@ -238,3 +238,33 @@ fn fhd_probe_slow_drain_holds_charge_until_the_transport_is_really_gone() {
     assert_eq!(drain(10, Duration::from_millis(750), true), Drain::Release);
     assert_eq!(drain(0, Duration::from_millis(250), false), Drain::Release);
 }
+
+#[test]
+fn fhd_probe_drained_short_burst_is_not_a_sustained_deficit() {
+    assert_eq!(ramp(500, 4062, 0), Err(Outcome::Unknown));
+    assert_eq!(ramp(1000, 6250, 500), Err(Outcome::Limited));
+    assert_eq!(ramp(4000, 45000, 0), Ok(()));
+    assert_eq!(ramp(4000, 50000, 100), Err(Outcome::Limited));
+}
+
+#[test]
+fn fhd_probe_compares_queue_excess_at_each_offered_rate() {
+    let mut samples = Samples::default();
+    for (i, (kbps, queued)) in [(500, 0), (1000, 641), (2000, 2532)].into_iter().enumerate() {
+        samples.next_step();
+        samples.bytes_per_ms = (kbps as usize).div_ceil(8);
+        let msg = report(i as u32 + 1, 1, 100, kbps * 100 / 8);
+        samples.add(&serde_json::from_value(msg).unwrap(), kbps * 100 / 8, queued).unwrap();
+    }
+}
+
+#[test]
+fn fhd_probe_unknowns_do_not_authorize_other_paths() {
+    let t = Instant::now();
+    let mut s = State::default();
+    s.finish(t, 1, Outcome::Unknown);
+    s.finish(t + RETRY, 11, Outcome::Unknown);
+    assert_eq!(s.action(t + RETRY * 2, 21, true), Action::Protected);
+    s.revoke();
+    assert_eq!(s.action(t + RETRY * 2, 21, true), Action::Probe);
+}
