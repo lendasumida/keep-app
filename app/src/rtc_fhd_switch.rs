@@ -357,7 +357,14 @@ impl Switch {
         // Uma cena quase estática ainda precisa suportar a taxa de partida.
         // O custo da reserva da sala continua sendo required_rate().
         let rate = self.offer_kbps(now).map_or(self.main_rate, |useful| {
-            useful.max(crate::bitrate::START_KBPS).min(self.main_rate)
+            // Uma janela de cadência variável pode terminar com um quadro
+            // a menos. Perto da taxa atual, sondar o valor inteiro antes de
+            // começar. Não afrouxar a cobertura na hora de aceitar a prova.
+            if u64::from(useful) * 100 >= u64::from(self.main_rate) * 95 {
+                self.main_rate
+            } else {
+                useful.max(crate::bitrate::START_KBPS).min(self.main_rate)
+            }
         });
         (self.mode == LabMode::Rtp && !self.residual && !self.cut).then_some(rate)
     }
@@ -1926,4 +1933,28 @@ fn fhd_switch_reinforces_a_committed_light_copy_before_its_first_successful_key(
     v.profile = Light;
     v.pause_video();
     assert!(!v.holds_light_for_repair());
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_probe_covers_small_encoder_jitter_without_spending_the_room_ceiling() {
+    let now = Instant::now();
+    let mut v = Switch { configured: 20_000, main_rate: 8_000, ..Default::default() };
+    for (observed, demand) in [
+        (7_843, 8_000),
+        (7_999, 8_000),
+        (7_600, 8_000),
+        (7_599, 7_599),
+        (3_000, 4_000),
+        (8_100, 8_000),
+    ] {
+        v.observe_offer(observed, now);
+        assert_eq!(v.probe_rate(now), Some(demand));
+        assert_eq!(v.delivery_sample(now).0, observed.min(8_000));
+        assert_eq!(v.required_rate(), 20_000);
+    }
+    v.observe_offer(7_990, now);
+    v.main_rate = 12_000;
+    assert_eq!(v.probe_rate(now), Some(7_990));
+    assert_eq!(v.probe_rate(now + Duration::from_millis(1500)), Some(12_000));
 }
