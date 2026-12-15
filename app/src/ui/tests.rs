@@ -3075,7 +3075,7 @@ mod controls {
         assert_eq!(
             receiver.try_recv().unwrap(),
             Activity {
-                viewers: 0,
+                viewers: Some(0),
                 started: 0,
                 link: Some("https://keep.invalid/s/teste?v=1".to_owned())
             }
@@ -3083,6 +3083,34 @@ mod controls {
         app.config.discord_status = false;
         app.receive(&context);
         assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn ux_presence_on_the_vps_has_no_audience_count() {
+        thread_local! {
+            static ACTIVITIES: RefCell<Option<mpsc::Receiver<Activity>>> = const { RefCell::new(None) };
+        }
+        let mut app = ready();
+        app.system.start_presence = |_| {
+            let (sender, receiver) = mpsc::channel();
+            ACTIVITIES.set(Some(receiver));
+            Presence::inert(sender)
+        };
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+        // A sala da VPS não conta quem assiste: a ausência não vira "ninguém".
+        let mut session = Session::inert(SourceId::Monitor(1), Phase::Live);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        app.stream = Stream::Live(Box::new(session));
+        let context = app.mailbox.context.clone();
+        started();
+        app.receive(&context);
+        let receiver = ACTIVITIES.take().expect("status foi iniciado");
+        let activity = receiver.try_recv().unwrap();
+        assert_eq!(activity.viewers, None);
+        assert_eq!(activity.link.as_deref(), Some("https://keep.invalid/s/teste?v=1"));
+        // Só o aviso no chat que já existia; o status não pede nada à rede.
+        assert_eq!(started(), ["vps-announce"]);
     }
 
     /// Com a janela "Jogo" escolhida e aberta, no estado dado.

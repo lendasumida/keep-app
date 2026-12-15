@@ -1605,7 +1605,8 @@ impl KeepApp {
             Stream::Live(session) if self.config.discord_status => {
                 let status = session.status();
                 matches!(status.phase, Phase::Live | Phase::Reconnecting).then(|| Activity {
-                    viewers: status.viewers.len(),
+                    // A sala da VPS não informa quem assiste: sem número, nunca "ninguém".
+                    viewers: session.vps_room.is_none().then_some(status.viewers.len()),
                     started: session.started,
                     link: self.config.discord_watch_button.then(|| session.link.clone()),
                 })
