@@ -268,3 +268,26 @@ fn fhd_probe_unknowns_do_not_authorize_other_paths() {
     s.revoke();
     assert_eq!(s.action(t + RETRY * 2, 21, true), Action::Probe);
 }
+
+#[test]
+fn fhd_probe_a_ramp_may_reveal_media_queueing_but_cannot_prove_full_capacity() {
+    let mut step = report(2, 3, 100, 20000);
+    step["healthMs"] = json!(180);
+    step["assembled"] = json!(5);
+    step["assemblyUs"] = json!(32000);
+    let mut samples = Samples::default();
+    let reading = |msg: &Value| serde_json::from_value::<Reading>(msg.clone()).unwrap();
+    assert_eq!(samples.add(&reading(&step), 25000, 0), Err(Outcome::Limited));
+    step["assemblyUs"] = json!(750);
+    samples.add(&reading(&step), 25000, 0).unwrap();
+    assert_eq!(samples.verdict(&ProbePlan::new(12000, 2000, 13000).unwrap()), Outcome::Unknown);
+    step["ms"] = json!(1000);
+    assert_eq!(samples.add(&reading(&step), 25000, 0), Err(Outcome::Unknown));
+}
+
+#[test]
+fn fhd_probe_warmup_keeps_total_deadline_and_confirmation_bytes() {
+    assert!(can_confirm(Duration::from_secs(3), Some(105), 370_000, 13000));
+    assert!(!can_confirm(Duration::from_millis(3920), Some(105), 370_000, 13000));
+    assert!(!can_confirm(Duration::from_secs(3), Some(105), 1_030_000, 13000));
+}

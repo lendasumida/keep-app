@@ -87,6 +87,9 @@ struct Reading {
     concealed: Option<u32>,
     rtt: Option<u32>,
     late: Option<u32>,
+    health_ms: Option<u32>,
+    assembly_us: Option<u32>,
+    assembled: Option<u32>,
 }
 
 #[derive(Default)]
@@ -120,6 +123,20 @@ impl Samples {
     ) -> std::result::Result<(), Outcome> {
         let r = reading;
         if [r.loss, r.audio_loss, r.concealed].into_iter().flatten().any(|v| v > 0) {
+            return Err(Outcome::Limited);
+        }
+        if r.health_ms.is_some() && (r.health_ms != Some(180) || r.ms != 100) {
+            return Err(Outcome::Unknown);
+        }
+        // A montagem de várias imagens leves ocupou parte expressiva do
+        // intervalo de exploração. Não dobrar a carga diante dessa pressão.
+        if r.ms == 100
+            && r.health_ms.is_some()
+            && let (Some(us), Some(n)) = (r.assembly_us, r.assembled)
+            && n >= 2
+            && us >= 18000
+            && us >= n.saturating_mul(4000)
+        {
             return Err(Outcome::Limited);
         }
         let Some(video) = r.video else {
@@ -584,7 +601,8 @@ impl Attempt {
     }
 
     async fn measure(&mut self, plan: &ProbePlan) -> Check<Outcome> {
-        let start_at = Instant::now() + Duration::from_millis(125);
+        let began = Instant::now();
+        let start_at = began + Duration::from_millis(125);
         let dc = timeout(WATCHDOG, self.open()).await.map_err(|_| Outcome::Unknown)??;
         let limit = self.channels.message_limit().await.map_err(|_| Outcome::Unknown)?.min(MESSAGE);
         // 5 ms por parcela. O consumo máximo inclui cabeçalhos e cauda.
@@ -597,10 +615,22 @@ impl Attempt {
         tokio::time::sleep_until(start_at.into()).await;
         let mut progress = Samples::default();
         for &rate in &plan.steps {
-            let start = Instant::now();
-            self.burst(&dc, rate, 100, &mut progress).await?;
-            tokio::time::sleep_until((start + WATCHDOG).into()).await;
-            ramp(rate, progress.bytes, dc.buffered_amount().await)?;
+            // Antes de crescer, o SCTP pode precisar de mais de um RTT
+            // para uma taxa nova. Repetir somente um degrau já drenado,
+            // sob o mesmo relógio e débito da tentativa original.
+            loop {
+                let start = Instant::now();
+                self.burst(&dc, rate, 100, &mut progress).await?;
+                tokio::time::sleep_until((start + WATCHDOG).into()).await;
+                match ramp(rate, progress.bytes, dc.buffered_amount().await) {
+                    Ok(()) => break,
+                    Err(Outcome::Unknown) => continue,
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+        if !can_confirm(began.elapsed(), progress.rtt, self.cost.0, plan.extra_kbps) {
+            return Err(Outcome::Unknown);
         }
         self.burst(&dc, plan.extra_kbps, 2000, &mut progress).await?;
         self.validate(None).await?;
@@ -678,6 +708,12 @@ impl Attempt {
         }
         Ok(())
     }
+}
+
+fn can_confirm(elapsed: Duration, rtt: Option<u32>, used: usize, extra: u32) -> bool {
+    let proof = Duration::from_millis(2000 + u64::from(rtt.unwrap_or(150)));
+    let need = u64::from(extra) * 250 + (400 * PROBE_HEADER) as u64;
+    need <= MAX_WIRE.saturating_sub(used) as u64 && elapsed.saturating_add(proof) <= DEADLINE
 }
 
 // A primeira janela SCTP pode ser menor que um degrau de 100 ms.
