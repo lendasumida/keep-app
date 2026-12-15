@@ -136,8 +136,11 @@ impl Flight {
         // de capacidade ainda drena parte dela. Exigir uma escrita normal,
         // crescimento por dois quadros e atraso na confirmação de desenho.
         let typical = kbps as usize * 1000 / 480;
+        // Um atraso isolado na confirmação pode coincidir com a entrega
+        // parcial de uma AU em ritmo normal. Exigir mais de três períodos
+        // sem progresso aqui. A fila crescente abaixo permanece independente.
         if self.frames >= 30
-            && since_ack >= Duration::from_millis(35)
+            && since_ack >= Duration::from_millis(60)
             && spacing.is_some_and(|d| {
                 (Duration::from_millis(12)..=Duration::from_millis(27)).contains(&d)
             })
@@ -1695,6 +1698,9 @@ fn fhd_switch_detects_a_partial_drain_only_after_a_normal_confirmed_write() {
         (25_052, 16, 62, 225_995, true),
         (25_052, 16, 19, 225_995, false),
         (25_052, 16, 26, 225_995, false),
+        (25_052, 16, 44, 225_995, false),
+        (25_052, 16, 59, 225_995, false),
+        (25_052, 16, 60, 225_995, true),
         (25_052, 16, 62, 232_973, false),
         (25_052, 16, 62, 213_000, false),
         (25_052, 33, 62, 225_995, false),
