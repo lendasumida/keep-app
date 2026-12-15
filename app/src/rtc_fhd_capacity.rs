@@ -379,7 +379,17 @@ impl ProbePlan {
         }
         let mut steps = vec![500];
         while let Some(&last) = steps.last().filter(|&&rate| rate < extra_kbps) {
-            steps.push((last * 2).min(extra_kbps).min(if last < mid { mid } else { u32::MAX }));
+            // A triagem parcial tem de observar o mesmo patamar intermediário
+            // da confirmação. De ~3 Mbps, saltar para ~6 Mbps pode derrubar
+            // o primeiro quadro leve antes de a sonda observar a perda.
+            let ceiling = if last < mid {
+                mid
+            } else if last < 4000 {
+                4000
+            } else {
+                u32::MAX
+            };
+            steps.push((last * 2).min(extra_kbps).min(ceiling));
         }
         let total_bytes = steps.iter().map(|&rate| (u64::from(rate) * 100).div_ceil(8)).sum();
         Some(Self { full: false, target_kbps, extra_kbps, steps, total_bytes })

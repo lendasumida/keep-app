@@ -101,6 +101,8 @@ struct Samples {
     rtt_grew: bool,
     queue_grew: bool,
     repeat_pressure: bool,
+    partial_step: bool,
+    min_quiet: Option<u32>,
     quiet_before_pressure: Option<u32>,
     windows: Vec<Window>,
 }
@@ -111,7 +113,37 @@ impl Samples {
         16 * 1024 + self.rtt.unwrap_or_default() as usize * self.bytes_per_ms
     }
 
+    // Uma parcela não enviada durante a rampa pode aquecer a janela
+    // SCTP, mas não autoriza a próxima taxa. Parar aqui, esperar o estado
+    // do RTP e exigir outro degrau completo dentro da mesma tentativa.
+    fn short_write(
+        &mut self,
+        duration: u16,
+        started: bool,
+        now: Instant,
+        lease: Instant,
+        expires: Instant,
+    ) -> Check<()> {
+        if now >= lease {
+            return Err(Outcome::Revoked);
+        }
+        if duration != 100 || !started || now >= expires {
+            return Err(Outcome::Unknown);
+        }
+        self.partial_step = true;
+        Ok(())
+    }
+
+    fn admit_step(&self, kbps: u32, queued: usize) -> Check<()> {
+        ramp(kbps, self.bytes, queued)?;
+        if self.partial_step || self.repeat_pressure {
+            return Err(Outcome::Unknown);
+        }
+        Ok(())
+    }
+
     fn next_step(&mut self) {
+        self.partial_step = false;
         self.video = 0;
         self.bytes = 0;
         self.windows.clear();
@@ -135,6 +167,9 @@ impl Samples {
         // A repetição pode começar antes de o RTP acumular outra referência.
         // Uma linha de base nova (ou ausente) não apaga a pressão anterior.
         let quiet = self.quiet_before_pressure.take().or(r.quiet_us);
+        if let Some(q) = quiet {
+            self.min_quiet = Some(self.min_quiet.map_or(q, |old| old.min(q)));
+        }
         if repeat
             && (r.health_ms.is_none()
                 || r.assembly_us.is_none()
@@ -169,6 +204,25 @@ impl Samples {
             }
             self.repeat_pressure = true;
             self.quiet_before_pressure = quiet;
+        }
+        // Na passagem entre 2 e 4 Mbps, olhar também a recuperação
+        // entre rajadas. Um atraso de base isolado pede confirmação, não
+        // uma troca de perfil. Sem perda de bytes, o RTT não decide.
+        if (251..500).contains(&self.bytes_per_ms)
+            && r.ms == 100
+            && r.health_ms == Some(180)
+            && let (Some(floor), Some(base), Some(us), Some(n)) =
+                (quiet, self.min_quiet, r.assembly_us, r.assembled)
+            && n >= 2
+            && (r.quiet_us.is_some_and(|q| q.saturating_sub(base) >= 5000)
+                || (u64::from(r.bytes) + 1) * 100 < u64::from(sent) * 95
+                    && us >= n.saturating_mul(floor.saturating_add(500)))
+        {
+            if repeat {
+                return Err(Outcome::Limited);
+            }
+            self.repeat_pressure = true;
+            self.quiet_before_pressure = self.min_quiet;
         }
         let Some(video) = r.video else {
             return Err(Outcome::Unknown);
@@ -703,15 +757,12 @@ impl Attempt {
             let mut step = None;
             loop {
                 let start = self.burst(&dc, rate, 100, &mut progress, end).await?;
-                let increase = rate < plan.extra_kbps
-                    && !progress.repeat_pressure
-                    && ramp(rate, progress.bytes, 0).is_ok();
+                let increase = rate < plan.extra_kbps && progress.admit_step(rate, 0).is_ok();
                 let due = ramp_due(&mut step, start, increase, dc.buffered_amount().await);
                 if due > Instant::now() {
                     tokio::time::sleep_until(due.into()).await;
                 }
-                match ramp(rate, progress.bytes, dc.buffered_amount().await) {
-                    Ok(()) if progress.repeat_pressure => continue,
+                match progress.admit_step(rate, dc.buffered_amount().await) {
                     Ok(()) => break,
                     Err(Outcome::Unknown) => continue,
                     Err(other) => return Err(other),
@@ -796,7 +847,9 @@ impl Attempt {
                         #[cfg(test)]
                         route_trace(self.generation,None,Some(round),"probe-timeout",Some(self.cost.0),
                             &format!("kbps={kbps} slot={slot}"));
-                        return Err(if lease<=deadline {Outcome::Revoked} else {Outcome::Unknown});
+                        samples.short_write(duration,first_write.is_some(),Instant::now(),lease,expires.min(end))?;
+                        complete=true;
+                        continue;
                     };
                     let count=write_result.map_err(|_|Outcome::Unknown)?;
                     if count!=bytes.len(){return Err(Outcome::Unknown);}

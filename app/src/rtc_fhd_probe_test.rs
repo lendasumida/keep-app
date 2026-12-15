@@ -320,9 +320,9 @@ fn fhd_probe_uses_the_same_links_quiet_assembly_as_control() {
 fn fhd_probe_rate_above_the_budget_still_checks_the_light_without_confirming() {
     let plan = ProbePlan::for_path(20000, 1500, 25000).unwrap();
     assert!(!plan.full);
-    assert_eq!(plan.steps, [500, 1000, 2000, 3000, 6000, 12000, 20000]);
+    assert_eq!(plan.steps, [500, 1000, 2000, 3000, 4000, 8000, 16000, 20000]);
     assert_eq!(plan.extra_kbps, 20000);
-    assert_eq!(plan.total_bytes, 556250);
+    assert_eq!(plan.total_bytes, 681250);
     let small = ProbePlan::for_path(20000, 1500, 3000).unwrap();
     assert_eq!(small.steps, [500, 1000, 2000, 3000]);
     assert_eq!(small.total_bytes, 81250);
@@ -519,4 +519,68 @@ fn fhd_probe_last_slot_cannot_outlive_the_overall_deadline() {
         slot_deadline(start, 0, end + WATCHDOG, end + WATCHDOG),
         start + Duration::from_millis(5)
     );
+}
+
+#[test]
+fn fhd_probe_mid_step_preserves_the_quiet_reference_until_a_healthy_repeat() {
+    let read = |floor: u32, loaded: u32, bytes: u32| {
+        let mut r = report(4, 6, 100, bytes);
+        r["healthMs"] = json!(180);
+        r["quietUs"] = json!(floor);
+        r["assemblyUs"] = json!(loaded);
+        r["assembled"] = json!(6);
+        serde_json::from_value::<Reading>(r).unwrap()
+    };
+    for (base, quiet, loaded, bytes, warning) in [
+        (55, 80, 4510, 33615, true),
+        (64, 10680, 2600, 37350, true),
+        (73, 7808, 3000, 37350, true),
+        (5510, 7808, 3250, 37350, false),
+        (55, 80, 4510, 37350, false),
+        (55, 80, 300, 33615, false),
+    ] {
+        let mut s = Samples { bytes_per_ms: 125, ..Default::default() };
+        s.add(&read(base, 420, 12500), 12500, 0).unwrap();
+        s.next_step();
+        s.bytes_per_ms = 374;
+        s.add(&read(quiet, loaded, bytes), 37350, 0).unwrap();
+        assert_eq!(s.repeat_pressure, warning, "{base}/{quiet}/{bytes}");
+        if warning {
+            s.next_step();
+            assert_eq!(s.add(&read(quiet, loaded, bytes), 37350, 0), Err(Outcome::Limited));
+            let mut clean = Samples { bytes_per_ms: 125, ..Default::default() };
+            clean.add(&read(base, 420, 12500), 12500, 0).unwrap();
+            clean.next_step();
+            clean.bytes_per_ms = 374;
+            clean.add(&read(quiet, loaded, bytes), 37350, 0).unwrap();
+            assert!(clean.repeat_pressure);
+            clean.next_step();
+            clean.add(&read(base, 520, 37350), 37350, 0).unwrap();
+            assert!(!clean.repeat_pressure);
+        }
+    }
+    let mut s = Samples { bytes_per_ms: 374, ..Default::default() };
+    s.add(&read(80, 4510, 33615), 37350, 0).unwrap();
+    assert!(s.repeat_pressure);
+    s.next_step();
+    s.add(&read(80, 520, 37350), 37350, 0).unwrap();
+    assert!(!s.repeat_pressure);
+}
+
+#[test]
+fn fhd_probe_a_timed_out_ramp_write_can_only_warm_the_same_step() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(100);
+    let mut s = Samples::default();
+    assert_eq!(s.short_write(100, false, now, later, later), Err(Outcome::Unknown));
+    assert_eq!(s.short_write(2000, true, now, later, later), Err(Outcome::Unknown));
+    assert_eq!(s.short_write(100, true, now, later, now), Err(Outcome::Unknown));
+    assert_eq!(s.short_write(100, true, now, now, later), Err(Outcome::Revoked));
+    s.short_write(100, true, now, later, later).unwrap();
+    s.bytes = 48_000;
+    assert_eq!(s.admit_step(4000, 0), Err(Outcome::Unknown));
+    assert_eq!(s.admit_step(4000, 1), Err(Outcome::Limited));
+    s.next_step();
+    s.bytes = 48_000;
+    assert_eq!(s.admit_step(4000, 0), Ok(()));
 }
