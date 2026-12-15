@@ -1,5 +1,8 @@
 //! Bancada opcional. KEEP_WEB_TEST aponta para o checkout do player com as dependências instaladas.
 //! KEEP_SAMPLE_MS=60000 pede três janelas de um minuto e verifica a cadência após cada transição.
+//! KEEP_TEST_PHASES=pair executa apenas start, light e auto, sem a entrada limitada.
+//! KEEP_TEST_RECOVERY_MS define a duração de loss e recovered (2000 a 120000 ms, padrão de 3000).
+//! KEEP_TEST_FAULT_DRAIN_MS=0 dispensa a observação extra após falha com KEEP_TEST_TRACE=1.
 //! KEEP_TEST_LOAD=1 completa os quadros com NAL de preenchimento para transmitir 12 e 2 Mbps.
 //! KEEP_TEST_GOP=1 intercala deltas reais e recalcula a política de qualidade a cada segundo.
 use super::*;
@@ -76,14 +79,55 @@ async fn route_details(host: &Host, name: &str) {
     }
 }
 
+pub(super) fn bench_scripts() -> std::path::PathBuf {
+    std::env::var_os("KEEP_TEST_SCRIPTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts"))
+}
+
+pub(super) async fn local_host(stun: bool) -> Result<(Arc<Host>, mpsc::UnboundedReceiver<Value>)> {
+    let (tx, signals) = mpsc::unbounded_channel();
+    let mut host = Host::new(
+        Server::new("http://localhost:9")?,
+        String::new(),
+        String::new(),
+        tx,
+        Arc::default(),
+    )?;
+    Arc::get_mut(&mut host).unwrap().enable_adaptive_delivery();
+    host.gate.probe.get_or_init(Default::default);
+    host.ice.lock().await.put(Instant::now(), if stun { default_stun() } else { Vec::new() });
+    Ok((host, signals))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requer Edge, Node e KEEP_WEB_TEST com Playwright"]
 async fn edge_adaptive_two_viewers() {
-    let scripts = std::env::var_os("KEEP_TEST_SCRIPTS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts"));
+    let pair = std::env::var("KEEP_TEST_PHASES").as_deref() == Ok("pair");
+    let route_only = !pair && std::env::var("KEEP_ROUTE_ONLY").as_deref() == Ok("1");
+    let cold = !pair
+        && std::env::var("KEEP_TEST_COLD").as_deref() == Ok("1")
+        && std::env::var("KEEP_TEST_NET").as_deref() == Ok("1");
+    let window_ms = |name, default| std::env::var(name).map_or(default, |s| s.parse().unwrap());
+    let duration = window_ms("KEEP_SAMPLE_MS", 4000);
+    let recovery = window_ms("KEEP_TEST_RECOVERY_MS", 3000);
+    assert!((2000..=120000).contains(&duration) && (2000..=120000).contains(&recovery));
+    let phases = [
+        ("start", 1080, duration),
+        ("light", 540, duration),
+        ("auto", 1080, duration),
+        ("loss", 540, recovery),
+        ("recovered", 1080, recovery),
+    ];
+    let expected = if route_only {
+        &phases[..1]
+    } else if pair {
+        &phases[..3]
+    } else {
+        &phases[..]
+    };
     let mut node = Command::new("node")
-        .arg(scripts.join("keep-edge-route.cjs"))
+        .arg(bench_scripts().join("keep-edge-route.cjs"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -118,19 +162,8 @@ async fn edge_adaptive_two_viewers() {
     assert!(h264::active_sps(&big.units[0], 1920, 1080).is_some());
     assert!(h264::active_sps(&small.units[0], 960, 540).is_some());
 
-    let (tx, mut signals) = mpsc::unbounded_channel();
-    let mut host = Host::new(
-        Server::new("http://localhost:9").unwrap(),
-        String::new(),
-        String::new(),
-        tx,
-        Arc::default(),
-    )
-    .unwrap();
-    Arc::get_mut(&mut host).unwrap().enable_adaptive_delivery();
-    host.gate.probe.get_or_init(Default::default);
     let stun = std::env::var("KEEP_TEST_STUN").as_deref() == Ok("1");
-    host.ice.lock().await.put(Instant::now(), if stun { default_stun() } else { Vec::new() });
+    let (host, mut signals) = local_host(stun).await.unwrap();
     host.offer_to("A".into());
     host.offer_to("B".into());
     let generations = {
@@ -146,7 +179,10 @@ async fn edge_adaptive_two_viewers() {
     let mut samples = vec![];
     let mut limited_join = false;
     let mut peak_charge = 0;
-    let end = tokio::time::sleep(Duration::from_secs(550));
+    // Até 35 s para cada transição, uma observação extra de 30 s e folga para as leituras.
+    let windows_ms = expected.iter().map(|(_, _, ms)| ms + 36_000).sum::<u64>()
+        + if cold { duration + 36_000 } else { 0 };
+    let end = tokio::time::sleep(Duration::from_millis((windows_ms + 40_000).max(550_000)));
     tokio::pin!(end);
     let success = loop {
         tokio::select! {
@@ -220,21 +256,15 @@ async fn edge_adaptive_two_viewers() {
     host.close().await;
     let status = node.wait().unwrap();
     assert!(status.success() && success, "a bancada não completou a sequência");
-    let route_only = std::env::var("KEEP_ROUTE_ONLY").as_deref() == Ok("1");
-    assert_eq!(
-        limited_join,
-        std::env::var("KEEP_TEST_COLD").as_deref() == Ok("1")
-            && std::env::var("KEEP_TEST_NET").as_deref() == Ok("1")
-    );
-    assert_eq!(samples.len(), if route_only { 1 } else { 5 });
-    let duration = std::env::var("KEEP_SAMPLE_MS").map(|s| s.parse().unwrap()).unwrap_or(4000);
-    for (index, (sample, height)) in samples.iter().zip([1080, 540, 1080, 540, 1080]).enumerate() {
+    assert_eq!(limited_join, cold);
+    assert_eq!(samples.len(), expected.len());
+    for (sample, &(phase, height, measured)) in samples.iter().zip(expected) {
+        assert_eq!(sample["phase"], phase);
         assert_eq!(sample["continuity"].as_array().unwrap().len(), 2);
         let results = &sample["results"];
         assert_eq!(results[0]["height"], 1080);
         assert_eq!(results[1]["height"], height);
         for row in results.as_array().unwrap() {
-            let measured = if index < 3 { duration } else { 3000 };
             let reference = sample["reference"] == true;
             assert!(
                 valid_sample(row, measured)

@@ -9,7 +9,7 @@ function createTimeline() {
     events.push({ ...event });
   }
 
-  function summarize(startMs, endMs) {
+  function summarize(startMs, endMs, { excludeStart = false } = {}) {
     if (!(Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs)) {
       throw new RangeError("invalid media window");
     }
@@ -38,7 +38,9 @@ function createTimeline() {
     }
     for (const row of rows) {
       const { kind, at, epoch, seq } = row;
-      const inWindow = at >= startMs;
+      // Adjacent AV windows count (start, end]. Earlier rows still establish
+      // the visible profile, predecessor, and any gap crossing the boundary.
+      const inWindow = excludeStart ? at > startMs : at >= startMs;
       if (row.generation != null) {
         if (row.generation < generation) continue;
         if (row.generation !== generation) {

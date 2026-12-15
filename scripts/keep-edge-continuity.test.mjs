@@ -9,6 +9,33 @@ function run(rows, start, end) {
   return timeline.summarize(start, end);
 }
 
+test("three adjacent AV windows count 10,258 unique frames once, including late callbacks", () => {
+  const timeline = createTimeline();
+  let seq = 0;
+  const late = [];
+  for (const [minute, frames] of [3420, 3419, 3419].entries()) {
+    for (let n = 1; n <= frames; n++) {
+      const at = minute * 60000 + n * 60000 / frames;
+      timeline.record(event("decoded", at, ++seq));
+      const frame = event("draw", at, seq);
+      if (n === frames) late.push(frame);
+      else timeline.record(frame);
+    }
+  }
+  for (const frame of late) timeline.record(frame);
+  const windows = [0, 60000, 120000].map(at => timeline.summarize(at, at + 60000, { excludeStart: true }));
+  assert.deepEqual(windows.map(w => w.presented.main), [3420, 3419, 3419]);
+  assert.deepEqual(windows.map(w => w.decodedMain), [3420, 3419, 3419]);
+  assert.ok(windows.every(w => w.visibleMs === 60000));
+  assert.equal(timeline.summarize(60000, 120000).presented.main, 3420);
+  const gap = createTimeline();
+  gap.record(event("native", 60000, 1));
+  gap.record(event("native", 60250, 2));
+  const next = gap.summarize(60000, 120000, { excludeStart: true });
+  assert.equal(next.presented.light, 1);
+  assert.equal(next.gaps[0].ms, 250);
+});
+
 test("troca_e_cauda_sem_quadro", () => {
   const rows = [event("native", 0, 1), event("native", 33, 2), event("ready", 40), event("decoded", 80, 1)];
   const tail = run(rows, 0, 303);

@@ -68,10 +68,11 @@ async function sequence({ width, height, framerate, bitrate, codec, moving }) {
   return pictures;
 }
 
-async function client({ late, stun, mapped, trace }) {
+async function client({ late, stun, mapped, trace, av }) {
   const routeEvents = [], media = [];
   const mark = (kind, extra = {}) => media.push({ kind, at: performance.now(), generation: window.keepGeneration, ...extra });
   window.keepMedia = (kind, { seq, ptsUs, epoch }, slots) => {
+    if (av && kind === "draw" && !canvas.hidden && !document.hidden) window.keepEdgeAv.draw(canvas);
     mark(kind, { seq, ptsUs, epoch: epoch ?? lastReady?.epoch,
       playableMs: slots && window.keepPlayableTime(slots, performance.now()) });
   };
@@ -80,6 +81,7 @@ async function client({ late, stun, mapped, trace }) {
   const { noteRelayCandidate } = await import("/route");
   const { CandidateQueue, DEFAULT_ICE_SERVERS } = await import("/rtc");
   const video = document.querySelector("video");
+  if (av) video.muted = true;
   const canvas = document.querySelector("canvas");
   const iceServers = mapped ? [{ urls: mapped }] : stun ? DEFAULT_ICE_SERVERS : [];
   const pc = new RTCPeerConnection({ iceServers });
@@ -115,6 +117,7 @@ async function client({ late, stun, mapped, trace }) {
     // actual presentation timestamp against show/hide before counting it.
     mark("native", { at: meta.presentationTime, seq: meta.presentedFrames });
     if (canvas.hidden && !document.hidden) {
+      if (av) window.keepEdgeAv.native(video, meta);
       nativeFrames++;
       const at = meta.presentationTime;
       if (lastFrame && meta.presentedFrames === lastFrame.count + 1 &&
@@ -215,7 +218,11 @@ async function client({ late, stun, mapped, trace }) {
       if (trace) routeEvents.push({ ...event, generation: window.keepGeneration });
       if (event.event === "reject") mark("reject", { epoch: event.epoch, reason: event.outcome });
     } });
-  pc.ontrack = event => { if (event.streams[0]) video.srcObject = event.streams[0]; };
+  let avAudio;
+  pc.ontrack = event => {
+    if (event.streams[0]) video.srcObject = event.streams[0];
+    if (av && event.track.kind === "audio") avAudio = window.keepEdgeAv.attach(pc, event.streams[0]);
+  };
   pc.onicecandidate = ({ candidate }) => {
     if (!candidate) return;
     offered.push(candidate);
@@ -253,6 +260,8 @@ async function client({ late, stun, mapped, trace }) {
     const rtp = kind => rows.find(row => row.type === "inbound-rtp" && row.kind === kind);
     const inbound = rtp("video");
     return {
+      ...(av && { attached: await avAudio, av: window.keepEdgeAv.snapshot(), muted: video.muted,
+        packetsLost: rtp("audio")?.packetsLost, concealedSamples: rtp("audio")?.concealedSamples }),
       media: media.splice(0), routeTrace: trace ? routeEvents.splice(0) : undefined,
       trial: lastReady, rttMs: Math.round((pair?.currentRoundTripTime ?? 0) * 1000),
       pli: inbound?.pliCount ?? 0, nack: inbound?.nackCount ?? 0, keys: inbound?.keyFramesDecoded ?? 0,
@@ -269,7 +278,7 @@ async function client({ late, stun, mapped, trace }) {
   window.cleanup = () => { queue.detach(); view.close(); pc.close(); };
 }
 
-async function viewer(browser, name, late, network) {
+async function viewer(browser, name, late, network, installAv) {
   const ctx = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false });
   const page = await ctx.newPage();
   await page.addInitScript({ content: "window.keepPlayableTime = " + playableTime.toString() });
@@ -287,12 +296,19 @@ async function viewer(browser, name, late, network) {
     if (data) write({ name, data });
   });
   await page.goto("https://keep.test/");
-  await page.evaluate(client, { late, trace: process.env.KEEP_TEST_TRACE === "1", stun: process.env.KEEP_TEST_STUN === "1", mapped: network?.url });
+  if (installAv) await installAv(page, name);
+  await page.evaluate(client, { late, trace: process.env.KEEP_TEST_TRACE === "1",
+    stun: !installAv && process.env.KEEP_TEST_STUN === "1", mapped: network?.url, av: !!installAv });
   return page;
 }
 
-async function measure(pages, network) {
-  const routeOnly = process.env.KEEP_ROUTE_ONLY === "1";
+async function forwardSignal(pages, network, message) {
+  const data = network && message.to === "B" ? network.signal(message.data, false) : message.data;
+  if (data) await pages[message.to === "A" ? 0 : 1].evaluate(value => signal(value), data);
+}
+
+async function measure(pages, network, { phases, routeOnly, durationMs, faultDrainMs }) {
+  const { networkReport, counterDelta } = require("./keep-edge-windows.cjs");
   const trace = process.env.KEEP_TEST_TRACE === "1";
   const timelines = pages.map(() => createTimeline());
   const firstImage = [];
@@ -316,10 +332,18 @@ async function measure(pages, network) {
     row.width === (full ? 1920 : 960) && row.height === (full ? 1080 : 540);
   const pause = () => new Promise(resolve => setTimeout(resolve, 250));
   let started = false;
-  const phases = routeOnly ? ["start"] : ["start", "light", "auto", "loss", "recovered"];
-  if (network && process.env.KEEP_TEST_COLD === "1") phases.unshift("limitedJoin");
+  let previousDrops = 0;
   for (const phase of phases) {
     const failures = new Set();
+    function networkSnapshot() {
+      try { return network?.snapshot(); }
+      catch (error) {
+        if (error.message === "test-net-udp-failure") {
+          write({ phase, inconclusive: true, failures: [error.message], load: error.snapshot });
+        }
+        throw error;
+      }
+    }
     const cold = phase === "limitedJoin";
     const limited = network && (cold || phase === "light");
     const releasing = phase === "auto" || phase === "start" && phases.includes("limitedJoin");
@@ -330,7 +354,7 @@ async function measure(pages, network) {
     if (network) network.limit(limited);
     await pages[1].evaluate(value => preference(value), limited ? "auto" : phase);
     const full = !cold && phase !== "light" && phase !== "loss";
-    const duration = phase === "loss" || phase === "recovered" ? 3000 : sample;
+    const duration = durationMs(phase);
     const requested = Date.now();
     let transitionMs, resumeMs;
     let baseline;
@@ -350,8 +374,11 @@ async function measure(pages, network) {
       await pause();
       const rows = await snapshot();
       const [a, b] = rows;
+      // B discards fragments only in "loss". Include its transition to RTP
+      // even if no further fragments arrive during the stable window.
+      const drops = counterDelta(previousDrops, b.dropped);
       if (Date.now() - previous > (trace ? 200 : 5000)) {
-        write({ phase, status: rows, network: network?.snapshot() });
+        write({ phase, status: rows, network: networkSnapshot() });
         previous = Date.now();
       }
       if (started && !valid(a, true)) {
@@ -360,7 +387,8 @@ async function measure(pages, network) {
       }
       if (!baseline) {
         if (Date.now() - requested > (routeOnly && !network ? 12000 : 35000)) {
-          write({ phase, incomplete: true, continuity: summary(rows), proof: b.directNow });
+          write({ phase, incomplete: true, continuity: summary(rows), proof: b.directNow, playerDrops: drops,
+            ...(phase === "loss" && !drops && { inconclusive: true, failures: ["missing-player-drops"] }) });
           throw Error("timeout-" + phase);
         }
         if (cold) {
@@ -368,7 +396,7 @@ async function measure(pages, network) {
           previousLight = b;
           if (!qualified) continue;
         }
-        if (!valid(a, true) || !valid(b, full) || (phase === "loss" && !b.dropped)) continue;
+        if (!valid(a, true) || !valid(b, full) || (phase === "loss" && !drops)) continue;
         if (phase === "start" && rows.some(row => !row.mdns || !row.proofs)) throw Error("missing-mDNS-or-proof");
         if (b.earlyHello || b.heldChecks !== 3) throw Error("unconfirmed-late-path");
         if (releaseAt !== null) {
@@ -377,7 +405,7 @@ async function measure(pages, network) {
         }
         baseline = rows;
         transitionMs = Date.now() - requested;
-        before = network?.snapshot();
+        before = networkSnapshot();
         started = true;
         continue;
       }
@@ -385,12 +413,12 @@ async function measure(pages, network) {
         (row.trial?.epoch !== baseline[i].trial?.epoch || row.trial?.stop != null || row.trial?.reject != null));
       if (interrupted || (!valid(b, full) && !limited)) {
         write({ phase, status: rows });
-        if (trace) {
+        if (trace && faultDrainMs) {
           // Preserve the failure even if a later attempt succeeds.
-          const end = Date.now() + 30000;
+          const end = Date.now() + faultDrainMs;
           while (Date.now() < end) {
             await pause();
-            write({ phase, status: await snapshot(), network: network?.snapshot() });
+            write({ phase, status: await snapshot(), network: networkSnapshot() });
           }
         }
         write({ phase, incomplete: true, continuity: summary(await snapshot()) });
@@ -398,6 +426,9 @@ async function measure(pages, network) {
       }
       if (limited && (cold ? b.acks : b.acks - baseline[1].acks) > 0) failures.add("flashed-FHD-on-limited-link");
       if (rows.some((row, i) => row.at - baseline[i].at < duration)) continue;
+      const after = networkSnapshot();
+      const { failure: networkFailure, ...traffic } = network
+        ? networkReport({ before, after, exposure: network.window(before, after), limited }) : {};
       const continuity = summary(rows);
       const results = rows.map((row, i) => {
         const prev = baseline[i];
@@ -416,12 +447,7 @@ async function measure(pages, network) {
           nack: row.nack - prev.nack, pli: row.pli - prev.pli, keys: row.keys - prev.keys, missing: row.missing - prev.missing,
           lostAudio: row.lostAudio - prev.lostAudio };
       });
-      const after = network?.snapshot();
-      const kbps = after && Math.round((after.bytes - before.bytes) * 8 / results[1].elapsed);
-      const lost = after && after.dropped - before.dropped;
-      const losses = after && Object.fromEntries(Object.keys(after.losses)
-        .map(key => [key, after.losses[key] - before.losses[key]]));
-      if (losses && Object.values(losses).reduce((total, n) => total + n, 0) !== lost) throw Error("invalid-loss-count");
+      if (networkFailure) failures.add(networkFailure);
       if (limited && continuity[1].flashFrames > 0) failures.add("flashed-FHD-on-limited-link");
       if (continuity.some(s => s.maxGapMs >= 250)) failures.add("visible-gap");
       if (continuity.some(s => s.incomplete)) failures.add("incomplete-coverage");
@@ -435,12 +461,13 @@ async function measure(pages, network) {
       }
       if (!valid(b, full)) failures.add("wrong-profile");
       for (const failure of failures) allFailures.add(failure);
-      const report = { phase, continuity, kbps, lost, losses, transitionMs, resumeMs, reference,
+      const report = { phase, continuity, ...traffic, playerDrops: drops, transitionMs, resumeMs, reference,
         failures: [...failures], load: after };
       if (cold) write({ ...report, limitedJoin: results, initialFullFrames: continuity[1].flashFrames });
       else write({ ...report, results });
-      if (network && (!kbps || (limited && kbps > 3600))) throw Error("invalid-network-rate");
+      if (networkFailure) throw Error(networkFailure);
       if (results.some(row => !row.audio || !row.frames || !row.proofs)) throw Error("no-media-or-proof-" + phase);
+      previousDrops = b.dropped;
       break;
     }
   }
@@ -450,6 +477,7 @@ async function measure(pages, network) {
 
 async function run() {
   if (!Number.isInteger(sample) || sample < 2000 || sample > 120000) throw Error("invalid-sample");
+  const plan = require("./keep-edge-windows.cjs").phasePlan(process.env, sample);
   const browser = await chromium.launch({ channel: "msedge", headless: true, timeout: 15000,
     args: ["--mute-audio", "--disable-background-networking", "--disable-sync", "--disable-breakpad",
       "--disable-crash-reporter"] });
@@ -465,7 +493,7 @@ async function run() {
     const base64 = bytes => Buffer.from(bytes).toString("base64");
     write({ boot: true, big: base64(big), small: base64(lightPayload(small)),
       mainDeltas: mainDeltas.map(base64), lightDeltas: lightDeltas.map(lightPayload).map(base64) });
-    const measurement = measure(pages, network).catch(error => {
+    const measurement = measure(pages, network, plan).catch(error => {
       const reason = /^[a-zA-Z0-9-]+$/.test(error.message) ? error.message : error.name;
       write({ failure: reason });
     });
@@ -476,8 +504,7 @@ async function run() {
         await Promise.all(pages.map((page, i) => page.evaluate(g => { window.keepGeneration = g; }, message.generations[i])));
         continue;
       }
-      const data = network && message.to === "B" ? network.signal(message.data, false) : message.data;
-      if (data) await pages[message.to === "A" ? 0 : 1].evaluate(value => signal(value), data);
+      await forwardSignal(pages, network, message);
     }
     await Promise.all(pages.map(page => page.evaluate(() => cleanup())));
     await browser.close();
@@ -488,7 +515,9 @@ async function run() {
   }
 }
 
-run().catch(error => {
-  write({ failure: error.name || "error" });
+module.exports = { chromium, viewer, forwardSignal, write };
+if (require.main === module) run().catch(error => {
+  const configError = /^(invalid-test-[a-z-]+|missing-network-proxy|missing-upload-cap)$/.test(error.message);
+  write({ failure: configError ? error.message : error.name || "error" });
   process.exitCode = 1;
 });
