@@ -386,6 +386,11 @@ impl Live {
     }
 
     pub(super) fn ready(&self, now: Instant) -> bool {
+        // A retirada de suporte no navegador não elimina um recuo já em curso.
+        #[cfg(any(test, feature = "capacity-probe"))]
+        if !self.probing.retry_ready(now, self.verified_round) {
+            return false;
+        }
         self.retry.ready(now)
             && self
                 .stable_since

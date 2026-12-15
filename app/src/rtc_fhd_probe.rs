@@ -301,6 +301,7 @@ impl Samples {
 }
 
 struct Active {
+    round: u64,
     expected: Option<(Key, u32)>,
     tx: mpsc::Sender<Reading>,
     cancel: Arc<Notify>,
@@ -314,6 +315,7 @@ impl Drop for Active {
 
 impl Active {
     fn expect(&mut self, key: Key) {
+        self.round = key.round;
         self.expected = Some((key, if key.duration == 100 { 100 } else { 250 }));
     }
 }
@@ -330,10 +332,10 @@ pub(super) struct State {
 }
 
 impl State {
-    fn activate(&mut self) -> (mpsc::Receiver<Reading>, Arc<Notify>) {
+    fn activate(&mut self, round: u64) -> (mpsc::Receiver<Reading>, Arc<Notify>) {
         let cancel = Arc::new(Notify::new());
         let (tx, rx) = mpsc::channel(8);
-        self.active = Some(Active { expected: None, tx, cancel: cancel.clone() });
+        self.active = Some(Active { round, expected: None, tx, cancel: cancel.clone() });
         (rx, cancel)
     }
 
@@ -352,8 +354,7 @@ impl State {
     pub(super) fn revoke(&mut self) {
         self.consume();
         if let Some(active) = self.active.take() {
-            self.retry =
-                Some((Instant::now() + RETRY, active.expected.map_or(0, |(key, _)| key.round)));
+            self.retry = Some((Instant::now() + RETRY, active.round));
         }
     }
 
@@ -377,10 +378,12 @@ impl State {
         self.active.is_some()
     }
 
+    pub(super) fn retry_ready(&self, now: Instant, round: Option<u64>) -> bool {
+        self.retry.is_none_or(|(until, prior)| now >= until && round.is_some_and(|r| r > prior))
+    }
+
     fn action(&self, now: Instant, round: u64, healthy: bool) -> Action {
-        if self.active.is_some()
-            || self.retry.is_some_and(|(until, prior)| now < until || round <= prior)
-        {
+        if self.active.is_some() || !self.retry_ready(now, Some(round)) {
             return Action::Wait;
         }
         if self.unknowns >= 2 {
@@ -510,7 +513,7 @@ impl Host {
         else {
             return false;
         };
-        let (results, cancel) = state.activate();
+        let (results, cancel) = state.activate(round);
         let attempt = Attempt {
             host: Arc::downgrade(self),
             id: id.to_owned(),

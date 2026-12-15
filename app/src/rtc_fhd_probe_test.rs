@@ -53,7 +53,7 @@ async fn fhd_probe_only_accepts_the_expected_reply_once_and_revocation_wakes_the
 
 fn active_test() -> (State, mpsc::Receiver<Reading>, Arc<Notify>) {
     let mut state = State::default();
-    let (rx, cancel) = state.activate();
+    let (rx, cancel) = state.activate(1);
     (state, rx, cancel)
 }
 
@@ -226,7 +226,7 @@ impl Host {
         let mut peers = self.lock();
         let v = peers.get_mut(id).unwrap().video.as_mut().unwrap();
         let live = v.live.as_mut().unwrap();
-        let (_rx, notify) = live.probing.activate();
+        let (_rx, notify) = live.probing.activate(1);
         (Reservation::take(&self.probe_kbps, kbps, kbps, false).unwrap(), notify)
     }
 }
@@ -638,4 +638,55 @@ fn fhd_probe_cwnd_repeats_use_the_current_steps_quiet_reference() {
     m["quietUs"] = Value::Null;
     m["assemblyUs"] = json!(22835);
     assert_eq!(s.add(&serde_json::from_value(m).unwrap(), 164212, 0), Err(Outcome::Limited));
+}
+
+#[test]
+fn fhd_probe_withdrawal_respects_cooldown_even_without_a_new_measurement() {
+    use webrtc::ice_transport::{ice_candidate::RTCIceCandidate, ice_protocol::RTCIceProtocol};
+    let direct = RTCIceCandidate {
+        address: "192.0.2.12".into(),
+        port: 2000,
+        protocol: RTCIceProtocol::Udp,
+        typ: RTCIceCandidateType::Host,
+        component: 1,
+        ..Default::default()
+    };
+    let pair = RTCIceCandidatePair::new(direct.clone(), direct);
+    let proof = |live: &mut Live, at: Instant| {
+        let round = live.check(Some(&pair), at).unwrap();
+        let status = json!({"type":"route_status","round":round,"preference":"auto",
+            "direct":true,"full":true,"ext":{"prepare":1,"capacity":1}});
+        live.reply(1, &status, at);
+        round
+    };
+    for outcome in [Some(Outcome::Limited), Some(Outcome::Unknown), None] {
+        let mut live = Live::new(1);
+        let now = Instant::now();
+        let first = proof(&mut live, now);
+        let start = now + Duration::from_millis(500);
+        assert!(live.ready(start)); // Cliente v1 sem histórico.
+        if let Some(result) = outcome {
+            live.probing.finish(start, first, result);
+        } else {
+            let (_rx, _cancel) = live.probing.activate(first);
+            live.probing.active.as_mut().unwrap().expect(Key {
+                id: 1,
+                round: first,
+                duration: 100,
+            });
+            live.probing.receive(&report(1, first, 100, 6250));
+            assert!(live.probing.active.as_ref().unwrap().expected.is_none());
+            live.probing.revoke();
+        }
+        let (deadline, prior) = live.probing.retry.unwrap();
+        assert_eq!(prior, first);
+        assert_eq!(live.probing.action(deadline, first, true), Action::Wait);
+        for i in 1..=9 {
+            let at = deadline - RETRY + Duration::from_millis(i * 500);
+            assert!(proof(&mut live, at) > first);
+            assert!(!live.ready(at));
+        }
+        assert!(!live.ready(deadline - Duration::from_millis(1)));
+        assert!(live.ready(deadline));
+    }
 }
