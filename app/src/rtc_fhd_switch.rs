@@ -48,6 +48,8 @@ pub(in crate::rtc) struct Switch {
     return_floor: u32,
     #[cfg(any(test, feature = "standby"))]
     confirmed_total: Option<(u32, Instant)>,
+    #[cfg(any(test, feature = "standby"))]
+    protected_trial: bool,
     cancelled: Arc<tokio::sync::Notify>,
     pub(in crate::rtc) light_epoch: Option<u64>,
     #[cfg(test)]
@@ -258,24 +260,40 @@ impl Switch {
             }
     }
 
+    fn provisional_room(&self, offer: u32, _light: u32) -> bool {
+        let fits = |rate: u32, extra: u32| u64::from(rate) * 3 >= u64::from(extra) * 16;
+        // Na tentativa sem prova completa, admitir 8 + 1,5 somente
+        // enquanto a taxa efetiva respeita a mesma proporção de 3/16.
+        // O orçamento ainda deve comportar o teto de 2 Mbps.
+        #[cfg(any(test, feature = "standby"))]
+        if self.protected_trial
+            && _light == crate::bitrate::LIGHT_START_KBPS
+            && u64::from(offer) * 100 >= u64::from(self.main_rate) * 95
+            && fits(self.main_rate, _light)
+        {
+            return true;
+        }
+        fits(offer, crate::bitrate::LIGHT_CEILING_KBPS)
+    }
+
     #[cfg(any(test, feature = "standby"))]
-    fn reserve_standby(&self, budget: DataBudget, healthy: bool, now: Instant) -> bool {
+    fn reserve_standby(&self, budget: DataBudget, healthy: bool, now: Instant, light: u32) -> bool {
         let ceiling = crate::bitrate::LIGHT_CEILING_KBPS;
         self.overlap
             && healthy
             && self.retry_rtt.is_some_and(|rtt| rtt >= Duration::from_millis(45))
             && self.offer_kbps(now).is_some_and(|rate| {
-                // No perfil menor só iniciar com medida combinada válida.
-                // Na faixa maior a sobreposição é provisória até termos
+                // Sem confirmação, a sobreposição é provisória até termos
                 // amostras reais saudáveis dos dois fluxos simultâneos.
                 self.confirmed_total.is_some_and(|(total, until)| {
                     now < until && total >= self.main_rate.saturating_add(ceiling)
-                }) || u64::from(rate) * 3 >= u64::from(ceiling) * 16
+                }) || self.provisional_room(rate, light)
             })
             && budget.admits(self.required_rate(), Some(ceiling))
     }
 
-    fn nominal_room_for_light(&self) -> bool {
+    fn nominal_room_for_light(&self, light: u32) -> bool {
+        #[cfg(any(test, feature = "standby"))]
         let ceiling = crate::bitrate::LIGHT_CEILING_KBPS;
         #[cfg(any(test, feature = "standby"))]
         if self
@@ -286,7 +304,7 @@ impl Switch {
             // em tempo real continuam obrigatórias durante a transmissão.
             return true;
         }
-        u64::from(self.main_rate) * 3 >= u64::from(ceiling) * 16
+        self.provisional_room(self.main_rate, light)
     }
 
     // Um ACK tardio isolado é normal. Com pressão simultânea, pedir uma
@@ -1007,6 +1025,11 @@ impl Host {
             #[cfg(any(test, feature = "standby"))]
             let confirmed_total =
                 v.live.as_ref().and_then(|live| live.probing.standby_capacity(Instant::now()));
+            #[cfg(any(test, feature = "standby"))]
+            let protected_trial = v
+                .live
+                .as_ref()
+                .is_some_and(|live| live.negotiated.probe && live.probing.needs_trial());
             #[cfg(any(test, feature = "capacity-probe"))]
             if let Some(live) = &mut v.live {
                 live.probing.consume();
@@ -1025,6 +1048,8 @@ impl Host {
                 offer: v.lab.offer,
                 #[cfg(any(test, feature = "standby"))]
                 confirmed_total,
+                #[cfg(any(test, feature = "standby"))]
+                protected_trial,
                 configured: v.lab.configured,
                 light_epoch: v.lab.light_epoch,
                 progress: Some(self.video_now()),
@@ -1161,7 +1186,8 @@ impl DataWriter {
                     {
                         let healthy =
                             v.live.as_ref().is_some_and(|live| live.standby_eligible(now));
-                        v.lab.warm_rtp = v.lab.reserve_standby(spare, healthy, now);
+                        v.lab.warm_rtp =
+                            v.lab.reserve_standby(spare, healthy, now, host.light_rate());
                         if v.lab.warm_rtp {
                             self.light = self.light.max(crate::bitrate::LIGHT_CEILING_KBPS);
                             v.grant[1] = self.light;
@@ -1182,7 +1208,9 @@ impl DataWriter {
             v.lab.progress = Some(now);
             v.lab.recover(host);
         }
-        if v.lab.standby_running() && (!v.standby_active(host) || !v.lab.nominal_room_for_light()) {
+        if v.lab.standby_running()
+            && (!v.standby_active(host) || !v.lab.nominal_room_for_light(host.light_rate()))
+        {
             v.drop_standby();
         }
         ensure!(ready && self.charged == v.lab.rate && v.lab.allows_write(v.paused));
@@ -1948,7 +1976,7 @@ fn fhd_switch_standby_requires_a_long_path_valid_light_and_room_for_its_peak() {
         let now = Instant::now();
         let mut lab = lab;
         lab.observe_offer(rate, now);
-        lab.reserve_standby(budget, healthy, now)
+        lab.reserve_standby(budget, healthy, now, 2000)
     };
     assert!(check(true, true, 100, 12_000, 22_000));
     assert!(check(true, true, 60, 20_000, 22_000));
@@ -1996,7 +2024,7 @@ fn fhd_switch_standby_covers_the_actual_offer_and_releases_only_surplus() {
         [(4_320, false), (8_000, false), (10_666, false), (10_667, true), (12_000, true)]
     {
         s.observe_offer(rate, now);
-        assert_eq!(s.reserve_standby(budget, true, now), can);
+        assert_eq!(s.reserve_standby(budget, true, now, 2000), can);
     }
     s.mode = LabMode::Data;
     s.first_presented = Some(now);
@@ -2020,6 +2048,37 @@ fn fhd_switch_standby_covers_the_actual_offer_and_releases_only_surplus() {
 }
 
 #[test]
+fn fhd_switch_trial_charges_the_light_peak_and_rechecks_the_real_rate() {
+    let now = Instant::now();
+    let mut s = Switch {
+        overlap: true,
+        main_rate: 8000,
+        configured: 8000,
+        retry_rtt: Some(Duration::from_millis(105)),
+        ..Default::default()
+    };
+    let budget = DataBudget { aggregate: 10_000, main: 8000 };
+    s.observe_offer(7850, now);
+    assert!(!s.reserve_standby(budget, true, now, 1500));
+    s.protected_trial = true;
+    assert!(s.reserve_standby(budget, true, now, 1500));
+    assert!(s.nominal_room_for_light(1500));
+    for light in [0, 1499, 1501, 2000] {
+        assert!(!s.reserve_standby(budget, true, now, light));
+        assert!(!s.nominal_room_for_light(light));
+    }
+    assert!(!s.reserve_standby(DataBudget { aggregate: 9999, ..budget }, true, now, 1500));
+    assert!(!s.reserve_standby(budget, false, now, 1500));
+    assert!(!s.reserve_standby(budget, true, now + Duration::from_millis(1500), 1500));
+    s.observe_offer(7599, now);
+    assert!(!s.reserve_standby(budget, true, now, 1500));
+    s.main_rate = 7999;
+    s.observe_offer(7999, now);
+    assert!(!s.reserve_standby(budget, true, now, 1500));
+    assert!(!s.nominal_room_for_light(1500));
+}
+
+#[test]
 fn fhd_switch_factory_bitrate_only_keeps_both_copies_with_combined_evidence() {
     let now = Instant::now();
     let mut v = Switch {
@@ -2031,13 +2090,13 @@ fn fhd_switch_factory_bitrate_only_keeps_both_copies_with_combined_evidence() {
     };
     v.observe_offer(8000, now);
     let spare = DataBudget { aggregate: 10_000, main: 8_000 };
-    assert!(!v.reserve_standby(spare, true, now));
+    assert!(!v.reserve_standby(spare, true, now, 2000));
     v.confirmed_total = Some((9999, now + Duration::from_millis(100)));
-    assert!(!v.reserve_standby(spare, true, now));
+    assert!(!v.reserve_standby(spare, true, now, 2000));
     v.confirmed_total = Some((10000, now + Duration::from_millis(100)));
-    assert!(v.reserve_standby(spare, true, now));
-    assert!(!v.reserve_standby(spare, true, now + Duration::from_millis(100)));
-    assert!(!v.reserve_standby(DataBudget { aggregate: 9999, ..spare }, true, now));
+    assert!(v.reserve_standby(spare, true, now, 2000));
+    assert!(!v.reserve_standby(spare, true, now + Duration::from_millis(100), 2000));
+    assert!(!v.reserve_standby(DataBudget { aggregate: 9999, ..spare }, true, now, 2000));
 }
 
 #[cfg(test)]

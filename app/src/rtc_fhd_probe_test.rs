@@ -667,6 +667,42 @@ fn fhd_probe_cwnd_repeats_use_the_current_steps_quiet_reference() {
 }
 
 #[test]
+fn fhd_probe_allows_one_retest_of_a_drained_partial_high_step_without_new_harm() {
+    let read = |us: u32, loss: u32, rtt: u32| {
+        let mut m = report(31, 39, 100, 140000);
+        m["loss"] = json!(loss);
+        m["rtt"] = json!(rtt);
+        m["healthMs"] = json!(180);
+        m["assemblyUs"] = json!(us);
+        m["assembled"] = json!(5);
+        m["quietUs"] = json!(134);
+        serde_json::from_value::<Reading>(m).unwrap()
+    };
+    let sample =
+        || Samples { partial_step: true, bytes_per_ms: 2000, rtt: Some(128), ..Default::default() };
+    let mut s = sample();
+    let transient = read(15316, 0, 128);
+    s.add(&transient, 160000, 0).unwrap();
+    assert!(s.repeat_pressure);
+    assert_eq!(s.admit_step(16000, 0), Err(Outcome::Unknown));
+    s.next_step();
+    assert_eq!(s.add(&transient, 160000, 0), Err(Outcome::Limited));
+    for (rate, partial, us, queued, lost, rtt) in [
+        (500, true, 15316, 0, 0, 128),
+        (2000, false, 15316, 0, 0, 128),
+        (2000, true, 17500, 0, 0, 128),
+        (2000, true, 15316, 1, 0, 128),
+        (2000, true, 15316, 0, 1, 128),
+        (2000, true, 15316, 0, 0, 129),
+    ] {
+        let mut s = sample();
+        s.bytes_per_ms = rate;
+        s.partial_step = partial;
+        assert_eq!(s.add(&read(us, lost, rtt), 160000, queued), Err(Outcome::Limited));
+    }
+}
+
+#[test]
 fn fhd_probe_withdrawal_respects_cooldown_even_without_a_new_measurement() {
     use webrtc::ice_transport::{ice_candidate::RTCIceCandidate, ice_protocol::RTCIceProtocol};
     let direct = RTCIceCandidate {

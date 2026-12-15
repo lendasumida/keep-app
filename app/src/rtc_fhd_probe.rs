@@ -218,7 +218,7 @@ impl Samples {
             }
         {
             // Um único atraso de agendamento pode contaminar uma amostra.
-            // Só reavaliar no mesmo degrau baixo, sem ampliar o prazo.
+            // Só reavaliar no mesmo degrau, sem ampliar o prazo.
             // Até 1 Mbps, 21 ms distribuídos em sete imagens também
             // ocorrem sem limitação. Só repetir com referência local e
             // média abaixo de 3,5 ms, mantendo todos os sinais de perda.
@@ -226,7 +226,18 @@ impl Samples {
                 && quiet.is_some()
                 && us < 25_000
                 && us < n.saturating_mul(3500);
-            if repeat || (us >= 18_000 && !mild) || !(1..=250).contains(&self.bytes_per_ms) {
+            // Acima da triagem de 4 Mbps, uma escrita interrompida pode
+            // coincidir com um atraso breve do receptor. Só repetir se a
+            // fila drenou, o RTT não cresceu e a referência é conhecida.
+            let drained = self.partial_step
+                && self.bytes_per_ms > 500
+                && queued == 0
+                && self.rtt.zip(r.rtt).is_some_and(|(prev, last)| last <= prev)
+                && quiet.is_some()
+                && us < 18_000
+                && us < n.saturating_mul(3500);
+            let low = (1..=250).contains(&self.bytes_per_ms) && (us < 18_000 || mild);
+            if repeat || (!low && !drained) {
                 return Err(Outcome::Limited);
             }
             self.repeat_pressure = true;
@@ -394,11 +405,15 @@ impl State {
         self.retry.is_none_or(|(until, prior)| now >= until && round.is_some_and(|r| r > prior))
     }
 
+    pub(super) fn needs_trial(&self) -> bool {
+        self.unknowns >= 2
+    }
+
     fn action(&self, now: Instant, round: u64, healthy: bool) -> Action {
         if self.active.is_some() || !self.retry_ready(now, Some(round)) {
             return Action::Wait;
         }
-        if self.unknowns >= 2 {
+        if self.needs_trial() {
             return if healthy { Action::Protected } else { Action::Wait };
         }
         if self.confirmed.is_some_and(|expiry| now < expiry) {
