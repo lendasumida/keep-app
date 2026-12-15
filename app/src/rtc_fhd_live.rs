@@ -378,8 +378,8 @@ impl Live {
     }
 
     #[cfg(any(test, feature = "capacity-probe"))]
-    pub(super) fn can_start_probe(&self, now: Instant) -> bool {
-        self.capacity.can_start_probe(now)
+    pub(super) fn can_start_probe(&self, now: Instant, nack: Option<Instant>) -> bool {
+        self.capacity.ready_after_repair(now, nack)
     }
 
     #[cfg(any(test, feature = "capacity-probe"))]
@@ -432,7 +432,7 @@ impl Live {
                 && self.resumed_until.is_none()
                 && !self.probing.needs_trial()
                 && self.capacity.healthy_light(now)
-                && self.can_start_probe(now);
+                && self.can_start_probe(now, None);
         ready
             && self
                 .stable_since
@@ -821,7 +821,7 @@ mod proof_tests {
                 t,
                 &json!({"sample":{"ms":500,"video":125000,"data":0,"loss":1}}),
             );
-            assert!(!live.can_start_probe(t));
+            assert!(!live.can_start_probe(t, None));
             match reason {
                 "pause" => live.pause(t, false),
                 "hidden" => light_proof(&mut live, &pair, t + PERIOD, &json!({"full":false})),
@@ -834,8 +834,11 @@ mod proof_tests {
             }
             assert!(live.capacity.useful_light(t + PERIOD).is_none());
             light_proof(&mut live, &pair, t + PERIOD * 2, &Value::Null);
-            assert!(!live.can_start_probe(t + PERIOD * 4 - Duration::from_millis(1)), "{reason}");
-            assert!(live.can_start_probe(t + PERIOD * 4));
+            assert!(
+                !live.can_start_probe(t + PERIOD * 4 - Duration::from_millis(1), None),
+                "{reason}"
+            );
+            assert!(live.can_start_probe(t + PERIOD * 4, None));
         }
     }
 
@@ -937,9 +940,9 @@ mod proof_tests {
             now,
         );
         live.observe_capacity(damage);
-        assert!(!live.can_start_probe(now));
+        assert!(!live.can_start_probe(now, None));
         live.invalidate();
-        assert!(live.can_start_probe(now));
+        assert!(live.can_start_probe(now, None));
         assert!(live.probe_round(now).is_none());
     }
 

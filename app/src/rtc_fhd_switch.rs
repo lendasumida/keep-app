@@ -1107,8 +1107,18 @@ impl Host {
                 return false;
             }
             #[cfg(any(test, feature = "capacity-probe"))]
-            if !self.probe_or_admit(id, generation, v, &channels, &pair, spare.aggregate) {
-                return false;
+            {
+                let last_nack = peer.reports.lock().unwrap_or_else(|e| e.into_inner()).last_nack;
+                if !self.probe_or_admit(
+                    (id, generation),
+                    v,
+                    &channels,
+                    &pair,
+                    spare.aggregate,
+                    last_nack,
+                ) {
+                    return false;
+                }
             }
             let Some(epoch) = v.lab.epoch.checked_add(1) else { return false };
             #[cfg(any(test, feature = "standby"))]
@@ -2694,7 +2704,7 @@ mod probe_stop {
         {
             let mut peers = host.lock();
             let live = peers.get_mut("B").unwrap().video.as_mut().unwrap().live.as_mut().unwrap();
-            assert!(!live.can_start_probe(t));
+            assert!(!live.can_start_probe(t, None));
             live.negotiated.probe = true;
         }
         pause(&host, &wire, 7, 3, "economy");
@@ -2702,8 +2712,8 @@ mod probe_stop {
         let live = peers["B"].video.as_ref().unwrap().live.as_ref().unwrap();
         assert!(live.economy);
         assert!(!live.allowed(7, &pair, t));
-        assert!(!live.can_start_probe(t + Duration::from_secs(1)));
-        assert!(live.can_start_probe(t + Duration::from_secs(2)));
+        assert!(!live.can_start_probe(t + Duration::from_secs(1), None));
+        assert!(live.can_start_probe(t + Duration::from_secs(2), None));
     }
 
     #[tokio::test]

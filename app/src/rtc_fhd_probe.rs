@@ -649,12 +649,12 @@ impl Host {
     // Retornar true somente quando a transição protegida já pode iniciar.
     pub(super) fn probe_or_admit(
         self: &Arc<Self>,
-        id: &str,
-        generation: u64,
+        (id, generation): (&str, u64),
         v: &mut PeerVideo,
         channels: &Arc<Channels>,
         pair: &RTCIceCandidatePair,
         spare: u32,
+        last_nack: Option<Instant>,
     ) -> bool {
         let light = v.charged_kbps().max(v.grant[1]);
         let Some(main) = v.lab.probe_rate(Instant::now()) else { return false };
@@ -665,7 +665,7 @@ impl Host {
         let now = Instant::now();
         let Some(round) = live.probe_round(now) else { return false };
         let (resume, healthy, useful) = live.probe_inputs(now);
-        let can_probe = live.can_start_probe(now);
+        let can_probe = live.can_start_probe(now, last_nack);
         #[cfg(any(test, feature = "standby"))]
         let long = live.standby_eligible(now);
         let state = &mut live.probing;

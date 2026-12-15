@@ -206,6 +206,18 @@ impl Capacity {
     }
 
     #[cfg(any(test, feature = "capacity-probe"))]
+    pub(super) fn ready_after_repair(&self, now: Instant, nack: Option<Instant>) -> bool {
+        // packetsLost pode voltar a zero depois de um reparo. Enquanto o
+        // dano ainda for recente, esperar um segundo sem NACK do vídeo.
+        // Reordenação com reparos bem-sucedidos por si só não veta a sonda.
+        let recent =
+            |at: Instant, seconds| now.saturating_duration_since(at) < Duration::from_secs(seconds);
+        self.can_start_probe(now)
+            && !(self.last_light_damage.is_some_and(|at| recent(at, 10))
+                && nack.is_some_and(|at| recent(at, 1)))
+    }
+
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn can_start_probe(&self, now: Instant) -> bool {
         // Quatro períodos de rota sem novo dano ao leve. Corre em paralelo
         // ao recuo e não serve como prova, permissão ou resultado de sonda.
@@ -753,6 +765,26 @@ mod tests {
         meter = Capacity::default();
         assert_eq!(meter.decision(next), Measure);
         assert_eq!(meter.observe(sample(&low, next), next), Measure);
+    }
+
+    #[test]
+    fn fhd_capacity_defer_probes_only_while_repairing_recent_damage() {
+        let mut meter = Capacity::default();
+        let t = Instant::now();
+        let damaged = json!({"ms":500,"video":125000,"data":0,"loss":0,"audioLoss":1});
+        let ms = |n| t + Duration::from_millis(n);
+        // Um NACK recuperado sozinho não indica dano nem prende o espectador.
+        assert!(meter.ready_after_repair(t, Some(t)));
+        meter.observe(sample(&damaged, t), t);
+        assert!(!meter.ready_after_repair(ms(1999), None));
+        assert!(meter.ready_after_repair(ms(2000), None));
+        assert!(!meter.ready_after_repair(ms(2000), Some(ms(1900))));
+        assert!(!meter.ready_after_repair(ms(2899), Some(ms(1900))));
+        assert!(meter.ready_after_repair(ms(2900), Some(ms(1900))));
+        assert!(!meter.ready_after_repair(ms(9999), Some(ms(9998))));
+        assert!(meter.ready_after_repair(ms(10000), Some(ms(9999))));
+        meter.observe(sample(&damaged, ms(10000)), ms(10000));
+        assert!(!meter.ready_after_repair(ms(12000), Some(ms(11999))));
     }
 
     #[test]
