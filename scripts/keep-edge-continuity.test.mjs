@@ -116,6 +116,7 @@ test("only decoded contiguous media still available to draw is playable", () => 
   const two = { ...head, seq: 11, ptsUs: 96000, due: 26 };
   const three = { ...head, seq: 12, ptsUs: 112000, due: 42 };
   assert.equal(playableTime([head, two, three], 15), 43);
+  assert.equal(playableTime([head, two, { ...three, due: 75 }], 15), 43);
   assert.equal(playableTime([head, {...two, frame: false}, three], 15), 0);
   assert.equal(playableTime([head, three], 15), 0);
   assert.equal(playableTime([head, two, three], 220), 0);

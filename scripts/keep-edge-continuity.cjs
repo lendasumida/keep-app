@@ -172,7 +172,8 @@ function playableTime(slots, now) {
     previous = slot;
   }
   if (!duration) return 0;
-  const playableEnd = Math.min(previous.due + duration, previous.arrived + 200);
+  const mediaEnd = first.due + (previous.ptsUs - first.ptsUs) / 1000 + duration;
+  const playableEnd = Math.min(mediaEnd, previous.due + duration, previous.arrived + 200);
   return Math.max(0, playableEnd - Math.max(first.due, now));
 }
 
@@ -188,7 +189,8 @@ function instrument(path, source) {
     after("slot.frame = frame;", 'window.keepMedia("decoded", slot, slots);');
     const push = source.includes("function push(unit: AccessUnit, completedMs?: number) {")
       ? "function push(unit: AccessUnit, completedMs?: number) {" : "function push(unit: AccessUnit) {";
-    after(push, 'window.keepMedia(unit.key ? "key" : "assembled", unit);');
+    const completed = push.includes("completedMs") ? ", undefined, completedMs" : "";
+    after(push, 'window.keepMedia(unit.key ? "key" : "assembled", unit' + completed + ');');
     after("slots.length = queue.length = bytes = 0;", 'window.keepMedia("reset", {}, slots);');
     after("slots.shift();", 'window.keepMedia("consumed", latest, slots);');
   }

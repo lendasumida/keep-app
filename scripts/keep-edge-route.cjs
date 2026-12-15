@@ -71,9 +71,9 @@ async function sequence({ width, height, framerate, bitrate, codec, moving }) {
 async function client({ late, stun, mapped, trace, av, margin }) {
   const routeEvents = [], media = [];
   const mark = (kind, extra = {}) => media.push({ kind, at: performance.now(), generation: window.keepGeneration, ...extra });
-  window.keepMedia = (kind, { seq, ptsUs, epoch }, slots) => {
+  window.keepMedia = (kind, { seq, ptsUs, epoch }, slots, completedMs) => {
     if (av && kind === "draw" && !canvas.hidden && !document.hidden) window.keepEdgeAv.draw(canvas);
-    mark(kind, { seq, ptsUs, epoch: epoch ?? lastReady?.epoch,
+    mark(kind, { seq, ptsUs, completedMs, epoch: epoch ?? lastReady?.epoch,
       playableMs: slots && window.keepPlayableTime(slots, performance.now()) });
   };
   document.addEventListener("visibilitychange", () => mark(document.hidden ? "hidden" : "visible"));
@@ -298,7 +298,7 @@ async function viewer(browser, name, late, network, installAv) {
   await page.goto("https://keep.test/");
   if (installAv) await installAv(page, name);
   const margin = process.env.KEEP_TEST_MARGIN;
-  if (margin !== undefined && !["fixed", "adaptive"].includes(margin)) throw Error("invalid-margin");
+  if (margin !== undefined && !["control", "fixed", "adaptive"].includes(margin)) throw Error("invalid-margin");
   await page.evaluate(client, { late, margin, trace: process.env.KEEP_TEST_TRACE === "1",
     stun: !installAv && process.env.KEEP_TEST_STUN === "1", mapped: network?.url, av: !!installAv });
   return page;
