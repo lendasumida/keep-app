@@ -125,7 +125,7 @@ fn fhd_probe_stops_on_two_consecutive_growing_samples() {
             let r = s.add(
                 &serde_json::from_value(msg).unwrap(),
                 400000 * i,
-                if queue { i as usize * 1024 } else { 0 },
+                if queue { MESSAGE + i as usize * 1024 } else { 0 },
             );
             if i < 3 {
                 r.unwrap()
@@ -307,5 +307,42 @@ fn fhd_probe_uses_the_same_links_quiet_assembly_as_control() {
         m["assemblyUs"] = json!(loaded);
         m["assembled"] = json!(frames);
         assert_eq!(s.add(&serde_json::from_value(m).unwrap(), 25000, 0), verdict);
+    }
+}
+
+#[test]
+fn fhd_probe_rate_above_the_budget_still_checks_the_light_without_confirming() {
+    let plan = ProbePlan::for_path(20000, 1500, 25000).unwrap();
+    assert!(!plan.full);
+    assert_eq!(plan.steps, [500, 1000, 2000, 3000]);
+    assert_eq!(plan.extra_kbps, 3000);
+    assert_eq!(plan.total_bytes, 81250);
+    let w = Window { ms: 1000, video: 187500, probe: 375000, queue_grew: false };
+    assert_eq!(plan.confirm(&[w, w]), Decision::Measure);
+    assert!(ProbePlan::for_path(12000, 2000, 13000).unwrap().full);
+    assert!(ProbePlan::for_path(20000, 2000, 0).is_none());
+    assert!(ProbePlan::for_path(u32::MAX, 2000, 25000).is_none());
+}
+
+#[test]
+fn fhd_probe_normal_ack_variation_during_confirmation_is_not_a_growing_congestion_queue() {
+    let mut s = Samples { bytes_per_ms: 1625, ..Default::default() };
+    for (i, bytes) in [167472, 177939, 179102].into_iter().enumerate() {
+        let ms = (i as u32 + 1) * 250;
+        let mut m = report(1, 1, ms, ms * 1625);
+        m["rtt"] = json!(104);
+        s.add(&serde_json::from_value(m).unwrap(), ms * 1625, bytes).unwrap();
+    }
+    // Acima da variação de um fragmento, duas altas ainda mandam parar.
+    for (i, bytes) in [198000, 218000].into_iter().enumerate() {
+        let ms = 1000 + i as u32 * 250;
+        let mut m = report(1, 1, ms, ms * 1625);
+        m["rtt"] = json!(104);
+        let result = s.add(&serde_json::from_value(m).unwrap(), ms * 1625, bytes);
+        if i == 0 {
+            result.unwrap()
+        } else {
+            assert_eq!(result, Err(Outcome::Limited));
+        }
     }
 }

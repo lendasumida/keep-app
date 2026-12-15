@@ -2320,6 +2320,8 @@ impl Host {
             v.select(selected);
             if v.fhd.is_some() {
                 v.lab.configured = limits.configured;
+                #[cfg(test)]
+                v.lab.observe_offer(main_offer, now);
                 if v.lab.controls_rtp() {
                     *peer.reports.lock().unwrap_or_else(|e| e.into_inner()) = Reports::default();
                     let rate = v.lab.active_rate();

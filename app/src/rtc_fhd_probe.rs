@@ -169,7 +169,7 @@ impl Samples {
         // O buffer SCTP inclui a taxa em voo. Comparar excesso no mesmo
         // domínio também quando o próximo degrau dobra a carga oferecida.
         let transit = r.rtt.unwrap_or_default() as usize * self.bytes_per_ms;
-        let excess = queued.saturating_sub(transit);
+        let excess = queued.saturating_sub(transit + MESSAGE);
         let queue_up = self.queue.is_some_and(|prev| excess > prev);
         if self.rtt_grew && rtt_up || self.queue_grew && queue_up {
             return Err(Outcome::Limited);
@@ -343,7 +343,8 @@ impl Host {
             return;
         };
         let Some(live) = v.live.as_mut() else { return };
-        if live.probe_round(Instant::now()).is_some() && v.lab.probe_rate().is_some() {
+        if live.probe_round(Instant::now()).is_some() && v.lab.probe_rate(Instant::now()).is_some()
+        {
             live.probing.receive(msg);
         }
     }
@@ -359,7 +360,7 @@ impl Host {
         spare: u32,
     ) -> bool {
         let light = v.charged_kbps().max(v.grant[1]);
-        let Some(main) = v.lab.probe_rate() else { return false };
+        let Some(main) = v.lab.probe_rate(Instant::now()) else { return false };
         let Some(live) = &mut v.live else { return true };
         if !live.negotiated.probe {
             return true;
@@ -388,7 +389,8 @@ impl Host {
             }
             return false;
         }
-        let Some(plan) = ProbePlan::new(main, useful.unwrap_or_default().min(light), spare) else {
+        let Some(plan) = ProbePlan::for_path(main, useful.unwrap_or_default().min(light), spare)
+        else {
             state.finish(now, round, Outcome::Unknown);
             route_trace(generation, None, Some(round), "probe-skip", None, "cost");
             return false;
@@ -471,7 +473,7 @@ impl Attempt {
             .filter(|p| p.generation == self.generation && p.permits_data(&self.pair))
             .ok_or(Outcome::Revoked)?;
         let v = peer.video.as_mut().ok_or(Outcome::Revoked)?;
-        if v.lab.probe_rate() != Some(self.main)
+        if v.lab.probe_rate(Instant::now()).is_none()
             || !v.fhd.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.channels))
         {
             return Err(Outcome::Revoked);
@@ -584,18 +586,19 @@ impl Attempt {
         let mut peers = host.lock();
         host.retired_probe.store(false, Ordering::Release);
         drop(reservation);
-        let Some(live) = peers
+        let Some(v) = peers
             .get_mut(&self.id)
             .filter(|p| p.generation == self.generation)
             .and_then(|p| p.video.as_mut())
-            .and_then(|v| v.live.as_mut())
-            .filter(|l| self.same(l))
         else {
             return;
         };
+        let Some(live) = v.live.as_mut().filter(|l| self.same(l)) else { return };
         let now = Instant::now();
+        let covers = v.lab.probe_rate(now).is_some_and(|rate| rate <= self.main);
         if let Some(round) = live.probe_round(now) {
-            let result = if start.elapsed() > DEADLINE && result == Outcome::Confirmed {
+            let result = if (!covers || start.elapsed() > DEADLINE) && result == Outcome::Confirmed
+            {
                 Outcome::Unknown
             } else {
                 result
@@ -614,7 +617,7 @@ impl Attempt {
         let limit = self.channels.message_limit().await.map_err(|_| Outcome::Unknown)?.min(MESSAGE);
         // 5 ms por parcela. O consumo máximo inclui cabeçalhos e cauda.
         let payload = (plan.extra_kbps as usize * 5).div_ceil(8);
-        let headers = (plan.steps.len() * 20 + 400) * PROBE_HEADER;
+        let headers = (plan.steps.len() * 20 + if plan.full { 400 } else { 0 }) * PROBE_HEADER;
         if payload + PROBE_HEADER > limit || plan.total_bytes as usize + headers > MAX_WIRE {
             return Err(Outcome::Unknown);
         }
@@ -636,7 +639,7 @@ impl Attempt {
                 }
             }
         }
-        if !can_confirm(began.elapsed(), progress.rtt, self.cost.0, plan.extra_kbps) {
+        if !plan.full || !can_confirm(began.elapsed(), progress.rtt, self.cost.0, plan.extra_kbps) {
             return Err(Outcome::Unknown);
         }
         self.burst(&dc, plan.extra_kbps, 2000, &mut progress).await?;

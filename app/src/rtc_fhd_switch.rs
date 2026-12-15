@@ -55,6 +55,8 @@ pub(in crate::rtc) struct Switch {
     epoch: u32,
     rate: u32,
     main_rate: u32,
+    #[cfg(test)]
+    offer: Option<(u32, Instant)>,
     queue: VecDeque<Pending>,
     chain: u64,
     key: bool,
@@ -241,8 +243,24 @@ impl Switch {
     }
 
     #[cfg(test)]
-    pub(super) fn probe_rate(&self) -> Option<u32> {
-        (self.mode == LabMode::Rtp && !self.residual && !self.cut).then_some(self.main_rate)
+    pub(in crate::rtc) fn observe_offer(&mut self, useful: u32, now: Instant) {
+        self.offer = (useful > 0).then_some((useful, now));
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_rate(&self, now: Instant) -> Option<u32> {
+        // A estimativa de demanda usa bytes gerados no último segundo.
+        // Uma cena quase estática ainda precisa suportar a taxa de partida.
+        // O custo da reserva da sala continua sendo required_rate().
+        let rate = self
+            .offer
+            .filter(|(_, at)| {
+                now.checked_duration_since(*at).is_some_and(|age| age < Duration::from_millis(1500))
+            })
+            .map_or(self.main_rate, |(useful, _)| {
+                useful.max(crate::bitrate::START_KBPS).min(self.main_rate)
+            });
+        (self.mode == LabMode::Rtp && !self.residual && !self.cut).then_some(rate)
     }
 
     fn required_rate(&self) -> u32 {
@@ -1495,4 +1513,21 @@ fn fhd_switch_long_paths_resume_before_the_transport_drains_below_a_normal_fligh
     assert!(trial.resume_threshold() <= BUFFER_HIGH - 2 * MESSAGE);
     trial.overlap = false;
     assert_eq!(trial.resume_threshold(), BUFFER_LOW);
+}
+
+#[test]
+fn fhd_switch_uses_fresh_generated_media_for_a_probe_without_lowering_the_reservation() {
+    let now = Instant::now();
+    let mut v = Switch { configured: 20000, main_rate: 20000, ..Default::default() };
+    assert_eq!(v.probe_rate(now), Some(20000));
+    v.observe_offer(12000, now);
+    assert_eq!(v.probe_rate(now), Some(12000));
+    assert_eq!(v.required_rate(), 20000);
+    assert_eq!(v.probe_rate(now + Duration::from_secs(2)), Some(20000));
+    v.observe_offer(0, now);
+    assert_eq!(v.probe_rate(now), Some(20000));
+    v.observe_offer(300, now);
+    assert_eq!(v.probe_rate(now), Some(4000));
+    v.main_rate = 2200;
+    assert_eq!(v.probe_rate(now), Some(2200));
 }

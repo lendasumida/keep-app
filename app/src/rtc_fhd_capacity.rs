@@ -241,6 +241,7 @@ impl Capacity {
 // autoriza envio. Cada degrau de 100 ms exige resposta saudável antes do próximo.
 #[cfg(test)]
 pub(super) struct ProbePlan {
+    pub(super) full: bool,
     pub(super) target_kbps: u32,
     pub(super) extra_kbps: u32,
     pub(super) steps: Vec<u32>,
@@ -279,14 +280,37 @@ impl ProbePlan {
             }
             next *= 2;
         }
-        Some(Self { target_kbps, extra_kbps, steps, total_bytes })
+        Some(Self { full: true, target_kbps, extra_kbps, steps, total_bytes })
+    }
+
+    // Não abandonar toda a triagem se uma prova de dois segundos
+    // excederia a reserva disponível ou o teto de 4 MiB do experimento.
+    pub(super) fn for_path(main: u32, light: u32, spare: u32) -> Option<Self> {
+        if let Some(plan) = Self::new(main, light, spare) {
+            return Some(plan);
+        }
+        let target_kbps = main.checked_add(main.div_ceil(4))?;
+        let extra_kbps = target_kbps
+            .checked_sub(light)?
+            .min(spare)
+            .min(4500u32.saturating_sub(light).clamp(2500, 4000));
+        if extra_kbps < 500 {
+            return None;
+        }
+        let mut steps = vec![500];
+        while let Some(&last) = steps.last().filter(|&&rate| rate < extra_kbps) {
+            steps.push((last * 2).min(extra_kbps));
+        }
+        let total_bytes = steps.iter().map(|&rate| (u64::from(rate) * 100).div_ceil(8)).sum();
+        Some(Self { full: false, target_kbps, extra_kbps, steps, total_bytes })
     }
 
     // A sessão entrega janelas não sobrepostas da mesma tentativa, já
     // correlacionadas. A duração cobre inclusive o silêncio entre rajadas.
     pub(super) fn confirm(&self, windows: &[Window]) -> Decision {
         let max_probe = u64::from(self.extra_kbps) * 1000 / 8;
-        if windows.len() != 2
+        if !self.full
+            || windows.len() != 2
             || windows.iter().any(|w| w.ms != 1000 || u64::from(w.probe) > max_probe)
         {
             return Decision::Measure;

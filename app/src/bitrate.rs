@@ -141,7 +141,7 @@ impl ProfileHealth {
         self.defer_trial(now);
     }
 }
-const START_KBPS: u32 = 4_000;
+pub(crate) const START_KBPS: u32 = 4_000;
 
 /// Abaixo disto por alguns segundos, o vídeo passa para menos quadros.
 const REDUCE_BELOW_KBPS: u32 = 2_000;
