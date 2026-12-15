@@ -146,7 +146,14 @@ impl Samples {
         {
             // Um único atraso de agendamento pode contaminar uma amostra.
             // Só reavaliar no mesmo degrau baixo, sem ampliar o prazo.
-            if repeat || us >= 18_000 || !(1..=250).contains(&self.bytes_per_ms) {
+            // Até 1 Mbps, 21 ms distribuídos em sete imagens também
+            // ocorrem sem limitação. Só repetir com referência local e
+            // média abaixo de 3,5 ms, mantendo todos os sinais de perda.
+            let mild = self.bytes_per_ms <= 125
+                && r.quiet_us.is_some()
+                && us < 25_000
+                && us < n.saturating_mul(3500);
+            if repeat || (us >= 18_000 && !mild) || !(1..=250).contains(&self.bytes_per_ms) {
                 return Err(Outcome::Limited);
             }
             self.repeat_pressure = true;
@@ -612,6 +619,15 @@ impl Attempt {
             } else {
                 result
             };
+            #[cfg(test)]
+            route_trace(
+                self.generation,
+                None,
+                Some(round),
+                "probe-decision",
+                None,
+                &format!("{result:?} covers={covers} elapsed={}", start.elapsed().as_millis()),
+            );
             live.probing.finish(now, round, result);
             live.probing.confirmed_rate = self.main;
         } else {
@@ -633,13 +649,20 @@ impl Attempt {
         tokio::time::sleep_until(start_at.into()).await;
         let mut progress = Samples::default();
         for &rate in &plan.steps {
-            // Antes de crescer, o SCTP pode precisar de mais de um RTT
-            // para uma taxa nova. Repetir somente um degrau já drenado,
-            // sob o mesmo relógio e débito da tentativa original.
+            // O espaçamento de 500 ms começa no primeiro envio de cada
+            // taxa. A mesma taxa pode ser repetida após resposta saudável
+            // e drenagem. Não abre novo prazo nem renova o saldo de bytes.
+            let step = Instant::now();
             loop {
                 let start = Instant::now();
                 self.burst(&dc, rate, 100, &mut progress).await?;
-                tokio::time::sleep_until((start + WATCHDOG).into()).await;
+                let increase = rate < plan.extra_kbps
+                    && !progress.repeat_pressure
+                    && ramp(rate, progress.bytes, 0).is_ok();
+                let due = ramp_due(step, start, increase, dc.buffered_amount().await);
+                if due > Instant::now() {
+                    tokio::time::sleep_until(due.into()).await;
+                }
                 match ramp(rate, progress.bytes, dc.buffered_amount().await) {
                     Ok(()) if progress.repeat_pressure => continue,
                     Ok(()) => break,
@@ -734,6 +757,18 @@ fn can_confirm(elapsed: Duration, rtt: Option<u32>, used: usize, extra: u32) -> 
     let proof = Duration::from_millis(2000 + u64::from(rtt.unwrap_or(150)));
     let need = u64::from(extra) * 250 + (400 * PROBE_HEADER) as u64;
     need <= MAX_WIRE.saturating_sub(used) as u64 && elapsed.saturating_add(proof) <= DEADLINE
+}
+
+// Com pendência, preservar a espera integral desde a última emissão.
+// Uma retransmissão de controle não pode encurtar o prazo de drenagem.
+fn ramp_due(step: Instant, last: Instant, increase: bool, queued: usize) -> Instant {
+    if queued > 0 {
+        last + WATCHDOG
+    } else if increase {
+        last.max(step + Duration::from_millis(500))
+    } else {
+        last
+    }
 }
 
 // A primeira janela SCTP pode ser menor que um degrau de 100 ms.

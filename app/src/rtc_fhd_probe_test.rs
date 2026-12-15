@@ -402,3 +402,41 @@ fn fhd_probe_counts_headers_before_choosing_a_full_or_partial_ramp() {
         assert!(plan.total_bytes as usize + sent * PROBE_HEADER <= MAX_WIRE);
     }
 }
+
+#[test]
+fn fhd_probe_drained_repeats_keep_rate_and_real_deadline_for_each_increase() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    // O primeiro retorno saudável em uma rota de 100 ms fica pronto em ~280 ms.
+    // Repetir o mesmo valor está liberado, dobrar ainda não.
+    assert_eq!(ramp_due(start, start, false, 0), start);
+    assert_eq!(ramp_due(start, start, true, 0), start + ms(500));
+    let second = start + ms(285);
+    assert_eq!(ramp_due(start, second, true, 0), start + ms(500));
+    assert_eq!(ramp_due(start, second, false, 1), second + ms(500));
+    assert_eq!(ramp_due(start, second, true, 1), second + ms(500));
+    let next = start + ms(570);
+    assert_eq!(ramp_due(next, next, true, 0), next + ms(500));
+    assert_eq!(ramp_due(start, next, true, 0), next);
+}
+
+#[test]
+fn fhd_probe_distinguishes_a_single_slow_frame_from_sustained_pressure_at_low_rate() {
+    let mut m = report(7, 40, 100, 11500);
+    m["healthMs"] = json!(180);
+    m["quietUs"] = json!(150);
+    m["assemblyUs"] = json!(21100);
+    m["assembled"] = json!(7);
+    let read = |msg: &Value| serde_json::from_value::<Reading>(msg.clone()).unwrap();
+    let mut low = Samples { bytes_per_ms: 125, ..Default::default() };
+    assert_eq!(low.add(&read(&m), 12500, 0), Ok(()));
+    assert!(low.repeat_pressure);
+    low.next_step();
+    assert_eq!(low.add(&read(&m), 12500, 0), Err(Outcome::Limited));
+    for (rate, frames, total) in [(250, 7, 21100), (125, 6, 21100), (125, 8, 25000)] {
+        let mut sample = Samples { bytes_per_ms: rate, ..Default::default() };
+        m["assembled"] = json!(frames);
+        m["assemblyUs"] = json!(total);
+        assert_eq!(sample.add(&read(&m), 12500, 0), Err(Outcome::Limited));
+    }
+}
