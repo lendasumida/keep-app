@@ -76,6 +76,28 @@ Colete `before = network.snapshot()` e `after = network.snapshot()` nas duas fro
 
 A ausência de exposição torna o cenário inconclusivo. A lista `missing` distingue leituras ausentes, incompatíveis ou invertidas (`snapshots`), falta de saída (`traffic`), teto sem tráfego encaminhado (`bandwidth`), jitter sem desvios confirmados em ambos os sentidos da média (`jitter`), ausência de perda solicitada (`loss`) ou de inversão efetiva (`reorder`), reserva sem tráfego concorrente durante a fase com teto (`upload`) e falha ou cancelamento (`transport`). Uma janela livre sem teto não ativa o upload concorrente. O valor `complete` descreve somente a exposição do simulador. A cadência, a continuidade e a sincronização dependem de medições próprias.
 
+## Isolar o dispositivo de B
+
+Use o teste local `edge_adaptive_two_viewers` com `KEEP_TEST_NET=1`, `KEEP_TEST_COLD=1`, `KEEP_ROUTE_ONLY=1`, `KEEP_TEST_KBPS=40000` e `KEEP_SAMPLE_MS=60000`. Preserve o receptor A e o gerador de H.264. Omita os controles de perda, variação, ordenação, upload e teto após a liberação. Para a comparação sem propagação adicional, use `KEEP_TEST_RTT_MS=0`. Escolha uma única condição por execução em `KEEP_TEST_DEVICE`.
+
+| Valor | Efeito temporário em B | Prova exigida |
+| --- | --- | --- |
+| `light` | Seleciona a preferência de economia do player | Resposta com a preferência correta e sem autorização de Full HD |
+| `no-codecs` | Retira a API de decodificação WebCodecs antes de iniciar o player | Ausência da API e recusa do caminho de dados |
+| `slow-decoder` | Atrasa a entrega dos quadros já decodificados por até 350 ms | Ao menos um quadro liberado ou descartado após quatro períodos de 60 Hz |
+
+No último caso, o player pode fechar o decodificador antes de completar os 350 ms. O teste mede a tolerância ao atraso da saída. Não reproduz a carga de uma CPU ou GPU lenta. Ao liberar a condição, B volta à preferência Auto e ao decodificador original. A retomada exige uma janela anterior comprovada, entrega de 540p, janela de rede válida e confirmação da restauração. A ausência de evidência torna o resultado inconclusivo. Violações de prazo observadas continuam sendo falhas.
+
+## Verificar avanço da imagem
+
+Na bancada Edge, o transmissor correlaciona o primeiro marcador RTP de cada geração com o tempo de captura correspondente. O receptor usa o relógio de 90 kHz e a diferença modular de 32 bits para comparar a imagem nativa com o último desenho em Full HD. O teste não usa o número de quadros como relógio de captura. O marcador inicial e as capturas não passam pelo protocolo público.
+
+- `staleNative` conta imagens exibidas com tempo de captura igual ou anterior ao último desenho. Elas não encerram a pausa.
+- `unverifiedNative` registra uma comparação impossível. Sem a referência da geração ou sem o tempo RTP do navegador a janela fica inconclusiva.
+- `nativeMissed` identifica callbacks de apresentação perdidos. Se o salto atravessar a volta do canvas ao vídeo, o relatório conserva a parte comprovada do intervalo. Só os quadros vistos depois de retirar o canvas podem comprovar a volta.
+
+A transição visível começa no último quadro novo. O cronômetro de retorno ao perfil leve pode começar depois, quando o player detecta a falha. Por isso o maior intervalo de imagem pode exceder `returnMs`. Os testes de sincronismo com som e captura têm fonte e critérios próprios, descritos em [keep-edge-av.md](keep-edge-av.md).
+
 ## Verificação sem rede
 
 Na raiz do projeto, `node --test scripts/keep-edge-net.test.mjs` executa testes com relógio, interfaces e sockets simulados. Para restringir o processo também pelo Node com suporte a permissões, use `node --permission --allow-fs-read=. --test --test-isolation=none scripts/keep-edge-net.test.mjs`. Os testes não medem desempenho de transmissão real.
