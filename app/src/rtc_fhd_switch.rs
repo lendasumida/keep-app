@@ -402,6 +402,26 @@ impl Switch {
         (low, BUFFER_HIGH.max(low + headroom))
     }
 
+    fn buffer_gate(
+        &mut self,
+        amount: usize,
+        written: usize,
+        delta_wire: Option<usize>,
+    ) -> (usize, bool) {
+        let (low, high) = self.buffer_limits();
+        self.slow = amount >= if self.slow { low } else { high };
+        // Uma AU incompleta não produz imagem. Descontar somente os bytes
+        // desta AU já admitida, até 48 KiB no total, incluindo cabeçalhos.
+        // A pressão continua valendo para o aviso e para a próxima imagem.
+        let finish = self.overlap
+            && self.cut
+            && self.first_presented.is_some()
+            && written > 0
+            && delta_wire.is_some_and(|size| written < size && size <= 3 * MESSAGE)
+            && amount.saturating_sub(written) < high;
+        (low, self.slow && !finish)
+    }
+
     fn track_progress(&self) -> bool {
         #[cfg(test)]
         return self.remote_timing;
@@ -1397,6 +1417,7 @@ impl DataWriter {
         let mut parts = None;
         let mut first_write = None;
         let mut written = 0;
+        let mut delta_wire = None;
         let mut hold = None;
         let mut assembling = None;
         loop {
@@ -1439,8 +1460,7 @@ impl DataWriter {
                 {
                     lab.buffered = amount;
                 }
-                let (low, high) = lab.buffer_limits();
-                lab.slow = amount >= if lab.slow { low } else { high };
+                let (low, blocked) = lab.buffer_gate(amount, written, delta_wire);
                 let mut waiting = false;
                 if lab.overlap
                     && lab.cut
@@ -1478,7 +1498,7 @@ impl DataWriter {
                     }
                 }
                 #[cfg(test)]
-                if lab.slow
+                if blocked
                     && let Some(progress) = lab.progress
                     && std::env::var("KEEP_TEST_FLIGHT").as_deref() == Ok("1")
                 {
@@ -1512,7 +1532,11 @@ impl DataWriter {
                     }
                     // Durante a sobreposição, o RTP pode já ter enfileirado
                     // o mesmo instante. A sessão confere o PTS de dados.
-                    parts = Some(self.channels.session.lock().unwrap().admit(au)?);
+                    let packets = self.channels.session.lock().unwrap().admit(au)?;
+                    if !frame.keyframe {
+                        delta_wire = Some(au.bytes.len() + packets.len() * HEADER);
+                    }
+                    parts = Some(packets);
                     lab.resident_key = v.live.is_some() && frame.keyframe;
                     first_write = Some(now);
                     if !lab.overlap {
@@ -1523,7 +1547,7 @@ impl DataWriter {
                     lab.cancel("lag");
                     anyhow::bail!("prazo de montagem esgotado");
                 }
-                let slow = lab.slow || starting || waiting;
+                let slow = blocked || starting || waiting;
                 if lab.warn_standby(now, waiting)
                     && v.standby_active(host)
                     && let Some(generation) =
@@ -1972,6 +1996,45 @@ fn fhd_switch_twenty_megabit_transit_does_not_split_a_normal_picture() {
     assert!(high <= 384 * 1024 && high >= low + 2 * 41_744);
     trial.overlap = false;
     assert_eq!(trial.buffer_limits(), (BUFFER_LOW, BUFFER_HIGH));
+}
+
+#[test]
+fn fhd_switch_completes_only_a_bounded_delta_across_the_high_watermark() {
+    let mut s = Switch {
+        overlap: true,
+        cut: true,
+        first_presented: Some(Instant::now()),
+        main_rate: 20_000,
+        retry_rtt: Some(Duration::from_millis(125)),
+        ..Default::default()
+    };
+    let (low, high) = s.buffer_limits();
+    // 20 Mbps, RTT adicional de 100 ms. Restavam 8.976 bytes da imagem
+    // quando a fila cruzou a marca de parada com 2 fragmentos escritos.
+    assert!(!s.buffer_gate(375_702, 0, None).1);
+    assert!(!s.buffer_gate(392_086, MESSAGE, Some(41_744)).1);
+    assert!(!s.buffer_gate(408_470, 2 * MESSAGE, Some(41_744)).1);
+    assert!(s.slow);
+    assert!(s.buffer_gate(low, 0, None).1);
+    assert!(!s.buffer_gate(low - 1, 0, None).1);
+
+    for (amount, written, size) in [
+        (high, 0, Some(41_744)),
+        (high, MESSAGE, None),
+        (high, MESSAGE, Some(3 * MESSAGE + 1)),
+        (high + MESSAGE, MESSAGE, Some(41_744)),
+        (high, MESSAGE, Some(MESSAGE)),
+    ] {
+        s.slow = false;
+        assert!(s.buffer_gate(amount, written, size).1);
+    }
+    for (cut, overlap, shown) in [(false, true, true), (true, false, true), (true, true, false)] {
+        s.slow = false;
+        s.cut = cut;
+        s.overlap = overlap;
+        s.first_presented = shown.then(Instant::now);
+        assert!(s.buffer_gate(high, MESSAGE, Some(41_744)).1);
+    }
 }
 
 #[test]
