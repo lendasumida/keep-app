@@ -27,6 +27,10 @@ function scenario(env) {
   if (lossEvery === 1 || reorderEvery === 1) throw Error("invalid-test-interval");
   if (!reorderEvery && env.KEEP_TEST_REORDER_MS !== undefined) throw Error("invalid-test-reorder");
   const reorderMs = integer("REORDER_MS", 15, 1, 500);
+  const impairment = env.KEEP_TEST_IMPAIRMENT;
+  if (impairment !== undefined && (impairment !== "limited" || (!lossEvery && !reorderEvery))) {
+    throw Error("invalid-test-impairment");
+  }
   const uploadKbps = integer("UPLOAD_KBPS", 0, 0, Math.min(kbps, openKbps ?? kbps));
   if (!uploadKbps && (env.KEEP_TEST_UPLOAD_MS !== undefined || env.KEEP_TEST_UPLOAD_PERIOD_MS !== undefined)) {
     throw Error("invalid-test-upload");
@@ -35,7 +39,7 @@ function scenario(env) {
   const uploadMs = integer("UPLOAD_MS", 150, 1, 59999);
   if (uploadMs >= uploadPeriodMs) throw Error("invalid-test-upload-period");
   return { kbps, openKbps, rtt, jitterMs, lossEvery, reorderEvery, reorderMs,
-    uploadKbps, uploadMs, uploadPeriodMs };
+    uploadKbps, uploadMs, uploadPeriodMs, ...(impairment && { impairment }) };
 }
 
 // Triangular one-way variation. Even at the maximum amplitude the slope
@@ -71,6 +75,21 @@ function counters() {
   };
 }
 
+// Scoped trials require evidence of the impairment AND its removal. A packet
+// delayed before release can still arrive late and count as reordered. Only
+// a new intentional hold or drop contradicts the release.
+function limitedFaultGaps(config, limited, window) {
+  const missing = [];
+  const known = (group, active) => {
+    const values = Object.keys(categories()).map(key => group?.[key]);
+    return values.every(v => Number.isSafeInteger(v) && v >= 0) && values.some(Boolean) === active;
+  };
+  if (!known(window.forcedLosses, limited && config.lossEvery > 0)) missing.push("loss");
+  const holding = limited && config.reorderEvery > 0;
+  if (!known(window.held, holding) || (holding && !known(window.reordered, true))) missing.push("reorder");
+  return missing;
+}
+
 // Only subtract known, cumulative fields. Pending bytes are instantaneous
 // gauges and can legitimately go down between two reads.
 function networkWindow(before, after) {
@@ -82,6 +101,11 @@ function networkWindow(before, after) {
     const value = b.config[key];
     if (value !== a.config[key] || !(Number.isFinite(value) || (key === "openKbps" && value === null))) return invalid;
     config[key] = value;
+  }
+  if (b.config.impairment !== a.config.impairment) return invalid;
+  if (b.config.impairment !== undefined) {
+    if (b.config.impairment !== "limited" || (!config.lossEvery && !config.reorderEvery)) return invalid;
+    config.impairment = b.config.impairment;
   }
   function subtract(result, left, right) {
     for (const key of Object.keys(result)) {
@@ -101,8 +125,12 @@ function networkWindow(before, after) {
   if (!delta.sentPackets) missing.push("traffic");
   if (delta.cappedMs > 0 && !delta.cappedPackets) missing.push("bandwidth");
   if (config.jitterMs && (!delta.jitterAbove || !delta.jitterBelow)) missing.push("jitter");
-  if (config.lossEvery && !Object.values(delta.forcedLosses).some(Boolean)) missing.push("loss");
-  if (config.reorderEvery && !Object.values(delta.reordered).some(Boolean)) missing.push("reorder");
+  if (config.impairment === "limited") {
+    missing.push(...limitedFaultGaps(config, delta.limitedMs > 0, delta));
+  } else {
+    if (config.lossEvery && !Object.values(delta.forcedLosses).some(Boolean)) missing.push("loss");
+    if (config.reorderEvery && !Object.values(delta.reordered).some(Boolean)) missing.push("reorder");
+  }
   if (config.uploadKbps && delta.cappedMs > 0 &&
       (!delta.uploadBytes || !delta.uploadOffers && !delta.uploadBusyBytes)) missing.push("upload");
   if (b.socketErrors || b.sendErrors || b.cancelledPackets || b.returnPath.cancelledPackets) missing.push("transport");
@@ -236,6 +264,7 @@ module.exports = async function network(env = process.env) {
   let bytes = 0, dropped = 0, queued = 0, offeredBytes = 0, returnBytes = 0, peakQueue = 0, packets = 0;
   const losses = categories();
   let eligible = 0, holdEligible = 0, sequence = 0, highestSent = 0, lastBaseDue = 0;
+  const faultsActive = () => limited || config.impairment !== "limited";
   const queue = [], pending = new Set();
   const propagation = propagationQueue(item => {
     const { udp, packet, port, path, kind, id, offset, enqueued } = item;
@@ -299,7 +328,7 @@ module.exports = async function network(env = process.env) {
     bytes += packet.length;
     lastBaseDue = Math.max(lastBaseDue, enqueued + rtt / 2 + offset);
     let due = lastBaseDue;
-    if (reorderEvery && kind !== "other" && ++holdEligible % reorderEvery === 0) {
+    if (reorderEvery && faultsActive() && kind !== "other" && ++holdEligible % reorderEvery === 0) {
       stats.held[kind]++;
       due += config.reorderMs;
     }
@@ -341,7 +370,9 @@ module.exports = async function network(env = process.env) {
     const kind = category(packet);
     traceMarker("inMs", packet, kind);
     stats.offered[kind]++;
-    if (lossEvery && kind !== "other" && ++eligible % lossEvery === 0) return recordLoss(packet, kind, stats.forcedLosses);
+    if (lossEvery && faultsActive() && kind !== "other" && ++eligible % lossEvery === 0) {
+      return recordLoss(packet, kind, stats.forcedLosses);
+    }
     if (!kbps) return send(packet);
     const now = performance.now();
     // A late tick must not cause a false overflow. Refill once at the arrival
@@ -445,4 +476,4 @@ module.exports = async function network(env = process.env) {
   };
 };
 
-Object.assign(module.exports, { scenario, jitterOffset, uploadBytes, window: networkWindow });
+Object.assign(module.exports, { scenario, jitterOffset, uploadBytes, limitedFaultGaps, window: networkWindow });

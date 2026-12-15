@@ -30,7 +30,7 @@ const reasons = new Set(['lag', 'stall', 'stop', 'reject', 'fallback', 'other', 
 const flags = new Set(['peer-A-lost-FHD', 'visible-gap', 'incomplete-coverage', 'cadence',
   'wrong-profile', 'flashed-FHD-on-limited-link', 'missing-player-drops', 'missing-mDNS-or-proof',
   'unconfirmed-late-path', 'test-net-udp-failure', 'inconclusive-network-window',
-  'invalid-test-device', 'inconclusive-device-window', 'invalid-loss-count', 'invalid-network-rate', 'invalid-test-pattern', 'audio-pilot',
+  'invalid-test-impairment', 'invalid-test-device', 'inconclusive-device-window', 'invalid-loss-count', 'invalid-network-rate', 'invalid-test-pattern', 'audio-pilot',
   ...phases.flatMap(p => ['late-resume-', 'timeout-', 'interrupted-FHD-', 'unexpected-B-state-',
     'no-media-or-proof-'].map(prefix => prefix + p))])
 const flag = value => flags.has(value) ? value : 'unknown-failure'
@@ -79,6 +79,7 @@ function settings(metadata) {
     if ((numbers.includes(name) && typeof value === 'string' && /^\d{1,8}$/.test(value)) ||
         (name === 'KEEP_TEST_DEVICE' && devices.modes.includes(value)) ||
         (name === 'KEEP_TEST_PATTERN' && value === 'text') ||
+        (name === 'KEEP_TEST_IMPAIRMENT' && value === 'limited') ||
         (name === 'KEEP_TEST_PHASES' && value === 'pair') ||
         (name === 'KEEP_TEST_MARGIN' && ['control', 'fixed', 'adaptive'].includes(value))) env[name] = value
     else if (name.startsWith('KEEP_')) invalid = true
@@ -132,7 +133,7 @@ function networkStats(w) {
     jitterSumMs: Number.isFinite(w.jitterSumMs) ? w.jitterSumMs : null,
     returnPath: pick(w.returnPath, trafficKeys),
     ...Object.fromEntries(byKind.map(k => [k, pick(w[k], packetKinds)])),
-    config: pick(w.config, networkKeys),
+    config: { ...pick(w.config, networkKeys), ...(w.config?.impairment === 'limited' && { impairment: 'limited' }) },
     missing: array(w.missing).filter(k => ['snapshots', 'traffic', 'bandwidth', 'jitter', 'loss', 'reorder', 'upload', 'transport'].includes(k)),
     complete: w.complete === true && (w.missing === undefined || Array.isArray(w.missing) && w.missing.length === 0)
   }
@@ -150,13 +151,18 @@ function checkNetworkWindow(w, raw, config, phase, visibleMs) {
   // The browser measures the full visible minute. The proxy is read separately
   // in the same sampling cycle (250 ms); its own cap must span its entire clock.
   if (!(w.elapsedMs > 0) || visibleMs !== null && Math.abs(w.elapsedMs - visibleMs) > 250 ||
+      raw.config?.impairment !== config.impairment ||
       Object.entries(config).some(([k, v]) => raw.config?.[k] !== v)) w.missing.push('snapshots')
   if (!positive(w.sentBytes) || !positive(w.sentPackets)) w.missing.push('traffic')
   if (!covered(w.cappedMs, cap) || !covered(w.limitedMs, limited) ||
       (cap ? !positive(w.cappedPackets) : w.cappedPackets !== 0)) w.missing.push('bandwidth')
   if (config.jitterMs && !(positive(w.jitterAbove) && positive(w.jitterBelow))) w.missing.push('jitter')
-  if (config.lossEvery && !observed(w.forcedLosses)) w.missing.push('loss')
-  if (config.reorderEvery && !observed(w.reordered)) w.missing.push('reorder')
+  if (config.impairment === 'limited') {
+    w.missing.push(...net.limitedFaultGaps(config, limited, w))
+  } else {
+    if (config.lossEvery && !observed(w.forcedLosses)) w.missing.push('loss')
+    if (config.reorderEvery && !observed(w.reordered)) w.missing.push('reorder')
+  }
   if (config.uploadKbps && cap && !(w.uploadBytes > 0 && (positive(w.uploadOffers) || w.uploadBusyBytes > 0)))
     w.missing.push('upload')
   if (raw.socketErrors || raw.sendErrors || raw.cancelledPackets || raw.returnPath?.cancelledPackets)

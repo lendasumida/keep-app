@@ -885,6 +885,38 @@ test('uma fase liberada ainda pode ter teto, perdas, reordenação, variação e
   }
 })
 
+test('perda e retenção limitadas exigem prova do efeito e da retirada em cada fase', () => {
+  function exercise(change) {
+    const trials = [1, 2, 3].map(id => trial(id, (cold, next, meta) => {
+      for (const [name, value] of Object.entries({ IMPAIRMENT: 'limited', LOSS_EVERY: '100', REORDER_EVERY: '40' })) {
+        meta.params.push({ Name: 'KEEP_TEST_' + name, Value: value })
+      }
+      const zero = { video: 0, audio: 0, data: 0, other: 0 }
+      const a = cold.networkWindow, b = next.networkWindow
+      for (const w of [a, b]) Object.assign(w.config, { impairment: 'limited', lossEvery: 100, reorderEvery: 40 })
+      Object.assign(a, { forcedLosses: { ...zero, video: 12 }, held: { ...zero, audio: 20 },
+        reordered: { ...zero, audio: 18 } })
+      // Um pacote já retido pode chegar tarde na janela seguinte.
+      Object.assign(b, { forcedLosses: { ...zero }, held: { ...zero }, reordered: { ...zero, audio: 1 } })
+      change?.(a, b, meta)
+    }))
+    return edgeReport(trials)
+  }
+  const report = exercise()
+  assert.equal(group(report, 'start').B.requirements.recovery, 'aprovado')
+  assert.equal(report.runs[0].params.KEEP_TEST_IMPAIRMENT, 'limited')
+  assert.equal(report.runs[0].phases[1].networkWindow.config.impairment, 'limited')
+  assert.equal(report.runs[0].phases[1].networkWindow.reordered.audio, 1)
+  for (const change of [a => { a.forcedLosses.video = 0 }, a => { a.held.audio = 0 }, a => { a.reordered.audio = 0 },
+    (_, b) => { b.forcedLosses.data = 1 }, (_, b) => { b.held.audio = 1 },
+    (_, b) => { delete b.held.audio }, (_, b) => { delete b.forcedLosses }, (_, b) => { delete b.config.impairment },
+    (_, b) => { b.config.impairment = secret }, (a, b, m) => { m.params = m.params.filter(p => p.Name !== 'KEEP_TEST_IMPAIRMENT') }]) {
+    const changed = exercise(change)
+    assert.equal(group(changed, 'start').B.requirements.recovery, 'inconclusivo', String(change))
+    assert.equal(JSON.stringify(changed).includes(secret), false)
+  }
+})
+
 test('um registro de rede não agrupa sem o respectivo simulador no manifesto', () => {
   const data = [1, 2, 3].map(id => hotTrial(id, (_, meta) => {
     meta.params = meta.params.filter(p => !['KEEP_TEST_NET', 'KEEP_TEST_RTT_MS'].includes(p.Name))

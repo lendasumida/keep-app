@@ -50,6 +50,18 @@ test("reject a requested network effect without a simulator or any applicable ph
   assert.deepEqual(phasePlan({ ...upload, KEEP_TEST_COLD: "1" }, 4000).phases, ["limitedJoin", "start"]);
 });
 
+test("limited-only faults need a simulator, a real effect and a constrained phase", () => {
+  const env = { KEEP_TEST_NET: "1", KEEP_TEST_IMPAIRMENT: "limited", KEEP_TEST_LOSS_EVERY: "100" };
+  for (const overrides of [{ KEEP_TEST_NET: "0" }, { KEEP_ROUTE_ONLY: "1", KEEP_TEST_OPEN_KBPS: "15000" },
+    { KEEP_TEST_IMPAIRMENT: "always" }, { KEEP_TEST_LOSS_EVERY: "0" }]) {
+    assert.throws(() => phasePlan({ ...env, ...overrides }, 60000), /missing-network-proxy|invalid-test-impairment/);
+  }
+  assert.deepEqual(phasePlan({ ...env, KEEP_ROUTE_ONLY: "1", KEEP_TEST_COLD: "1" }, 60000).phases,
+    ["limitedJoin", "start"]);
+  assert.deepEqual(phasePlan({ ...env, KEEP_TEST_PHASES: "pair", KEEP_TEST_LOSS_EVERY: "0",
+    KEEP_TEST_REORDER_EVERY: "40" }, 60000).phases, ["start", "light", "auto"]);
+});
+
 // Simulate the public snapshot/window contract only. No sockets, timers or browser.
 function sample(cap, rate, limited = true) {
   const losses = { video: 1, audio: 2, data: 3, other: 4 };

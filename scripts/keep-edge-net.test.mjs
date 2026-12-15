@@ -24,6 +24,8 @@ test("refuse invalid rates, jitter, intervals and ambiguous options without echo
     { REORDER_EVERY: "1" }, { REORDER_EVERY: "1000001" }, { REORDER_MS: "10" },
     { REORDER_EVERY: "2", REORDER_MS: "0" }, { REORDER_EVERY: "2", REORDER_MS: "501" },
     { LOSS_EVERY: "1" }, { LOSS_EVERY: "-1" }, { LOSS_EVERY: "1000001" },
+    { IMPAIRMENT: "limited" }, { IMPAIRMENT: "limited", LOSS_EVERY: "0", REORDER_EVERY: "0" },
+    { IMPAIRMENT: "", LOSS_EVERY: "2" }, { IMPAIRMENT: "all", REORDER_EVERY: "2" },
     { UPLOAD_KBPS: "3501" }, { OPEN_KBPS: "2000", UPLOAD_KBPS: "2500" },
     { UPLOAD_MS: "100" }, { UPLOAD_PERIOD_MS: "1000" },
     { UPLOAD_KBPS: "1000", UPLOAD_MS: "0" },
@@ -299,6 +301,95 @@ test("distinguish intentional holds from packets actually overtaken and cancel p
   tick(700);
   assert.ok(sockets.every(socket => socket.closed));
   assert.equal(out.length, 6);
+});
+
+test("limited faults stop on release even under an open cap, without cancelling an older hold", async t => {
+  const { net, offer, tick, out } = await bench(t, { KEEP_TEST_IMPAIRMENT: "limited",
+    KEEP_TEST_OPEN_KBPS: "15000", KEEP_TEST_LOSS_EVERY: "4", KEEP_TEST_REORDER_EVERY: "2" });
+  const batch = () => { for (const kind of ["video", "audio", "data", "video"]) offer(packet(kind)); };
+  batch();
+  assert.equal(out.length, 4);
+  tick(20);
+  net.limit(true);
+  const before = net.snapshot();
+  batch();
+  tick(20);
+  const stressed = net.window(before, net.snapshot());
+  assert.equal(stressed.config.impairment, "limited");
+  assert.deepEqual(stressed.forcedLosses, { ...counts, video: 1 });
+  assert.deepEqual(stressed.held, { ...counts, audio: 1 });
+  assert.deepEqual(stressed.reordered, { ...counts, audio: 1 });
+  assert.equal(stressed.complete, true);
+
+  const late = packet("audio");
+  offer(late);
+  const release = net.snapshot();
+  assert.equal(release.simulation.pendingBytes, 1000);
+  net.limit(false);
+  batch();
+  tick(20);
+  const after = net.snapshot();
+  assert.equal(out.at(-1).bytes, late);
+  assert.equal(after.simulation.pendingBytes, 0);
+  assert.equal(after.dropped, 1);
+  const clean = net.window(release, after);
+  assert.equal(clean.limitedMs, 0);
+  assert.equal(clean.cappedMs, 20);
+  assert.equal(clean.sentPackets, 5);
+  assert.deepEqual(clean.forcedLosses, counts);
+  assert.deepEqual(clean.held, counts);
+  assert.deepEqual(clean.reordered, { ...counts, audio: 1 });
+  assert.equal(clean.complete, true);
+
+  for (const key of ["forcedLosses", "held"]) {
+    const altered = structuredClone(after);
+    altered.simulation[key].video++;
+    assert.equal(net.window(release, altered).complete, false, key);
+  }
+  delete after.simulation.config.impairment;
+  assert.deepEqual(net.window(release, after).missing, ["snapshots"]);
+});
+
+for (const [fault, counter] of [["LOSS", "forcedLosses"], ["REORDER", "reordered"]]) {
+  test(fault + " alone counts only eligible traffic in the constrained phase", async t => {
+    const { net, offer, tick } = await bench(t, { KEEP_TEST_IMPAIRMENT: "limited",
+      ["KEEP_TEST_" + fault + "_EVERY"]: "2" });
+    offer(packet());
+    tick(20);
+    net.limit(true);
+    const before = net.snapshot();
+    offer(packet());
+    net.limit(true);
+    offer(packet("audio"));
+    offer(packet("data"));
+    tick(20);
+    const affected = net.window(before, net.snapshot());
+    assert.equal(affected.complete, true);
+    assert.deepEqual(affected[counter], { ...counts, audio: 1 });
+    net.limit(false);
+    const clear = net.snapshot();
+    for (let i = 0; i < 3; i++) offer(packet());
+    tick(20);
+    const free = net.window(clear, net.snapshot());
+    assert.deepEqual(free[counter], counts);
+    assert.equal(free.complete, true);
+    assert.equal(free.sentPackets, 3);
+  });
+}
+
+test("limited faults must actually occur inside the constrained window", async t => {
+  const { net, offer, tick } = await bench(t, { KEEP_TEST_IMPAIRMENT: "limited",
+    KEEP_TEST_LOSS_EVERY: "100", KEEP_TEST_REORDER_EVERY: "40" });
+  net.limit(true);
+  const before = net.snapshot();
+  offer(packet());
+  tick(20);
+  assert.deepEqual(net.window(before, net.snapshot()).missing, ["loss", "reorder"]);
+  net.limit(false);
+  const open = net.snapshot();
+  offer(packet());
+  tick(20);
+  assert.equal(net.window(open, net.snapshot()).complete, true);
 });
 
 test("classify queue overflow and deterministic loss separately without disclosing traffic", async t => {

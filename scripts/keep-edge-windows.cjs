@@ -23,6 +23,10 @@ function phasePlan(env, sample) {
     throw Error("invalid-test-device");
   }
   if (!network && effects.some(key => Number(env["KEEP_TEST_" + key]) > 0)) throw Error("missing-network-proxy");
+  if (env.KEEP_TEST_IMPAIRMENT !== undefined) {
+    if (!network || (routeOnly && !cold)) throw Error("invalid-test-impairment");
+    require("./keep-edge-net.cjs").scenario(env);
+  }
   if (routeOnly && !cold && Number(env.KEEP_TEST_UPLOAD_KBPS) > 0 && !Number(env.KEEP_TEST_OPEN_KBPS)) {
     throw Error("missing-upload-cap");
   }

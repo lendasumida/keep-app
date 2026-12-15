@@ -13,6 +13,8 @@ Use um ambiente limpo por cenário. Cada linha mostra o conjunto de variáveis a
 | Mesma média temporal de 60 ms com variação de ±10 ms | `KEEP_TEST_RTT_MS=60` e `KEEP_TEST_JITTER_MS=10` |
 | Reter um pacote a cada 40 por 15 ms | `KEEP_TEST_REORDER_EVERY=40` e `KEEP_TEST_REORDER_MS=15` |
 | Descartar um pacote a cada 100 elegíveis | `KEEP_TEST_LOSS_EVERY=100` |
+| Descartar 1% só durante a limitação de B | `KEEP_TEST_LOSS_EVERY=100` e `KEEP_TEST_IMPAIRMENT=limited` |
+| Reter um pacote a cada 40 por 15 ms só durante a limitação de B | `KEEP_TEST_REORDER_EVERY=40` e `KEEP_TEST_IMPAIRMENT=limited` |
 | Disputar 2 Mbps por 150 ms a cada segundo em 3,5 Mbps | `KEEP_TEST_UPLOAD_KBPS=2000` |
 | Disputar 3 Mbps por 250 ms a cada 2 s em Full HD | `KEEP_TEST_OPEN_KBPS=15000`, `KEEP_TEST_UPLOAD_KBPS=3000`, `KEEP_TEST_UPLOAD_MS=250` e `KEEP_TEST_UPLOAD_PERIOD_MS=2000` |
 
@@ -20,7 +22,7 @@ Use um ambiente limpo por cenário. Cada linha mostra o conjunto de variáveis a
 
 ## Parâmetros
 
-Os valores são inteiros decimais. Uma configuração inválida interrompe a preparação antes de abrir sockets. Os nomes na tabela têm o prefixo `KEEP_TEST_`.
+Os valores numéricos são inteiros decimais. Uma configuração inválida interrompe a preparação antes de abrir sockets. Os nomes na tabela têm o prefixo `KEEP_TEST_`.
 
 | Sufixo | Padrão | Intervalo e efeito |
 | --- | --- | --- |
@@ -31,6 +33,7 @@ Os valores são inteiros decimais. Uma configuração inválida interrompe a pre
 | `REORDER_EVERY` | 0 | 0 desliga. De 2 a 1000000 define o intervalo de retenção |
 | `REORDER_MS` | 15 | 1 a 500 ms adicionais, somente com retenção ativa |
 | `LOSS_EVERY` | 0 | 0 desliga. De 2 a 1000000 define o intervalo de descarte |
+| `IMPAIRMENT` | ausente | `limited` restringe a perda e a retenção à fase limitada. Exige pelo menos um desses efeitos ativo e uma fase com `limit(true)` |
 | `UPLOAD_KBPS` | 0 | 0 desliga. A taxa máxima é o menor teto positivo configurado |
 | `UPLOAD_MS` | 150 | De 1 ms até menos de um período, somente com concorrência ativa |
 | `UPLOAD_PERIOD_MS` | 1000 | De 2 a 60000 ms, somente com concorrência ativa |
@@ -43,7 +46,11 @@ O atraso de ida segue uma onda triangular de 1 s, de `-JITTER_MS` até `+JITTER_
 
 A propagação usa uma fila de prazos absolutos no relógio monotônico. Empates conservam a ordem de entrada. Existe um só temporizador de propagação para os dois sentidos e para o STUN, independente da drenagem de banda. Ao despertar, ele verifica o relógio novamente e libera apenas os prazos vencidos. A retenção intencional só desloca o prazo do pacote escolhido.
 
-Perda e retenção atingem apenas a ida para B. Os elegíveis são os datagramas com cabeçalho RTP reconhecido e os registros de aplicação DTLS. O descarte conta o enésimo elegível oferecido antes da fila. A retenção usa outro contador e considera o enésimo elegível que saiu da fila ou passou sem limite. Ambos começam no primeiro pacote do ensaio e atravessam mudanças de fase. A ordem é determinística para a mesma sequência de entradas e os mesmos instantes.
+Perda e retenção atingem apenas a ida para B. Os elegíveis são os datagramas com cabeçalho RTP reconhecido e os registros de aplicação DTLS. O descarte conta o enésimo elegível oferecido antes da fila. A retenção usa outro contador e considera o enésimo elegível que saiu da fila ou passou sem limite. Por padrão, ambos começam no primeiro pacote elegível do ensaio e atravessam mudanças de fase. A ordem é determinística para a mesma sequência de entradas e os mesmos instantes.
+
+Com `KEEP_TEST_IMPAIRMENT=limited`, os dois contadores só avançam em `limitedJoin` ou `light`. Ao executar `limit(false)`, cessam novos descartes forçados e retenções, mesmo com `OPEN_KBPS` positivo. Um pacote já retido conserva seu prazo e pode chegar depois da liberação. O atraso de propagação, a variação de atraso, o upload concorrente e os descartes por fila continuam seguindo suas próprias regras.
+
+Para medir o retorno após remover os 3,5 Mbps e a perda, combine `KEEP_TEST_NET=1`, `KEEP_TEST_COLD=1`, `KEEP_ROUTE_ONLY=1`, `KEEP_SAMPLE_MS=60000`, `KEEP_TEST_RTT_MS=60`, `KEEP_TEST_LOSS_EVERY=100` e `KEEP_TEST_IMPAIRMENT=limited`. Omita `OPEN_KBPS`. Para testar a reordenação separadamente, troque `KEEP_TEST_LOSS_EVERY=100` por `KEEP_TEST_REORDER_EVERY=40`. Preserve as execuções com perda ou retenção persistente como cenários distintos.
 
 ## Leitura do relatório
 
@@ -75,6 +82,8 @@ Uma falha na abertura interrompe a criação com `test-net-bind-failure`. Se um 
 Colete `before = network.snapshot()` e `after = network.snapshot()` nas duas fronteiras da mesma janela. Use `network.window(before, after)` para obter as diferenças dos contadores cumulativos, a configuração, `complete` e `missing`. A função também está disponível na exportação do módulo. As pendências são valores instantâneos e permanecem nas leituras originais. A taxa de saída em kbps é `8 * sentBytes / elapsedMs`.
 
 A ausência de exposição torna o cenário inconclusivo. A lista `missing` distingue leituras ausentes, incompatíveis ou invertidas (`snapshots`), falta de saída (`traffic`), teto sem tráfego encaminhado (`bandwidth`), jitter sem desvios confirmados em ambos os sentidos da média (`jitter`), ausência de perda solicitada (`loss`) ou de inversão efetiva (`reorder`), reserva sem tráfego concorrente durante a fase com teto (`upload`) e falha ou cancelamento (`transport`). Uma janela livre sem teto não ativa o upload concorrente. O valor `complete` descreve somente a exposição do simulador. A cadência, a continuidade e a sincronização dependem de medições próprias.
+
+Quando `config.impairment` é `limited`, a janela limitada precisa comprovar o efeito solicitado. Para perda, o relatório exige ao menos um descarte forçado. Para reordenação, exige retenção e inversão efetiva. Na janela liberada, as quatro categorias de `forcedLosses` e de `held` precisam estar presentes e zeradas. A contagem de `reordered` preserva entregas tardias de pacotes retidos anteriormente. O relatório confere o escopo de cada janela com o manifesto da execução.
 
 ## Isolar o dispositivo de B
 
