@@ -293,7 +293,7 @@ impl Channels {
                 } else if reply["type"] == "fallback" {
                     host.on_fhd_fallback(&id, generation, &pair, &reply);
                 } else if reply["type"] == "pause"
-                    || reply["type"] == "reject" && reply["reason"] == "hidden"
+                    || matches!(reply["type"].as_str(), Some("reject" | "stop"))
                 {
                     host.on_fhd_pause(&id, generation, &pair, reply, msg.data.len());
                 } else {

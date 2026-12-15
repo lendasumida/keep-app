@@ -14,6 +14,7 @@ const LEASE: Duration = Duration::from_millis(1500);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EndCause {
     Hidden,
+    Budget,
     Economy,
     Route,
     Delivery,
@@ -320,7 +321,7 @@ impl Live {
     }
 
     pub(super) fn finished(&mut self, now: Instant, playback: Duration, cause: EndCause) {
-        if cause == EndCause::Hidden {
+        if matches!(cause, EndCause::Hidden | EndCause::Budget) {
             return;
         }
         // A rota continua respondendo durante o recuo em 540p. Só a
@@ -448,6 +449,8 @@ impl Host {
         );
         if live.verified.is_none() {
             v.lab.cancel(if live.economy { "economy" } else { "route" });
+        } else if v.lab.preparing_overlap() && !live.admit_preparation(now) {
+            v.lab.cancel("lag");
         }
     }
 

@@ -1573,8 +1573,11 @@ impl Host {
         if let Some(spare) = light_spare {
             // Uma nova concessão Main pode depender de um IDR com taxa
             // menor. Até lá, o Light que já está na conta mantém sua vaga.
-            let held =
-                if self.adaptive_delivery && video.profile == target { video.reserved } else { 0 };
+            let held = if self.adaptive_delivery && video.profile == target {
+                video.reserved.max(video.lab.return_kbps)
+            } else {
+                0
+            };
             if rate > spare.max(held) {
                 return false;
             }
@@ -2313,11 +2316,7 @@ impl Host {
                     if v.live.is_some() && rate > 0 {
                         // O RTCP residual pertence ao Light interrompido.
                         signals.insert(peer.generation, (None, None, None, false, false, false));
-                        room.push(fhd_lab::Live::candidate(
-                            id,
-                            peer.generation,
-                            rate + v.lab.return_kbps,
-                        ));
+                        room.push(fhd_lab::Live::candidate(id, peer.generation, rate));
                     }
                     continue;
                 }
@@ -2500,7 +2499,16 @@ impl Host {
         if active_light_kbps > 0 {
             limits.light_rate = active_light_kbps;
         }
-        let plan = probe.decide(now, &mut room, limits, retiring, pressure, |id, share| {
+        // O crédito só reduz o saldo coletivo. Não é parte do teto de
+        // codificação Main e continua reservado enquanto o escritor sai.
+        let return_kbps: u32 =
+            peers.values().filter_map(|p| p.video.as_ref()).map(|v| v.lab.return_kbps).sum();
+        let mut planning = limits;
+        planning.common = planning
+            .common
+            .min(UPLOAD_BUDGET_KBPS.saturating_sub(retiring))
+            .saturating_sub(return_kbps);
+        let plan = probe.decide(now, &mut room, planning, retiring, pressure, |id, share| {
             can_light && peers[id].video.as_ref().unwrap().evidence.qualified(now, share)
         });
         #[cfg(test)]

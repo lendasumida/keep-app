@@ -793,24 +793,169 @@ async fn last_writer_draining(cap: u32, residual: bool) {
 }
 
 async fn overlap_ready(host: &Arc<Host>, viewer: &mut Viewer) -> u32 {
+    overlap_rate(host, viewer, 20000).await
+}
+
+async fn overlap_rate(host: &Arc<Host>, viewer: &mut Viewer, rate: u32) -> u32 {
     host.send_video(Main, main_idr(0, 12000));
-    assert!(host.quality_feedback(12000, 12000, true, limits_for(20000)).await.wants_light);
+    assert!(host.quality_feedback(12000, 12000, true, limits_for(rate)).await.wants_light);
     light(host, 100);
     assert_eq!(next_marker(&mut viewer.rtp).await, 84);
-    let epoch = loop {
+    let ready = overlap_offer(viewer).await;
+    viewer.send(ready.clone()).await;
+    wait_for(|| host.data_kbps.load(Ordering::Relaxed) == rate).await;
+    ready["epoch"].as_u64().unwrap() as u32
+}
+
+async fn overlap_offer(viewer: &mut Viewer) -> Value {
+    loop {
         let mut msg = viewer.text().await;
         if msg["type"] == "hello" {
             msg["type"] = json!("ready");
-            viewer.send(msg.clone()).await;
-            break msg["epoch"].as_u64().unwrap() as u32;
+            return msg;
+        }
+        if msg["type"] == "stop" {
+            continue;
         }
         assert_eq!(msg["ext"]["prepare"], 1);
         let mut reply = status(&msg["round"], true, "auto", true);
         reply["ext"] = json!({"prepare":1});
         viewer.send(reply).await;
-    };
-    wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 20000).await;
-    epoch
+    }
+}
+
+#[tokio::test]
+async fn fhd_switch_overlap_last_slot_is_atomic_and_budget_is_not_a_fault() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut a = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let mut b = Viewer::connect(&host, &mut signals, SECOND, false).await;
+        host.send_video(Main, main_idr(0, 12000));
+        let mut limits = limits_for(20000);
+        limits.common = 24000;
+        host.quality_feedback(12000, 12000, true, limits).await;
+        light(&host, 100);
+        assert_eq!(next_marker(&mut a.rtp).await, 84);
+        assert_eq!(next_marker(&mut b.rtp).await, 84);
+        let (r1, r2) = tokio::join!(overlap_offer(&mut a), overlap_offer(&mut b));
+        tokio::join!(a.send(r1), b.send(r2));
+        let budget = |id: &str| {
+            host.lock()[id].video.as_ref().unwrap().lab.snapshot(Instant::now())["reason"]
+                == "budget"
+        };
+        wait_for(|| budget(FIRST) || budget(SECOND)).await;
+        assert_ne!(budget(FIRST), budget(SECOND));
+        assert_eq!(host.charged_kbps(&host.lock()), 24000);
+        assert_eq!(host.data_kbps.load(Ordering::Relaxed), 20000);
+        limits.common = 44000;
+        host.quality_feedback(12000, 12000, true, limits).await;
+        let loser = if budget(FIRST) { &mut a } else { &mut b };
+        let ready = timeout(Duration::from_millis(1300), overlap_offer(loser)).await.unwrap();
+        loser.send(ready).await;
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 40000).await;
+        assert_eq!(host.charged_kbps(&host.lock()), 44000);
+        a.pc.close().await.unwrap();
+        b.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_switch_overlap_protects_light_after_a_negative_sample() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        overlap_ready(&host, &mut viewer).await;
+        let check = viewer.text().await;
+        let mut reply = status(&check["round"], true, "auto", true);
+        reply["ext"] = json!({"prepare":1,"capacity":1});
+        reply["sample"] = json!({"ms":500,"video":124000,"data":0,"audioLoss":1});
+        viewer.send(reply).await;
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
+        light_delta(&host, 233);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 85);
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_switch_overlap_keeps_encoder_cap_separate_from_light_credit() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        overlap_rate(&host, &mut viewer, 15000).await;
+        let q = host.quality_feedback(12000, 12000, true, limits_for(20000)).await;
+        assert_eq!((q.charged_kbps, q.ceilings[0]), (17000, 15000));
+        host.send_video(Main, main_idr(200, 12000));
+        viewer.present_key(200).await;
+        wait_for(|| host.lock()[FIRST].video.as_ref().unwrap().lab.cut).await;
+        let q = host.quality_feedback(12000, 12000, true, limits_for(20000)).await;
+        assert_eq!((q.charged_kbps, q.ceilings[0]), (17000, 15000));
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_switch_overlap_rejects_stale_first_ack() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = overlap_ready(&host, &mut viewer).await;
+        let start = Instant::now();
+        *host.gate.clock.lock().unwrap() = Some(start);
+        host.send_video(Main, main_idr(200, 12000));
+        assert_eq!(viewer.packet().await[1], 1);
+        *host.gate.clock.lock().unwrap() = Some(start + Duration::from_millis(251));
+        viewer.send(json!({"type":"presented","epoch":epoch,"seq":0,"ptsUs":200000})).await;
+        // A pausa de envio precede o esvaziamento do SCTP. O delta do
+        // leve deve prosseguir sem aguardar essa liberação.
+        let stop = viewer.text().await;
+        assert_eq!(stop["type"], "stop");
+        assert_eq!(stop["reason"], "lag");
+        assert!(!host.lock()[FIRST].video.as_ref().unwrap().lab.cut);
+        light_delta(&host, 233);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 85);
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_switch_overlap_reject_wakes_a_blocked_writer() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = overlap_ready(&host, &mut viewer).await;
+        host.gate.data_hold.store(true, Ordering::Release);
+        host.send_video(Main, main_idr(200, 12000));
+        host.gate.data_entered.notified().await;
+        viewer.send(json!({"type":"reject","epoch":epoch-1})).await;
+        sleep(Duration::from_millis(15)).await;
+        assert_eq!(host.data_kbps.load(Ordering::Relaxed), 20000);
+        viewer.send(json!({"type":"reject","epoch":epoch})).await;
+        timeout(
+            Duration::from_millis(175),
+            wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0),
+        )
+        .await
+        .unwrap();
+        host.gate.data_release.notify_one();
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
