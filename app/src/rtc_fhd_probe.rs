@@ -1,12 +1,10 @@
 //! Sondagem opcional por espectador. Os degraus curtos só exploram.
 //! A decisão exige duas janelas receptoras completas, com o RTP ainda ativo.
 use super::*;
-use capacity::{Decision, ProbePlan, Window};
+use capacity::{Decision, MAX_WIRE, PROBE_HEADER, ProbePlan, Window};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{sleep, timeout};
 
-const PROBE_HEADER: usize = 16;
-const MAX_WIRE: usize = 4 * 1024 * 1024;
 const WATCHDOG: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(5);
 const DEADLINE: Duration = Duration::from_secs(6);
@@ -628,8 +626,7 @@ impl Attempt {
         let limit = self.channels.message_limit().await.map_err(|_| Outcome::Unknown)?.min(MESSAGE);
         // 5 ms por parcela. O consumo máximo inclui cabeçalhos e cauda.
         let payload = (plan.extra_kbps as usize * 5).div_ceil(8);
-        let headers = (plan.steps.len() * 20 + if plan.full { 400 } else { 0 }) * PROBE_HEADER;
-        if payload + PROBE_HEADER > limit || plan.total_bytes as usize + headers > MAX_WIRE {
+        if payload + PROBE_HEADER > limit || plan.wire_bytes() > MAX_WIRE as u64 {
             return Err(Outcome::Unknown);
         }
         // Deslocar as coletas de estatísticas das verificações de rota a cada 500 ms.

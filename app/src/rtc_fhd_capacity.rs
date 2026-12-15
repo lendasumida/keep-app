@@ -237,7 +237,12 @@ impl Capacity {
     }
 }
 
-// Apenas a aritmética da bancada. Não cria canal, não reserva banda, não
+#[cfg(any(test, feature = "capacity-probe"))]
+pub(super) const PROBE_HEADER: usize = 16;
+#[cfg(any(test, feature = "capacity-probe"))]
+pub(super) const MAX_WIRE: usize = 4 * 1024 * 1024;
+
+// Apenas a aritmética da sonda. Não cria canal, não reserva banda, não
 // autoriza envio. Cada degrau de 100 ms exige resposta saudável antes do próximo.
 #[cfg(any(test, feature = "capacity-probe"))]
 pub(super) struct ProbePlan {
@@ -259,6 +264,11 @@ pub(super) struct Window {
 
 #[cfg(any(test, feature = "capacity-probe"))]
 impl ProbePlan {
+    pub(super) fn wire_bytes(&self) -> u64 {
+        let packets = self.steps.len() * 20 + if self.full { 400 } else { 0 };
+        self.total_bytes + (packets * PROBE_HEADER) as u64
+    }
+
     pub(super) fn new(main_kbps: u32, light_kbps: u32, spare_kbps: u32) -> Option<Self> {
         let target_kbps = main_kbps.checked_add(main_kbps.div_ceil(4))?;
         let extra_kbps = target_kbps.checked_sub(light_kbps)?;
@@ -272,7 +282,7 @@ impl ProbePlan {
             let rate = extra_kbps.min(next);
             steps.push(rate);
             total_bytes += (u64::from(rate) * 100).div_ceil(8);
-            if total_bytes > 4 * 1024 * 1024 || steps.len() * 500 + 2000 > 6000 {
+            if total_bytes > MAX_WIRE as u64 || steps.len() * 500 + 2000 > 6000 {
                 return None;
             }
             if rate == extra_kbps {
@@ -295,7 +305,7 @@ impl ProbePlan {
                 plan.steps.insert(index, mid);
                 plan.total_bytes += (u64::from(mid) * 100).div_ceil(8);
             }
-            if plan.total_bytes <= 4 * 1024 * 1024 && plan.steps.len() * 500 + 2000 <= 6000 {
+            if plan.wire_bytes() <= MAX_WIRE as u64 && plan.steps.len() * 500 + 2000 <= 6000 {
                 return Some(plan);
             }
         }

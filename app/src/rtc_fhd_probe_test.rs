@@ -390,3 +390,15 @@ fn fhd_probe_a_short_assembly_spike_cannot_double_the_next_offer_unchecked() {
     m["loss"] = json!(1);
     assert_eq!(one.add(&read(&m), 12500, 0), Err(Outcome::Limited));
 }
+
+#[test]
+fn fhd_probe_counts_headers_before_choosing_a_full_or_partial_ramp() {
+    let plan = ProbePlan::for_path(13680, 2000, 20000).unwrap();
+    assert!(!plan.full);
+    assert!(plan.steps.len() > 3);
+    for rate in [4000, 12000, 13670, 13680, 13696, 14000, 20000] {
+        let plan = ProbePlan::for_path(rate, 2000, 21000).unwrap();
+        let sent = plan.steps.len() * 20 + if plan.full { 400 } else { 0 };
+        assert!(plan.total_bytes as usize + sent * PROBE_HEADER <= MAX_WIRE);
+    }
+}
