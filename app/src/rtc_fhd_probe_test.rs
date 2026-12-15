@@ -346,3 +346,15 @@ fn fhd_probe_normal_ack_variation_during_confirmation_is_not_a_growing_congestio
         }
     }
 }
+
+#[test]
+fn fhd_probe_checks_for_pressure_before_doubling_over_a_lighter_rtp_copy() {
+    let plan = ProbePlan::for_path(12_000, 1_500, 22_000).unwrap();
+    assert!(plan.full);
+    assert_eq!(plan.steps, [500, 1000, 2000, 3000, 4000, 8000, 13500]);
+    assert_eq!(plan.total_bytes, 3_775_000);
+    let plan = ProbePlan::for_path(4320, 1_500, 20_000).unwrap();
+    assert_eq!(plan.steps, [500, 1000, 2000, 3000, 3900]);
+    let plan = ProbePlan::for_path(4320, 2_000, 20_000).unwrap();
+    assert_eq!(plan.steps, [500, 1000, 2000, 3400]);
+}

@@ -286,8 +286,20 @@ impl ProbePlan {
     // Não abandonar toda a triagem se uma prova de dois segundos
     // excederia a reserva disponível ou o teto de 4 MiB do experimento.
     pub(super) fn for_path(main: u32, light: u32, spare: u32) -> Option<Self> {
-        if let Some(plan) = Self::new(main, light, spare) {
-            return Some(plan);
+        if let Some(mut plan) = Self::new(main, light, spare) {
+            // Quando o RTP é mais leve, +2 Mbps pode coincidir com a
+            // capacidade restante. Antes de dobrar, observar um intervalo
+            // intermediário para não provocar perda na imagem nativa.
+            if light < 1850 {
+                let mid = 4500u32.saturating_sub(light).clamp(2500, 4000);
+                if let Some(index) = plan.steps.iter().position(|&rate| rate > mid) {
+                    plan.steps.insert(index, mid);
+                    plan.total_bytes += (u64::from(mid) * 100).div_ceil(8);
+                }
+            }
+            if plan.total_bytes <= 4 * 1024 * 1024 && plan.steps.len() * 500 + 2000 <= 6000 {
+                return Some(plan);
+            }
         }
         let target_kbps = main.checked_add(main.div_ceil(4))?;
         let extra_kbps = target_kbps

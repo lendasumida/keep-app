@@ -111,16 +111,42 @@ struct Flight {
     frames: u32,
     rising: Option<(Instant, usize)>,
     last: Option<Instant>,
+    // Piso, quantidade antes do primeiro fragmento e escrita completa da mesma AU.
+    previous: Option<(usize, usize, usize)>,
 }
 impl Flight {
+    fn committed(&mut self, bytes: usize) {
+        if let Some((_, _, written)) = &mut self.previous {
+            *written = bytes;
+        }
+    }
+
     fn stalled(&mut self, now: Instant, bytes: usize, kbps: u32, since_ack: Duration) -> bool {
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(10))
-        {
+        let spacing = self.last.map(|at| now.saturating_duration_since(at));
+        let previous = self.previous.take();
+        if spacing.is_some_and(|gap| gap < Duration::from_millis(10)) {
             return false;
         }
         self.last = Some(now);
+        self.previous = Some((self.baseline, bytes, 0));
+        // Uma rajada sem ACK deixa uma AU inteira a mais na fila. A queda
+        // de capacidade ainda drena parte dela. Exigir uma escrita normal,
+        // crescimento por dois quadros e atraso na confirmação de desenho.
+        let typical = kbps as usize * 1000 / 480;
+        if self.frames >= 30
+            && since_ack >= Duration::from_millis(20)
+            && spacing.is_some_and(|d| {
+                (Duration::from_millis(12)..=Duration::from_millis(27)).contains(&d)
+            })
+            && let Some((base, prior, written)) = previous
+            && written > 0
+            && (typical * 3 / 4..=typical * 5 / 4).contains(&written)
+            && prior >= base.saturating_add(typical / 2)
+            && bytes >= base.saturating_add(typical * 5 / 4)
+            && (written / 2..=written * 9 / 10).contains(&bytes.saturating_sub(prior))
+        {
+            return true;
+        }
         let extra = ((kbps as usize * 1000) / 320).max(2 * MESSAGE);
         let rising = self.frames >= 30 && bytes > self.baseline.saturating_add(extra);
         if rising {
@@ -196,10 +222,20 @@ impl Switch {
 
     // Em rotas longas, o volume de um RTT à taxa gerada pode exceder
     // 64 KiB mesmo sem fila. Evitar paradas no meio da mesma imagem.
-    fn resume_threshold(&self) -> usize {
-        let Some(rtt) = self.retry_rtt.filter(|_| self.overlap) else { return BUFFER_LOW };
+    fn buffer_limits(&self) -> (usize, usize) {
+        let Some(rtt) = self.retry_rtt.filter(|_| self.overlap) else {
+            return (BUFFER_LOW, BUFFER_HIGH);
+        };
+        // Um RTT a 20 Mbps pode exceder 256 KiB mesmo sem dados na fila.
+        // Deixar duas imagens entre a retomada e a parada, sempre com teto.
+        const MAX_BUFFER: usize = 384 * 1024;
         let flight = u128::from(self.main_rate) * rtt.as_micros() / 8000;
-        flight.clamp(BUFFER_LOW as u128, (BUFFER_HIGH - 2 * MESSAGE) as u128) as usize
+        let headroom = (self.main_rate as usize * 1000)
+            .div_ceil(240)
+            .saturating_add(8 * HEADER)
+            .clamp(BUFFER_LOW, MAX_BUFFER - BUFFER_LOW);
+        let low = flight.clamp(BUFFER_LOW as u128, (MAX_BUFFER - headroom) as u128) as usize;
+        (low, BUFFER_HIGH.max(low + headroom))
     }
 
     fn track_progress(&self) -> bool {
@@ -325,6 +361,7 @@ impl Switch {
         }
         self.queue.clear();
         self.chain += 1;
+        self.flight.previous = None;
         self.key = true;
         host.request_keyframe(Main);
     }
@@ -1079,6 +1116,7 @@ impl DataWriter {
         let au = Au { epoch: self.epoch, seq, pts_us, key: frame.keyframe, bytes: &frame.data };
         let mut parts = None;
         let mut first_write = None;
+        let mut written = 0;
         loop {
             let amount = self.buffered().await;
             let pair = self.channels.selected().await.ok_or_else(|| anyhow::anyhow!("route"))?;
@@ -1119,8 +1157,8 @@ impl DataWriter {
                 {
                     lab.buffered = amount;
                 }
-                let low = lab.resume_threshold();
-                lab.slow = amount >= if lab.slow { low } else { BUFFER_HIGH };
+                let (low, high) = lab.buffer_limits();
+                lab.slow = amount >= if lab.slow { low } else { high };
                 if lab.overlap
                     && lab.cut
                     && parts.is_none()
@@ -1220,6 +1258,7 @@ impl DataWriter {
                 );
             }
             ensure!(sent?? == packet.len());
+            written += packet.len();
             if last {
                 let mut session = self.channels.session.lock().unwrap();
                 if session.epoch == Some(self.epoch) {
@@ -1235,6 +1274,9 @@ impl DataWriter {
                 let mut peers = host.lock();
                 if let Some(v) = self.current(&mut peers).and_then(|p| p.video.as_mut()) {
                     v.lab.key_sent |= frame.keyframe;
+                    if pending.chain == v.lab.chain {
+                        v.lab.flight.committed(written);
+                    }
                     #[cfg(test)]
                     {
                         v.lab.sent += 1;
@@ -1506,13 +1548,13 @@ fn fhd_switch_long_paths_resume_before_the_transport_drains_below_a_normal_fligh
         retry_rtt: Some(Duration::from_millis(110)),
         ..Default::default()
     };
-    assert_eq!(trial.resume_threshold(), 165_000);
+    assert_eq!(trial.buffer_limits().0, 165_000);
     trial.retry_rtt = Some(Duration::from_millis(5));
-    assert_eq!(trial.resume_threshold(), BUFFER_LOW);
+    assert_eq!(trial.buffer_limits().0, BUFFER_LOW);
     trial.retry_rtt = Some(Duration::from_millis(400));
-    assert!(trial.resume_threshold() <= BUFFER_HIGH - 2 * MESSAGE);
+    assert!(trial.buffer_limits().1 <= 384 * 1024);
     trial.overlap = false;
-    assert_eq!(trial.resume_threshold(), BUFFER_LOW);
+    assert_eq!(trial.buffer_limits().0, BUFFER_LOW);
 }
 
 #[test]
@@ -1530,4 +1572,51 @@ fn fhd_switch_uses_fresh_generated_media_for_a_probe_without_lowering_the_reserv
     assert_eq!(v.probe_rate(now), Some(4000));
     v.main_rate = 2200;
     assert_eq!(v.probe_rate(now), Some(2200));
+}
+
+#[test]
+fn fhd_switch_twenty_megabit_transit_does_not_split_a_normal_picture() {
+    let mut trial = Switch {
+        overlap: true,
+        main_rate: 20_000,
+        retry_rtt: Some(Duration::from_millis(110)),
+        ..Default::default()
+    };
+    let (low, high) = trial.buffer_limits();
+    assert_eq!(low, 275_000);
+    assert!(high >= low + 2 * 41_744);
+    assert!(high <= 384 * 1024);
+    trial.retry_rtt = Some(Duration::from_secs(2));
+    let (low, high) = trial.buffer_limits();
+    assert!(high <= 384 * 1024 && high >= low + 2 * 41_744);
+    trial.overlap = false;
+    assert_eq!(trial.buffer_limits(), (BUFFER_LOW, BUFFER_HIGH));
+}
+
+#[test]
+fn fhd_switch_detects_a_partial_drain_only_after_a_normal_confirmed_write() {
+    let now = Instant::now();
+    for (sent, dt, idle, queue, stop) in [
+        (25_052, 16, 62, 225_995, true),
+        (25_052, 16, 19, 225_995, false),
+        (25_052, 16, 62, 232_973, false),
+        (25_052, 16, 62, 213_000, false),
+        (25_052, 33, 62, 225_995, false),
+        (95_000, 16, 62, 225_995, false),
+        (0, 16, 62, 225_995, false),
+    ] {
+        let mut flow = Flight { baseline: 183804, frames: 60, ..Default::default() };
+        assert!(!flow.stalled(now, 207921, 12000, Duration::from_millis(46)));
+        flow.committed(sent);
+        assert_eq!(
+            flow.stalled(
+                now + Duration::from_millis(dt),
+                queue,
+                12000,
+                Duration::from_millis(idle)
+            ),
+            stop,
+            "sent {sent}, dt {dt}, idle {idle}, queue {queue}"
+        );
+    }
 }
