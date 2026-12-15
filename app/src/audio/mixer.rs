@@ -3,6 +3,7 @@
 use std::{collections::VecDeque, sync::Mutex};
 
 use super::{CHANNELS, SAMPLE_RATE};
+use crate::diagnostics::{AudioProbe, AudioStage};
 
 const fn millis(ms: usize) -> usize {
     SAMPLE_RATE as usize / 1000 * ms * CHANNELS
@@ -23,20 +24,30 @@ struct State {
 /// Fila entre a thread de captura de uma fonte e a thread do mixer.
 #[derive(Default)]
 pub struct SourceBuffer {
+    pub(crate) probe: std::sync::OnceLock<std::sync::Arc<AudioProbe>>,
     state: Mutex<State>,
 }
 
 impl SourceBuffer {
+    fn trim(&self, queue: &mut VecDeque<f32>) {
+        if queue.len() > MAX_BUFFERED
+            && let Some(p) = self.probe.get()
+        {
+            p.observe(AudioStage::Trim, Default::default(), true);
+        }
+        trim(queue);
+    }
+
     pub fn push(&self, samples: &[f32]) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.queue.extend(samples.iter().copied());
-        trim(&mut state.queue);
+        self.trim(&mut state.queue);
     }
 
     pub fn push_silence(&self, len: usize) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.queue.extend(std::iter::repeat_n(0.0, len));
-        trim(&mut state.queue);
+        self.trim(&mut state.queue);
     }
 
     /// Descarta o áudio pendente: a fonte deixou de valer e nada dela pode sair depois.
@@ -60,6 +71,9 @@ impl SourceBuffer {
             *slot += sample;
         }
         if available < out.len() {
+            if let Some(p) = self.probe.get() {
+                p.observe(AudioStage::Shortage, Default::default(), true);
+            }
             state.primed = false;
         }
     }

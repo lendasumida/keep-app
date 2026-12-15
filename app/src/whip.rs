@@ -1,27 +1,20 @@
 //! Publicação única no MediaMTX. A captura e as trilhas continuam sendo as do Keep.
 
 use std::{
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use ureq::Agent;
-use webrtc::{
-    peer_connection::{
-        RTCPeerConnection, configuration::RTCConfiguration,
-        sdp::session_description::RTCSessionDescription,
-    },
-    rtp_transceiver::{
-        RTCRtpTransceiverInit, rtp_transceiver_direction::RTCRtpTransceiverDirection,
-    },
-    track::track_local::{TrackLocal, track_local_static_sample::TrackLocalStaticSample},
+use webrtc::peer_connection::{
+    RTCPeerConnection, configuration::RTCConfiguration,
+    sdp::session_description::RTCSessionDescription,
 };
 
 use crate::{
-    bitrate::Feedback,
-    rtc::{self, FeedbackTasks, Reports},
+    rtc::WhipMedia,
     server::{Unauthorized, api_agent},
 };
 
@@ -48,6 +41,11 @@ pub struct VpsRoom {
     id: String,
     token: String,
     pub watch_url: String,
+}
+
+#[cfg(debug_assertions)]
+pub fn inert_room() -> VpsRoom {
+    VpsRoom { id: String::new(), token: String::new(), watch_url: String::new() }
 }
 
 impl VpsRoom {
@@ -181,53 +179,24 @@ fn exchange(room: &VpsRoom, sdp: &str) -> Result<(Resource, String)> {
 
 pub(crate) struct WhipPeer {
     pub pc: RTCPeerConnection,
-    pub video: Arc<TrackLocalStaticSample>,
-    pub audio: Arc<TrackLocalStaticSample>,
-    reports: Arc<Mutex<Reports>>,
-    _feedback: FeedbackTasks,
+    pub media: WhipMedia,
     resource: Option<Resource>,
 }
 
 impl WhipPeer {
     pub(crate) async fn connect(room: Arc<VpsRoom>, keyframe: Arc<AtomicBool>) -> Result<Self> {
-        let pc = rtc::media_api()?.new_peer_connection(RTCConfiguration::default()).await?;
-        let (video, audio) = rtc::sample_tracks();
-        let reports = Arc::new(Mutex::new(Reports::default()));
-        let mut peer = Self {
-            pc,
-            video,
-            audio,
-            reports,
-            _feedback: FeedbackTasks(Vec::new()),
-            resource: None,
-        };
-        if let Err(error) = peer.negotiate(room, keyframe).await {
+        let (api, media) = WhipMedia::prepare(keyframe)?;
+        let pc = api.new_peer_connection(RTCConfiguration::default()).await?;
+        let mut peer = Self { pc, media, resource: None };
+        if let Err(error) = peer.negotiate(room).await {
             peer.close().await;
             return Err(error);
         }
         Ok(peer)
     }
 
-    async fn negotiate(&mut self, room: Arc<VpsRoom>, keyframe: Arc<AtomicBool>) -> Result<()> {
-        for track in [&self.video, &self.audio] {
-            let sender = self
-                .pc
-                .add_transceiver_from_track(
-                    track.clone() as Arc<dyn TrackLocal + Send + Sync>,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Sendonly,
-                        send_encodings: Vec::new(),
-                    }),
-                )
-                .await?
-                .sender()
-                .await;
-            self._feedback.0.push(tokio::spawn(rtc::read_feedback(
-                sender,
-                self.reports.clone(),
-                keyframe.clone(),
-            )));
-        }
+    async fn negotiate(&mut self, room: Arc<VpsRoom>) -> Result<()> {
+        self.media.attach(&self.pc).await?;
         let offer = self.pc.create_offer(None).await?;
         let mut gathered = self.pc.gathering_complete_promise().await;
         self.pc.set_local_description(offer).await?;
@@ -242,13 +211,8 @@ impl WhipPeer {
         Ok(())
     }
 
-    pub(crate) fn feedback(&self) -> Feedback {
-        let mut result = Feedback { viewers: 1, ..Default::default() };
-        self.reports.lock().unwrap_or_else(|error| error.into_inner()).collect(&mut result);
-        result
-    }
-
     pub(crate) async fn close(mut self) {
+        drop(self.media);
         if let Some(resource) = self.resource.take() {
             let _ = tokio::task::spawn_blocking(move || drop(resource)).await;
         }
@@ -259,6 +223,29 @@ impl WhipPeer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn vps_live_quality_caps_only_the_published_bitrate() {
+        use crate::{
+            session::{Phase, Session},
+            video::{pipeline::VideoQuality, sources::SourceId},
+        };
+
+        let mut session = Session::inert(SourceId::TestPattern, Phase::Live);
+        let high = VideoQuality { max_bitrate_kbps: 50_000, ..session.quality().0 };
+        session.set_quality(high);
+        assert_eq!(session.quality().0, high);
+        assert_eq!(session.audience(), (Some(0), 0));
+
+        session.vps_room = Some(Arc::new(inert_room()));
+        let low = VideoQuality { fps: 30, max_bitrate_kbps: 6_000, ..high };
+        session.set_quality(low);
+        assert_eq!(session.quality().0, low);
+        session.set_quality(high);
+        assert_eq!(session.quality().0, VideoQuality { max_bitrate_kbps: 15_000, ..high });
+        assert_eq!(session.audience(), (None, 0));
+    }
 
     #[test]
     fn accepts_only_a_whip_resource_on_the_room_origin() {

@@ -48,7 +48,7 @@ impl Resolution {
         }
     }
 
-    /// Caixa máxima do vídeo. A proporção da fonte é mantida dentro dela.
+    /// Caixa máxima do vídeo.
     pub fn bounds(self) -> (u32, u32) {
         match self {
             Self::P720 => (1280, 720),
@@ -76,15 +76,49 @@ pub enum AudioMode {
 pub const MAX_VOLUME: u32 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "StoredAudioSelection")]
 pub struct AudioSelection {
     pub mode: AudioMode,
     /// Nomes de executável em minúsculas, ex.: `chrome.exe`.
     pub apps: BTreeSet<String>,
     pub except: Option<String>,
     pub microphone: bool,
-    /// Volume do que é transmitido, em porcentagem. Não muda o som local.
+    /// Volume dos programas na transmissão, em porcentagem. Não muda o som local.
     pub volume: u32,
+    pub microphone_volume: u32,
+    /// Silencia os programas sem esquecer o volume ou a seleção de fontes.
+    pub programs_muted: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StoredAudioSelection {
+    mode: AudioMode,
+    apps: BTreeSet<String>,
+    except: Option<String>,
+    microphone: bool,
+    volume: Option<u32>,
+    microphone_volume: Option<u32>,
+    programs_muted: bool,
+}
+
+impl From<StoredAudioSelection> for AudioSelection {
+    fn from(stored: StoredAudioSelection) -> Self {
+        let volume = stored.volume.unwrap_or(100);
+        // O volume antigo também afetava a voz. Não aumente nem desmute o microfone
+        // de quem o tinha ligado quando a última preferência foi gravada.
+        let microphone_volume =
+            stored.microphone_volume.unwrap_or(if stored.microphone { volume } else { 100 });
+        Self {
+            mode: stored.mode,
+            apps: stored.apps,
+            except: stored.except,
+            microphone: stored.microphone,
+            volume,
+            microphone_volume,
+            programs_muted: stored.programs_muted,
+        }
+    }
 }
 
 impl Default for AudioSelection {
@@ -95,6 +129,8 @@ impl Default for AudioSelection {
             except: None,
             microphone: false,
             volume: 100,
+            microphone_volume: 100,
+            programs_muted: false,
         }
     }
 }
@@ -132,8 +168,6 @@ pub struct Config {
     /// Teto do vídeo por espectador.
     pub max_bitrate_kbps: u32,
     pub audio: AudioSelection,
-    /// Estica imagens mais estreitas que 16:9 até preencher a tela.
-    pub stretch: bool,
     /// Mostra a transmissão no perfil do Discord aberto neste computador.
     pub discord_status: bool,
     /// Põe no status um botão com o link da sala, visível a quem abrir o perfil.
@@ -142,9 +176,13 @@ pub struct Config {
     pub hotkey: bool,
     /// As teclas desse atalho.
     pub hotkey_keys: Hotkey,
-    /// Minimizar tira a janela da barra de tarefas; o ícone da bandeja continua.
+    /// Atalho global que alterna o envio do microfone.
+    pub microphone_hotkey: bool,
+    #[serde(deserialize_with = "Hotkey::deserialize_microphone")]
+    pub microphone_hotkey_keys: Hotkey,
+    /// Fechar recolhe a janela sem sair do Keep. A chave antiga do TOML continua valendo.
     pub minimize_to_tray: bool,
-    /// Um som curto avisa que a transmissão abriu, fechou ou falhou.
+    /// Avisos sonoros da transmissão e da entrada de espectadores.
     pub sounds: bool,
     /// Mostra a transmissão na lista de lives de quem está no mesmo servidor do Discord.
     pub list_me: bool,
@@ -179,11 +217,12 @@ impl Default for Config {
             legacy_capture: None,
             max_bitrate_kbps: 8_000,
             audio: AudioSelection::default(),
-            stretch: false,
             discord_status: true,
             discord_watch_button: false,
             hotkey: true,
             hotkey_keys: Hotkey::default(),
+            microphone_hotkey: true,
+            microphone_hotkey_keys: Hotkey::microphone_default(),
             minimize_to_tray: false,
             sounds: true,
             list_me: true,
@@ -241,6 +280,7 @@ impl Config {
         self.fps = if self.fps <= 30 { 30 } else { 60 };
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, 20_000);
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
+        self.audio.microphone_volume = self.audio.microphone_volume.min(MAX_VOLUME);
         self.ui_scale =
             UI_SCALES.into_iter().min_by_key(|scale| scale.abs_diff(self.ui_scale)).unwrap_or(100);
         if let Some([width, height]) = &mut self.window_size {
@@ -536,12 +576,32 @@ mod tests {
     fn a_valid_config_is_left_alone() {
         let root = fresh_dir("valid-config");
         let path = root.join("config.toml");
-        let saved = Config { fps: 30, stretch: true, ..Default::default() };
+        let saved = Config { fps: 30, sounds: false, ..Default::default() };
         fs::write(&path, toml::to_string_pretty(&saved).unwrap()).unwrap();
         assert_eq!(Config::load_from(&path), saved);
         assert!(path.exists());
         assert!(!root.join(INVALID_NAME).exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_stretch_is_ignored_and_not_saved_again() {
+        let preferences =
+            "resolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500\n[audio]\nvolume = 175";
+        for field in ["stretch = false", "stretch = true", ""] {
+            let root = fresh_dir("legacy-stretch");
+            let path = root.join("config.toml");
+            fs::write(&path, format!("{field}\n{preferences}")).unwrap();
+            let config = Config::load_from(&path);
+            assert!(!root.join(INVALID_NAME).exists());
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!((config.resolution, config.fps), (Resolution::Source, 30));
+            assert_eq!((config.max_bitrate_kbps, config.audio.volume), (7_500, 175));
+            let saved = toml::to_string_pretty(&config).unwrap();
+            let fields: toml::Table = toml::from_str(&saved).unwrap();
+            assert!(!fields.contains_key("stretch"), "{field}");
+            assert_eq!(toml::from_str::<Config>(&saved).unwrap(), config);
+        }
     }
 
     #[test]
@@ -642,6 +702,44 @@ mod tests {
         let mut loud: Config = toml::from_str("[audio]\nvolume = 999").unwrap();
         loud.sanitize();
         assert_eq!(loud.audio.volume, MAX_VOLUME);
+    }
+
+    #[test]
+    fn old_audio_settings_keep_the_volume_of_both_active_sources() {
+        let mut config: Config =
+            toml::from_str("[audio]\nmode = 'system'\nmicrophone = true\nvolume = 175").unwrap();
+        config.sanitize();
+        assert_eq!(config.audio.mode, AudioMode::System);
+        assert!(config.audio.microphone);
+        assert_eq!(config.audio.volume, 175);
+
+        let saved = toml::to_string_pretty(&config.audio).unwrap();
+        let fields: toml::Table = toml::from_str(&saved).unwrap();
+        assert_eq!(fields.get("microphone_volume").and_then(toml::Value::as_integer), Some(175));
+        assert_eq!(fields.get("programs_muted").and_then(toml::Value::as_bool), Some(false));
+        let fresh: Config = toml::from_str("[audio]\nvolume = 175").unwrap();
+        assert_eq!(fresh.audio.microphone_volume, 100);
+    }
+
+    #[test]
+    fn a_previously_silent_microphone_stays_silent_after_the_update() {
+        let config: Config = toml::from_str("[audio]\nvolume = 0\nmicrophone = true").unwrap();
+        assert!(config.audio.microphone);
+        assert_eq!(config.audio.microphone_volume, 0);
+    }
+
+    #[test]
+    fn microphone_volume_is_clamped_and_muting_keeps_the_saved_program_volume() {
+        let mut config: Config =
+            toml::from_str("[audio]\nvolume = 225\nmicrophone_volume = 999\nprograms_muted = true")
+                .unwrap();
+        config.sanitize();
+        let saved = toml::to_string_pretty(&config).unwrap();
+        let saved: toml::Table = toml::from_str(&saved).unwrap();
+        let audio = saved["audio"].as_table().unwrap();
+        assert_eq!(audio["volume"].as_integer(), Some(225));
+        assert_eq!(audio.get("microphone_volume").and_then(toml::Value::as_integer), Some(300));
+        assert_eq!(audio.get("programs_muted").and_then(toml::Value::as_bool), Some(true));
     }
 
     #[test]

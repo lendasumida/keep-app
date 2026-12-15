@@ -15,6 +15,7 @@ pub(crate) mod agent_internal;
 pub mod agent_selector;
 pub mod agent_stats;
 pub mod agent_transport;
+mod local_checks;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -275,6 +276,9 @@ impl Agent {
             return Ok(());
         }
 
+        // Resolution may finish after a restart. Never associate that old
+        // announcement with an endpoint selected by the next ICE generation.
+        let generation = self.internal.remote_generation.load(Ordering::SeqCst);
         // If we have a mDNS Candidate lets fully resolve it before adding it locally
         if c.candidate_type() == CandidateType::Host && c.address().ends_with(".local") {
             if self.mdns_mode == MulticastDnsMode::Disabled {
@@ -297,7 +301,8 @@ impl Agent {
                     if let Ok(candidate) =
                         Self::resolve_and_add_multicast_candidate(mdns_conn, host_candidate).await
                     {
-                        ai.add_remote_candidate(&candidate).await;
+                        ai.add_remote_candidate_for_generation(&candidate, generation)
+                            .await;
                     }
                 }
             });
@@ -305,7 +310,8 @@ impl Agent {
             let ai = Arc::clone(&self.internal);
             let candidate = Arc::clone(c);
             tokio::spawn(async move {
-                ai.add_remote_candidate(&candidate).await;
+                ai.add_remote_candidate_for_generation(&candidate, generation)
+                    .await;
             });
         }
 
@@ -359,7 +365,7 @@ impl Agent {
 
     /// Returns the selected pair or nil if there is none
     pub fn get_selected_candidate_pair(&self) -> Option<Arc<CandidatePair>> {
-        self.internal.agent_conn.get_selected_pair()
+        self.internal.reported_pair.load_full()
     }
 
     /// Sets the credentials of the remote agent.
@@ -421,13 +427,11 @@ impl Agent {
             *pending_binding_requests = vec![];
         }
 
-        {
-            let mut checklist = self.internal.agent_conn.checklist.lock().await;
-            *checklist = vec![];
-        }
-
         self.internal.set_selected_pair(None).await;
         self.internal.delete_all_candidates().await;
+        // Finish invalidating the old generation before clearing the pairs.
+        // A concurrent add must either precede this clear or see the new generation.
+        self.internal.agent_conn.checklist.lock().await.clear();
         self.internal.start().await;
 
         // Restart is used by NewAgent. Accept/Connect should be used to move to checking

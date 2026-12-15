@@ -154,14 +154,20 @@ pub(super) fn resize_direction(pointer: Pos2, window: Rect, grip: f32) -> Option
 
 /// Cursor e pedido de redimensionar nas bordas. Depois de desenhar a tela, para o cursor
 /// da borda valer sobre o dos controles.
-pub(super) fn resize_edges(ui: &Ui, maximized: bool) {
+pub(super) fn resize_edges(ui: &Ui, maximized: bool, scrollbar: Option<Rect>) {
     if maximized {
         return;
     }
     let window = ui.ctx().content_rect();
+    if let Some(bar) = scrollbar {
+        // A área de arraste impede que o egui entregue à barra um clique bem ao lado dela.
+        let edge = Rect::from_x_y_ranges(bar.right()..=window.right(), bar.y_range());
+        ui.interact(edge, ui.make_persistent_id("resize-next-to-scrollbar"), Sense::drag());
+    }
     let (pointer, pressed) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed()));
-    let Some(direction) =
-        pointer.and_then(|pointer| resize_direction(pointer, window, RESIZE_GRIP))
+    let Some(direction) = pointer
+        .filter(|&pointer| scrollbar.is_none_or(|bar| !bar.contains(pointer)))
+        .and_then(|pointer| resize_direction(pointer, window, RESIZE_GRIP))
     else {
         return;
     };

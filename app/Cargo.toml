@@ -7,7 +7,24 @@ license = "MIT"
 description = "Streamer leve para Keep: escolha a tela e quais apps saem no Ã¡udio."
 publish = false
 
+[features]
+continuity = []
+capacity-probe = ["continuity"]
+standby = ["capacity-probe", "webrtc-sctp/keep-pending"]
+
+[dev-dependencies]
+# Contagem UDP da bancada local em processo de teste isolado.
+webrtc-ice = { version = "0.17.3", features = ["keep-wire-test"] }
+# Preservar valores calculados no Edge quando o relatório atravessa o libtest.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[dev-dependencies.windows]
+version = "0.62"
+features = ["Win32_System_Performance", "Win32_UI_HiDpi", "Win32_System_JobObjects"]
+
 [dependencies]
+# A fila de controle precisa sobreviver ao cancelamento também sem extensões v1.
+webrtc-sctp = { version = "0.17.3", features = ["keep-control"] }
 anyhow = "1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 flate2 = "1"
@@ -29,6 +46,7 @@ tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 toml = "1"
 ureq = { version = "3.5", default-features = false, features = ["json", "native-tls"] }
 webrtc = "0.17.3"
+async-trait = "0.1"
 windows-core = "0.62"
 # A mesma do eframe: só para desligar a sombra da janela sem barra (veja `ui/frame.rs`).
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
@@ -79,6 +97,9 @@ features = [
 # CorreÃ§Ã£o para o Windows; veja vendor/webrtc-ice/KEEP.md.
 [patch.crates-io]
 webrtc-ice = { path = "vendor/webrtc-ice" }
+webrtc-mdns = { path = "vendor/webrtc-mdns" }
+# Controle da rota e cancelamento de mensagens curtas. Ver vendor/webrtc-sctp/KEEP.md.
+webrtc-sctp = { path = "vendor/webrtc-sctp" }
 
 [profile.release]
 codegen-units = 1

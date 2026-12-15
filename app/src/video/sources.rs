@@ -31,6 +31,8 @@ pub enum SourceId {
     Window(isize),
     /// Imagem gerada, usada em diagnósticos.
     TestPattern,
+    #[cfg(test)]
+    FhdPattern,
 }
 
 impl SourceId {
@@ -57,6 +59,8 @@ impl SourceId {
                 !unsafe { GetMonitorInfoW(HMONITOR(handle as *mut _), &mut info) }.as_bool()
             }
             Self::TestPattern => false,
+            #[cfg(test)]
+            Self::FhdPattern => false,
         }
     }
 }
@@ -79,6 +83,8 @@ impl Source {
             SourceId::Monitor(_) => monitors(),
             SourceId::Window(_) => windows(),
             SourceId::TestPattern => return true,
+            #[cfg(test)]
+            SourceId::FhdPattern => return true,
         };
         current.iter().any(|source| self.matches_capture(source))
     }
@@ -89,6 +95,8 @@ impl Source {
                 SourceId::Monitor(_) => self.monitor_device == source.monitor_device,
                 SourceId::Window(_) => self.app == source.app && self.title == source.title,
                 SourceId::TestPattern => true,
+                #[cfg(test)]
+                SourceId::FhdPattern => true,
             }
     }
 

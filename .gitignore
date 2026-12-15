@@ -2,5 +2,6 @@
 /dist/
 *.log
 *.wav
+!/app/assets/sound/*.wav
 .dev.vars
 .env

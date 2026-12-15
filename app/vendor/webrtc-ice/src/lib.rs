@@ -6,6 +6,8 @@ pub mod candidate;
 pub mod control;
 mod error;
 pub mod external_ip_mapper;
+#[cfg(feature = "keep-wire-test")]
+pub mod keep_wire;
 pub mod mdns;
 pub mod network_type;
 pub mod priority;

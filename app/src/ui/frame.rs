@@ -4,21 +4,26 @@
 //! e aceita os cantos retos; a borda desenhada dentro da janela (veja [`paint_border`])
 //! é igual nas duas versões do Windows.
 
-use std::ffi::c_void;
+use std::{cell::Cell, ffi::c_void, rc::Rc};
 
 use eframe::egui::{self, Color32, LayerId, Order, Stroke, StrokeKind};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute},
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
-            SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                ChangeWindowMessageFilterEx, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL,
+                IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MSGFLT_ALLOW, RegisterWindowMessageW,
+                SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, WM_NCDESTROY,
+                WM_SETICON,
+            },
         },
     },
-    core::PCWSTR,
+    core::{PCWSTR, w},
 };
 
 use super::theme::{ACCENT, BORDER_STEEL};
@@ -82,6 +87,68 @@ pub(super) fn paint_border(ui: &egui::Ui, focused: bool) {
     let painter = overlay(ui);
     let color = border_color(focused);
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+}
+
+/// O Explorer avisa o HWND principal quando for possível aplicar um selo no seu botão.
+pub(super) struct TaskbarButton {
+    window: HWND,
+    signal: Rc<TaskbarSignal>,
+}
+
+struct TaskbarSignal {
+    message: u32,
+    changed: Cell<bool>,
+}
+
+impl TaskbarButton {
+    pub(super) fn watch(handle: isize) -> Option<Self> {
+        let window = HWND(handle as *mut _);
+        let message = unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) };
+        if message == 0 {
+            return None;
+        }
+        let signal = Rc::new(TaskbarSignal { message, changed: Cell::new(false) });
+        // SAFETY: o callback fica na thread da janela. O Rc mantém os dados vivos
+        // até retirarmos o callback em Drop ou WM_NCDESTROY.
+        unsafe {
+            let _ = ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None);
+            if !SetWindowSubclass(window, Some(watch_taskbar), 1, Rc::as_ptr(&signal) as usize)
+                .as_bool()
+            {
+                return None;
+            }
+        }
+        Some(Self { window, signal })
+    }
+
+    pub(super) fn recreated(&self) -> bool {
+        self.signal.changed.replace(false)
+    }
+}
+
+impl Drop for TaskbarButton {
+    fn drop(&mut self) {
+        // A mesma thread que instalou o callback, antes de liberar o ponteiro que ele usa.
+        let _ = unsafe { RemoveWindowSubclass(self.window, Some(watch_taskbar), 1) };
+    }
+}
+
+unsafe extern "system" fn watch_taskbar(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    // SAFETY: `data` é o ponteiro do Rc mantido por TaskbarButton enquanto observado.
+    let signal = unsafe { &*(data as *const TaskbarSignal) };
+    if message == signal.message {
+        signal.changed.set(true);
+    } else if message == WM_NCDESTROY {
+        let _ = unsafe { RemoveWindowSubclass(window, Some(watch_taskbar), id) };
+    }
+    unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
 
 /// Dá à janela os ícones do executável (recurso 1) nos tamanhos do sistema: o grande para

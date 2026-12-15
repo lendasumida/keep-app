@@ -269,8 +269,13 @@ impl Candidate for CandidateBase {
     async fn write_to(&self, raw: &[u8], dst: &(dyn Candidate + Send + Sync)) -> Result<usize> {
         let n = if let Some(conn) = &self.conn {
             let addr = dst.addr();
-            conn.send_to(raw, addr).await?
+            let result = conn.send_to(raw, addr).await;
+            #[cfg(feature = "keep-wire-test")]
+            crate::keep_wire::METER.sent(self, dst, raw.len(), result.as_ref().ok().copied());
+            result?
         } else {
+            #[cfg(feature = "keep-wire-test")]
+            crate::keep_wire::METER.failed_send();
             0
         };
         self.seen(true);

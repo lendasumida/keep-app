@@ -18,12 +18,15 @@ const MAX_LINES: u32 = 20_000;
 struct FileLog {
     file: Mutex<(File, u32)>,
     started: Instant,
+    video_diagnostics: bool,
 }
 
 impl Log for FileLog {
     fn enabled(&self, metadata: &Metadata) -> bool {
         let target = metadata.target();
-        let limit = if target.starts_with("keep") {
+        let limit = if self.video_diagnostics && target == "keep::video_diagnostics" {
+            Level::Debug
+        } else if target.starts_with("keep") {
             Level::Info
         } else if NOISY.iter().any(|name| target.starts_with(name)) {
             Level::Error
@@ -69,9 +72,11 @@ pub fn init() {
     let Ok(file) = config::data_dir().and_then(|dir| Ok(open_log(&dir)?)) else {
         return;
     };
-    let logger = FileLog { file: Mutex::new((file, 0)), started: Instant::now() };
+    let video_diagnostics = std::env::var_os("KEEP_VIDEO_DIAGNOSTICS").is_some();
+    let logger =
+        FileLog { file: Mutex::new((file, 0)), started: Instant::now(), video_diagnostics };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
-        log::set_max_level(LevelFilter::Info);
+        log::set_max_level(if video_diagnostics { LevelFilter::Debug } else { LevelFilter::Info });
         let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         log::info!("Keep {} iniciado em {unix}", env!("CARGO_PKG_VERSION"));
         let default = std::panic::take_hook();
@@ -148,8 +153,11 @@ mod tests {
     #[test]
     fn a_missing_fallback_glyph_is_not_written_but_a_broken_font_is() {
         let dir = test_dir();
-        let logger =
-            FileLog { file: Mutex::new((open_log(&dir).unwrap(), 0)), started: Instant::now() };
+        let logger = FileLog {
+            file: Mutex::new((open_log(&dir).unwrap(), 0)),
+            started: Instant::now(),
+            video_diagnostics: false,
+        };
         let target = "epaint::text::font_provider";
         logger.log(
             &Record::builder()
@@ -172,5 +180,24 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(!output.contains("❖"));
         assert!(output.contains("Failed to parse font"));
+    }
+
+    #[test]
+    fn debug_video_diagnostics_requires_opt_in_and_leaves_other_debug_logs_off() {
+        let dir = test_dir();
+        let mut logger = FileLog {
+            file: Mutex::new((open_log(&dir).unwrap(), 0)),
+            started: Instant::now(),
+            video_diagnostics: false,
+        };
+        let diagnostic =
+            Record::builder().target("keep::video_diagnostics").level(Level::Debug).build();
+        let unrelated = Record::builder().target("keep::session").level(Level::Debug).build();
+        assert!(!logger.enabled(diagnostic.metadata()));
+        logger.video_diagnostics = true;
+        assert!(logger.enabled(diagnostic.metadata()));
+        assert!(!logger.enabled(unrelated.metadata()));
+        drop(logger);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

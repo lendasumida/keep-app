@@ -15,33 +15,31 @@ use eframe::egui::{
 };
 use keep::{
     audio::sessions::AudioApp,
-    config::{AudioMode, AudioSelection, Config, MAX_VOLUME, Resolution},
-    session::{Phase, Status},
+    config::{AudioMode, AudioSelection, Config, Resolution},
+    session::{Phase, Status, VPS_CEILING_KBPS},
 };
 
 use super::{
     KeepApp, Screen, StartWarning, Stream,
-    assets::{PixelAssets, PixelIcon},
+    assets::PixelIcon,
     screen_notice,
     sidebar::PHOTO,
     status_color,
     view::FOOTER_MARGIN,
     widgets::{
-        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, GREEN, GREEN_DARK, INK, LIVE_LED,
-        LIVE_STRIP, PIXEL_RADIUS, RED, RED_DARK, SURFACE_ELEVATED, SURFACE_SUNKEN, TEXT_MUTED,
-        TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text, broadcast_button,
-        cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box, paint_sprite,
-        pixel_avatar, pixel_button, pixel_fader, pixel_font, pixel_icon_button, pixel_segmented,
-        pixel_text, pixel_toggle, section, segmented_vu_meter, toggle_chip, watching,
+        ACCENT, ACCENT_DARK, ACCENT_GLOW, BORDER_STEEL, GREEN, GREEN_DARK, ICON_BUTTON, INK,
+        LIVE_LED, LIVE_STRIP, PIXEL_RADIUS, RED, RED_DARK, SECTION_GAP, SURFACE_ELEVATED,
+        SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text,
+        broadcast_button, cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box,
+        paint_sprite, pixel_avatar, pixel_button, pixel_font, pixel_icon_button, pixel_segmented,
+        pixel_text, section, segmented_vu_meter, toggle_chip, watching,
     },
     window_label,
 };
 
 /// Altura mínima da lista de programas; abaixo disso, é a tela que rola.
 const APPS_MIN_HEIGHT: f32 = 120.0;
-/// Altura das linhas de volume e microfone.
-const AUDIO_ROW: f32 = 26.0;
-/// O que sobra abaixo delas: a folga do recorte da rolagem.
+/// Folga abaixo da lista, para o recorte da rolagem.
 const AUDIO_BOTTOM: f32 = 4.0;
 const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
 
@@ -186,7 +184,8 @@ impl KeepApp {
             let previous = self.source;
             let mut refresh = false;
             let mut chose_monitor = false;
-            ui.horizontal(|ui| {
+            let row = vec2(ui.available_width(), ICON_BUTTON);
+            ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
                 // Reserva o botão de atualizar; o seletor nunca passa do que sobra.
                 let width = (ui.available_width() - 42.0).max(60.0);
                 let full_title = title.clone();
@@ -248,7 +247,6 @@ impl KeepApp {
             if refresh {
                 self.refresh_sources();
             }
-            // O resumo da qualidade já diz se a imagem está esticada.
             self.quality_section(ui);
             // A troca durante a live só vale depois que a captura a confirma.
             if matches!(self.stream, Stream::Live(_)) && !self.source_choices.is_empty() {
@@ -268,6 +266,18 @@ impl KeepApp {
         let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
         // No ar, o resumo dá lugar ao que está sendo enviado.
         let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
+        let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
+        let description = match &self.stream {
+            Stream::Live(session) if vps => {
+                let active = session.quality().1;
+                let format = sent.as_ref().map_or_else(
+                    || format!("{} · {} fps", active.resolution.label(), active.fps),
+                    |s| format!("{}×{} · {} fps", s.video.width, s.video.height, s.video.fps),
+                );
+                format!("{format} · até {}", megabits(active.max_bitrate_kbps as f32 / 1000.))
+            }
+            _ => sent.as_ref().map_or_else(|| summary(&self.config), live_summary),
+        };
         ui.add_space(2.0);
         ui.scope(|ui| {
             let row = ui
@@ -283,8 +293,7 @@ impl KeepApp {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0 + ui.spacing().item_spacing.x);
                         let text =
-                            sent.as_ref().map_or_else(|| summary(&self.config), live_summary);
-                        let text = RichText::new(text).font(mono_font(12.0)).color(TEXT_SECONDARY);
+                            RichText::new(&description).font(mono_font(12.0)).color(TEXT_SECONDARY);
                         // O selo vem depois dos números; eles é que cortam.
                         ui.scope(|ui| {
                             ui.set_max_width((ui.available_width() - 40.0).max(0.0));
@@ -309,14 +318,21 @@ impl KeepApp {
                 .response
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             row.widget_info(|| {
-                let name = format!("Qualidade: {}", summary(&self.config));
+                let name = format!("Qualidade: {description}");
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name)
             });
             focus_ring(ui, &row, row.rect, CornerRadius::same(PIXEL_RADIUS));
             if row.clicked() {
                 state.toggle(ui);
             }
-            state.show_body_unindented(ui, |ui| self.quality_options(ui));
+            state.show_body_unindented(ui, |ui| {
+                if let Some(status) = &sent
+                    && !vps
+                {
+                    profile_details(ui, status);
+                }
+                self.quality_options(ui);
+            });
         });
         state.store(ui.ctx());
     }
@@ -324,66 +340,100 @@ impl KeepApp {
     fn quality_options(&mut self, ui: &mut Ui) {
         ui.separator();
         let idle = matches!(self.stream, Stream::Idle) && !self.is_live_or_preview();
+        let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
+        let live = match &self.stream {
+            Stream::Live(session) => Some(session.quality()),
+            _ => None,
+        };
+        let applying = live.is_some_and(|(wanted, active)| wanted != active);
+        let editable = idle || (live.is_some() && !applying);
+        let mut quality = live.map_or_else(
+            || keep::video::pipeline::VideoQuality {
+                resolution: self.config.resolution,
+                fps: self.config.fps,
+                max_bitrate_kbps: self.config.max_bitrate_kbps,
+            },
+            |(wanted, _)| self.quality_draft.unwrap_or(wanted),
+        );
         egui::Grid::new("quality-grid").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
             ui.label(body_text("Resolução", 13.0, TEXT_SECONDARY));
-            ui.add_enabled_ui(idle, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
                 let res_opts = [
                     (Resolution::P720, "720p"),
                     (Resolution::P1080, "1080p"),
                     (Resolution::Source, "Original"),
                 ];
-                pixel_segmented(ui, "Resolução", &mut self.config.resolution, &res_opts);
+                pixel_segmented(ui, "Resolução", &mut quality.resolution, &res_opts);
             });
             ui.end_row();
 
             ui.label(body_text("Fluidez", 13.0, TEXT_SECONDARY));
-            ui.add_enabled_ui(idle, |ui| {
+            ui.add_enabled_ui(editable, |ui| {
                 let fps_opts = [(30u32, "30 fps"), (60u32, "60 fps")];
-                pixel_segmented(ui, "Fluidez", &mut self.config.fps, &fps_opts);
+                pixel_segmented(ui, "Fluidez", &mut quality.fps, &fps_opts);
             });
             ui.end_row();
 
-            // Fora do bloqueio: dá para trocar com a transmissão no ar.
-            ui.label(body_text("Imagem", 13.0, TEXT_SECONDARY));
+            let label = if vps { "Limite da VPS" } else { "Limite" };
+            let limit = ui.label(body_text(label, 13.0, TEXT_SECONDARY));
             ui.horizontal(|ui| {
-                let img_opts = [(false, "Original"), (true, "Esticada (16:9)")];
-                pixel_segmented(ui, "Imagem", &mut self.config.stretch, &img_opts);
-                help(
-                    ui,
-                    "Esticada: jogos em 4:3 ou 5:4 preenchem a tela de quem assiste. \
-                     Dá para trocar durante a transmissão.",
-                );
-            });
-            ui.end_row();
-
-            let limit = ui.label(body_text("Limite", 13.0, TEXT_SECONDARY));
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(idle, |ui| {
-                    let mut mbps = self.config.max_bitrate_kbps as f32 / 1000.0;
-                    let slider = egui::Slider::new(&mut mbps, 1.5..=20.0)
+                ui.add_enabled_ui(editable, |ui| {
+                    let mut mbps = quality.max_bitrate_kbps as f32 / 1000.0;
+                    let max = if vps { VPS_CEILING_KBPS as f32 / 1000.0 } else { 20.0 };
+                    let slider = egui::Slider::new(&mut mbps, 1.5..=max)
                         .step_by(0.5)
                         .custom_formatter(|value, _| megabits(value as f32))
                         .custom_parser(parse_megabits);
                     if ui.add(slider).labelled_by(limit.id).changed() {
-                        self.config.max_bitrate_kbps = (mbps * 1000.0) as u32;
+                        quality.max_bitrate_kbps = (mbps * 1000.0) as u32;
                     }
                 });
-                help(
-                    ui,
+                let tip = if vps {
+                    "O limite de envio para a VPS vale só para esta transmissão."
+                } else {
                     "O máximo de envio do vídeo para cada pessoa. Diminua se o ping do jogo \
-                     subir durante a transmissão. Com alguém assistindo pela retransmissão da \
-                     Cloudflare, o vídeo fica em no máximo 8 Mbps para todos.",
-                );
+                     subir durante a transmissão. O perfil que usa retransmissão (TURN) \
+                     fica limitado a 8 Mbps."
+                };
+                help(ui, tip);
             });
             ui.end_row();
         });
-        if !idle {
-            ui.add_space(4.0);
-            ui.label(body_text(
-                "Pare a transmissão para mudar resolução, fluidez e limite.",
-                12.0,
-                TEXT_MUTED,
-            ));
+        if let (Stream::Live(session), Some((_, active))) = (&self.stream, live) {
+            let changed = quality != active;
+            let applied = ui
+                .horizontal(|ui| {
+                    let clicked = ui
+                        .add_enabled_ui(changed && !applying, |ui| {
+                            pixel_button(
+                                ui,
+                                &self.assets,
+                                None,
+                                "Aplicar",
+                                ACCENT,
+                                ACCENT_DARK,
+                                vec2(88.0, 28.0),
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    if applying {
+                        ui.spinner();
+                        ui.label(body_text("Aplicando qualidade…", 12.0, TEXT_MUTED));
+                    }
+                    clicked
+                })
+                .inner;
+            if applied {
+                session.set_quality(quality);
+                self.quality_draft = None;
+            } else if !applying {
+                self.quality_draft = changed.then_some(quality);
+            }
+        } else if idle {
+            self.config.resolution = quality.resolution;
+            self.config.fps = quality.fps;
+            self.config.max_bitrate_kbps = quality.max_bitrate_kbps;
         }
     }
 
@@ -436,27 +486,31 @@ impl KeepApp {
                 );
             }
 
-            // Os modos dividem a mesma área elástica: o que vem depois dela não muda de
-            // lugar ao trocar o modo.
-            let spacing = ui.spacing().item_spacing.y;
-            let below = 2.0 * (AUDIO_ROW + spacing) + AUDIO_BOTTOM;
-            let height = (visible_bottom - ui.cursor().top() - below).max(APPS_MIN_HEIGHT);
-            let (area, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-            let mut content = ui.new_child(egui::UiBuilder::new().max_rect(area));
-            content.shrink_clip_rect(area.expand(2.0));
-            let ui_area = &mut content;
+            if audio.programs_muted && audio.mode != AudioMode::Off {
+                ui.colored_label(YELLOW, "O som dos programas está desligado na barra lateral.");
+            }
+
             match audio.mode {
-                AudioMode::Apps => app_mixer_list(ui_area, apps, audio),
+                AudioMode::Apps => {
+                    let bottom_spacing = AUDIO_BOTTOM + SECTION_GAP + ui.spacing().item_spacing.y;
+                    let height =
+                        (visible_bottom - ui.cursor().top() - bottom_spacing).max(APPS_MIN_HEIGHT);
+                    let (area, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+                    let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                    list.shrink_clip_rect(area.expand(2.0));
+                    app_mixer_list(&mut list, apps, audio);
+                }
                 AudioMode::SystemExcept => {
-                    ui_area.horizontal(|ui| {
+                    let size = vec2(ui.available_width(), 26.0);
+                    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                         ui.label(body_text("Deixar de fora", 13.0, TEXT_SECONDARY));
                         let selected = audio
                             .except
                             .as_deref()
                             .map_or_else(|| "Escolha o app".to_owned(), AudioApp::display_name);
                         ui.scope(|ui| {
-                            ui.set_max_width(ui.available_width().max(60.0));
+                            ui.set_max_width(ui.available_width());
                             ComboBox::from_id_salt("except")
                                 .truncate()
                                 .selected_text(&selected)
@@ -475,7 +529,7 @@ impl KeepApp {
                     });
                 }
                 AudioMode::System => {
-                    ui_area.label(body_text(
+                    ui.label(body_text(
                         "Inclui a chamada do Discord: quem assiste na call se ouve de volta.",
                         12.5,
                         YELLOW,
@@ -484,44 +538,11 @@ impl KeepApp {
                 AudioMode::Off => {}
             }
             if audio.mode == AudioMode::Off && !audio.microphone {
-                ui_area.colored_label(
+                ui.colored_label(
                     YELLOW,
                     "Sem som de apps e sem microfone: a transmissão fica sem som.",
                 );
             }
-
-            // Vale para tudo o que sai na transmissão, programas e microfone juntos.
-            audio_row(ui, &self.assets, PixelIcon::Speaker, "Transmissão", |ui| {
-                let width = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(40.0);
-                ui.scope(|ui| {
-                    ui.set_max_width(width);
-                    pixel_fader(
-                        ui,
-                        &mut audio.volume,
-                        0..=MAX_VOLUME,
-                        Some(100),
-                        "Volume da transmissão",
-                    )
-                    .on_hover_text(
-                        "Ajusta tudo o que quem assiste ouve, inclusive o microfone se ele \
-                         estiver ligado. O som no seu computador não muda.",
-                    );
-                });
-                let vol_color = if audio.volume > 100 { YELLOW } else { TEXT_PRIMARY };
-                ui.label(
-                    RichText::new(format!("{}%", audio.volume))
-                        .font(mono_font(13.0))
-                        .strong()
-                        .color(vol_color),
-                );
-            });
-            let mic_icon = if audio.microphone { PixelIcon::MicOn } else { PixelIcon::MicOff };
-            audio_row(ui, &self.assets, mic_icon, "Microfone", |ui| {
-                pixel_toggle(ui, &mut audio.microphone, "Incluir meu microfone", GREEN);
-                let (state, color) =
-                    if audio.microphone { ("ligado", GREEN) } else { ("desligado", TEXT_MUTED) };
-                ui.label(body_text(state, 12.5, color));
-            });
         });
     }
 
@@ -720,7 +741,7 @@ impl KeepApp {
             // Só no ar: ao reconectar, a plateia anterior ainda não voltou.
             if status.phase == Phase::Live && !link.starts_with(keep::whip::ORIGIN) {
                 // O espaço desta fonte é estreito demais ao lado dos algarismos: vão dois.
-                let text = format!("· {}", audience(status.viewers.len(), status.connected))
+                let text = format!("· {}", audience(status.viewers.len(), active_copies(status)))
                     .replace(' ', "  ");
                 let text = body_text(text, 13.0, TEXT_SECONDARY);
                 let people = ui.add(egui::Label::new(text).truncate().selectable(false));
@@ -752,8 +773,9 @@ impl KeepApp {
                 ui.label(body_text("Link copiado", 12.0, GREEN));
             }
             let level = status.audio_level.clamp(0.0, 1.0).sqrt();
-            let active_audio = self.config.audio.volume > 0
-                && (self.config.audio.microphone || self.config.audio.mode != AudioMode::Off);
+            let audio = &self.config.audio;
+            let active_audio = (audio.microphone && audio.microphone_volume > 0)
+                || (!audio.programs_muted && audio.mode != AudioMode::Off && audio.volume > 0);
             segmented_vu_meter(ui, level, active_audio);
         });
         ui.add_space(4.0);
@@ -880,7 +902,7 @@ fn app_mixer_list(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
     // O aviso reserva o pé da área; a lista fica com o resto.
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if audio.apps.is_empty() {
-            ui.colored_label(YELLOW, "Nenhum app marcado: a transmissão fica sem som.");
+            ui.colored_label(YELLOW, "Nenhum app marcado para transmitir som.");
         }
         ui.with_layout(Layout::top_down(Align::Min), |ui| app_box(ui, apps, audio));
     });
@@ -1022,31 +1044,6 @@ fn paint_mini_eq(ui: &Ui, rect: Rect) {
     }
 }
 
-/// Linha fixa da seção de áudio: ícone, nome numa coluna e o controle.
-fn audio_row(
-    ui: &mut Ui,
-    assets: &PixelAssets,
-    icon: PixelIcon,
-    label: &str,
-    control: impl FnOnce(&mut Ui),
-) {
-    let size = vec2(ui.available_width(), AUDIO_ROW);
-    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-        ui.set_min_size(size);
-        let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-        paint_sprite(ui, rect, assets.icon(icon), Color32::WHITE);
-        ui.allocate_ui_with_layout(
-            vec2(86.0, AUDIO_ROW),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_min_width(86.0);
-                ui.label(body_text(label, 13.0, TEXT_SECONDARY));
-            },
-        );
-        control(ui);
-    });
-}
-
 fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -1065,7 +1062,23 @@ fn format_elapsed(started: u64, now: u64) -> String {
 
 #[cfg(debug_assertions)]
 fn preview_live_status() -> Status {
+    use keep::session::ProfileStatus;
     let mut status = Status {
+        profiles: Some([
+            ProfileStatus {
+                copies: 2,
+                measured_kbps: Some(7900),
+                target_kbps: 8000,
+                ..Default::default()
+            },
+            ProfileStatus {
+                copies: 1,
+                measured_kbps: Some(1850),
+                target_kbps: 2000,
+                turn: 1,
+                unknown: 0,
+            },
+        ]),
         phase: Phase::Live,
         viewers: vec!["Ana".into(), "Bruno".into(), "Caio".into()],
         connected: 3,
@@ -1108,12 +1121,18 @@ fn audience(viewers: usize, connected: u32) -> String {
     }
 }
 
+fn active_copies(status: &Status) -> u32 {
+    status.profiles.map_or(0, |[main, light]| main.copies + light.copies)
+}
+
 /// Os avisos da transmissão, do mais importante ao menos.
 fn live_warnings(status: &Status) -> Vec<&str> {
     let video = &status.video;
     let software = (!video.hardware && video.width > 0).then_some(SOFTWARE_ENCODER);
     [
         video.problem.as_deref(),
+        (status.profiles.is_some() && status.connected > active_copies(status))
+            .then_some("Vídeo indisponível para parte da sala."),
         video.notice,
         status.audio_problem.as_deref(),
         video.switch_problem,
@@ -1134,11 +1153,47 @@ fn more_warnings(extra: usize) -> Option<String> {
     }
 }
 
-/// Tamanho, fluidez e limite do vídeo que está sendo enviado.
+/// Tamanho, fluidez e taxa medida do perfil principal.
 fn live_summary(status: &Status) -> String {
     let video = &status.video;
-    let sent = format!("{:.1}", status.bitrate_kbps as f32 / 1000.0).replace('.', ",");
-    format!("{}×{} · {} fps · {sent} Mbps", video.width, video.height, video.fps)
+    let rate = status.profiles.and_then(|p| p[0].measured_kbps);
+    format!(
+        "{}×{} · {} fps · {}",
+        video.width,
+        video.height,
+        video.fps,
+        display_rate(rate.map(u64::from))
+    )
+}
+
+fn display_rate(kbps: Option<u64>) -> String {
+    kbps.map_or_else(|| "—".into(), |rate| megabits(rate as f32 / 1000.))
+}
+
+fn profile_summary(status: &Status) -> String {
+    let Some([main, light]) = status.profiles else {
+        return "Aguardando métricas de vídeo…".into();
+    };
+    let line = |name: &str, p: keep::session::ProfileStatus, parallel: u32| {
+        let count = p.copies.saturating_add(parallel);
+        let copies = if count == 1 { "cópia" } else { "cópias" };
+        let extra = if parallel > 0 { format!(" ({parallel} em paralelo)") } else { String::new() };
+        let measured = display_rate(p.measured_kbps.map(u64::from));
+        let target = display_rate((p.target_kbps != 0).then_some(u64::from(p.target_kbps)));
+        format!("{name}: {count} {copies}{extra}\n{measured} · alvo {target}")
+    };
+    format!(
+        "Taxa medida no codificador\n{}\n{}\nTURN: {} · rota desconhecida: {}\nVídeo estimado: {}\nSem áudio ou overhead de rede.",
+        line("Principal", main, 0),
+        line("Leve", light, status.parallel_light_copies),
+        main.turn + light.turn,
+        main.unknown + light.unknown,
+        display_rate(status.estimated_video_kbps())
+    )
+}
+
+fn profile_details(ui: &mut Ui, status: &Status) {
+    ui.add(egui::Label::new(body_text(profile_summary(status), 12., TEXT_SECONDARY)).wrap());
 }
 
 /// "7,5 Mbps", sem casas quando o valor é inteiro.
@@ -1154,16 +1209,12 @@ fn parse_megabits(text: &str) -> Option<f64> {
 
 /// O que a linha "Qualidade" mostra fechada.
 fn summary(config: &Config) -> String {
-    let mut text = format!(
+    format!(
         "{} · {} fps · até {}",
         config.resolution.label(),
         config.fps,
         megabits(config.max_bitrate_kbps as f32 / 1000.0)
-    );
-    if config.stretch {
-        text.push_str(" · esticada");
-    }
-    text
+    )
 }
 
 #[cfg(test)]
@@ -1171,21 +1222,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_limit_and_volume_sliders_have_names_in_the_accessibility_tree() {
+    fn the_limit_slider_has_a_name_in_the_accessibility_tree() {
         use crate::ui::widgets::tests::frame;
         use eframe::egui::accesskit::Role;
 
         let mut app = crate::ui::test_support::app_without_tasks();
         let context = egui::Context::default();
-        let output = frame(&context, &[], |ui| {
-            app.quality_options(ui);
-            app.audio_section(ui);
-        });
+        let output = frame(&context, &[], |ui| app.quality_options(ui));
         let update = output.platform_output.accesskit_update.unwrap();
-        // O volume se chama pelo próprio controle: o texto à vista é só “Transmissão”.
-        assert!(update.nodes.iter().any(|(_, node)| {
-            node.role() == Role::Slider && node.label() == Some("Volume da transmissão")
-        }));
         {
             let name = "Limite";
             let id = update
@@ -1280,6 +1324,23 @@ mod tests {
     }
 
     #[test]
+    fn modes_without_an_app_list_only_reserve_the_height_of_their_controls() {
+        use crate::ui::widgets::tests::frame;
+
+        let context = egui::Context::default();
+        let mut app = crate::ui::test_support::app_without_tasks();
+        for mode in [AudioMode::SystemExcept, AudioMode::System, AudioMode::Off] {
+            app.config.audio.mode = mode;
+            frame(&context, &[], |ui| {
+                let top = ui.cursor().top();
+                app.audio_section(ui);
+                let height = ui.cursor().top() - top;
+                assert!(height < 150.0, "{mode:?}: reservou uma lista de {height} pontos");
+            });
+        }
+    }
+
+    #[test]
     fn playing_apps_come_first_then_marked_then_the_rest_each_alphabetical() {
         let app = |exe: &str, playing| AudioApp { exe: exe.to_owned(), playing };
         let apps = [
@@ -1329,6 +1390,23 @@ mod tests {
         }
         assert_eq!(parse_megabits("muito"), None);
         assert_eq!(parse_megabits(""), None);
+    }
+
+    #[test]
+    fn live_quality_offers_an_apply_button() {
+        use crate::ui::widgets::tests::{frame, labels};
+        use keep::{session::Session, video::sources::SourceId};
+
+        let mut app = crate::ui::test_support::app_without_tasks();
+        app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
+        let output = frame(&egui::Context::default(), &[], |ui| app.quality_options(ui));
+        let names = labels(&output);
+        assert!(names.iter().any(|name| name == "Aplicar"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name == "Imagem" || name.contains("Esticada")),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|name| name.contains("Pare a transmissão")));
     }
 
     #[test]
@@ -1398,17 +1476,103 @@ mod tests {
         status.video.height = 1080;
         status.video.fps = 60;
         status.video.encoder = "NVIDIA H.264 Encoder MFT".to_owned();
-        assert_eq!(live_summary(&status), "1920×1080 · 60 fps · 7,9 Mbps");
+        assert_eq!(live_summary(&status), "1920×1080 · 60 fps · —");
+    }
+
+    #[test]
+    fn profile_summary_connected_without_copy() {
+        let status =
+            Status { connected: 1, profiles: Some(Default::default()), ..Default::default() };
+        assert!(live_warnings(&status).contains(&"Vídeo indisponível para parte da sala."));
+    }
+
+    #[test]
+    fn profile_summary_shows_parallel_traffic_without_counting_another_person() {
+        let mut status = Status {
+            connected: 3,
+            parallel_light_copies: 1,
+            profiles: Some(Default::default()),
+            ..Default::default()
+        };
+        let p = status.profiles.as_mut().unwrap();
+        p[0].copies = 2;
+        p[0].measured_kbps = Some(12000);
+        p[1].measured_kbps = Some(2000);
+        let text = profile_summary(&status);
+        assert!(text.contains("Leve: 1 cópia (1 em paralelo)"), "{text}");
+        assert!(text.contains("Vídeo estimado: 26 Mbps"));
+        assert_eq!(active_copies(&status), 2);
+        assert!(live_warnings(&status).contains(&"Vídeo indisponível para parte da sala."));
+        status.connected = 2;
+        assert!(!live_warnings(&status).contains(&"Vídeo indisponível para parte da sala."));
+        status.parallel_light_copies = 0;
+        assert!(!profile_summary(&status).contains("em paralelo"));
+    }
+
+    #[test]
+    fn profile_summary_distinguishes_upload() {
+        let mut status = Status::default();
+        assert!(profile_summary(&status).contains("Aguardando"));
+        let profiles = status.profiles.insert(Default::default());
+        profiles[0].copies = 3;
+        profiles[0].target_kbps = 12000;
+        profiles[0].measured_kbps = Some(10000);
+        profiles[0].unknown = 1;
+        profiles[1].copies = 1;
+        profiles[1].turn = 1;
+        assert!(profile_summary(&status).contains("Vídeo estimado: —"));
+        status.profiles.as_mut().unwrap()[1].measured_kbps = Some(2000);
+        let summary = profile_summary(&status);
+        assert!(summary.contains("Vídeo estimado: 32 Mbps"));
+        assert!(summary.contains("10 Mbps · alvo 12 Mbps"));
+        assert!(summary.contains("TURN: 1 · rota desconhecida: 1"));
+        assert!(live_summary(&status).ends_with("10 Mbps"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn profile_summary_narrow_high_scale() {
+        for scale in [1., 2.] {
+            let mut app = crate::ui::test_support::app_without_tasks();
+            app.preview_live = true;
+            let ctx = app.mailbox.context.clone();
+            crate::ui::theme::theme(&ctx);
+            ctx.all_styles_mut(|s| s.animation_time = 0.);
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300., 600.))),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point =
+                Some(scale);
+            let mut out = ctx.run_ui(input, |ui| {
+                let id = ui.make_persistent_id("quality");
+                CollapsingState::load_with_default_open(ui.ctx(), id, true).store(ui.ctx());
+                app.quality_section(ui);
+            });
+            out.textures_delta.clear();
+            assert_eq!(out.pixels_per_point, scale);
+            let mut labels = Vec::new();
+            for shape in &out.shapes {
+                if let Shape::Text(t) = &shape.shape {
+                    labels.push(t.galley.text());
+                    for row in &t.galley.rows {
+                        let rect = row.rect().translate(t.pos.to_vec2());
+                        assert!(shape.clip_rect.expand(1.).contains_rect(rect), "{rect:?}");
+                    }
+                }
+            }
+            assert!(labels.contains(&"GPU"), "{labels:?}");
+            assert!(labels.iter().any(|s| s.contains("Vídeo estimado: 17,65 Mbps")), "{labels:?}");
+        }
     }
 
     #[test]
     fn summarizes_the_quality() {
-        let mut config = Config { max_bitrate_kbps: 8_000, fps: 60, ..Config::default() };
-        assert_eq!(summary(&config), "1080p · 60 fps · até 8 Mbps");
-        config.resolution = Resolution::Source;
-        config.fps = 30;
-        config.max_bitrate_kbps = 7_500;
-        config.stretch = true;
-        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps · esticada");
+        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 8 Mbps");
+        let config = toml::from_str(
+            "stretch = true\nresolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500",
+        )
+        .unwrap();
+        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps");
     }
 }

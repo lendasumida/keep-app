@@ -15,7 +15,7 @@ use anyhow::Result;
 use super::{
     FRAME_DURATION, FRAME_LEN,
     capture::{Capture, CaptureKind, default_device_id},
-    mixer::{Gain, soft_clip},
+    mixer::{Gain, SourceBuffer, soft_clip},
     sessions::{self, AudioApp, Process},
 };
 use crate::config::{AudioMode, AudioSelection};
@@ -31,7 +31,118 @@ const MAX_ROOTS: usize = 8;
 /// Seleção compartilhada com a interface: mudanças valem durante a transmissão.
 pub type SharedSelection = Arc<Mutex<AudioSelection>>;
 
-type Sources = Arc<Mutex<Vec<Arc<super::mixer::SourceBuffer>>>>;
+struct ProgramRoute {
+    mode: AudioMode,
+    apps: BTreeSet<String>,
+    except: Option<String>,
+}
+
+impl ProgramRoute {
+    fn is_compatible_with(&self, current: &AudioSelection) -> bool {
+        // Em Apps, acrescentar seleções não revoga nenhuma das capturas já autorizadas.
+        // Mantém o som delas enquanto o WASAPI abre as novas.
+        self.mode == current.mode
+            && self.except == current.except
+            && (self.apps == current.apps
+                || (self.mode == AudioMode::Apps && self.apps.is_subset(&current.apps)))
+    }
+}
+
+#[derive(Default)]
+struct PublishedSources {
+    programs: Option<ProgramRoute>,
+    buffers: Vec<(CaptureKind, Arc<SourceBuffer>)>,
+}
+
+impl PublishedSources {
+    fn new(selection: &AudioSelection, buffers: Vec<(CaptureKind, Arc<SourceBuffer>)>) -> Self {
+        let programs = ProgramRoute {
+            mode: selection.mode,
+            apps: selection.apps.clone(),
+            except: selection.except.clone(),
+        };
+        Self { programs: Some(programs), buffers }
+    }
+}
+
+type Sources = Mutex<PublishedSources>;
+
+struct Mix {
+    programs: [f32; FRAME_LEN],
+    microphone: [f32; FRAME_LEN],
+    programs_gain: Gain,
+    microphone_gain: Gain,
+    programs_were_silent: bool,
+    microphone_was_silent: bool,
+}
+
+impl Default for Mix {
+    fn default() -> Self {
+        Self {
+            programs: [0.0; FRAME_LEN],
+            microphone: [0.0; FRAME_LEN],
+            programs_gain: Gain::default(),
+            microphone_gain: Gain::default(),
+            programs_were_silent: false,
+            microphone_was_silent: false,
+        }
+    }
+}
+
+impl Mix {
+    fn frame(&mut self, sources: &Sources, selection: &Mutex<AudioSelection>) -> &[f32] {
+        let (sources, programs_volume, microphone_volume) = {
+            // Lê a escolha e a publicação juntas. O gerenciador solta a seleção antes de
+            // publicar e nunca adquire as travas na ordem oposta.
+            let current = selection.lock().unwrap_or_else(|e| e.into_inner());
+            let sources = sources.lock().unwrap_or_else(|e| e.into_inner());
+            // Ao desmutar, a captura anterior ainda pode incluir o app que deve ficar de fora.
+            let programs_volume = (!current.programs_muted
+                && current.mode != AudioMode::Off
+                && current.volume != 0
+                && sources
+                    .programs
+                    .as_ref()
+                    .is_some_and(|route| route.is_compatible_with(&current)))
+            .then_some(current.volume);
+            let microphone_volume = (current.microphone && current.microphone_volume != 0)
+                .then_some(current.microphone_volume);
+            (sources, programs_volume, microphone_volume)
+        };
+        // Em silêncio descarta a fila inteira; ao religar, limpa de novo para não tocar
+        // o que entrou entre o último bloco mudo e este.
+        let discard_programs = programs_volume.is_none() || self.programs_were_silent;
+        let discard_microphone = microphone_volume.is_none() || self.microphone_was_silent;
+        self.programs_were_silent = programs_volume.is_none();
+        self.microphone_was_silent = microphone_volume.is_none();
+        self.programs.fill(0.0);
+        self.microphone.fill(0.0);
+        for (kind, source) in &sources.buffers {
+            let (group, discard) = if *kind == CaptureKind::Microphone {
+                (&mut self.microphone, discard_microphone)
+            } else {
+                (&mut self.programs, discard_programs)
+            };
+            if discard {
+                source.clear();
+            } else {
+                source.mix_into(group);
+            }
+        }
+        drop(sources);
+        if let Some(volume) = programs_volume.filter(|_| !discard_programs) {
+            self.programs_gain.apply(&mut self.programs, volume as f32 / 100.0);
+        }
+        if let Some(volume) = microphone_volume.filter(|_| !discard_microphone) {
+            self.microphone_gain.apply(&mut self.microphone, volume as f32 / 100.0);
+            for (output, voice) in self.programs.iter_mut().zip(&self.microphone) {
+                *output += voice;
+            }
+        }
+        soft_clip(&mut self.programs);
+        &self.programs
+    }
+}
 
 pub struct AudioEngine {
     stop: Arc<AtomicBool>,
@@ -44,26 +155,57 @@ impl AudioEngine {
     /// `sink` recebe blocos de 20 ms em estéreo intercalado, em ritmo constante.
     pub fn start(
         selection: SharedSelection,
+        sink: impl FnMut(&[f32]) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_monitored(
+            selection,
+            None,
+            #[cfg(test)]
+            None,
+            sink,
+        )
+    }
+
+    pub(crate) fn start_monitored(
+        selection: SharedSelection,
+        probe: Option<Arc<crate::diagnostics::AudioProbe>>,
+        #[cfg(test)] fixed: Option<(u32, &Capture)>,
         mut sink: impl FnMut(&[f32]) + Send + 'static,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let level = Arc::new(AtomicU32::new(0));
         let problem = Arc::new(Mutex::new(None));
-        let sources: Sources = Arc::default();
-        let volume = Arc::new(AtomicU32::new(100));
+        let sources = Arc::<Sources>::default();
 
-        let manager = {
+        let start_manager = || {
             let (stop, sources, problem) = (stop.clone(), sources.clone(), problem.clone());
-            let volume = volume.clone();
+            let selection = selection.clone();
+            let probe = probe.clone();
             std::thread::Builder::new()
                 .name("audio-manager".into())
-                .spawn(move || manage(&selection, &sources, &volume, &problem, &stop))?
+                .spawn(move || manage(&selection, &sources, &problem, &stop, probe))
+        };
+        #[cfg(not(test))]
+        let manager = Some(start_manager()?);
+        // Em bancada não iniciar o gerenciador: ele resolveria um nome para
+        // todos os processos do mesmo executável e voltaria a enumerá-los.
+        #[cfg(test)]
+        let manager = if let Some((pid, capture)) = fixed {
+            let current = selection.lock().unwrap();
+            anyhow::ensure!(current.mode == AudioMode::Apps && !current.microphone);
+            let buffers = vec![(CaptureKind::Process(pid), capture.buffer.clone())];
+            *sources.lock().unwrap() = PublishedSources::new(&current, buffers);
+            if let Some(p) = &probe {
+                let _ = capture.buffer.probe.set(p.clone());
+            }
+            None
+        } else {
+            Some(start_manager()?)
         };
         let mixer = {
             let (stop, level) = (stop.clone(), level.clone());
             std::thread::Builder::new().name("audio-mixer".into()).spawn(move || {
-                let mut frame = vec![0f32; FRAME_LEN];
-                let mut gain = Gain::default();
+                let mut mix = Mix::default();
                 let mut next = Instant::now();
                 while !stop.load(Ordering::Acquire) {
                     next += FRAME_DURATION;
@@ -74,20 +216,18 @@ impl AudioEngine {
                         // O computador dormiu ou travou: não tenta recuperar o atraso.
                         next = now;
                     }
-                    frame.fill(0.0);
-                    for source in sources.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                        source.mix_into(&mut frame);
+                    if let Some(p) = &probe {
+                        p.observe(crate::diagnostics::AudioStage::Mixer, next.elapsed(), false);
                     }
-                    gain.apply(&mut frame, volume.load(Ordering::Relaxed) as f32 / 100.0);
-                    soft_clip(&mut frame);
+                    let frame = mix.frame(&sources, &selection);
                     let peak = frame.iter().fold(0f32, |peak, s| peak.max(s.abs()));
                     level.store(peak.to_bits(), Ordering::Relaxed);
-                    sink(&frame);
+                    sink(frame);
                 }
             })?
         };
 
-        Ok(Self { stop, level, problem, threads: vec![manager, mixer] })
+        Ok(Self { stop, level, problem, threads: manager.into_iter().chain([mixer]).collect() })
     }
 
     /// Pico do último bloco, de 0 a 1.
@@ -115,6 +255,37 @@ impl Drop for AudioEngine {
 pub struct Plan {
     pub captures: HashSet<CaptureKind>,
     pub blocked: Option<String>,
+    app_roots: Vec<u32>,
+}
+
+impl Plan {
+    fn available_captures(
+        &self,
+        available: impl Iterator<Item = CaptureKind>,
+        processes: &[Process],
+    ) -> HashSet<CaptureKind> {
+        let mut captures = HashSet::new();
+        let mut roots = Vec::new();
+        for kind in available {
+            match kind {
+                CaptureKind::Process(pid) => {
+                    if self.app_roots.contains(&pid) {
+                        roots.push(pid);
+                    }
+                }
+                _ if self.captures.contains(&kind) => {
+                    captures.insert(kind);
+                }
+                _ => {}
+            }
+        }
+        // Um filho marcado só perde a captura quando a do pai já estiver disponível.
+        if roots.len() > 1 {
+            roots = sessions::prune_descendants(processes, roots);
+        }
+        captures.extend(roots.into_iter().map(CaptureKind::Process));
+        captures
+    }
 }
 
 /// Quais capturas a seleção atual pede. `processes` é `None` quando o Windows não deixou
@@ -131,14 +302,15 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
                 );
             }
             let list = processes.unwrap_or_default();
-            let mut roots = Vec::new();
             for exe in &selection.apps {
-                roots.extend(sessions::root_pids(list, exe).into_iter().take(MAX_ROOTS));
+                plan.app_roots.extend(sessions::root_pids(list, exe).into_iter().take(MAX_ROOTS));
             }
             // Um app marcado pode ter sido aberto por outro marcado: sua árvore já está na
             // captura do primeiro.
             plan.captures.extend(
-                sessions::prune_descendants(list, roots).into_iter().map(CaptureKind::Process),
+                sessions::prune_descendants(list, plan.app_roots.clone())
+                    .into_iter()
+                    .map(CaptureKind::Process),
             );
         }
         AudioMode::SystemExcept => match except(selection.except.as_deref(), processes) {
@@ -226,12 +398,19 @@ fn newly_failing(failing: &mut bool, failed: bool) -> bool {
     failed && !was
 }
 
-/// Se as capturas precisam ser refeitas por causa de uma mudança na escolha. O volume é
-/// aplicado direto na mistura: arrastá-lo não pode listar os programas de novo.
+/// Os volumes e o mudo dos programas valem na mistura, sem listar os apps ou refazer capturas.
 fn captures_changed(applied: Option<&AudioSelection>, current: &AudioSelection) -> bool {
     applied.is_none_or(|applied| {
         // Desmontada campo a campo: um campo novo obriga a decidir aqui.
-        let AudioSelection { mode, apps, except, microphone, volume: _ } = current;
+        let AudioSelection {
+            mode,
+            apps,
+            except,
+            microphone,
+            volume: _,
+            microphone_volume: _,
+            programs_muted: _,
+        } = current;
         (mode, apps, except, microphone)
             != (&applied.mode, &applied.apps, &applied.except, &applied.microphone)
     })
@@ -251,9 +430,9 @@ fn revoke<K: Eq + std::hash::Hash + Copy, C>(
 fn manage(
     selection: &SharedSelection,
     sources: &Sources,
-    volume: &AtomicU32,
     problem: &Mutex<Option<String>>,
     stop: &AtomicBool,
+    probe: Option<Arc<crate::diagnostics::AudioProbe>>,
 ) {
     let mut captures = HashMap::<CaptureKind, Capture>::new();
     let mut applied = None;
@@ -268,7 +447,6 @@ fn manage(
         // A escolha só é copiada quando há o que conferir; a trava é solta antes disso.
         let due = {
             let current = selection.lock().unwrap_or_else(|e| e.into_inner());
-            volume.store(current.volume, Ordering::Relaxed);
             let full = captures_changed(applied.as_ref(), &current) || scanned.elapsed() >= RESCAN;
             (full || (watches(&current) && listed.elapsed() >= WATCH))
                 .then(|| (current.clone(), full))
@@ -293,9 +471,14 @@ fn manage(
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
+            let processes = processes.as_deref().unwrap_or_default();
+            let available = next.available_captures(
+                captures.iter().filter_map(|(&kind, capture)| capture.is_alive().then_some(kind)),
+                processes,
+            );
             let wanted = &next.captures;
             let revoked = revoke(&mut captures, |kind, capture| {
-                wanted.contains(kind)
+                available.contains(kind)
                     && capture.is_alive()
                     && (capture.device_id.is_none()
                         || capture.device_id == default_device_id(*kind))
@@ -303,11 +486,10 @@ fn manage(
             if !revoked.is_empty() {
                 // O mixer deixa de ler as fontes revogadas antes de esperar pelas threads
                 // delas: parar uma captura pode demorar, e o som antigo não pode continuar.
+                publish_sources(sources, &current, &captures);
                 for capture in &revoked {
                     capture.buffer.clear();
                 }
-                *sources.lock().unwrap_or_else(|e| e.into_inner()) =
-                    captures.values().map(|c| c.buffer.clone()).collect();
             }
             drop(revoked);
             let mut failures = BTreeSet::new();
@@ -322,6 +504,9 @@ fn manage(
                 }
                 match Capture::start(kind) {
                     Ok(capture) => {
+                        if let Some(p) = &probe {
+                            let _ = capture.buffer.probe.set(p.clone());
+                        }
                         reported.remove(&kind);
                         captures.insert(kind, capture);
                     }
@@ -335,15 +520,37 @@ fn manage(
             }
             *problem.lock().unwrap_or_else(|e| e.into_inner()) =
                 problem_text(next.blocked.clone(), failures);
-            *sources.lock().unwrap_or_else(|e| e.into_inner()) =
-                captures.values().map(|c| c.buffer.clone()).collect();
+            let replaced = if current.mode == AudioMode::Apps {
+                let available = next.available_captures(
+                    captures
+                        .iter()
+                        .filter_map(|(&kind, capture)| capture.is_alive().then_some(kind)),
+                    processes,
+                );
+                // Troca a publicação inteira para nunca misturar pai e filho no mesmo bloco.
+                revoke(&mut captures, |kind, _| available.contains(kind))
+            } else {
+                Vec::new()
+            };
+            publish_sources(sources, &current, &captures);
+            drop(replaced);
             planned = next;
             applied = Some(current);
             scanned = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    sources.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *sources.lock().unwrap_or_else(|e| e.into_inner()) = PublishedSources::default();
+}
+
+fn publish_sources(
+    sources: &Sources,
+    selection: &AudioSelection,
+    captures: &HashMap<CaptureKind, Capture>,
+) {
+    let buffers = captures.iter().map(|(&kind, capture)| (kind, capture.buffer.clone())).collect();
+    let published = PublishedSources::new(selection, buffers);
+    *sources.lock().unwrap_or_else(|e| e.into_inner()) = published;
 }
 
 #[cfg(test)]
@@ -535,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_only_the_volume_keeps_the_captures() {
+    fn changing_gains_or_muting_programs_keeps_the_captures() {
         let applied = AudioSelection::default();
         let changed = |change: fn(&mut AudioSelection)| {
             let mut current = applied.clone();
@@ -545,6 +752,8 @@ mod tests {
         assert!(captures_changed(None, &applied), "a primeira vez sempre captura");
         assert!(!changed(|_| {}));
         assert!(!changed(|selection| selection.volume = 250));
+        assert!(!changed(|selection| selection.microphone_volume = 75));
+        assert!(!changed(|selection| selection.programs_muted = true));
         assert!(changed(|selection| selection.mode = AudioMode::System));
         assert!(changed(|selection| selection.microphone = true));
         assert!(changed(|selection| selection.except = Some("discord.exe".into())));
@@ -557,5 +766,279 @@ mod tests {
     fn off_captures_nothing() {
         let selection = AudioSelection { mode: AudioMode::Off, ..Default::default() };
         assert_eq!(plan(&selection, Some(&processes())), Plan::default());
+    }
+
+    #[test]
+    fn turning_off_the_microphone_removes_only_its_capture() {
+        let mut selection = AudioSelection {
+            mode: AudioMode::System,
+            microphone: true,
+            programs_muted: true,
+            ..Default::default()
+        };
+        let captures = |selection: &AudioSelection| plan(selection, None).captures;
+        assert_eq!(
+            captures(&selection),
+            HashSet::from([CaptureKind::System, CaptureKind::Microphone])
+        );
+        selection.microphone = false;
+        assert_eq!(captures(&selection), HashSet::from([CaptureKind::System]));
+    }
+
+    #[test]
+    fn each_gain_only_changes_its_own_group() {
+        let programs = Arc::new(SourceBuffer::default());
+        let microphone = Arc::new(SourceBuffer::default());
+        let mut selection = AudioSelection {
+            mode: AudioMode::System,
+            volume: 50,
+            microphone: true,
+            ..Default::default()
+        };
+        let sources = Mutex::new(PublishedSources::new(
+            &selection,
+            vec![
+                (CaptureKind::System, programs.clone()),
+                (CaptureKind::Microphone, microphone.clone()),
+            ],
+        ));
+        let mut mix = Mix::default();
+        programs.push(&[0.25; FRAME_LEN * 2]);
+        microphone.push(&[0.125; FRAME_LEN * 2]);
+        let frame = mix.frame(&sources, &Mutex::new(selection.clone()));
+        assert_eq!(frame[FRAME_LEN - 1], 0.25);
+
+        selection.microphone_volume = 50;
+        programs.push(&[0.25; FRAME_LEN]);
+        microphone.push(&[0.125; FRAME_LEN]);
+        let frame = mix.frame(&sources, &Mutex::new(selection.clone()));
+        assert_eq!(frame[FRAME_LEN - 1], 0.1875);
+
+        selection.volume = 25;
+        programs.push(&[0.25; FRAME_LEN]);
+        microphone.push(&[0.125; FRAME_LEN]);
+        let frame = mix.frame(&sources, &Mutex::new(selection));
+        assert_eq!(frame[FRAME_LEN - 1], 0.125);
+    }
+
+    #[test]
+    fn a_loud_program_does_not_limit_the_microphone() {
+        let programs = Arc::new(SourceBuffer::default());
+        let microphone = Arc::new(SourceBuffer::default());
+        let selection = AudioSelection {
+            mode: AudioMode::System,
+            volume: 300,
+            microphone: true,
+            microphone_volume: 300,
+            ..Default::default()
+        };
+        let sources = Mutex::new(PublishedSources::new(
+            &selection,
+            vec![
+                (CaptureKind::System, programs.clone()),
+                (CaptureKind::Microphone, microphone.clone()),
+            ],
+        ));
+        let selection = Mutex::new(selection);
+        let mut mix = Mix::default();
+        programs.push(&[-0.5; FRAME_LEN]);
+        microphone.push(&[0.1; FRAME_LEN]);
+        for _ in 0..200 {
+            programs.push(&[-0.5; FRAME_LEN]);
+            microphone.push(&[0.1; FRAME_LEN]);
+            mix.frame(&sources, &selection);
+        }
+        programs.push(&[-0.5; FRAME_LEN]);
+        microphone.push(&[0.1; FRAME_LEN]);
+        let frame = mix.frame(&sources, &selection);
+        // Limite de 0,95 no programa; microfone confortável a 0,3 mesmo assim.
+        assert!((frame[FRAME_LEN - 1] - -0.65).abs() < 0.001);
+    }
+
+    #[test]
+    fn keeps_selected_child_until_the_parent_capture_is_available() {
+        let processes = [
+            Process { pid: 10, parent: 1, exe: "parent.exe".into() },
+            Process { pid: 20, parent: 10, exe: "child.exe".into() },
+        ];
+        let mut selection = AudioSelection {
+            apps: ["parent.exe".into(), "child.exe".into()].into(),
+            ..Default::default()
+        };
+        let parent = CaptureKind::Process(10);
+        let child = CaptureKind::Process(20);
+        let both_marked = plan(&selection, Some(&processes));
+        assert_eq!(both_marked.captures, HashSet::from([parent]));
+        assert_eq!(
+            both_marked.available_captures([child].into_iter(), &processes),
+            HashSet::from([child])
+        );
+        assert_eq!(
+            both_marked.available_captures([parent, child].into_iter(), &processes),
+            HashSet::from([parent])
+        );
+        selection.apps.remove("child.exe");
+        let parent_only = plan(&selection, Some(&processes));
+        assert!(parent_only.available_captures([child].into_iter(), &processes).is_empty());
+    }
+
+    #[test]
+    fn adding_an_app_keeps_the_existing_program_audible_while_capture_opens() {
+        let game = Arc::new(SourceBuffer::default());
+        let mut selection = AudioSelection {
+            mode: AudioMode::Apps,
+            apps: ["game.exe".into()].into(),
+            ..Default::default()
+        };
+        let sources = Mutex::new(PublishedSources::new(
+            &selection,
+            vec![(CaptureKind::Process(10), game.clone())],
+        ));
+        let mut mix = Mix::default();
+        game.push(&[0.25; FRAME_LEN * 2]);
+        assert!(mix.frame(&sources, &Mutex::new(selection.clone())).iter().all(|&s| s == 0.25));
+
+        // A seleção já inclui o Discord, mas o WASAPI ainda está abrindo sua captura.
+        selection.apps.insert("discord.exe".into());
+        game.push(&[0.25; FRAME_LEN]);
+        assert!(mix.frame(&sources, &Mutex::new(selection)).iter().all(|&s| s == 0.25));
+    }
+
+    #[test]
+    fn unmuting_after_changing_the_route_waits_for_the_matching_publication() {
+        type RouteChange = (AudioMode, CaptureKind, fn(&mut AudioSelection));
+        let changes: [RouteChange; 3] = [
+            (AudioMode::System, CaptureKind::System, |s| s.mode = AudioMode::SystemExcept),
+            (AudioMode::SystemExcept, CaptureKind::AllExcept(20), |s| {
+                s.except = Some("game.exe".into());
+            }),
+            (AudioMode::Apps, CaptureKind::Process(20), |s| {
+                s.apps.remove("discord.exe");
+            }),
+        ];
+        for (mode, old_kind, change) in changes {
+            let programs = Arc::new(SourceBuffer::default());
+            let microphone = Arc::new(SourceBuffer::default());
+            let current = AudioSelection {
+                mode,
+                except: Some("discord.exe".into()),
+                apps: ["discord.exe".into(), "game.exe".into()].into(),
+                microphone: true,
+                ..Default::default()
+            };
+            let mut sources = Mutex::new(PublishedSources::new(
+                &current,
+                vec![(old_kind, programs.clone()), (CaptureKind::Microphone, microphone.clone())],
+            ));
+            let mut selection = Mutex::new(current);
+            let mut mix = Mix::default();
+            programs.push(&[0.5; FRAME_LEN * 2]);
+            microphone.push(&[0.125; FRAME_LEN * 2]);
+            assert_eq!(mix.frame(&sources, &selection)[0], 0.625);
+
+            selection.get_mut().unwrap().programs_muted = true;
+            microphone.push(&[0.125; FRAME_LEN]);
+            assert!(mix.frame(&sources, &selection).iter().all(|&s| s == 0.125));
+
+            let current = selection.get_mut().unwrap();
+            change(current);
+            current.programs_muted = false;
+            // Dois blocos: passar só o primeiro poderia ser efeito da limpeza ao desmutar.
+            for _ in 0..2 {
+                programs.push(&[0.5; FRAME_LEN * 2]);
+                microphone.push(&[0.125; FRAME_LEN]);
+                assert!(mix.frame(&sources, &selection).iter().all(|&s| s == 0.125), "{mode:?}");
+            }
+
+            let current = selection.get_mut().unwrap();
+            let new_kind = plan(current, Some(&processes()))
+                .captures
+                .into_iter()
+                .find(|kind| *kind != CaptureKind::Microphone)
+                .unwrap();
+            let new_programs = Arc::new(SourceBuffer::default());
+            *sources.get_mut().unwrap() = PublishedSources::new(
+                current,
+                vec![
+                    (new_kind, new_programs.clone()),
+                    (CaptureKind::Microphone, microphone.clone()),
+                ],
+            );
+            microphone.push(&[0.125; FRAME_LEN]);
+            assert!(mix.frame(&sources, &selection).iter().all(|&s| s == 0.125));
+            new_programs.push(&[0.25; FRAME_LEN * 2]);
+            microphone.push(&[0.125; FRAME_LEN]);
+            assert!(mix.frame(&sources, &selection).iter().all(|&s| s == 0.375));
+        }
+    }
+
+    #[test]
+    fn volume_zero_silences_the_whole_block_without_affecting_the_other_group() {
+        for (programs_volume, microphone_volume, kept) in [(0, 100, 0.125), (100, 0, 0.5)] {
+            let programs = Arc::new(SourceBuffer::default());
+            let microphone = Arc::new(SourceBuffer::default());
+            let mut selection =
+                AudioSelection { mode: AudioMode::System, microphone: true, ..Default::default() };
+            let sources = Mutex::new(PublishedSources::new(
+                &selection,
+                vec![
+                    (CaptureKind::System, programs.clone()),
+                    (CaptureKind::Microphone, microphone.clone()),
+                ],
+            ));
+            let mut mix = Mix::default();
+            programs.push(&[0.5; FRAME_LEN * 2]);
+            microphone.push(&[0.125; FRAME_LEN * 2]);
+            assert_eq!(mix.frame(&sources, &Mutex::new(selection.clone()))[0], 0.625);
+
+            programs.push(&[0.5; FRAME_LEN]);
+            microphone.push(&[0.125; FRAME_LEN]);
+            selection.volume = programs_volume;
+            selection.microphone_volume = microphone_volume;
+            let frame = mix.frame(&sources, &Mutex::new(selection));
+            assert!(frame.iter().all(|&sample| sample == kept), "primeira amostra: {}", frame[0]);
+        }
+    }
+
+    #[test]
+    fn silent_groups_discard_queued_samples_and_start_with_fresh_audio() {
+        for (kind, silent) in [
+            (CaptureKind::System, None),
+            (CaptureKind::System, Some(0)),
+            (CaptureKind::Microphone, Some(0)),
+        ] {
+            let source = Arc::new(SourceBuffer::default());
+            let selection =
+                AudioSelection { mode: AudioMode::System, microphone: true, ..Default::default() };
+            let sources =
+                Mutex::new(PublishedSources::new(&selection, vec![(kind, source.clone())]));
+            let mut selection = Mutex::new(selection);
+            let mut mix = Mix::default();
+            let mut draw = |volume: Option<u32>| {
+                let current = selection.get_mut().unwrap();
+                if kind == CaptureKind::Microphone {
+                    current.microphone_volume = volume.unwrap();
+                } else {
+                    current.programs_muted = volume.is_none();
+                    current.volume = volume.unwrap_or(100);
+                }
+                mix.frame(&sources, &selection).to_vec()
+            };
+
+            source.push(&[0.25; FRAME_LEN * 2]);
+            assert!(draw(Some(100)).iter().all(|&s| s == 0.25));
+            source.push(&[0.5; FRAME_LEN * 2]);
+            draw(silent);
+            let mut discarded = [0.0; FRAME_LEN];
+            source.mix_into(&mut discarded);
+            assert!(discarded.iter().all(|&s| s == 0.0), "{kind:?} ainda tem áudio na fila");
+
+            // Uma captura pode preencher a fila de novo entre o último bloco mudo e o primeiro
+            // bloco em que o usuário religou o som.
+            source.push(&[0.5; FRAME_LEN * 2]);
+            assert!(draw(Some(100)).iter().all(|&s| s == 0.0), "{kind:?} repetiu som antigo");
+            source.push(&[0.125; FRAME_LEN * 2]);
+            assert!(draw(Some(100)).iter().all(|&s| s == 0.125));
+        }
     }
 }

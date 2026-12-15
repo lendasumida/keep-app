@@ -5,12 +5,12 @@ use std::io::Read;
 use super::stream::logo_scale;
 use super::updates::{CHECK_FAILED, check_failed_text};
 use super::{
-    Choice, HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
-    VOLUME_SETTLE, config_to_save, config_to_write, finish_login, fit_window,
-    follow_rejected_switch, hotkey_needs_request, idle_source, logical_size, merge_windows,
-    missing_text, newly_shown, save_changes, screen_notice, start_warning,
+    HOTKEY_RETRY, KeepApp, SAVE_RETRY, StartWarning, Stream, SupportProbe, TASK_FAILED,
+    VOLUME_SETTLE, config_to_write, finish_login, fit_window, hotkey_needs_request, idle_source,
+    logical_size, merge_windows, missing_text, newly_shown, save_changes, screen_notice,
+    start_warning,
     test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started},
-    volume_deferred, window_label, window_size_to_keep,
+    window_label, window_size_to_keep,
 };
 use eframe::egui;
 use keep::{
@@ -158,6 +158,23 @@ fn a_login_that_cannot_start_stops_waiting() {
     app.log_in();
     assert!(app.login.is_none());
     assert_eq!(app.error.as_deref(), Some(TASK_FAILED));
+}
+
+#[test]
+fn stream_video_uses_automatic_stretch_with_new_and_legacy_settings() {
+    use keep::config::{MonitorCapture, Resolution};
+
+    let mut app = app_without_tasks();
+    assert!(app.video_settings().stretch);
+    let settings = "resolution = 'source'\nfps = 30\ncapture_method = 'compatibility'";
+    for field in ["stretch = false", "stretch = true", ""] {
+        app.config = toml::from_str(&format!("{field}\n{settings}")).unwrap();
+        let video = app.video_settings();
+        assert!(video.stretch, "{field}");
+        assert_eq!((video.resolution, video.fps), (Resolution::Source, 30));
+        assert_eq!(video.monitor_capture, MonitorCapture::Compatibility);
+        assert!(!video.force_software);
+    }
 }
 
 #[test]
@@ -519,19 +536,29 @@ fn only_the_login_still_waited_for_saves_the_session() {
 
 #[test]
 fn the_screen_goes_back_to_what_is_on_air_after_a_failed_switch() {
+    use keep::session::{Phase, Session};
+
     let (old, new) = (SourceId::Monitor(1), SourceId::Window(2));
-    let (mut seen, mut source, mut stretch) = (0, Some(new), true);
-    let choice = Choice { source: &mut source, stretch: &mut stretch };
-    assert!(!follow_rejected_switch(&mut seen, 0, (old, false), choice));
-    assert_eq!((source, stretch), (Some(new), true), "sem falha, nada muda");
-    let choice = Choice { source: &mut source, stretch: &mut stretch };
-    assert!(follow_rejected_switch(&mut seen, 1, (old, false), choice));
-    assert_eq!((source, stretch, seen), (Some(old), false, 1));
+    let mut app = app_without_tasks();
+    let tray = super::test_support::add_tray(&mut app);
+    app.attentive = false;
+    app.stream = Stream::Live(Box::new(Session::inert(old, Phase::Live)));
+    app.source = Some(new);
+    app.sync_choice();
+    assert_eq!(app.source, Some(new), "sem falha, nada muda");
+
+    let Stream::Live(session) = &app.stream else { unreachable!() };
+    session.set_source(new);
+    session.finish_inert_switch(false);
+    app.sync_choice();
+    assert_eq!(app.source, Some(old));
+    assert_eq!(tray.borrow().notices.len(), 1);
+
     // Cada falha vale uma vez: uma escolha nova não é desfeita pela anterior.
-    source = Some(new);
-    let choice = Choice { source: &mut source, stretch: &mut stretch };
-    assert!(!follow_rejected_switch(&mut seen, 1, (old, false), choice));
-    assert_eq!(source, Some(new));
+    app.source = Some(new);
+    app.sync_choice();
+    assert_eq!(app.source, Some(new));
+    assert_eq!(tray.borrow().notices.len(), 1);
 }
 
 #[test]
@@ -678,6 +705,27 @@ mod controls {
         click(&mut app, toggle);
         assert!(!app.vps_mode);
         assert!(!shows(&mut app, password));
+    }
+
+    #[test]
+    fn vps_switching_away_resets_selection_and_drops_a_late_availability() {
+        let mut app = ready();
+        let vps = keep::whip::GUILD_ID;
+        set_guilds(&mut app, vec![approved("1", "Servidor A"), approved(vps, "Servidor B")]);
+        app.config.guild_id = Some(vps.to_owned());
+        app.vps_availability = Some(true);
+        click(&mut app, "Modo VPS");
+        assert!(app.vps_mode);
+        app.vps_room_password = "teste".to_owned();
+        app.vps_check_pending = true;
+        app.config.guild_id = Some("1".to_owned());
+        app.mailbox.post(Event::VpsAvailability(Some(true)));
+        app.receive(&egui::Context::default());
+        assert!(!app.vps_mode);
+        assert!(app.vps_room_password.is_empty());
+        assert_eq!(app.vps_availability, None);
+        assert!(!app.vps_check_pending);
+        assert!(is_enabled(&mut app, START));
     }
 
     fn on_air(app: &mut KeepApp) {
@@ -1029,16 +1077,22 @@ mod controls {
     }
 
     #[test]
-    fn the_volume_and_microphone_rows_stay_put_in_every_audio_mode() {
+    fn audio_buttons_stay_above_settings_in_every_audio_mode() {
         let mut app = ready();
-        let in_apps = position(&mut app, "Volume da transmissão").y;
-        let mic_apps = position(&mut app, "Incluir meu microfone").y;
+        let speaker = "Som dos programas: ligado, 100%";
+        let microphone = "Microfone: desligado, 100%";
+        let speaker_y = position(&mut app, speaker).y;
+        let microphone_y = position(&mut app, microphone).y;
         for mode in [AudioMode::System, AudioMode::SystemExcept, AudioMode::Off] {
             app.config.audio.mode = mode;
-            assert_eq!(position(&mut app, "Volume da transmissão").y, in_apps, "{mode:?}");
-            assert_eq!(position(&mut app, "Incluir meu microfone").y, mic_apps, "{mode:?}");
+            let speaker =
+                if mode == AudioMode::Off { "Som dos programas: desligado, 100%" } else { speaker };
+            assert_eq!(position(&mut app, speaker).y, speaker_y, "{mode:?}");
+            assert_eq!(position(&mut app, microphone).y, microphone_y, "{mode:?}");
         }
-        assert!(mic_apps > in_apps, "o microfone fica na linha de baixo");
+        assert!(speaker_y < microphone_y && microphone_y < position(&mut app, "Configurações").y);
+        assert!(!shows(&mut app, "Volume da transmissão"));
+        assert!(!shows(&mut app, "Incluir meu microfone"));
     }
 
     #[test]
@@ -1047,7 +1101,214 @@ mod controls {
         app.apps.clear();
         app.config.audio.apps.clear();
         assert!(shows(&mut app, "Os programas aparecem aqui quando usam o som."));
-        assert!(shows(&mut app, "Volume da transmissão"));
+        assert!(shows(&mut app, "Som dos programas: ligado, 100%"));
+    }
+
+    fn vps_at_the_limit(phase: Phase) -> KeepApp {
+        let mut app = ready();
+        app.config.max_bitrate_kbps = 20_000;
+        let mut session = Session::inert(SourceId::Monitor(1), phase);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        let mut quality = session.quality().0;
+        quality.max_bitrate_kbps = app.config.max_bitrate_kbps;
+        session.set_quality(quality);
+        session.finish_inert_switch(true);
+        assert_eq!(session.quality().1.max_bitrate_kbps, 15_000);
+        app.stream = Stream::Live(Box::new(session));
+        app
+    }
+
+    #[test]
+    fn vps_does_not_replace_the_next_p2p_limit_even_when_stopped_while_connecting() {
+        for phase in [Phase::Connecting, Phase::Live] {
+            let mut app = vps_at_the_limit(phase);
+            app.sync_choice();
+            app.stop_stream();
+            assert_eq!(app.config.max_bitrate_kbps, 20_000);
+            let session = Session::inert(SourceId::Monitor(1), Phase::Live);
+            let mut quality = session.quality().0;
+            quality.max_bitrate_kbps = app.config.max_bitrate_kbps;
+            session.set_quality(quality);
+            session.finish_inert_switch(true);
+            app.stream = Stream::Live(Box::new(session));
+            app.sync_choice();
+            assert_eq!(app.config.max_bitrate_kbps, 20_000);
+            let Stream::Live(session) = &app.stream else { unreachable!() };
+            quality.max_bitrate_kbps = 12_500;
+            session.set_quality(quality);
+            session.finish_inert_switch(true);
+            app.sync_choice();
+            assert_eq!(app.config.max_bitrate_kbps, 12_500);
+        }
+    }
+
+    #[test]
+    fn vps_quality_control_offers_only_publishable_rates() {
+        let mut app = vps_at_the_limit(Phase::Live);
+        app.sync_choice();
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps");
+        let nodes = nodes_at_width(&mut app, SIZE.x);
+        let slider = nodes.iter().find(|n| n.role() == egui::accesskit::Role::Slider).unwrap();
+        assert_eq!(slider.max_numeric_value(), Some(15.0));
+        assert!(shows(&mut app, "Limite da VPS"));
+        assert!(!shows(&mut app, "Aguardando métricas de vídeo…"));
+    }
+
+    #[test]
+    fn live_quality_waits_for_apply_and_persists_only_the_accepted_format() {
+        let mut app = ready();
+        app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps");
+        click(&mut app, "720p");
+        click(&mut app, "30 fps");
+        let quality = |app: &KeepApp| match &app.stream {
+            Stream::Live(session) => session.quality(),
+            _ => panic!("a live acabou"),
+        };
+        assert_eq!(quality(&app).0, quality(&app).1, "mudou antes de aplicar");
+        click(&mut app, "Aplicar");
+        let (requested, active) = quality(&app);
+        assert_eq!(requested.resolution.label(), "720p");
+        assert_eq!(requested.fps, 30);
+        assert_eq!(active.resolution.label(), "1080p");
+        assert_eq!(app.config.fps, 60);
+        let Stream::Live(session) = &app.stream else { unreachable!() };
+        session.finish_inert_switch(true);
+        app.sync_choice();
+        assert_eq!(app.config.resolution.label(), "720p");
+        assert_eq!(app.config.fps, 30);
+    }
+
+    #[test]
+    fn settings_can_configure_the_microphone_shortcut_independently() {
+        let mut app = ready();
+        add_tray(&mut app);
+        app.screen = Screen::Settings;
+        click(&mut app, "Teclas do atalho do microfone: Ctrl+Shift+F10");
+        press(&mut app, Key::F8, Modifiers::CTRL);
+        assert!(shows(&mut app, "Teclas do atalho do microfone: Ctrl+F8"));
+        assert!(shows(&mut app, "Teclas do atalho: Ctrl+Shift+F9"));
+    }
+
+    #[test]
+    fn settings_offer_audio_controls_before_signing_in() {
+        let mut app = app_without_tasks();
+        app.screen = Screen::Settings;
+        assert!(shows(&mut app, "Som dos programas: ligado, 100%"));
+        assert!(shows(&mut app, "Microfone: desligado, 100%"));
+    }
+
+    #[test]
+    fn double_clicking_the_program_control_mutes_and_closes_its_popup() {
+        let mut app = ready();
+        let at = position(&mut app, "Som dos programas: ligado, 100%");
+        click_at(&mut app, at);
+        assert!(shows(&mut app, "Volume dos programas"));
+        click_at(&mut app, at);
+        assert!(app.config.audio.programs_muted);
+        assert_eq!(app.config.audio.volume, 100);
+        assert!(!shows(&mut app, "Volume dos programas"));
+    }
+
+    #[test]
+    fn audio_popups_have_independent_sliders_and_toggles_in_settings_too() {
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.volume = 175;
+        app.config.audio.microphone_volume = 65;
+        app.screen = Screen::Settings;
+
+        focus(&mut app, "Som dos programas: ligado, 175%");
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert!(nodes_at_width(&mut app, SIZE.x).iter().any(|node| {
+            node.role() == egui::accesskit::Role::Slider
+                && node.label() == Some("Volume dos programas")
+        }));
+        assert!(!shows(&mut app, "Volume do microfone"));
+        click(&mut app, "Enviar som dos programas");
+        assert!(app.config.audio.programs_muted);
+        assert_eq!(app.config.audio.volume, 175);
+        assert!(!app.config.audio.microphone);
+        assert!(shows(&mut app, "Som dos programas: desligado, 175%"));
+
+        click(&mut app, "Microfone: desligado, 65%");
+        assert!(!shows(&mut app, "Volume dos programas"));
+        assert!(nodes_at_width(&mut app, SIZE.x).iter().any(|node| {
+            node.role() == egui::accesskit::Role::Slider
+                && node.label() == Some("Volume do microfone")
+        }));
+        click(&mut app, "Incluir meu microfone");
+        assert!(app.config.audio.microphone);
+        assert!(app.config.audio.programs_muted);
+        assert_eq!(app.config.audio.microphone_volume, 65);
+        assert!(shows(&mut app, "Microfone: ligado, 65%"));
+
+        focus(&mut app, "Volume do microfone");
+        press(&mut app, Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(app.config.audio.microphone_volume, 70);
+        assert_eq!(app.config.audio.volume, 175);
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!shows(&mut app, "Volume do microfone"));
+        assert_eq!(app.screen, Screen::Settings);
+        assert_eq!(app.config.audio.mode, AudioMode::SystemExcept);
+
+        click(&mut app, "Som dos programas: desligado, 175%");
+        click(&mut app, "Enviar som dos programas");
+        assert!(!app.config.audio.programs_muted);
+        assert_eq!(app.config.audio.volume, 175);
+    }
+
+    #[test]
+    fn enabled_audio_at_zero_is_described_as_silent_in_the_rail_and_popup() {
+        let mut app = ready();
+        app.config.audio.volume = 0;
+        click(&mut app, "Som dos programas: sem som, 0%");
+        assert!(shows(&mut app, "Sem som"));
+        assert!(!app.config.audio.programs_muted);
+    }
+
+    #[test]
+    fn the_app_to_exclude_is_aligned_with_its_label() {
+        use egui::accesskit::Role;
+
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::SystemExcept;
+        theme(&app.mailbox.context);
+        let size = egui::vec2(440.0, 560.0);
+        for _ in 0..3 {
+            draw_sized(&mut app, Vec::new(), size);
+        }
+        let output = draw_sized(&mut app, Vec::new(), size);
+        let update = output.platform_output.accesskit_update.unwrap();
+        let bounds = |role, text| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == role && node.label().or_else(|| node.value()) == Some(text)
+                })
+                .and_then(|(_, node)| node.bounds())
+                .expect("controle sem posição")
+        };
+        let label = bounds(Role::Label, "Deixar de fora");
+        let combo = bounds(Role::ComboBox, "Escolha o app");
+        let delta_y = ((label.y0 + label.y1) - (combo.y0 + combo.y1)).abs() / 2.0;
+        assert!(label.x1 < combo.x0 && delta_y <= 1.0, "{label:?} {combo:?}");
+        let text_center = |name| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    let egui::Shape::Text(text) = &clipped.shape else { return None };
+                    (text.galley.job.text == name
+                        && clipped.clip_rect.contains_rect(text.visual_bounding_rect()))
+                    .then_some(text.pos.y + text.galley.rect.center().y)
+                })
+                .expect("texto fora do recorte")
+        };
+        let label_y = text_center("Deixar de fora");
+        let combo_y = text_center("Escolha o app");
+        assert!((label_y - combo_y).abs() <= 1.0, "{label_y} {combo_y}");
     }
 
     #[test]
@@ -1061,19 +1322,25 @@ mod controls {
     }
 
     #[test]
-    fn the_volume_and_microphone_rows_are_in_sight_without_scrolling() {
+    fn the_audio_buttons_stay_outside_the_scrollable_list() {
         let size = egui::vec2(500.0, 760.0);
         let mut app = ready();
         app.apps = (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect();
+        let speaker = "Som dos programas: ligado, 100%";
+        let microphone = "Microfone: desligado, 100%";
+        let at = |app: &mut KeepApp, label| rects_at(app, label, size)[0];
         for marked in [false, true] {
             if marked {
                 app.config.audio.apps.insert("app00.exe".into());
             }
             for mode in [AudioMode::Apps, AudioMode::System, AudioMode::SystemExcept] {
                 app.config.audio.mode = mode;
-                let mic = rects_at(&mut app, "Incluir meu microfone", size)[0];
-                let footer = rects_at(&mut app, "Conta", size)[0];
-                assert!(mic.bottom() <= footer.top(), "{mode:?}: {mic:?} sob {footer:?}");
+                let speaker = at(&mut app, speaker);
+                let mic = at(&mut app, microphone);
+                let settings = at(&mut app, "Configurações");
+                assert!(speaker.bottom() <= mic.top(), "{speaker:?} {mic:?}");
+                assert!(mic.bottom() <= settings.top(), "{mic:?} {settings:?}");
+                assert!(speaker.right() < 68.0 && mic.right() < 68.0);
             }
         }
     }
@@ -1084,8 +1351,8 @@ mod controls {
         let mut app = ready();
         app.apps = (0..30).map(|i| app_entry(&format!("app{i:02}.exe"), false)).collect();
         let first = rects_at(&mut app, "App00", size)[0];
-        let volume = rects_at(&mut app, "Volume da transmissão", size)[0];
-        assert!(volume.top() - first.top() >= 100.0, "{first:?} {volume:?}");
+        let warning = rects_at(&mut app, "Nenhum app marcado para transmitir som.", size)[0];
+        assert!(warning.top() - first.top() >= 75.0, "{first:?} {warning:?}");
     }
 
     #[test]
@@ -1094,7 +1361,8 @@ mod controls {
         let mut app = ready();
         let height = |app: &mut KeepApp| {
             let heading = rects_at(app, "\u{c1}UDIO, WASAPI", size)[0];
-            rects_at(app, "Volume da transmiss\u{e3}o", size)[0].top() - heading.top()
+            let warning = "Nenhum app marcado para transmitir som.";
+            rects_at(app, warning, size)[0].top() - heading.top()
         };
         let before = height(&mut app);
         let over_the_page = egui::pos2(250.0, 200.0);
@@ -1987,14 +2255,15 @@ mod controls {
             .expect("a linha de qualidade");
         click(&mut app, &summary);
         let groups = radio_groups(&mut app);
-        // As duas opções "Original" se distinguem pelo grupo.
+        assert_eq!(groups.len(), 2, "{groups:?}");
         for expected in [
             group("Resolução", &["720p", "1080p", "Original"]),
             group("Fluidez", &["30 fps", "60 fps"]),
-            group("Imagem", &["Original", "Esticada (16:9)"]),
         ] {
             assert!(groups.contains(&expected), "{expected:?} em {groups:?}");
         }
+        click(&mut app, "Original");
+        assert!(shows(&mut app, "Qualidade: Original · 60 fps · até 8 Mbps"));
 
         click(&mut app, "Configurações");
         let groups = radio_groups(&mut app);
@@ -3218,8 +3487,8 @@ mod controls {
     fn nothing_is_written_while_the_pointer_is_held() {
         let mut app = recording_writes();
         mouse(&mut app, true);
-        for stretch in [true, false, true] {
-            app.config.stretch = stretch;
+        for sounds in [false, true, false] {
+            app.config.sounds = sounds;
             app.config.fps = 30;
             app.persist(false);
         }
@@ -3247,7 +3516,7 @@ mod controls {
     #[test]
     fn a_change_without_the_pointer_is_written_at_once() {
         let mut app = recording_writes();
-        app.config.stretch = !app.config.stretch;
+        app.config.sounds = !app.config.sounds;
         app.persist(false);
         assert_eq!(WRITES.take(), [app.config.clone()]);
     }
@@ -3257,9 +3526,10 @@ mod controls {
         let mut app = recording_writes();
         mouse(&mut app, true);
         app.config.audio.volume = 140;
+        app.config.audio.microphone_volume = 65;
         app.config.fps = 30;
         app.persist(false);
-        assert_eq!(app.selection.lock().unwrap().volume, 140);
+        assert_eq!(*app.selection.lock().unwrap(), app.config.audio);
         assert!(WRITES.with_borrow(Vec::is_empty));
         eframe::App::on_exit(&mut app, None);
         assert_eq!(WRITES.take(), [app.config.clone()]);
@@ -3496,14 +3766,17 @@ mod controls {
 
     #[test]
     fn closing_while_starting_keeps_the_choices_from_an_older_failed_switch() {
+        open_windows(vec![window(2, "Jogo")]);
         let mut app = starting();
         // Sobra de uma transmissão anterior, em que uma troca falhou.
         app.rejected_seen = 1;
-        app.config.stretch = true;
-        logic(&mut app, true);
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Jogo");
+        assert_eq!(app.source, Some(SourceId::Window(2)));
+        assert!(held(&logic(&mut app, true)));
         session_arrives(&mut app, Ok(()));
         logic(&mut app, false);
-        assert!(app.config.stretch, "a sessão nova não teve troca recusada");
+        assert_eq!(app.source, Some(SourceId::Window(2)), "a sessão nova não teve troca recusada");
     }
 
     #[test]
@@ -4866,9 +5139,12 @@ fn persist_step(
     now: Instant,
     writes: &mut Vec<u32>,
 ) {
-    // Estes testes não mexem no limite de envio.
+    // Estes testes só arrastam o volume dos programas.
+    let mut microphone = (config.audio.microphone_volume, now);
     let mut limit = (config.max_bitrate_kbps, now);
-    let Some(to_save) = config_to_write(config, saved, seen, &mut limit, pointer_down, now) else {
+    let Some(to_save) =
+        config_to_write(config, saved, seen, &mut microphone, &mut limit, pointer_down, now)
+    else {
         return;
     };
     save_changes(&to_save, saved, failed_at, now, |c| {
@@ -4906,12 +5182,44 @@ fn keyboard_volume_waits_300ms() {
     let mut config = Config::default();
     let saved = config.clone();
     let start = Instant::now();
-    let mut seen = (config.audio.volume, start);
+    let mut programs = (config.audio.volume, start);
+    let mut microphone = (config.audio.microphone_volume, start);
+    let mut limit = (config.max_bitrate_kbps, start);
     config.audio.volume = 105;
-    assert!(volume_deferred(&config, &saved, &mut seen, false, start));
+    let mut write = |now| {
+        config_to_write(&config, &saved, &mut programs, &mut microphone, &mut limit, false, now)
+    };
+    assert!(write(start).is_none());
     let almost = start + VOLUME_SETTLE - Duration::from_millis(1);
-    assert!(volume_deferred(&config, &saved, &mut seen, false, almost));
-    assert!(!volume_deferred(&config, &saved, &mut seen, false, start + VOLUME_SETTLE));
+    assert!(write(almost).is_none());
+    assert_eq!(write(start + VOLUME_SETTLE).unwrap(), config);
+}
+
+#[test]
+fn microphone_volume_is_deferred_without_delaying_finished_program_volume() {
+    let mut config = Config::default();
+    let saved = config.clone();
+    let start = Instant::now();
+    let mut programs = (config.audio.volume, start);
+    let mut microphone = (config.audio.microphone_volume, start);
+    let mut limit = (config.max_bitrate_kbps, start);
+    let mut write = |config: &Config, saved: &Config, down, now| {
+        config_to_write(config, saved, &mut programs, &mut microphone, &mut limit, down, now)
+    };
+    config.audio.volume = 175;
+    assert!(write(&config, &saved, true, start).is_none());
+
+    config.audio.microphone_volume = 65;
+    config.audio.programs_muted = true;
+    let released = start + VOLUME_SETTLE;
+    let partial = write(&config, &saved, false, released).unwrap();
+    assert_eq!(partial.audio.volume, 175);
+    assert_eq!(partial.audio.microphone_volume, 100);
+    assert!(partial.audio.programs_muted);
+
+    let settled = released + VOLUME_SETTLE;
+    let complete = write(&config, &partial, false, settled).unwrap();
+    assert_eq!(complete.audio.microphone_volume, 65);
 }
 
 #[test]
@@ -4922,13 +5230,13 @@ fn other_settings_save_while_volume_is_deferred() {
     let mut seen = (config.audio.volume, start);
     let (mut failed, mut writes) = (None, Vec::new());
     config.audio.volume = 150;
-    config.stretch = !config.stretch;
+    config.fps = 30;
     persist_step(&config, &mut saved, &mut seen, &mut failed, true, start, &mut writes);
     assert!(writes.is_empty(), "nada é gravado com o ponteiro apertado");
     persist_step(&config, &mut saved, &mut seen, &mut failed, false, start, &mut writes);
     // Gravou a outra preferência com o volume antigo, e o volume segue pendente.
     assert_eq!(writes, vec![100]);
-    assert_eq!(saved.stretch, config.stretch);
+    assert_eq!(saved.fps, 30);
     assert_eq!(saved.audio.volume, 100);
     // Voltar ao volume salvo não deixa nada pendente.
     config.audio.volume = 100;
@@ -4944,13 +5252,9 @@ fn a_failed_volume_write_is_retried_and_exit_flushes_it() {
     config.audio.volume = 130;
     let mut failed = None;
     // Na saída, `persist(true)` não adia: grava o último valor, e uma falha não avança `saved`.
-    let result = save_changes(
-        &config_to_save(&config, &saved, false),
-        &mut saved,
-        &mut failed,
-        start,
-        |_| Err(anyhow::anyhow!("disco cheio")),
-    );
+    let result = save_changes(&config, &mut saved, &mut failed, start, |_| {
+        Err(anyhow::anyhow!("disco cheio"))
+    });
     assert!(matches!(result, Some(Err(_))));
     assert_eq!(saved.audio.volume, 100);
     assert!(failed.is_some());

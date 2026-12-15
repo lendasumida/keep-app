@@ -1,5 +1,7 @@
 //! Vídeo: escolher a fonte, capturar e codificar em H.264.
 
+#[cfg(test)]
+mod bench;
 pub mod black;
 pub mod capture;
 pub mod convert;
@@ -10,6 +12,8 @@ pub mod encoder;
 pub mod gpu;
 pub mod h264;
 pub mod layout;
+#[cfg(all(test, target_arch = "x86_64"))]
+mod nvenc;
 pub mod pipeline;
 pub mod sources;
 

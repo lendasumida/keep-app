@@ -23,11 +23,9 @@ mod view;
 mod widgets;
 
 use auth::{download_avatar, finish_login};
-#[cfg(test)]
-use choice::missing_text;
-#[cfg(test)]
-use choice::{Choice, follow_rejected_switch, idle_source, merge_windows, start_warning};
 use choice::{StartWarning, screen_notice, window_label};
+#[cfg(test)]
+use choice::{idle_source, merge_windows, missing_text, start_warning};
 use guild_admin::GuildAdmin;
 #[cfg(test)]
 use guild_admin::{AdminResult, Op};
@@ -67,7 +65,7 @@ use keep::{
     tray::{self, Tray},
     update::{self, Release},
     video::{
-        pipeline::VideoSettings,
+        pipeline::{VideoQuality, VideoSettings},
         sources::{self, Source, SourceId},
     },
 };
@@ -78,7 +76,7 @@ const APPS_WATCH: Duration = Duration::from_millis(250);
 /// Quantas vezes perguntar se o Windows separa o som por app.
 const SUPPORT_ATTEMPTS: u32 = 5;
 /// A consulta de atualização espera o app terminar de abrir.
-const UPDATE_DELAY: Duration = Duration::from_secs(10);
+const UPDATE_DELAY: Duration = Duration::from_secs(3);
 /// Intervalos entre redesenhos durante a transmissão: com a janela em uso, atrás de
 /// outra (como um jogo) e minimizada.
 const LIVE_FOCUSED: Duration = Duration::from_millis(100);
@@ -148,8 +146,11 @@ enum Stream {
 /// O que a janela usa do ícone na bandeja; os testes colocam um inventado no lugar.
 trait TrayControl {
     fn set_state(&self, state: tray::State);
+    fn set_viewers(&self, viewers: Option<usize>);
+    fn is_available(&self) -> bool;
     /// `false` quando outro programa já usa a combinação.
     fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool;
+    fn set_microphone_hotkey(&self, hotkey: Option<Hotkey>) -> bool;
     /// `silent` tira o som do Windows, quando o Keep já toca o dele.
     fn notify(&self, text: &str, silent: bool);
 }
@@ -159,8 +160,20 @@ impl TrayControl for Tray {
         Tray::set_state(self, state);
     }
 
+    fn set_viewers(&self, viewers: Option<usize>) {
+        Tray::set_viewers(self, viewers);
+    }
+
+    fn is_available(&self) -> bool {
+        Tray::is_available(self)
+    }
+
     fn set_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
         Tray::set_hotkey(self, hotkey)
+    }
+
+    fn set_microphone_hotkey(&self, hotkey: Option<Hotkey>) -> bool {
+        Tray::set_microphone_hotkey(self, hotkey)
     }
 
     fn notify(&self, text: &str, silent: bool) {
@@ -231,6 +244,7 @@ pub struct KeepApp {
     save_failed: Option<Instant>,
     /// O último volume visto e quando ele mudou: ajustes seguidos viram uma gravação só.
     volume_seen: (u32, Instant),
+    microphone_volume_seen: (u32, Instant),
     /// O mesmo para o limite de envio, que também é um controle deslizante.
     limit_seen: (u32, Instant),
     /// O aviso dessa falha, separado para não esconder nem ser escondido por outro erro.
@@ -257,8 +271,8 @@ pub struct KeepApp {
     /// A última fonte que a pessoa escolheu na lista ou que apareceu com o título
     /// lembrado.
     pinned: Option<SourceId>,
-    /// O formato esticado já enviado à transmissão em andamento.
-    live_stretch: bool,
+    /// Ajustes ainda não enviados ao vídeo da live.
+    quality_draft: Option<VideoQuality>,
     /// Escolhas feitas durante a live, ainda por confirmar pela captura.
     source_choices: Vec<(Source, keep::config::SavedSource)>,
     /// Quantas trocas que falharam a tela já acompanhou.
@@ -273,6 +287,10 @@ pub struct KeepApp {
     stream: Stream,
     /// O som de abertura desta transmissão já tocou: ela entrou no ar.
     announced_live: bool,
+    audience_growth: u64,
+    last_join_sound: Option<Instant>,
+    /// Enquanto o som de abertura toca, guarda se alguém já entrou na sala.
+    opening_sound: Option<(Instant, bool)>,
     /// Instante do encerramento recente para o estado mostrar "ENCERRADA".
     last_stream_ended: Option<Instant>,
     error: Option<String>,
@@ -292,19 +310,25 @@ pub struct KeepApp {
     storage: Option<(Instant, u64)>,
     /// O lugar deste Keep como o único aberto.
     instance: Option<Instance>,
-    /// Ausente se o Windows não criou o ícone.
+    /// Serviço do ícone e do atalho. O Explorer pode demorar para mostrar o ícone.
     tray: Option<Box<dyn TrayControl>>,
     tray_state: tray::State,
+    viewer_count: Option<usize>,
+    taskbar_viewers: Option<usize>,
+    taskbar_retry_at: Option<Instant>,
+    taskbar_button: Option<frame::TaskbarButton>,
     /// Atalho já pedido ao Windows (`None` desligado) e se ele foi aceito.
     hotkey: Option<(Option<Hotkey>, bool)>,
     /// Quando o atalho foi pedido pela última vez.
     hotkey_tried: Option<Instant>,
+    microphone_hotkey: Option<(Option<Hotkey>, bool)>,
+    microphone_hotkey_tried: Option<Instant>,
     /// Esperando a pessoa apertar a nova combinação.
     capturing: bool,
+    capturing_microphone: bool,
     capture_problem: Option<&'static str>,
     /// Janela fora da barra de tarefas, só com o ícone na bandeja.
     hidden: bool,
-    was_minimized: bool,
     /// A pessoa está olhando para o Keep: dispensa os avisos do Windows.
     attentive: bool,
     /// A janela do Windows, para pintar a barra de título e a borda.
@@ -408,6 +432,7 @@ impl KeepApp {
         let assets = Arc::new(assets::PixelAssets::load(&cc.egui_ctx));
         let mut app = Self::blank(mailbox, events, Config::load(), assets);
         app.frame_handle = frame_handle;
+        app.taskbar_button = frame_handle.and_then(frame::TaskbarButton::watch);
         app.animations = transition::animations_enabled();
         #[cfg(debug_assertions)]
         {
@@ -469,6 +494,7 @@ impl KeepApp {
             server_cache: RefCell::new(None),
             save_failed: None,
             volume_seen: (config.audio.volume, Instant::now()),
+            microphone_volume_seen: (config.audio.microphone_volume, Instant::now()),
             limit_seen: (config.max_bitrate_kbps, Instant::now()),
             save_warning: false,
             selection: Arc::new(Mutex::new(config.audio.clone())),
@@ -488,7 +514,7 @@ impl KeepApp {
             source: None,
             shown_source: None,
             pinned: None,
-            live_stretch: false,
+            quality_draft: None,
             source_choices: Vec::new(),
             rejected_seen: 0,
             apps: Vec::new(),
@@ -497,6 +523,9 @@ impl KeepApp {
             away: false,
             stream: Stream::Idle,
             announced_live: false,
+            audience_growth: 0,
+            last_join_sound: None,
+            opening_sound: None,
             last_stream_ended: None,
             error: None,
             link_copied: false,
@@ -512,12 +541,18 @@ impl KeepApp {
             instance: None,
             tray: None,
             tray_state: tray::State::default(),
+            viewer_count: None,
+            taskbar_viewers: None,
+            taskbar_retry_at: None,
+            taskbar_button: None,
             hotkey: None,
             hotkey_tried: None,
+            microphone_hotkey: None,
+            microphone_hotkey_tried: None,
             capturing: false,
+            capturing_microphone: false,
             capture_problem: None,
             hidden: false,
-            was_minimized: false,
             attentive: true,
             frame_handle: None,
             frame_focus: None,
@@ -650,6 +685,21 @@ impl KeepApp {
         context.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
+    fn hide_to_tray(&mut self, context: &egui::Context) -> bool {
+        if !self.tray_available() || self.restarting || self.closing.is_some() {
+            return false;
+        }
+        self.hidden = true;
+        self.away = true;
+        self.attentive = false;
+        context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        true
+    }
+
+    fn tray_available(&self) -> bool {
+        self.tray.as_ref().is_some_and(|tray| tray.is_available())
+    }
+
     /// Aviso do Windows, só quando a pessoa não está olhando para o Keep.
     fn notify(&self, text: &str) {
         self.notify_with(text, false);
@@ -717,6 +767,16 @@ impl KeepApp {
     fn run_command(&mut self, command: tray::Command, context: &egui::Context) {
         match command {
             tray::Command::Toggle => self.toggle_stream(),
+            tray::Command::ToggleMicrophone => {
+                if self.config.microphone_hotkey
+                    && !self.microphone_hotkey_conflicts()
+                    && !self.capturing
+                    && !self.restarting
+                    && self.closing.is_none()
+                {
+                    self.set_microphone(!self.config.audio.microphone);
+                }
+            }
             tray::Command::Show => self.show_window(context),
             tray::Command::CopyLink => {
                 if let Stream::Live(session) = &self.stream {
@@ -727,9 +787,21 @@ impl KeepApp {
             }
             tray::Command::Quit => {
                 if !self.restarting {
-                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.closing.get_or_insert_with(Instant::now);
                 }
             }
+            tray::Command::TaskbarCreated => {
+                self.taskbar_viewers = None;
+                self.taskbar_retry_at = None;
+            }
+        }
+    }
+
+    fn set_microphone(&mut self, enabled: bool) {
+        if self.config.audio.microphone != enabled {
+            self.config.audio.microphone = enabled;
+            let sound = if enabled { Sound::MicrophoneUnmuted } else { Sound::MicrophoneMuted };
+            self.play(sound);
         }
     }
 
@@ -764,10 +836,89 @@ impl KeepApp {
         let wanted = (self.config.hotkey && self.account.is_some() && !self.capturing)
             .then_some(self.config.hotkey_keys);
         let now = Instant::now();
+        let conflict = self.microphone_hotkey_conflicts();
+        // Reserva a configuração de transmissão mesmo antes do login, e libera a
+        // combinação se o microfone já a tinha quando o atalho de transmissão foi ligado.
+        if conflict && self.microphone_hotkey.is_some_and(|(keys, _)| keys.is_some()) {
+            self.microphone_hotkey = Some((None, tray.set_microphone_hotkey(None)));
+            self.microphone_hotkey_tried = Some(now);
+        }
         if hotkey_needs_request(self.hotkey, wanted, self.hotkey_tried, now) {
             self.hotkey = Some((wanted, tray.set_hotkey(wanted)));
             self.hotkey_tried = Some(now);
         }
+        let wanted = (self.config.microphone_hotkey && !self.capturing && !conflict)
+            .then_some(self.config.microphone_hotkey_keys);
+        if hotkey_needs_request(self.microphone_hotkey, wanted, self.microphone_hotkey_tried, now) {
+            self.microphone_hotkey = Some((wanted, tray.set_microphone_hotkey(wanted)));
+            self.microphone_hotkey_tried = Some(now);
+        }
+    }
+
+    fn microphone_hotkey_conflicts(&self) -> bool {
+        self.config.hotkey
+            && self.config.microphone_hotkey
+            && self.config.hotkey_keys == self.config.microphone_hotkey_keys
+    }
+
+    fn sync_audience(&mut self, opened: bool, now: Instant) {
+        let (count, growth) = match &self.stream {
+            Stream::Live(session) => session.audience(),
+            _ => (None, 0),
+        };
+        if self.viewer_count != count {
+            self.viewer_count = count;
+            if let Some(tray) = &self.tray {
+                tray.set_viewers(count);
+            }
+        }
+        let previous = std::mem::replace(&mut self.audience_growth, growth);
+        let eligible = count.is_some() && self.config.sounds && self.closing.is_none();
+        let mut arrived = eligible && growth > previous;
+        if opened {
+            self.last_join_sound = None;
+            self.opening_sound = Some((now + Duration::from_millis(400), false));
+        }
+        if let Some((until, pending)) = self.opening_sound {
+            if now < until {
+                self.opening_sound = Some((until, eligible && (arrived || pending)));
+                return;
+            }
+            self.opening_sound = None;
+            arrived |= eligible && pending;
+        }
+        if arrived && self.last_join_sound.is_none_or(|last| now - last >= Duration::from_secs(1)) {
+            self.last_join_sound = Some(now);
+            self.play(Sound::Joined);
+        }
+    }
+
+    fn sync_taskbar_badge(&mut self) {
+        if self.taskbar_button.as_ref().is_some_and(frame::TaskbarButton::recreated) {
+            self.taskbar_viewers = None;
+            self.taskbar_retry_at = None;
+        }
+        let viewers = self.taskbar_audience();
+        let now = Instant::now();
+        if let Some(handle) = self.frame_handle
+            && self.taskbar_viewers != viewers
+            && self.taskbar_retry_at.is_none_or(|retry| now >= retry)
+        {
+            match tray::set_taskbar_viewers(handle, viewers) {
+                Ok(()) => {
+                    self.taskbar_viewers = viewers;
+                    self.taskbar_retry_at = None;
+                }
+                Err(error) => {
+                    log::debug!("contador da barra de tarefas: {error:#}");
+                    self.taskbar_retry_at = Some(now + Duration::from_secs(1));
+                }
+            }
+        }
+    }
+
+    fn taskbar_audience(&self) -> Option<usize> {
+        self.viewer_count.filter(|&count| count > 0 && !self.hidden)
     }
 
     /// O servidor do endereço configurado, o mesmo enquanto o endereço não mudar.
@@ -815,64 +966,13 @@ impl KeepApp {
         self.photos.retain(|url, photo| matches!(photo, Photo::Loading) || wanted.contains(url));
     }
 
-    fn start_stream(&mut self) {
-        if self.vps_mode {
-            self.start_vps();
-            return;
-        }
-        let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
-            return;
-        };
-        let server = match self.server() {
-            Ok(server) => server,
-            Err(error) => {
-                self.fail_stream(capitalize(&error.to_string()));
-                return;
-            }
-        };
-        let guild_id = match self.guild_to_stream() {
-            Ok(id) => id,
-            Err(reason) => {
-                self.fail_stream(reason.into());
-                return;
-            }
-        };
-        self.leave_for_stream();
-        self.error = None;
-        self.last_stream_ended = None;
-        self.link_copied = false;
-        self.source_choices.clear();
-        self.stream = Stream::Starting;
-        let (listed, announce) = (self.config.list_me, self.config.announce);
-        let options = self.stream_options(server.clone(), source);
-        let started = self.mailbox.spawn("start", move |mailbox| {
-            // Renova a sessão antes de preparar a captura.
-            let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
-                Session::start(options, || server.create_room(&token, &guild_id, listed, announce))
-                    .map(Box::new)
-            });
-            mailbox.post(Event::Started(result, Box::new(account)));
-        });
-        if !started {
-            self.stream = Stream::Idle;
-            self.fail_stream(TASK_FAILED.into());
-        }
-    }
-
-    fn stream_options(&self, server: Server, source: SourceId) -> Options {
-        Options {
-            server,
-            video: VideoSettings {
-                resolution: self.config.resolution,
-                fps: self.config.fps,
-                monitor_capture: self.config.monitor_capture,
-                stretch: self.config.stretch,
-                force_software: false,
-            },
-            source,
-            expected_source: self.selected_source().cloned(),
-            max_bitrate_kbps: self.config.max_bitrate_kbps,
-            audio: self.selection.clone(),
+    fn video_settings(&self) -> VideoSettings {
+        VideoSettings {
+            resolution: self.config.resolution,
+            fps: self.config.fps,
+            monitor_capture: self.config.monitor_capture,
+            stretch: true,
+            force_software: false,
         }
     }
 
@@ -902,11 +1002,7 @@ impl KeepApp {
         context.request_repaint_after(Duration::from_secs(8));
     }
 
-    fn start_vps(&mut self) {
-        if !self.vps_selected() || self.vps_availability != Some(true) {
-            self.fail_stream("A VPS está indisponível. Desative o modo VPS para usar P2P.".into());
-            return;
-        }
+    fn start_stream(&mut self) {
         let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
             return;
         };
@@ -917,18 +1013,48 @@ impl KeepApp {
                 return;
             }
         };
-        let password = self.vps_room_password.clone();
-        let options = self.stream_options(server.clone(), source);
+        let guild_id = match self.guild_to_stream() {
+            Ok(id) => id,
+            Err(reason) => {
+                self.fail_stream(reason.into());
+                return;
+            }
+        };
+        if self.vps_mode
+            && (guild_id != keep::whip::GUILD_ID || self.vps_availability != Some(true))
+        {
+            self.fail_stream("A VPS está indisponível. Desative o modo VPS para usar P2P.".into());
+            return;
+        }
+        let vps_password = self.vps_mode.then(|| self.vps_room_password.clone());
         self.leave_for_stream();
         self.error = None;
         self.last_stream_ended = None;
         self.link_copied = false;
         self.source_choices.clear();
+        self.quality_draft = None;
         self.stream = Stream::Starting;
-        let started = self.mailbox.spawn("start-vps", move |mailbox| {
+        let (listed, announce) = (self.config.list_me, self.config.announce);
+        let options = Options {
+            server: server.clone(),
+            video: self.video_settings(),
+            source,
+            expected_source: self.selected_source().cloned(),
+            max_bitrate_kbps: self.config.max_bitrate_kbps,
+            audio: self.selection.clone(),
+        };
+        let task = if self.vps_mode { "start-vps" } else { "start" };
+        let started = self.mailbox.spawn(task, move |mailbox| {
+            // Renova a sessão antes de preparar a captura.
             let result = account.access_token(&server).map(str::to_owned).and_then(|token| {
-                Session::start_vps(options, || keep::whip::VpsRoom::create(&token, &password))
-                    .map(Box::new)
+                if let Some(password) = vps_password {
+                    Session::start_vps(options, || keep::whip::VpsRoom::create(&token, &password))
+                } else {
+                    Session::start(options, || {
+                        server.create_room(&token, &guild_id, listed, announce)
+                    })
+                }
+                .map(Box::new)
             });
             mailbox.post(Event::Started(result, Box::new(account)));
         });
@@ -981,6 +1107,7 @@ impl KeepApp {
     /// A transmissão terminou de encerrar.
     fn stopped(&mut self) {
         self.source_choices.clear();
+        self.quality_draft = None;
         self.stream = Stream::Idle;
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
@@ -1131,10 +1258,9 @@ impl KeepApp {
                     if let Some(current) = &mut self.account {
                         current.adopt(*account);
                     }
-                    if let Err(error) = result
+                    if result.is_err()
                         && matches!(&self.stream, Stream::Live(session) if session.link == link)
                     {
-                        log::warn!("aviso da VPS no Discord: {error:#}");
                         self.fail("A live está no ar. Não foi possível avisar no Discord.".into());
                     }
                 }
@@ -1259,7 +1385,6 @@ impl KeepApp {
                         Ok(session) if self.closing.is_some() => {
                             // As trocas contadas são desta sessão, que não teve nenhuma.
                             self.rejected_seen = 0;
-                            self.live_stretch = self.config.stretch;
                             self.stream = Stream::Live(session);
                             self.stop_stream();
                             // Avisar a sala tem o seu próprio prazo.
@@ -1272,12 +1397,11 @@ impl KeepApp {
                             if let Some((source, _)) = self.source_choices.last() {
                                 session.set_verified_source(source.clone());
                             }
-                            session.set_stretch(self.config.stretch);
-                            self.live_stretch = self.config.stretch;
                             self.rejected_seen = 0;
                             let vps = session.vps_room.is_some();
                             self.stream = Stream::Live(session);
                             self.announced_live = false;
+                            self.audience_growth = 0;
                             if vps {
                                 self.vps_room_password.clear();
                                 self.notify_stream("Conectando à VPS. O link foi copiado.");
@@ -1339,7 +1463,9 @@ impl KeepApp {
                     self.restarting = false;
                     match result {
                         // A versão nova já abriu.
-                        Ok(()) => context.send_viewport_cmd(egui::ViewportCommand::Close),
+                        Ok(()) => {
+                            self.closing.get_or_insert_with(Instant::now);
+                        }
                         Err(error) => self.update_failed(&error),
                     }
                 }
@@ -1349,6 +1475,8 @@ impl KeepApp {
             Stream::Live(session) => Some(session.phase()),
             _ => None,
         };
+        let opened =
+            matches!(phase, Some(Phase::Live | Phase::Reconnecting)) && !self.announced_live;
         match phase {
             Some(Phase::Ended(reason)) => {
                 // Quem caiu ouve a falha, e não também o som de encerramento.
@@ -1357,7 +1485,7 @@ impl KeepApp {
                 self.stop_stream();
             }
             // Só se reconecta quem já esteve no ar.
-            Some(Phase::Live | Phase::Reconnecting) if !self.announced_live => {
+            Some(Phase::Live | Phase::Reconnecting) if opened => {
                 self.announced_live = true;
                 self.play(Sound::Opened);
                 self.announce_vps();
@@ -1374,11 +1502,13 @@ impl KeepApp {
         self.check_vps_availability(context);
         self.sync_presence();
         self.sync_tray();
+        self.sync_audience(opened, Instant::now());
         self.sync_lives(self.away);
         if matches!(self.stream, Stream::Idle)
             && self.login.is_none()
             // Quem pediu para fechar não quer a versão nova abrindo agora.
             && self.closing.is_none()
+            && !context.input(|i| i.viewport().close_requested())
             && let Some(prepared) = self.update_ready.take()
         {
             self.restart_into(prepared);
@@ -1424,13 +1554,6 @@ impl KeepApp {
 
     /// Leva mudanças da tela para o disco e para a transmissão em andamento.
     fn persist(&mut self, flush: bool) {
-        // Só quando muda: repetir desfaria a volta de uma troca que falhou.
-        if let Stream::Live(session) = &self.stream
-            && self.config.stretch != self.live_stretch
-        {
-            session.set_stretch(self.config.stretch);
-            self.live_stretch = self.config.stretch;
-        }
         {
             let mut selection = self.selection.lock().unwrap_or_else(|e| e.into_inner());
             if *selection != self.config.audio {
@@ -1451,6 +1574,7 @@ impl KeepApp {
                 &self.config,
                 &self.saved,
                 &mut self.volume_seen,
+                &mut self.microphone_volume_seen,
                 &mut self.limit_seen,
                 pointer_down,
                 Instant::now(),
@@ -1491,11 +1615,15 @@ impl KeepApp {
             }
             return;
         }
-        // Iniciando ou parando, a sala ainda não sabe que o Keep vai embora.
-        let busy = matches!(self.stream, Stream::Starting | Stream::Stopping);
-        if requested && busy && self.closing.is_none() {
+        if requested && self.closing.is_none() {
+            if self.config.minimize_to_tray && self.hide_to_tray(context) {
+                context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                return;
+            }
             self.closing = Some(Instant::now());
         }
+        // Iniciando ou parando, a sala ainda não sabe que o Keep vai embora.
+        let busy = matches!(self.stream, Stream::Starting | Stream::Stopping);
         let Some(since) = self.closing else {
             return;
         };
@@ -1516,16 +1644,6 @@ impl eframe::App for KeepApp {
             let viewport = i.viewport();
             (viewport.minimized == Some(true), viewport.focused != Some(false))
         });
-        if minimized
-            && !self.was_minimized
-            && self.config.minimize_to_tray
-            && self.tray.is_some()
-            && !self.restarting
-        {
-            self.hidden = true;
-            context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-        self.was_minimized = minimized;
         let away = minimized || self.hidden;
         self.attentive = focused && !away;
         self.sync_scale(context, minimized);
@@ -1545,10 +1663,14 @@ impl eframe::App for KeepApp {
             Ordering::Relaxed,
         );
         self.receive(context);
+        if self.hidden && !self.tray_available() && self.closing.is_none() && !self.restarting {
+            self.show_window(context);
+        }
         // Também aqui: com a janela escondida `ui` não roda, e uma gravação que falhou
         // precisa ser tentada de novo.
         self.persist(false);
         self.hold_close(context);
+        self.sync_taskbar_badge();
         #[cfg(debug_assertions)]
         if let Some(preview) = &mut self.preview {
             preview.step(context);
@@ -1641,25 +1763,6 @@ fn still_adjusting(
     value != saved && (pointer_down || now.saturating_duration_since(seen.1) < VOLUME_SETTLE)
 }
 
-fn volume_deferred(
-    config: &Config,
-    saved: &Config,
-    seen: &mut (u32, Instant),
-    pointer_down: bool,
-    now: Instant,
-) -> bool {
-    still_adjusting(config.audio.volume, saved.audio.volume, seen, pointer_down, now)
-}
-
-/// O que gravar agora: tudo o que a pessoa mudou, com o volume antigo enquanto ele espera.
-fn config_to_save(config: &Config, saved: &Config, defer_volume: bool) -> Config {
-    let mut copy = config.clone();
-    if defer_volume {
-        copy.audio.volume = saved.audio.volume;
-    }
-    copy
-}
-
 /// O que gravar neste redesenho; `None` quando é melhor esperar. Com o ponteiro apertado
 /// nada é gravado, porque cada gravação vai até o disco e um arraste muda a cada quadro.
 /// Solto, só os controles deslizantes ainda esperam assentar.
@@ -1667,21 +1770,36 @@ fn config_to_write(
     config: &Config,
     saved: &Config,
     volume_seen: &mut (u32, Instant),
+    microphone_volume_seen: &mut (u32, Instant),
     limit_seen: &mut (u32, Instant),
     pointer_down: bool,
     now: Instant,
 ) -> Option<Config> {
-    let volume = volume_deferred(config, saved, volume_seen, pointer_down, now);
+    let volume =
+        still_adjusting(config.audio.volume, saved.audio.volume, volume_seen, pointer_down, now);
+    let microphone_volume = still_adjusting(
+        config.audio.microphone_volume,
+        saved.audio.microphone_volume,
+        microphone_volume_seen,
+        pointer_down,
+        now,
+    );
     let (limit, saved_limit) = (config.max_bitrate_kbps, saved.max_bitrate_kbps);
     let limit = still_adjusting(limit, saved_limit, limit_seen, pointer_down, now);
     if pointer_down && config != saved {
         return None;
     }
-    let mut copy = config_to_save(config, saved, volume);
+    let mut copy = config.clone();
+    if volume {
+        copy.audio.volume = saved.audio.volume;
+    }
+    if microphone_volume {
+        copy.audio.microphone_volume = saved.audio.microphone_volume;
+    }
     if limit {
         copy.max_bitrate_kbps = saved_limit;
     }
-    ((!volume && !limit) || copy != *saved).then_some(copy)
+    ((!volume && !microphone_volume && !limit) || copy != *saved).then_some(copy)
 }
 
 /// Grava as configurações que mudaram. `saved` só avança quando a gravação dá certo; uma
@@ -1822,3 +1940,5 @@ fn capitalize(text: &str) -> String {
 mod test_support;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_tests;

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Keep · Teste de transmissão</title>
+<link rel="stylesheet" href="/keep-fhd-remote.css">
+<main>
+  <header><strong>keep<span>.</span></strong><small>TESTE DE TRANSMISSÃO</small></header>
+  <section id="intro">
+    <div class="bars" aria-hidden="true"></div>
+    <h1>Convite de teste</h1>
+    <p id="instructions">Abra o convite completo no Chrome ou Edge.</p>
+    <button id="enter" disabled>Entrar no teste <span aria-hidden="true">→</span></button>
+  </section>
+  <section id="session" hidden>
+    <output id="progress" aria-live="polite">Conectando…</output>
+    <canvas width="1920" height="1080" aria-label="Padrão de teste em movimento"></canvas>
+    <p id="note">Mantenha esta página visível e a tela ligada até o fim.</p>
+    <pre id="report" hidden></pre>
+  </section>
+  <footer>Vídeo sintético com pulsos de luz · Áudio silenciado<br>Sem câmera, microfone ou gravação.</footer>
+</main>
+<script type="module" src="/keep-fhd-remote.mjs"></script>
+</html>

@@ -74,6 +74,82 @@ impl Drop for OpusEncoder {
 }
 
 #[cfg(test)]
+pub(crate) fn measure_negotiated_fec() {
+    let mut encoder = OpusEncoder::new().unwrap();
+    let packets: Vec<_> = (0..=100)
+        .map(|frame| {
+            let tone: Vec<_> = (0..FRAME_LEN)
+                .map(|i| {
+                    let t = ((frame * FRAME_LEN + i) / CHANNELS) as f32 / SAMPLE_RATE as f32;
+                    (t * 440. * std::f32::consts::TAU).sin() * 0.5
+                })
+                .collect();
+            encoder.encode(&tone).unwrap()
+        })
+        .collect();
+    let lbrr: Vec<_> = packets
+        .iter()
+        .map(|p| {
+            // O pacote completo pertence ao encoder local e permanece vivo na chamada.
+            match unsafe { ffi::opus_packet_has_lbrr(p.as_ptr(), p.len() as i32) } {
+                0 => false,
+                1 => true,
+                n => panic!("Opus LBRR {n}"),
+            }
+        })
+        .collect();
+    for loss in [0, 2, 5] {
+        let missing: Vec<_> = (0..100).filter(|i| loss > 0 && i % (100 / loss) == 10).collect();
+        assert_eq!(missing.len(), loss);
+        let protected = missing.iter().filter(|&&i| lbrr[i + 1]).count();
+        let decode = |fec: bool| {
+            let mut error = 0;
+            let decoder =
+                unsafe { ffi::opus_decoder_create(SAMPLE_RATE as _, CHANNELS as _, &mut error) };
+            assert!(!decoder.is_null() && error == ffi::OPUS_OK);
+            let mut output = Vec::new();
+            for i in 0..100 {
+                let lost = missing.contains(&i);
+                let recover = lost && fec;
+                let packet = if recover {
+                    Some(&packets[i + 1])
+                } else if lost {
+                    None
+                } else {
+                    Some(&packets[i])
+                };
+                let (ptr, len) =
+                    packet.map_or((std::ptr::null(), 0), |p| (p.as_ptr(), p.len() as i32));
+                let mut pcm = [0.; FRAME_LEN];
+                // Perda sem lookahead: NULL/0 pede PLC. O bloco seguinte é
+                // decodificado normalmente mesmo quando consultado antes para FEC.
+                let frames = unsafe {
+                    ffi::opus_decode_float(
+                        decoder,
+                        ptr,
+                        len,
+                        pcm.as_mut_ptr(),
+                        960,
+                        i32::from(recover),
+                    )
+                };
+                assert_eq!(frames, 960);
+                if lost {
+                    output.push(pcm);
+                }
+            }
+            unsafe { ffi::opus_decoder_destroy(decoder) };
+            output
+        };
+        let changed = decode(false).iter().zip(decode(true)).filter(|(a, b)| *a != b).count();
+        eprintln!(
+            "loss={loss}/100 PLC={loss} FEC candidates={protected} changed={changed} remaining={} lookahead=20ms",
+            loss - protected
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

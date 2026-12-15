@@ -5,6 +5,7 @@ pub mod audio;
 pub mod bitrate;
 pub mod com;
 pub mod config;
+mod diagnostics;
 pub mod dpapi;
 pub mod hotkey;
 pub mod instance;

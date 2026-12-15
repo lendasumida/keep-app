@@ -2329,6 +2329,7 @@ name = "keep"
 version = "1.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "bytes",
  "ed25519-dalek",
@@ -2348,6 +2349,8 @@ dependencies = [
  "toml",
  "ureq",
  "webrtc",
+ "webrtc-ice",
+ "webrtc-sctp",
  "windows",
  "windows-core",
  "winit",
@@ -5215,8 +5218,6 @@ dependencies = [
 [[package]]
 name = "webrtc-mdns"
 version = "0.17.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a904897c6eb7fd770bec8dc26c4b8c0c21715d6f0e3047e5e6e45816a4fd027f"
 dependencies = [
  "log",
  "socket2 0.5.10",
@@ -5241,8 +5242,6 @@ dependencies = [
 [[package]]
 name = "webrtc-sctp"
 version = "0.17.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "190e2985eddccc80353de2441c6878ef84ffe2e12beef5aba2e9d4207ffff1e5"
 dependencies = [
  "arc-swap",
  "async-trait",

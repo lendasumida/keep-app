@@ -47,6 +47,20 @@ impl Default for Hotkey {
 }
 
 impl Hotkey {
+    pub const fn microphone_default() -> Self {
+        Self { ctrl: true, alt: false, shift: true, code: F1 + 9 }
+    }
+
+    pub(crate) fn deserialize_microphone<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ok(text.parse().unwrap_or_else(|problem| {
+            log::warn!("atalho do microfone \"{text}\" ignorado: {problem}");
+            Self::microphone_default()
+        }))
+    }
+
     /// `key` é o nome da tecla, como `A`, `7`, `F9` ou `PageUp`. O erro explica por que
     /// a combinação não serve.
     pub fn new(ctrl: bool, alt: bool, shift: bool, key: &str) -> Result<Self, &'static str> {

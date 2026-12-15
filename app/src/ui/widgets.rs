@@ -16,7 +16,7 @@ pub use super::theme::{
     strong_font, theme,
 };
 
-const ICON_BUTTON: f32 = 30.0;
+pub(super) const ICON_BUTTON: f32 = 30.0;
 
 /// Contorno pixelado em volta de `rect` enquanto o controle está selecionado pelo teclado.
 pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, corner: CornerRadius) {

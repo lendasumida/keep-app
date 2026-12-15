@@ -41,6 +41,13 @@ use super::{
 };
 use crate::config::MonitorCapture;
 
+/// A validação da bancada consulta exclusivamente o filho já criado.
+#[cfg(test)]
+pub(crate) trait ReservedWindow: Send + Sync {
+    fn permits(&self, source: SourceId) -> bool;
+    fn picture(&self, gpu: &Gpu, picture: &Picture, ticks_100ns: i64) -> Result<()>;
+}
+
 fn verified_item<T>(
     expected: Option<&Source>,
     is_current: impl Fn(&Source) -> bool,
@@ -69,6 +76,11 @@ pub struct Picture {
 }
 
 impl Picture {
+    #[cfg(test)]
+    pub(super) fn capture_ticks(&self) -> Result<i64> {
+        Ok(self._frame.as_ref().context("quadro sem origem WGC")?.0.SystemRelativeTime()?.Duration)
+    }
+
     pub(super) fn desktop(texture: ID3D11Texture2D, (width, height): (u32, u32)) -> Self {
         Self { texture, width, height, _frame: None }
     }
@@ -98,6 +110,8 @@ pub enum Grabber {
     Screen(Box<ScreenCapture>),
     Desktop(Rc<RefCell<DesktopCapture>>),
     Test(TestPattern),
+    #[cfg(test)]
+    Fhd(FhdPattern),
 }
 
 /// Se a captura padrão consegue dispensar a borda amarela. O Windows 10 não consegue.
@@ -165,6 +179,17 @@ pub(super) fn rebuild_method(configured: MonitorCapture, was_desktop: bool) -> M
 }
 
 impl Grabber {
+    #[cfg(test)]
+    pub(super) fn open_reserved(
+        gpu: &Gpu,
+        source: SourceId,
+        guard: Arc<dyn ReservedWindow>,
+    ) -> Result<Self> {
+        ensure!(matches!(source, SourceId::Window(_)) && guard.permits(source));
+        // Sem Source::is_current, que listaria títulos de outras janelas.
+        Ok(Self::Screen(Box::new(ScreenCapture::new(gpu, source, None, Some(guard))?)))
+    }
+
     pub fn open(gpu: &Gpu, source: SourceId) -> Result<Self> {
         Self::open_verified(gpu, source, None, MonitorCapture::Standard)
     }
@@ -184,7 +209,15 @@ impl Grabber {
             || {
                 Ok(match source {
                     SourceId::TestPattern => Self::Test(TestPattern::new(gpu)?),
-                    other => Self::Screen(Box::new(ScreenCapture::new(gpu, other, expected)?)),
+                    #[cfg(test)]
+                    SourceId::FhdPattern => Self::Fhd(FhdPattern::new(gpu)?),
+                    other => Self::Screen(Box::new(ScreenCapture::new(
+                        gpu,
+                        other,
+                        expected,
+                        #[cfg(test)]
+                        None,
+                    )?)),
                 })
             },
         )
@@ -198,6 +231,8 @@ impl Grabber {
             // DXGI não permite duas duplicações da mesma saída no processo.
             Self::Desktop(desktop) => Self::Desktop(desktop.clone()),
             Self::Test(_) => Self::Test(TestPattern::new(gpu)?),
+            #[cfg(test)]
+            Self::Fhd(_) => Self::Fhd(FhdPattern::new(gpu)?),
         })
     }
 
@@ -216,6 +251,8 @@ impl Grabber {
         match self {
             Self::Screen(screen) => screen.target.closed.load(Ordering::Acquire),
             Self::Desktop(_) | Self::Test(_) => false,
+            #[cfg(test)]
+            Self::Fhd(_) => false,
         }
     }
 
@@ -223,6 +260,8 @@ impl Grabber {
         match self {
             Self::Screen(screen) => Some(screen.target.closed.clone()),
             Self::Desktop(_) | Self::Test(_) => None,
+            #[cfg(test)]
+            Self::Fhd(_) => None,
         }
     }
 
@@ -231,6 +270,8 @@ impl Grabber {
             Self::Screen(screen) => (screen.size.Width as u32, screen.size.Height as u32),
             Self::Desktop(desktop) => desktop.borrow().size(),
             Self::Test(_) => (TestPattern::WIDTH, TestPattern::HEIGHT),
+            #[cfg(test)]
+            Self::Fhd(_) => (FhdPattern::WIDTH, FhdPattern::HEIGHT),
         }
     }
 
@@ -247,8 +288,39 @@ impl Grabber {
         match self {
             Self::Screen(screen) => screen.picture(),
             Self::Desktop(desktop) => desktop.borrow_mut().picture(),
+            #[cfg(test)]
+            Self::Test(test) if test.paused => Ok(None),
+            #[cfg(test)]
+            Self::Fhd(test) => Ok(Some(test.next())),
             Self::Test(test) => Ok(Some(test.next())),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_fhd_flash(&self) -> Option<u32> {
+        let Self::Fhd(test) = self else { return None };
+        let seq = test.sequence.wrapping_sub(1);
+        seq.is_multiple_of(60).then_some(seq)
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_input(
+        &self,
+        picture: &Picture,
+    ) -> Result<Option<(SourceId, u32, u32)>> {
+        let source = match self {
+            Self::Fhd(_) => SourceId::FhdPattern,
+            Self::Test(_) => SourceId::TestPattern,
+            _ => return Ok(None),
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { picture.texture.GetDesc(&mut desc) };
+        let size = (desc.Width, desc.Height);
+        ensure!(
+            size == self.size() && size == (picture.width, picture.height),
+            "textura sintética divergente antes da conversão"
+        );
+        Ok(Some((source, desc.Width, desc.Height)))
     }
 
     pub(super) fn monitor_waiting(&self) -> bool {
@@ -288,6 +360,8 @@ struct CaptureTarget {
     item: GraphicsCaptureItem,
     closed: Arc<AtomicBool>,
     subscription: i64,
+    #[cfg(test)]
+    reserved: Option<(SourceId, Arc<dyn ReservedWindow>)>,
 }
 
 impl Drop for CaptureTarget {
@@ -297,7 +371,12 @@ impl Drop for CaptureTarget {
 }
 
 impl ScreenCapture {
-    fn new(gpu: &Gpu, source: SourceId, expected: Option<&Source>) -> Result<Self> {
+    fn new(
+        gpu: &Gpu,
+        source: SourceId,
+        expected: Option<&Source>,
+        #[cfg(test)] reserved: Option<Arc<dyn ReservedWindow>>,
+    ) -> Result<Self> {
         ensure!(
             expected.is_none_or(|expected| expected.id == source),
             "fonte de captura incorreta"
@@ -312,6 +391,8 @@ impl ScreenCapture {
                     }
                     SourceId::Window(handle) => interop.CreateForWindow(hwnd(handle)),
                     SourceId::TestPattern => unreachable!("tratado por Grabber::open"),
+                    #[cfg(test)]
+                    SourceId::FhdPattern => unreachable!("tratado por Grabber::open"),
                 }
             }
             .context("não foi possível capturar essa tela ou janela")?;
@@ -321,7 +402,13 @@ impl ScreenCapture {
                 signal.store(true, Ordering::Release);
                 Ok(())
             }))?;
-            Ok(Rc::new(CaptureTarget { item, closed, subscription }))
+            Ok(Rc::new(CaptureTarget {
+                item,
+                closed,
+                subscription,
+                #[cfg(test)]
+                reserved: reserved.map(|guard| (source, guard)),
+            }))
         })?;
         Self::from_target(gpu, target)
     }
@@ -340,11 +427,23 @@ impl ScreenCapture {
         )?;
         let session = pool.CreateCaptureSession(&target.item)?;
         // Opcionais: versões antigas do Windows não têm essas opções.
-        if let Err(error) = session.SetIsCursorCaptureEnabled(true) {
+        let cursor = true;
+        #[cfg(test)]
+        let cursor = cursor && target.reserved.is_none();
+        if let Err(error) = session.SetIsCursorCaptureEnabled(cursor) {
+            #[cfg(test)]
+            if !cursor {
+                return Err(error.into());
+            }
             log::debug!("a captura padrão não aceitou a opção de cursor: {error}");
         }
         if let Err(error) = session.SetIsBorderRequired(false) {
             log::debug!("a captura padrão não aceitou a opção de borda: {error}");
+        }
+        #[cfg(test)]
+        if let Some((source, guard)) = &target.reserved {
+            ensure!(guard.permits(*source) && !session.IsCursorCaptureEnabled()?);
+            ensure!(size.Width == 1920 && size.Height == 1080);
         }
         session.StartCapture()?;
         Ok(Self { target, device, pool, session, size, resized: false })
@@ -472,6 +571,8 @@ pub struct TestPattern {
     texture: ID3D11Texture2D,
     pixels: Vec<u8>,
     frame: u32,
+    #[cfg(test)]
+    pub(super) paused: bool,
 }
 
 impl TestPattern {
@@ -484,6 +585,8 @@ impl TestPattern {
             texture: gpu.bgra_texture(Self::WIDTH, Self::HEIGHT)?,
             pixels: vec![0; (Self::WIDTH * Self::HEIGHT * 4) as usize],
             frame: 0,
+            #[cfg(test)]
+            paused: false,
         })
     }
 
@@ -526,10 +629,154 @@ impl TestPattern {
     }
 }
 
+/// Cena da bancada. O topo identifica o quadro mesmo depois da compressão;
+/// as últimas 64 linhas exercitam detalhe de um pixel sem ampliação.
+#[cfg(test)]
+pub struct FhdPattern {
+    gpu: Gpu,
+    texture: ID3D11Texture2D,
+    pixels: Vec<u32>,
+    sequence: u32,
+    flash_frames: u32,
+}
+
+#[cfg(test)]
+impl FhdPattern {
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    const BLACK: u32 = 0xff000000;
+    const WHITE: u32 = 0xffffffff;
+
+    fn new(gpu: &Gpu) -> Result<Self> {
+        let mut pixels = vec![Self::BLACK; (Self::WIDTH * Self::HEIGHT) as usize];
+        let detail = &mut pixels[((Self::HEIGHT - 64) * Self::WIDTH) as usize..];
+        for pair in detail.as_chunks_mut::<2>().0 {
+            pair[1] = Self::WHITE;
+        }
+        Ok(Self {
+            gpu: gpu.clone(),
+            texture: gpu.bgra_texture(Self::WIDTH, Self::HEIGHT)?,
+            pixels,
+            sequence: 0,
+            flash_frames: if std::env::var("KEEP_FHD_MODE").as_deref() == Ok("dual") {
+                6
+            } else {
+                1
+            },
+        })
+    }
+
+    fn next(&mut self) -> Picture {
+        let seq = self.sequence;
+        let width = Self::WIDTH as usize;
+        // Flash 64×64 a cada 60 quadros e 32 bits em blocos de 32 px, LSB primeiro.
+        let mut header = [Self::BLACK; Self::WIDTH as usize];
+        if seq % 60 < self.flash_frames {
+            header[..64].fill(Self::WHITE);
+        }
+        for bit in 0..32 {
+            if seq & (1 << bit) != 0 {
+                header[64 + bit * 32..96 + bit * 32].fill(Self::WHITE);
+            }
+        }
+        let mut motion = [Self::BLACK; Self::WIDTH as usize];
+        let marker = seq as usize * 8 % width;
+        for (x, pixel) in motion.iter_mut().enumerate() {
+            let distance = (x + width - marker) % width;
+            *pixel = match distance {
+                0..48 => Self::WHITE,
+                _ if distance % 128 < 64 => 0xff184470,
+                _ => 0xffba7000,
+            };
+        }
+        for (y, row) in
+            self.pixels.chunks_exact_mut(width).take(Self::HEIGHT as usize - 64).enumerate()
+        {
+            row.copy_from_slice(if y < 64 { &header } else { &motion });
+        }
+        self.sequence = seq.wrapping_add(1);
+        unsafe {
+            self.gpu.context.UpdateSubresource(
+                &self.texture,
+                0,
+                None,
+                self.pixels.as_ptr().cast(),
+                Self::WIDTH * 4,
+                0,
+            );
+        }
+        Picture {
+            texture: self.texture.clone(),
+            width: Self::WIDTH,
+            height: Self::HEIGHT,
+            _frame: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::video::{skip_warning, skipped};
+
+    #[test]
+    fn fhd_native_source() -> Result<()> {
+        use windows::Win32::Graphics::{
+            Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_USAGE_STAGING,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+        let gpu = Gpu::new()?;
+        let mut source = Grabber::open(&gpu, SourceId::FhdPattern)?;
+        let staging = gpu.texture(
+            1920,
+            1080,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
+        let sample = |source: &mut Grabber| -> Result<_> {
+            let picture = source.picture()?.unwrap();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                picture.texture.GetDesc(&mut desc);
+                assert_eq!((desc.Width, desc.Height), (1920, 1080));
+                assert_eq!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM);
+                assert_eq!((picture.width, picture.height), source.size());
+                assert_eq!(source.size(), (1920, 1080));
+                gpu.context.CopyResource(&staging, &picture.texture);
+                gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let pixel = |x: usize, y: usize| {
+                    *mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize + 4 * x)
+                };
+                let values = [
+                    pixel(16, 16),
+                    pixel(80, 16),
+                    pixel(112, 16),
+                    pixel(4, 500),
+                    pixel(1918, 1079),
+                    pixel(1919, 1079),
+                ];
+                gpu.context.Unmap(&staging, 0);
+                Ok(values)
+            }
+        };
+        // Flash, dois bits da sequência, barra móvel e detalhe de um pixel.
+        assert_eq!(sample(&mut source)?, [255, 0, 0, 255, 0, 255]);
+        assert_eq!(sample(&mut source)?, [0, 255, 0, 0, 0, 255]);
+        assert_eq!(sample(&mut source)?, [0, 0, 255, 0, 0, 255]);
+        assert_eq!(sample(&mut source.reopen(&gpu)?)?, [255, 0, 0, 255, 0, 255]);
+        let mut control = Grabber::open(&gpu, SourceId::TestPattern)?;
+        let original = control.picture()?.unwrap();
+        assert_eq!((original.width, original.height), (1280, 720));
+        assert_eq!(control.synthetic_input(&original)?, Some((SourceId::TestPattern, 1280, 720)));
+        assert!(source.synthetic_input(&original).is_err());
+        Ok(())
+    }
 
     #[test]
     fn the_picture_shown_while_waiting_is_black() {

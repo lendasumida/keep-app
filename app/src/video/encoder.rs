@@ -244,6 +244,10 @@ impl Encoder {
         }
     }
 
+    pub(super) fn format(&self) -> Format {
+        self.format
+    }
+
     pub fn bitrate_kbps(&self) -> u32 {
         self.format.bitrate_kbps
     }

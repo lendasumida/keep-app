@@ -1,20 +1,23 @@
 //! A estrutura da janela: qual tela aparece, o que fica fixo e os avisos.
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, ScrollArea, Stroke, Ui, vec2};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Layout, Rect, ScrollArea, Stroke, Ui, vec2,
+};
 
 use super::{
     KeepApp, SAVE_FAILED, Screen, Stream,
     assets::PixelIcon,
     server_bar,
     widgets::{
-        BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED, SURFACE,
-        SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text, paint_sprite,
+        ACCENT, BACKGROUND, BORDER_STEEL, GREEN, GREEN_DARK, INK, PIXEL_RADIUS, PIXEL_SHADOW, RED,
+        SURFACE, SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, body_text, paint_sprite,
         pixel_button, pixel_font, pixel_text,
     },
 };
 
 /// A faixa ao vivo avança sobre estas margens para encostar nas bordas do rodapé.
 pub(super) const FOOTER_MARGIN: egui::Margin = egui::Margin::symmetric(22, 12);
+const SCROLLBAR_WIDTH: f32 = 6.0;
 
 impl KeepApp {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
@@ -72,7 +75,7 @@ impl KeepApp {
                     underline(ui, bar.response.rect);
                 }
                 // Antes das outras áreas, para ocupar a altura que sobra.
-                self.sidebar(ui);
+                self.sidebar(ui, signed_in);
                 if signed_in {
                     egui::Panel::bottom("controls")
                         .frame(footer_frame)
@@ -94,7 +97,7 @@ impl KeepApp {
                     .show_separator_line(false)
                     .show(ui, |ui| self.settings_header(ui));
                 underline(ui, header.response.rect);
-                self.sidebar(ui);
+                self.sidebar(ui, true);
             }
             Screen::Guild => {
                 let header = egui::Panel::top("guild-header")
@@ -106,22 +109,45 @@ impl KeepApp {
         }
         let side = match shown {
             Screen::Stream | Screen::Settings => FOOTER_MARGIN.left,
-            Screen::Guild => 14,
+            Screen::Guild => 32,
         };
-        let body =
-            egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(side, 12));
-        egui::CentralPanel::default().frame(body).show(ui, |ui| {
-            ScrollArea::vertical().id_salt(shown).auto_shrink(false).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
-                self.messages(ui);
-                match shown {
-                    Screen::Stream if signed_in => self.stream_screen(ui),
-                    Screen::Stream => self.welcome(ui),
-                    Screen::Settings => self.settings_screen(ui),
-                    Screen::Guild => self.guild_screen(ui),
-                }
-            });
-        });
+        let body = egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(0, 12));
+        let scrollbar = egui::CentralPanel::default()
+            .frame(body)
+            .show(ui, |ui| {
+                let style = ui.style().clone();
+                style_window_scrollbar(ui);
+                // A borda do Keep cobre o vão. O último pixel físico fica com o resize,
+                // mesmo quando o Windows usa escala fracionária.
+                let mut clip = ui.clip_rect();
+                let scale = ui.pixels_per_point();
+                clip.max.x = ((ui.max_rect().right() * scale).round() - 1.5) / scale;
+                ui.shrink_clip_rect(clip);
+                let scroll = ScrollArea::vertical()
+                    .id_salt(shown)
+                    .auto_shrink(false)
+                    .content_margin(egui::Margin::symmetric(side, 0))
+                    .show(ui, |ui| {
+                        // O estilo da barra da janela não vale para controles nem listas internas.
+                        ui.set_style(style);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        self.messages(ui);
+                        match shown {
+                            Screen::Stream if signed_in => self.stream_screen(ui),
+                            Screen::Stream => self.welcome(ui),
+                            Screen::Settings => self.settings_screen(ui),
+                            Screen::Guild => self.guild_screen(ui),
+                        }
+                    });
+                let rect = scroll.inner_rect;
+                (scroll.content_size.y > rect.height()).then(|| {
+                    Rect::from_x_y_ranges(
+                        clip.right() - SCROLLBAR_WIDTH..=clip.right(),
+                        rect.y_range(),
+                    )
+                })
+            })
+            .inner;
         // A barra lateral e o rodapé podem ter trocado de tela neste quadro.
         self.close_guild_admin_if_away();
         self.leave_owner_area_if_away();
@@ -136,7 +162,7 @@ impl KeepApp {
             }
             ui.ctx().request_repaint();
         }
-        super::titlebar::resize_edges(ui, maximized);
+        super::titlebar::resize_edges(ui, maximized, scrollbar);
         // Por último, para ficar por cima de tudo: a borda da janela.
         let focused = ui.input(|i| i.viewport().focused != Some(false));
         super::frame::paint_border(ui, focused);
@@ -285,4 +311,102 @@ fn dismissible(ui: &mut Ui, text: &str) -> bool {
         });
     });
     close
+}
+
+fn style_window_scrollbar(ui: &mut Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.floating = true;
+    scroll.floating_allocated_width = 0.0;
+    scroll.bar_width = SCROLLBAR_WIDTH;
+    scroll.floating_width = SCROLLBAR_WIDTH;
+    scroll.bar_outer_margin = 0.0;
+    scroll.foreground_color = false;
+    scroll.dormant_background_opacity = 1.0;
+    scroll.active_background_opacity = 1.0;
+    scroll.interact_background_opacity = 1.0;
+    scroll.dormant_handle_opacity = 1.0;
+    scroll.active_handle_opacity = 1.0;
+    scroll.interact_handle_opacity = 1.0;
+
+    let visuals = ui.visuals_mut();
+    visuals.extreme_bg_color = SURFACE_SUNKEN;
+    for state in
+        [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active]
+    {
+        state.bg_fill = ACCENT;
+        state.corner_radius = CornerRadius::ZERO;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{app_without_tasks, draw_sized, sign_in};
+    use super::*;
+
+    #[test]
+    fn the_audio_selector_does_not_make_an_empty_stream_page_scroll() {
+        let mut app = app_without_tasks();
+        sign_in(&mut app);
+        app.config.audio.mode = keep::config::AudioMode::SystemExcept;
+        let size = vec2(440.0, 900.0);
+        let mut output = draw_sized(&mut app, Vec::new(), size);
+        for _ in 0..10 {
+            output = draw_sized(&mut app, Vec::new(), size);
+        }
+        assert!(!output.shapes.into_iter().any(|shape| {
+            matches!(shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == super::super::theme::ACCENT
+                    && rect.rect.right() == size.x - 1.5 && rect.rect.width() == 6.0)
+        }));
+    }
+
+    #[test]
+    fn the_main_scrollbar_is_blue_at_the_edge_and_can_be_dragged() {
+        let mut app = app_without_tasks();
+        app.screen = Screen::Settings;
+        let size = vec2(480.0, 390.0);
+        let thumb = |output: egui::FullOutput| {
+            output.shapes.into_iter().find_map(|shape| match shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == super::super::theme::ACCENT
+                        && rect.rect.right() == size.x - 1.5
+                        && rect.rect.width() == 6.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+        };
+        let start = (0..12)
+            .filter_map(|_| thumb(draw_sized(&mut app, Vec::new(), size)))
+            .next()
+            .expect("a barra encosta na borda");
+        let at = start.center();
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw_sized(&mut app, vec![egui::Event::PointerMoved(at)], size);
+        let pressed = draw_sized(&mut app, vec![pointer(at, true)], size);
+        assert!(!pressed.viewport_output.values().any(|viewport| {
+            viewport.commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::BeginResize(_)))
+        }));
+        let destination = at + vec2(0.0, 90.0);
+        let dragged = draw_sized(&mut app, vec![egui::Event::PointerMoved(destination)], size);
+        let after_drag = thumb(dragged).unwrap();
+        assert!(after_drag.top() > start.top());
+
+        let edge = egui::pos2(size.x - 1.0, start.top() + 2.0);
+        draw_sized(&mut app, vec![pointer(destination, false)], size);
+        draw_sized(&mut app, vec![egui::Event::PointerMoved(edge)], size);
+        let resized = draw_sized(&mut app, vec![pointer(edge, true)], size);
+        assert!(resized.viewport_output.values().any(|viewport| {
+            viewport
+                .commands
+                .contains(&egui::ViewportCommand::BeginResize(egui::ResizeDirection::East))
+        }));
+        assert_eq!(thumb(resized).unwrap().top(), after_drag.top());
+    }
 }

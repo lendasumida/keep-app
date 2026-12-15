@@ -133,28 +133,6 @@ pub(super) fn missing_text(saved: &SavedSource) -> String {
     format!("“{}” não está disponível. {action}.", saved_name(saved))
 }
 
-/// O que a tela mostra como escolhido enquanto a transmissão está no ar.
-pub(super) struct Choice<'a> {
-    pub(super) source: &'a mut Option<SourceId>,
-    pub(super) stretch: &'a mut bool,
-}
-
-/// Depois de uma troca que falhou, a tela volta a mostrar o que o vídeo está pedindo, que
-/// é o que está no ar. `true` uma vez por falha.
-pub(super) fn follow_rejected_switch(
-    seen: &mut u32,
-    rejected: u32,
-    requested: (SourceId, bool),
-    choice: Choice,
-) -> bool {
-    if *seen == rejected {
-        return false;
-    }
-    *seen = rejected;
-    (*choice.source, *choice.stretch) = (Some(requested.0), requested.1);
-    true
-}
-
 impl KeepApp {
     /// A tela selecionada é a que a pessoa escolheu (ou ela nunca escolheu).
     fn source_matches_choice(&self) -> bool {
@@ -280,7 +258,13 @@ impl KeepApp {
             self.source_choices.retain(|(source, _)| source.id != closed);
         }
         let rejected = session.rejected_switches();
-        let requested = session.video_choice();
+        let (_, quality) = session.quality();
+        self.config.resolution = quality.resolution;
+        self.config.fps = quality.fps;
+        // O teto de publicação da VPS vale só nesta live, inclusive ao cancelar a conexão.
+        if session.vps_room.is_none() {
+            self.config.max_bitrate_kbps = quality.max_bitrate_kbps;
+        }
         let (active, expected) = session.active_source();
         if let Some(index) = self.source_choices.iter().position(|(source, _)| {
             source.id == active && expected.as_ref().is_none_or(|s| s == source)
@@ -292,11 +276,12 @@ impl KeepApp {
             .then_some(active);
             self.config.source = Some(saved);
         }
-        let choice = Choice { source: &mut self.source, stretch: &mut self.config.stretch };
-        if !follow_rejected_switch(&mut self.rejected_seen, rejected, requested, choice) {
-            return;
+        // Cada recusa vale uma vez, para não desfazer uma escolha mais recente.
+        if self.rejected_seen != rejected {
+            self.rejected_seen = rejected;
+            let (requested, _) = session.video_choice();
+            self.source = Some(requested);
+            self.notify(session.video_switch_problem().unwrap_or(SWITCH_FAILED));
         }
-        self.live_stretch = self.config.stretch;
-        self.notify(SWITCH_FAILED);
     }
 }
