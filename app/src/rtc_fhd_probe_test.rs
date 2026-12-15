@@ -1216,3 +1216,21 @@ fn fhd_probe_expired_tick_cannot_displace_one_that_is_still_timely() {
     offer_tick(&tx, 0, due, late);
     assert_eq!(rx.try_recv().unwrap(), 0);
 }
+
+#[test]
+fn fhd_probe_short_delivery_needs_all_ticks_even_if_report_wins_the_select() {
+    for sent in [45_000, 47_500, 50_000] {
+        let mut s = Samples { bytes_per_ms: 500, ..Default::default() };
+        let mut r: Reading = serde_json::from_value(report(1, 40, 100, 40_000)).unwrap();
+        r.health_ms = Some(180);
+        r.assembly_us = Some(700);
+        r.assembled = Some(5);
+        r.quiet_us = Some(115);
+        for _ in 0..2 {
+            s.next_step();
+            s.add(&r, sent, 0).unwrap();
+            s.finish_slots(50_000, 100, [sent, 0]).unwrap();
+        }
+        assert_eq!(s.stalled_low, sent == 50_000);
+    }
+}

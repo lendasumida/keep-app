@@ -435,7 +435,10 @@ impl Samples {
         // A escrita pode caber no buffer local mesmo com a janela
         // pequena. Exigir duas leituras abaixo do piso de 4 Mbps,
         // sem pressão no RTP, antes de aceitar esse outro indício.
+        // A leitura pode ter prioridade sobre o fim dos 20 instantes.
+        // Conferir a escrita de 100 ms a 4 Mbps mesmo antes de finish_slots.
         if self.bytes_per_ms == 500
+            && sent == 50_000
             && !self.partial_step
             && r.ms == 100
             && r.health_ms == Some(180)
