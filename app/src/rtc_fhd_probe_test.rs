@@ -314,9 +314,12 @@ fn fhd_probe_uses_the_same_links_quiet_assembly_as_control() {
 fn fhd_probe_rate_above_the_budget_still_checks_the_light_without_confirming() {
     let plan = ProbePlan::for_path(20000, 1500, 25000).unwrap();
     assert!(!plan.full);
-    assert_eq!(plan.steps, [500, 1000, 2000, 3000]);
-    assert_eq!(plan.extra_kbps, 3000);
-    assert_eq!(plan.total_bytes, 81250);
+    assert_eq!(plan.steps, [500, 1000, 2000, 3000, 6000, 12000, 20000]);
+    assert_eq!(plan.extra_kbps, 20000);
+    assert_eq!(plan.total_bytes, 556250);
+    let small = ProbePlan::for_path(20000, 1500, 3000).unwrap();
+    assert_eq!(small.steps, [500, 1000, 2000, 3000]);
+    assert_eq!(small.total_bytes, 81250);
     let w = Window { ms: 1000, video: 187500, probe: 375000, queue_grew: false };
     assert_eq!(plan.confirm(&[w, w]), Decision::Measure);
     assert!(ProbePlan::for_path(12000, 2000, 13000).unwrap().full);
@@ -356,5 +359,28 @@ fn fhd_probe_checks_for_pressure_before_doubling_over_a_lighter_rtp_copy() {
     let plan = ProbePlan::for_path(4320, 1_500, 20_000).unwrap();
     assert_eq!(plan.steps, [500, 1000, 2000, 3000, 3900]);
     let plan = ProbePlan::for_path(4320, 2_000, 20_000).unwrap();
-    assert_eq!(plan.steps, [500, 1000, 2000, 3400]);
+    assert_eq!(plan.steps, [500, 1000, 2000, 2500, 3400]);
+}
+
+#[test]
+fn fhd_probe_a_short_assembly_spike_cannot_double_the_next_offer_unchecked() {
+    let mut s = Samples { bytes_per_ms: 125, ..Default::default() };
+    let mut m = report(7, 40, 100, 12500);
+    m["healthMs"] = json!(180);
+    m["quietUs"] = json!(150);
+    m["assemblyUs"] = json!(15801);
+    m["assembled"] = json!(6);
+    let read = |msg: &Value| serde_json::from_value::<Reading>(msg.clone()).unwrap();
+    s.add(&read(&m), 12500, 0).unwrap();
+    assert!(s.repeat_pressure);
+    s.next_step();
+    assert_eq!(s.add(&read(&m), 12500, 0), Err(Outcome::Limited));
+    let mut one = Samples { bytes_per_ms: 125, ..Default::default() };
+    one.add(&read(&m), 12500, 0).unwrap();
+    one.next_step();
+    m["assemblyUs"] = json!(200);
+    one.add(&read(&m), 12500, 0).unwrap();
+    assert!(!one.repeat_pressure);
+    m["loss"] = json!(1);
+    assert_eq!(one.add(&read(&m), 12500, 0), Err(Outcome::Limited));
 }

@@ -102,6 +102,7 @@ struct Samples {
     bytes_per_ms: usize,
     rtt_grew: bool,
     queue_grew: bool,
+    repeat_pressure: bool,
     windows: Vec<Window>,
 }
 
@@ -131,6 +132,7 @@ impl Samples {
         }
         // A montagem de várias imagens leves ocupou parte expressiva do
         // intervalo de exploração. Não dobrar a carga diante dessa pressão.
+        let repeat = std::mem::take(&mut self.repeat_pressure);
         if r.ms == 100
             && r.health_ms.is_some()
             && let (Some(us), Some(n)) = (r.assembly_us, r.assembled)
@@ -144,7 +146,12 @@ impl Samples {
                 None => us >= 18000 && us >= n.saturating_mul(4000),
             }
         {
-            return Err(Outcome::Limited);
+            // Um único atraso de agendamento pode contaminar uma amostra.
+            // Só reavaliar no mesmo degrau baixo, sem ampliar o prazo.
+            if repeat || us >= 18_000 || !(1..=250).contains(&self.bytes_per_ms) {
+                return Err(Outcome::Limited);
+            }
+            self.repeat_pressure = true;
         }
         let Some(video) = r.video else {
             return Err(Outcome::Unknown);
@@ -635,6 +642,7 @@ impl Attempt {
                 self.burst(&dc, rate, 100, &mut progress).await?;
                 tokio::time::sleep_until((start + WATCHDOG).into()).await;
                 match ramp(rate, progress.bytes, dc.buffered_amount().await) {
+                    Ok(()) if progress.repeat_pressure => continue,
                     Ok(()) => break,
                     Err(Outcome::Unknown) => continue,
                     Err(other) => return Err(other),

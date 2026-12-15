@@ -286,32 +286,30 @@ impl ProbePlan {
     // Não abandonar toda a triagem se uma prova de dois segundos
     // excederia a reserva disponível ou o teto de 4 MiB do experimento.
     pub(super) fn for_path(main: u32, light: u32, spare: u32) -> Option<Self> {
+        let mid = 4500u32.saturating_sub(light).clamp(2500, 4000);
         if let Some(mut plan) = Self::new(main, light, spare) {
-            // Quando o RTP é mais leve, +2 Mbps pode coincidir com a
-            // capacidade restante. Antes de dobrar, observar um intervalo
-            // intermediário para não provocar perda na imagem nativa.
-            if light < 1850 {
-                let mid = 4500u32.saturating_sub(light).clamp(2500, 4000);
-                if let Some(index) = plan.steps.iter().position(|&rate| rate > mid) {
-                    plan.steps.insert(index, mid);
-                    plan.total_bytes += (u64::from(mid) * 100).div_ceil(8);
-                }
+            // Observar o efeito de um pequeno excesso antes de dobrar a sonda.
+            if mid < 4000
+                && let Some(index) = plan.steps.iter().position(|&rate| rate > mid)
+            {
+                plan.steps.insert(index, mid);
+                plan.total_bytes += (u64::from(mid) * 100).div_ceil(8);
             }
             if plan.total_bytes <= 4 * 1024 * 1024 && plan.steps.len() * 500 + 2000 <= 6000 {
                 return Some(plan);
             }
         }
         let target_kbps = main.checked_add(main.div_ceil(4))?;
-        let extra_kbps = target_kbps
-            .checked_sub(light)?
-            .min(spare)
-            .min(4500u32.saturating_sub(light).clamp(2500, 4000));
+        // Uma confirmação longa pode exceder o teto. Ainda exercitar, sob
+        // o mesmo saldo e vigia de pressão, a oferta de um quadro normal.
+        // Não chamar a triagem de confirmação ou saltar direto para a taxa.
+        let extra_kbps = target_kbps.checked_sub(light)?.min(spare).min(main).min(20_000);
         if extra_kbps < 500 {
             return None;
         }
         let mut steps = vec![500];
         while let Some(&last) = steps.last().filter(|&&rate| rate < extra_kbps) {
-            steps.push((last * 2).min(extra_kbps));
+            steps.push((last * 2).min(extra_kbps).min(if last < mid { mid } else { u32::MAX }));
         }
         let total_bytes = steps.iter().map(|&rate| (u64::from(rate) * 100).div_ceil(8)).sum();
         Some(Self { full: false, target_kbps, extra_kbps, steps, total_bytes })
