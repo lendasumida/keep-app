@@ -270,8 +270,13 @@ impl Stream {
     /// Returns an error if the write half of this stream is shutdown or `p` is too large.
     pub async fn write_sctp(&self, p: &Bytes, ppi: PayloadProtocolIdentifier) -> Result<usize> {
         self.validate_write(p)?;
+        let realtime_binary = cfg!(feature = "keep-pending")
+            && ppi == PayloadProtocolIdentifier::Binary
+            && self.unordered.load(Ordering::SeqCst)
+            && self.reliability_type.load(Ordering::SeqCst) == ReliabilityType::Rexmit as u8
+            && self.reliability_value.load(Ordering::SeqCst) == 0;
         self.pending_queue
-            .append_message(p.len(), || {
+            .append_message(p.len(), realtime_binary, || {
                 self.validate_write(p)?;
                 Ok(self.packetize(p, ppi))
             })

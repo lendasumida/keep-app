@@ -114,3 +114,70 @@ async fn keep_cancelled_lock_wait_and_closed_stream_return_all_capacity() {
     assert_eq!(s.sequence_number.load(Ordering::SeqCst), 0);
     assert_eq!(q.get_num_bytes(), 0);
 }
+
+#[cfg(feature = "keep-pending")]
+#[tokio::test]
+async fn keep_saturated_video_leaves_control_free_and_resumes_before_ack() {
+    use std::{future::Future, task::Poll, time::Duration};
+    let q = Arc::new(PendingQueue::new());
+    let video = stream(&q, true);
+    let control = stream(&q, false);
+    let body = Bytes::from(vec![1; 16384]);
+    video.write_sctp(&body, Binary).await.unwrap();
+    let mut second = std::pin::pin!(video.write_sctp(&body, Binary));
+    std::future::poll_fn(|cx| {
+        assert!(second.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(q.get_num_bytes(), 16384);
+    assert_eq!(video.buffered_amount(), 16384);
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        control.write_sctp(&Bytes::from_static(b"ping"), String),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(q.pop(true, false).unwrap().user_data.as_ref(), b"ping");
+    while let Some(p) = q.peek() {
+        q.pop(p.beginning_fragment, p.unordered).unwrap();
+    }
+    tokio::time::timeout(Duration::from_millis(200), second).await.unwrap().unwrap();
+    // The first message has left the pending queue, but is still in flight.
+    assert_eq!(video.buffered_amount(), 32768);
+    assert_eq!(q.get_num_bytes(), 16384);
+}
+
+#[cfg(feature = "keep-pending")]
+#[tokio::test]
+async fn keep_cancelled_video_wait_never_sends_a_stale_message_after_recovery() {
+    use std::{future::Future, task::Poll, time::Duration};
+    let q = Arc::new(PendingQueue::new());
+    let v = stream(&q, true);
+    let body = Bytes::from(vec![1; 16384]);
+    v.write_sctp(&body, Binary).await.unwrap();
+    {
+        let mut wait = std::pin::pin!(v.write_sctp(&body, Binary));
+        std::future::poll_fn(|cx| {
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+    assert_eq!(v.buffered_amount(), 16384);
+    // The extra limit never applies to ordinary reliable messages.
+    let ctl = stream(&q, false);
+    tokio::time::timeout(Duration::from_millis(200), ctl.write_sctp(&body, Binary))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(q.get_num_bytes(), 32768);
+    while let Some(p) = q.peek() {
+        q.pop(p.beginning_fragment, p.unordered).unwrap();
+    }
+    assert_eq!(q.semaphore.available_permits(), QUEUE_BYTES_LIMIT);
+    v.write_sctp(&Bytes::from_static(b"next"), Binary).await.unwrap();
+    assert_eq!(q.get_num_bytes(), 4);
+    assert_eq!(q.peek().unwrap().user_data.as_ref(), b"next");
+}

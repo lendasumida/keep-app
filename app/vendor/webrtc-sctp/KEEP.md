@@ -39,14 +39,29 @@ A alteração de cancelamento cobre mensagens menores que
 controle até 512 bytes. O caminho original de mensagens maiores permanece
 fora dessa garantia.
 
+## Fila de vídeo ainda por enviar
+
+Na variante `standby`, a feature `keep-pending` limita a admissão de
+mensagens binárias não ordenadas sem retransmissão, de até 16 KiB.
+Só entram quando o total pendente, incluindo a nova mensagem, cabe em
+16 KiB. A verificação ocorre antes de reservar os bytes e gerar os
+fragmentos. A espera libera a trava para o texto do controle.
+
+O espaço volta quando o SCTP retira cada fragmento da fila para transmitir.
+Os dados em voo continuam contabilizados até a confirmação. A janela de
+congestionamento e o teto geral de 128 KiB não mudam. O objetivo é evitar
+que um envio de vídeo já cancelado continue ocupando a conexão do perfil
+leve. A regra vale também para a sonda de capacidade, que usa o mesmo
+tipo de mensagem e continua limitada pelo prazo de cada parcela.
+
 ## Verificação ao atualizar
 
-A partir de `app`, executar os três testes locais de regressão e os testes
+A partir de `app`, executar os testes locais de regressão e os testes
 originais cujos dados acompanham o pacote.
 
 ```powershell
-cargo test --manifest-path vendor/webrtc-sctp/Cargo.toml --lib keep_
-cargo test --manifest-path vendor/webrtc-sctp/Cargo.toml --lib -- --skip fuzz_artifact_test
+cargo test --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-pending --lib keep_
+cargo test --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-pending --lib -- --skip fuzz_artifact_test
 ```
 
 As duas funções em `src/fuzz_artifact_test.rs` dependem de diretórios

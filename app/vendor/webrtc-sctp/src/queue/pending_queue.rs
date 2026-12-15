@@ -18,6 +18,9 @@ const QUEUE_BYTES_LIMIT: usize = 128 * 1024;
 /// Total user data size, beyond which the packet will be split into chunks. The chunks will be
 /// added to the pending queue one by one.
 const QUEUE_APPEND_LARGE: usize = (QUEUE_BYTES_LIMIT * 2) / 3;
+// Keep sends binary data in messages of at most 16 KiB. Bytes already
+// in flight use the full SCTP congestion window, outside this queue.
+const KEEP_PENDING_LIMIT: usize = 16 * 1024;
 
 /// Basic queue for either ordered or unordered chunks.
 pub(crate) type PendingBaseQueue = VecDeque<ChunkPayloadData>;
@@ -33,6 +36,7 @@ pub(crate) struct PendingQueue {
     // The semaphore is not inside the lock because the permits need to be returned without needing a lock on the semaphore
     semaphore_lock: Mutex<()>,
     semaphore: Semaphore,
+    pending_space: tokio::sync::Notify,
 
     unordered_queue: RwLock<PendingBaseQueue>,
     ordered_queue: RwLock<PendingBaseQueue>,
@@ -53,6 +57,7 @@ impl PendingQueue {
         Self {
             semaphore_lock: Mutex::default(),
             semaphore: Semaphore::new(QUEUE_BYTES_LIMIT),
+            pending_space: tokio::sync::Notify::new(),
             unordered_queue: Default::default(),
             ordered_queue: Default::default(),
             queue_len: Default::default(),
@@ -91,13 +96,25 @@ impl PendingQueue {
     pub(crate) async fn append_message(
         &self,
         len: usize,
+        realtime_binary: bool,
         prepare: impl FnOnce() -> crate::error::Result<Vec<ChunkPayloadData>>,
     ) -> crate::error::Result<()> {
         if !cfg!(any(test, feature = "keep-control")) || len >= QUEUE_APPEND_LARGE {
             self.append(prepare()?).await;
             return Ok(());
         }
-        let _lock = self.semaphore_lock.lock().await;
+        let limited = cfg!(feature = "keep-pending") && realtime_binary && len <= KEEP_PENDING_LIMIT;
+        let _lock = loop {
+            let guard = self.semaphore_lock.lock().await;
+            // Register before reading the counter. pop() does not take this
+            // lock. A text message can enter while a video writer waits.
+            let space = self.pending_space.notified();
+            if !limited || self.get_num_bytes() <= KEEP_PENDING_LIMIT - len {
+                break guard;
+            }
+            drop(guard);
+            space.await;
+        };
         let permits = self.semaphore.acquire_many(len as u32).await.unwrap();
         let chunks = prepare()?;
         if !chunks.is_empty() {
@@ -274,6 +291,9 @@ impl PendingQueue {
             self.n_bytes.fetch_sub(user_data_len, Ordering::SeqCst);
             self.queue_len.fetch_sub(1, Ordering::SeqCst);
             self.semaphore.add_permits(user_data_len);
+            if cfg!(feature = "keep-pending") {
+                self.pending_space.notify_waiters();
+            }
         }
 
         popped

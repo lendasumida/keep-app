@@ -10,7 +10,7 @@ publish = false
 [features]
 continuity = ["dep:webrtc-sctp"]
 capacity-probe = ["continuity"]
-standby = ["capacity-probe"]
+standby = ["capacity-probe", "webrtc-sctp/keep-pending"]
 
 [dev-dependencies]
 # Preservar valores calculados no Edge quando o relatório atravessa o libtest.

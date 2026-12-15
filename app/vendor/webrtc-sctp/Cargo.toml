@@ -29,6 +29,7 @@ repository = "https://github.com/webrtc-rs/webrtc/tree/master/sctp"
 
 [features]
 keep-control = []
+keep-pending = ["keep-control"]
 
 [lib]
 name = "webrtc_sctp"
