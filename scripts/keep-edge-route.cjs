@@ -3,6 +3,7 @@
 // KEEP_TEST_NET=1 uses a test-only local NAT and limits B to 3.5 Mbps in Auto.
 // KEEP_TEST_COLD=1 also limits B from its very first packet through the initial trial.
 // KEEP_TEST_GOP=1 sends moving H.264 sequences and enables periodic feedback.
+// KEEP_TEST_PATTERN=text with GOP=1 adds KEEP and a proportionally matched moving bar.
 // KEEP_TEST_RTT_MS sets the second peer's round-trip propagation delay with KEEP_TEST_NET=1.
 // KEEP_TEST_TRACE=1 records startup and observes retries for up to 30s after an unexpected fallback.
 const fs = require("node:fs");
@@ -32,8 +33,23 @@ function lightPayload(frame, bytes = 8333) {
   return Buffer.concat([raw.subarray(0, pos), sei, raw.subarray(pos)]);
 }
 
+function clipProfiles(mainKbps, lightKbps) {
+  const moving = process.env.KEEP_TEST_GOP === "1";
+  const requested = process.env.KEEP_TEST_PATTERN;
+  if (requested !== undefined && (requested !== "text" || !moving)) throw Error("invalid-test-pattern");
+  const profiles = [
+    { width: 1920, height: 1080, framerate: 60, bitrate: mainKbps * 1000, codec: "avc1.42c02a", moving },
+    { width: 960, height: 540, framerate: 30, bitrate: lightKbps * 1000, codec: "avc1.42c01f", moving }
+  ];
+  if (requested === "text") {
+    const { textPattern } = require("./keep-edge-pattern.cjs");
+    for (const profile of profiles) profile.pattern = textPattern(profile);
+  }
+  return profiles;
+}
+
 // Real Annex B pictures for the main and fallback decoders, generated entirely in memory.
-async function sequence({ width, height, framerate, bitrate, codec, moving }) {
+async function sequence({ width, height, framerate, bitrate, codec, moving, pattern }) {
   const input = new Uint8Array(width * height * 3 / 2).fill(128);
   input.fill(54, 0, width * height);
   input.fill(126, 0, width * height / 2);
@@ -50,7 +66,11 @@ async function sequence({ width, height, framerate, bitrate, codec, moving }) {
     hardwareAcceleration: "prefer-software", avc: { format: "annexb" } });
   const count = moving ? framerate / 2 : 1;
   for (let i = 0; i < count; i++) {
-    if (moving) {
+    if (pattern) {
+      for (const [x, y, w, h, value] of pattern[i]) {
+        for (let row = y; row < y + h; row++) input.fill(value, row * width + x, row * width + x + w);
+      }
+    } else if (moving) {
       const x = Math.round(width * i / count);
       for (let y = 32; y < 96; y++) {
         input.fill(126, y * width, (y + 1) * width);
@@ -513,6 +533,7 @@ async function run() {
   const lightKbps = Number(process.env.KEEP_TEST_LIGHT_KBPS ?? 2000);
   if (!Number.isInteger(mainKbps) || mainKbps < 4320 || mainKbps > 20000) throw Error("invalid-test-main-kbps");
   if (![1500, 2000].includes(lightKbps)) throw Error("invalid-test-light-kbps");
+  const profiles = clipProfiles(mainKbps, lightKbps);
   const padLight = frame => lightPayload(frame, Math.floor(lightKbps * 125 / 30));
   const browser = await chromium.launch({ channel: "msedge", headless: true, timeout: 15000,
     args: ["--mute-audio", "--disable-background-networking", "--disable-sync", "--disable-breakpad",
@@ -521,11 +542,9 @@ async function run() {
   try {
     if (process.env.KEEP_TEST_NET === "1") network = await require("./keep-edge-net.cjs")();
     const pages = await Promise.all([viewer(browser, "A", false), viewer(browser, "B", true, network)]);
-    const moving = process.env.KEEP_TEST_GOP === "1";
-    const [[big, ...mainDeltas], [small, ...lightDeltas]] = await Promise.all([
-      pages[0].evaluate(sequence, { width: 1920, height: 1080, framerate: 60, bitrate: mainKbps * 1000, codec: "avc1.42c02a", moving }),
-      pages[1].evaluate(sequence, { width: 960, height: 540, framerate: 30, bitrate: lightKbps * 1000, codec: "avc1.42c01f", moving })
-    ]);
+    const [[big, ...mainDeltas], [small, ...lightDeltas]] = await Promise.all(
+      pages.map((page, i) => page.evaluate(sequence, profiles[i]))
+    );
     const base64 = bytes => Buffer.from(bytes).toString("base64");
     write({ boot: true, big: base64(big), small: base64(padLight(small)),
       mainDeltas: mainDeltas.map(base64), lightDeltas: lightDeltas.map(padLight).map(base64) });
