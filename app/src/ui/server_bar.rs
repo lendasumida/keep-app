@@ -220,9 +220,12 @@ impl KeepApp {
             }
         });
         if let Some(id) = chosen {
-            // Outro servidor descarta a troca de áudio em edição.
+            // Outro servidor descarta a troca de áudio em edição, a senha da VPS e a
+            // consulta da vaga, mesmo que a pessoa volte ao servidor de antes.
             if self.config.guild_id.as_ref() != Some(&id) {
                 self.cancel_exclusion();
+                self.forget_vps_check();
+                self.vps_room_password.clear();
             }
             self.config.guild_id = Some(id);
             self.guild_notice = None;

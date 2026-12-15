@@ -265,6 +265,8 @@ pub struct KeepApp {
     vps_availability: Option<bool>,
     vps_checked_at: Option<Instant>,
     vps_check_pending: bool,
+    /// A consulta da vaga em vigor; respostas de outra são descartadas.
+    vps_check_generation: u64,
     /// A sessão salva era antiga demais: a tela de entrada explica por quê.
     relogin_notice: bool,
     avatar: Option<egui::TextureHandle>,
@@ -521,6 +523,7 @@ impl KeepApp {
             vps_availability: None,
             vps_checked_at: None,
             vps_check_pending: false,
+            vps_check_generation: 0,
             relogin_notice: false,
             avatar: None,
             assets,
@@ -1006,11 +1009,24 @@ impl KeepApp {
         self.account.is_some() && self.start_guild().as_deref() == Some(keep::whip::GUILD_ID)
     }
 
+    /// Esquece a vaga consultada: a resposta da consulta em andamento passa a ser
+    /// descartada, e a próxima consulta sai já, para o servidor, a conta e a sessão de agora.
+    fn forget_vps_check(&mut self) {
+        self.vps_check_generation = self.vps_check_generation.wrapping_add(1);
+        self.vps_check_pending = false;
+        self.vps_availability = None;
+        self.vps_checked_at = None;
+    }
+
     fn check_vps_availability(&mut self, context: &egui::Context) {
         let selected = self.vps_selected();
         if !selected || !matches!(self.stream, Stream::Idle) {
-            self.vps_availability = None;
-            self.vps_checked_at = None;
+            if self.vps_check_pending
+                || self.vps_availability.is_some()
+                || self.vps_checked_at.is_some()
+            {
+                self.forget_vps_check();
+            }
             if !selected {
                 self.vps_mode = false;
                 self.vps_room_password.clear();
@@ -1021,8 +1037,10 @@ impl KeepApp {
             && self.vps_checked_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(8))
         {
             self.vps_checked_at = Some(Instant::now());
-            self.vps_check_pending = self.mailbox.spawn("vps-status", |mailbox| {
-                mailbox.post(Event::VpsAvailability(keep::whip::VpsRoom::available().ok()));
+            let generation = self.vps_check_generation;
+            self.vps_check_pending = self.mailbox.spawn("vps-status", move |mailbox| {
+                let available = keep::whip::VpsRoom::available().ok();
+                mailbox.post(Event::VpsAvailability(generation, available));
             });
         }
         context.request_repaint_after(Duration::from_secs(8));
@@ -1075,6 +1093,8 @@ impl KeepApp {
         self.source_choices.clear();
         self.quality_draft = None;
         self.stream = Stream::Starting;
+        // A vaga conferida acima vale para este início; a da próxima vem de nova consulta.
+        self.forget_vps_check();
         let (listed, announce) = (self.config.list_me, self.config.announce);
         let options = Options {
             server: server.clone(),
@@ -1289,7 +1309,10 @@ impl KeepApp {
     fn receive(&mut self, context: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::VpsAvailability(available) => {
+                // Uma consulta de outro servidor, conta ou sessão não decide nada.
+                Event::VpsAvailability(generation, _)
+                    if generation != self.vps_check_generation => {}
+                Event::VpsAvailability(_, available) => {
                     self.vps_check_pending = false;
                     if self.vps_selected() && matches!(self.stream, Stream::Idle) {
                         self.vps_availability = available;
@@ -1405,6 +1428,7 @@ impl KeepApp {
                         Some(Ok(account)) => {
                             self.relogin_notice = false;
                             self.cancel_exclusion();
+                            self.forget_vps_check();
                             self.account = Some(account);
                             self.fetch_avatar();
                             self.refresh_sources();

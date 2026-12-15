@@ -16,7 +16,7 @@ use eframe::egui::{
 use keep::{
     audio::sessions::AudioApp,
     config::{AudioMode, AudioSelection, Config, Resolution},
-    session::{Phase, Status, VPS_CEILING_KBPS},
+    session::{Phase, Status, VPS_CEILING_KBPS, upload_limit_kbps},
 };
 
 use super::{
@@ -32,7 +32,7 @@ use super::{
         SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text,
         broadcast_button, cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box,
         paint_sprite, pixel_avatar, pixel_button, pixel_font, pixel_icon_button, pixel_segmented,
-        pixel_text, section, segmented_vu_meter, toggle_chip, watching,
+        pixel_text, section, segmented_vu_meter, toggle_chip_size, toggle_chip_sized, watching,
     },
     window_label,
 };
@@ -42,6 +42,9 @@ const APPS_MIN_HEIGHT: f32 = 120.0;
 /// Folga abaixo da lista, para o recorte da rolagem.
 const AUDIO_BOTTOM: f32 = 4.0;
 const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
+/// As duas chaves do rodapé, em coluna.
+const CHAT_CHIP: &str = "Avisar no chat";
+const VPS_CHIP: &str = "Modo VPS";
 
 /// Escala inteira da logo: até 2 pixels físicos por pixel da textura, reduzindo só quando
 /// a largura disponível não comporta; nunca menos que 1.
@@ -276,7 +279,11 @@ impl KeepApp {
                 );
                 format!("{format} · até {}", megabits(active.max_bitrate_kbps as f32 / 1000.))
             }
-            _ => sent.as_ref().map_or_else(|| summary(&self.config), live_summary),
+            // Antes de entrar no ar, o limite que a sessão vai aplicar no modo escolhido.
+            _ => {
+                let vps = self.vps_mode && self.vps_selected();
+                sent.as_ref().map_or_else(|| summary(&self.config, vps), live_summary)
+            }
         };
         ui.add_space(2.0);
         ui.scope(|ui| {
@@ -389,13 +396,20 @@ impl KeepApp {
                     }
                 });
                 let tip = if vps {
-                    "O limite de envio para a VPS vale só para esta transmissão."
+                    "O limite de envio para a VPS vale só para esta transmissão.".to_owned()
+                } else if idle && self.vps_mode && self.vps_selected() {
+                    format!(
+                        "O máximo de envio na conexão direta. No modo VPS, o envio fica em até \
+                         {}, sem mudar este valor.",
+                        megabits(VPS_CEILING_KBPS as f32 / 1000.0)
+                    )
                 } else {
                     "O máximo de envio do vídeo para cada pessoa. Diminua se o ping do jogo \
                      subir durante a transmissão. O perfil que usa retransmissão (TURN) \
                      fica limitado a 8 Mbps."
+                        .to_owned()
                 };
-                help(ui, tip);
+                help(ui, &tip);
             });
             ui.end_row();
         });
@@ -621,7 +635,7 @@ impl KeepApp {
         }
         match self.stream {
             Stream::Starting | Stream::Stopping => {
-                self.account_row(ui);
+                self.account_row(ui, false);
                 ui.vertical_centered(|ui| {
                     ui.spinner();
                     let msg = if matches!(self.stream, Stream::Starting) && self.closing.is_none() {
@@ -633,7 +647,11 @@ impl KeepApp {
                 });
             }
             _ => {
-                self.account_row(ui);
+                let vps = self.vps_selected();
+                self.account_row(ui, vps);
+                if vps {
+                    self.vps_line(ui);
+                }
                 let warning = self.selected_window_warning();
                 let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
                 let audio_error = self.audio_start_error();
@@ -649,26 +667,9 @@ impl KeepApp {
                 if let Some(reason) = audio_error {
                     ui.colored_label(YELLOW, reason);
                 }
-                if self.vps_selected() {
+                if vps && self.vps_mode {
                     let free = self.vps_availability == Some(true);
-                    ui.horizontal(|ui| {
-                        // Uma VPS ocupada bloqueia a ativação, mas permite voltar ao P2P.
-                        ui.add_enabled_ui(free || self.vps_mode, |ui| {
-                            toggle_chip(ui, &mut self.vps_mode, "Modo VPS");
-                        });
-                        let status = match self.vps_availability {
-                            Some(true) => None,
-                            Some(false) => Some("VPS em uso"),
-                            None if self.vps_check_pending => Some("Consultando a VPS…"),
-                            None => Some("VPS indisponível"),
-                        };
-                        if let Some(status) = status {
-                            ui.label(body_text(status, 12.5, TEXT_MUTED));
-                        }
-                    });
-                    if self.vps_mode {
-                        ui.add_enabled_ui(free, |ui| self.vps_password_field(ui));
-                    }
+                    ui.add_enabled_ui(free, |ui| self.vps_password_field(ui));
                 }
                 let ready = ready && (!self.vps_mode || self.vps_availability == Some(true));
                 ui.add_space(2.0);
@@ -733,31 +734,80 @@ impl KeepApp {
         }
     }
 
-    /// Quem está conectado, o aviso no chat e o estado do Keep.
-    fn account_row(&mut self, ui: &mut Ui) {
+    /// Quem está conectado e o estado do Keep à esquerda; à direita, numa coluna, o aviso
+    /// no chat e, com `vps` (ocioso, no servidor da VPS), o modo VPS logo abaixo.
+    fn account_row(&mut self, ui: &mut Ui, vps: bool) {
         let Some(name) = self.account.as_ref().map(|account| account.user.name.clone()) else {
             return;
         };
         let (mood, state) = self.status();
         let color = status_color(mood);
+        // As duas chaves com a largura da maior legenda, para as bordas se alinharem.
+        let width = toggle_chip_size(ui, CHAT_CHIP).x.max(toggle_chip_size(ui, VPS_CHIP).x);
+        let chip = vec2(width, 24.0);
         ui.horizontal_top(|ui| {
             self.account_photo(ui, false);
+            let left = (ui.available_width() - chip.x - ui.spacing().item_spacing.x).max(0.0);
             ui.vertical(|ui| {
+                ui.set_width(left);
                 ui.spacing_mut().item_spacing.y = 5.0;
-                let line = vec2(ui.available_width(), 22.0);
-                ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
-                    toggle_chip(ui, &mut self.config.announce, "Avisar no chat");
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let name = body_text(&name, 16.0, TEXT_PRIMARY);
-                        ui.add(egui::Label::new(name).truncate().selectable(false));
-                    });
+                let line = vec2(left, 22.0);
+                ui.allocate_ui_with_layout(line, Layout::left_to_right(Align::Center), |ui| {
+                    let name = body_text(&name, 16.0, TEXT_PRIMARY);
+                    ui.add(egui::Label::new(name).truncate().selectable(false));
                 });
                 ui.horizontal(|ui| {
                     let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
                     ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
-                    ui.add(egui::Label::new(pixel_text(state, 10.0, color)).selectable(false));
+                    let state = pixel_text(state, 10.0, color);
+                    ui.add(egui::Label::new(state).truncate().selectable(false));
                 });
             });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                toggle_chip_sized(ui, &mut self.config.announce, CHAT_CHIP, chip);
+                if vps {
+                    let free = self.vps_availability == Some(true);
+                    let status = self.vps_status();
+                    // Uma VPS ocupada bloqueia a ativação, mas permite voltar ao P2P.
+                    ui.add_enabled_ui(free || self.vps_mode, |ui| {
+                        let toggle = toggle_chip_sized(ui, &mut self.vps_mode, VPS_CHIP, chip);
+                        // O leitor de tela diz por que a chave não liga.
+                        if let Some(status) = status {
+                            toggle.on_hover_text(status);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    /// Por que a VPS não pode ser usada agora; `None` com a vaga livre.
+    fn vps_status(&self) -> Option<&'static str> {
+        match self.vps_availability {
+            Some(true) => None,
+            Some(false) => Some("VPS em uso"),
+            None if self.vps_check_pending => Some("Consultando a VPS…"),
+            None => Some("VPS indisponível"),
+        }
+    }
+
+    /// Sob as chaves: o estado da vaga ou, com o modo ligado, o limite de envio que a
+    /// sessão vai aplicar e se a live terá senha.
+    fn vps_line(&self, ui: &mut Ui) {
+        let text = match self.vps_status() {
+            Some(status) => status.to_owned(),
+            None if self.vps_mode => {
+                let limit = upload_limit_kbps(self.config.max_bitrate_kbps, true);
+                let password =
+                    if self.vps_room_password.is_empty() { "Sem senha" } else { "Com senha" };
+                format!("Até {} · {password}", megabits(limit as f32 / 1000.0))
+            }
+            None => return,
+        };
+        let line = vec2(ui.available_width(), 16.0);
+        ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(body_text(text, 12.5, TEXT_MUTED)).truncate());
         });
     }
 
@@ -1380,13 +1430,14 @@ fn parse_megabits(text: &str) -> Option<f64> {
     number.replace(',', ".").parse().ok()
 }
 
-/// O que a linha "Qualidade" mostra fechada.
-fn summary(config: &Config) -> String {
+/// O que a linha "Qualidade" mostra fechada, com o limite que a sessão aplica (`vps`: no
+/// modo VPS). A preferência guardada continua a da conexão direta.
+fn summary(config: &Config, vps: bool) -> String {
     format!(
         "{} · {} fps · até {}",
         config.resolution.label(),
         config.fps,
-        megabits(config.max_bitrate_kbps as f32 / 1000.0)
+        megabits(upload_limit_kbps(config.max_bitrate_kbps, vps) as f32 / 1000.0)
     )
 }
 
@@ -1741,11 +1792,15 @@ mod tests {
 
     #[test]
     fn summarizes_the_quality() {
-        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 11 Mbps");
-        let config = toml::from_str(
+        assert_eq!(summary(&Config::default(), false), "1080p · 60 fps · até 11 Mbps");
+        assert_eq!(summary(&Config::default(), true), "1080p · 60 fps · até 11 Mbps");
+        let mut config: Config = toml::from_str(
             "stretch = true\nresolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500",
         )
         .unwrap();
-        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps");
+        assert_eq!(summary(&config, false), "Original · 30 fps · até 7,5 Mbps");
+        config.max_bitrate_kbps = 20_000;
+        assert_eq!(summary(&config, true), "Original · 30 fps · até 15 Mbps");
+        assert_eq!(summary(&config, false), "Original · 30 fps · até 20 Mbps");
     }
 }

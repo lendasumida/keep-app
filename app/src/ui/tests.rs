@@ -707,6 +707,181 @@ mod controls {
         assert!(!shows(&mut app, password));
     }
 
+    /// O servidor da VPS escolhido, com a vaga livre.
+    fn vps_ready() -> KeepApp {
+        let mut app = ready();
+        let vps = keep::whip::GUILD_ID;
+        set_guilds(
+            &mut app,
+            vec![approved("1", "Servidor A"), approved(vps, "Havaiana com Prego")],
+        );
+        app.config.guild_id = Some(vps.to_owned());
+        app.vps_availability = Some(true);
+        app
+    }
+
+    #[test]
+    fn ux_footer_places_vps_below_announcement() {
+        for size in [egui::vec2(440.0, 723.0), egui::vec2(440.0, 560.0), egui::vec2(500.0, 760.0)] {
+            let mut app = vps_ready();
+            let chat = rects_at(&mut app, "Avisar no chat", size);
+            let vps = rects_at(&mut app, "Modo VPS", size);
+            assert_eq!((chat.len(), vps.len()), (1, 1), "{size:?}");
+            assert!((chat[0].left() - vps[0].left()).abs() <= 1.0, "{size:?}");
+            assert!((chat[0].right() - vps[0].right()).abs() <= 1.0, "{size:?}");
+            assert!(vps[0].top() > chat[0].bottom(), "{size:?}");
+            assert!(vps[0].top() - chat[0].bottom() <= 8.0, "{size:?}");
+            // O botão principal continua inteiro, abaixo das chaves.
+            let start = rects_at(&mut app, START, size);
+            assert_eq!(start.len(), 1, "{size:?}");
+            assert!(start[0].top() > vps[0].bottom(), "{size:?}");
+            assert!(start[0].bottom() <= size.y, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn ux_footer_ignores_stale_vps_check() {
+        let mut app = vps_ready();
+        app.vps_availability = None;
+        let context = egui::Context::default();
+        let busy = "VPS em uso";
+        let asking = "Consultando a VPS…";
+        let switch = |app: &mut KeepApp, from: &str, to: &str| {
+            click(app, from);
+            click(app, to);
+            app.receive(&context);
+        };
+        started();
+        // A: a primeira consulta sai.
+        app.receive(&context);
+        assert_eq!(started(), ["vps-status"]);
+        let first = app.vps_check_generation;
+        // A → B → A: a segunda consulta sai; a primeira ainda não respondeu.
+        switch(&mut app, "Havaiana com Prego", "Servidor A");
+        switch(&mut app, "Servidor A", "Havaiana com Prego");
+        assert_eq!(started(), ["vps-status"]);
+        let second = app.vps_check_generation;
+        assert_ne!(first, second);
+        assert!(app.vps_check_pending);
+        // A segunda responde primeiro: ocupada. A primeira chega por último, livre.
+        app.mailbox.post(Event::VpsAvailability(second, Some(false)));
+        app.receive(&context);
+        app.mailbox.post(Event::VpsAvailability(first, Some(true)));
+        app.receive(&context);
+        assert_eq!(app.vps_availability, Some(false));
+        assert!(shows(&mut app, busy));
+        assert!(!switch_enabled(&mut app, "Modo VPS"));
+
+        // Uma resposta antiga não apaga a consulta pendente nem libera a chave.
+        switch(&mut app, "Havaiana com Prego", "Servidor A");
+        switch(&mut app, "Servidor A", "Havaiana com Prego");
+        assert_eq!(started(), ["vps-status"]);
+        let third = app.vps_check_generation;
+        app.mailbox.post(Event::VpsAvailability(second, Some(true)));
+        app.receive(&context);
+        assert!(app.vps_check_pending);
+        assert_eq!(app.vps_availability, None);
+        assert!(shows(&mut app, asking));
+        assert!(!switch_enabled(&mut app, "Modo VPS"));
+        app.mailbox.post(Event::VpsAvailability(third, Some(true)));
+        app.receive(&context);
+        assert!(!app.vps_check_pending);
+        assert!(switch_enabled(&mut app, "Modo VPS"));
+
+        // A conta e a sessão também invalidam a consulta em andamento.
+        for change in [0, 1] {
+            app.vps_checked_at = None;
+            app.vps_availability = None;
+            app.receive(&context);
+            let pending = app.vps_check_generation;
+            assert!(app.vps_check_pending);
+            if change == 0 {
+                app.restore_account();
+            } else {
+                app.stream = Stream::Starting;
+                app.receive(&context);
+                app.stream = Stream::Idle;
+            }
+            assert!(!app.vps_check_pending);
+            app.mailbox.post(Event::VpsAvailability(pending, Some(true)));
+            app.receive(&context);
+            assert_eq!(app.vps_availability, None, "mudança {change}");
+            // A conta de volta, no mesmo servidor.
+            sign_in(&mut app);
+            set_guilds(&mut app, vec![approved(keep::whip::GUILD_ID, "Havaiana com Prego")]);
+            started();
+        }
+    }
+
+    #[test]
+    fn ux_footer_shows_the_effective_upload_limit() {
+        let mut app = vps_ready();
+        app.config.max_bitrate_kbps = 20_000;
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 20 Mbps"));
+        click(&mut app, "Modo VPS");
+        assert!(app.vps_mode);
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps"));
+        assert!(shows(&mut app, "Até 15 Mbps · Sem senha"));
+        app.vps_room_password = "segredo".to_owned();
+        assert!(shows(&mut app, "Até 15 Mbps · Com senha"));
+        // Confirmar outra resolução com a VPS escolhida não grava o teto dela.
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps");
+        click(&mut app, "720p");
+        assert!(shows(&mut app, "Qualidade: 720p · 60 fps · até 15 Mbps"));
+        assert_eq!(app.config.max_bitrate_kbps, 20_000);
+        click(&mut app, "Modo VPS");
+        assert!(!app.vps_mode);
+        assert!(shows(&mut app, "Qualidade: 720p · 60 fps · até 20 Mbps"));
+        assert!(!shows(&mut app, "Até 15 Mbps · Com senha"));
+        assert_eq!(app.config.max_bitrate_kbps, 20_000);
+
+        // Abaixo do teto, a VPS usa o limite da conexão direta.
+        app.config.max_bitrate_kbps = 10_500;
+        click(&mut app, "Modo VPS");
+        assert!(shows(&mut app, "Até 10,5 Mbps · Com senha"));
+        assert_eq!(app.config.max_bitrate_kbps, 10_500);
+    }
+
+    #[test]
+    fn ux_footer_vps_session_limit_is_temporary() {
+        let mut app = ready();
+        app.config.max_bitrate_kbps = 10_500;
+        let mut session = Session::inert(SourceId::Monitor(1), Phase::Live);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        app.stream = Stream::Live(Box::new(session));
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps");
+        let Stream::Live(session) = &app.stream else { unreachable!() };
+        let mut quality = session.quality().0;
+        quality.max_bitrate_kbps = 12_500;
+        session.set_quality(quality);
+        session.finish_inert_switch(true);
+        app.sync_choice();
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 12,5 Mbps"));
+        assert_eq!(app.config.max_bitrate_kbps, 10_500);
+        app.stop_stream();
+        app.stream = Stream::Idle;
+        assert_eq!(app.config.max_bitrate_kbps, 10_500);
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 10,5 Mbps"));
+    }
+
+    #[test]
+    fn ux_footer_announce_is_shared_by_both_modes() {
+        for initial in [true, false] {
+            let mut app = vps_ready();
+            app.config.announce = initial;
+            click(&mut app, "Modo VPS");
+            assert!(app.vps_mode);
+            assert_eq!(app.config.announce, initial, "ligar a VPS conserva o aviso");
+            click(&mut app, "Avisar no chat");
+            assert_eq!(app.config.announce, !initial);
+            click(&mut app, "Modo VPS");
+            assert!(!app.vps_mode);
+            assert_eq!(app.config.announce, !initial, "desligar a VPS conserva o aviso");
+            click(&mut app, "Avisar no chat");
+            assert_eq!(app.config.announce, initial);
+        }
+    }
+
     #[test]
     fn vps_switching_away_resets_selection_and_drops_a_late_availability() {
         let mut app = ready();
@@ -719,7 +894,8 @@ mod controls {
         app.vps_room_password = "teste".to_owned();
         app.vps_check_pending = true;
         app.config.guild_id = Some("1".to_owned());
-        app.mailbox.post(Event::VpsAvailability(Some(true)));
+        let generation = app.vps_check_generation;
+        app.mailbox.post(Event::VpsAvailability(generation, Some(true)));
         app.receive(&egui::Context::default());
         assert!(!app.vps_mode);
         assert!(app.vps_room_password.is_empty());
