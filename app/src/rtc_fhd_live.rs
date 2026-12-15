@@ -23,6 +23,7 @@ pub(super) enum EndCause {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Extensions {
     pub(super) pause: bool,
+    pub(super) capacity: bool,
 }
 
 impl Extensions {
@@ -30,16 +31,26 @@ impl Extensions {
         let enabled = cfg!(any(test, feature = "continuity"));
         #[cfg(test)]
         let enabled = enabled && std::env::var("KEEP_TEST_V1").as_deref() != Ok("1");
-        Self { pause: enabled }
+        #[cfg(test)]
+        let measure = enabled && std::env::var("KEEP_TEST_CAPACITY").as_deref() != Ok("0");
+        #[cfg(not(test))]
+        let measure = enabled;
+        Self { pause: enabled, capacity: measure }
     }
 
     fn echo(self, ext: &Value) -> Self {
-        Self { pause: self.pause && ext["pause"].as_u64() == Some(1) }
+        Self {
+            pause: self.pause && ext["pause"].as_u64() == Some(1),
+            capacity: self.capacity && ext["capacity"].as_u64() == Some(1),
+        }
     }
 
     fn advertise(self, text: &mut Value) {
         if self.pause {
             text["ext"]["pause"] = json!(1);
+        }
+        if self.capacity {
+            text["ext"]["capacity"] = json!(1);
         }
     }
 }
@@ -57,6 +68,8 @@ pub(in crate::rtc) struct Live {
     offer: Extensions,
     pub(super) negotiated: Extensions,
     resume_until: Option<Instant>,
+    resumed: bool,
+    capacity: capacity::Capacity,
 }
 
 fn direct(pair: &RTCIceCandidatePair) -> bool {
@@ -103,6 +116,8 @@ impl Live {
             offer: Extensions::supported(),
             negotiated: Extensions::default(),
             resume_until: None,
+            resumed: false,
+            capacity: capacity::Capacity::default(),
         }
     }
 
@@ -122,7 +137,9 @@ impl Live {
         self.pending.clear();
         self.verified = None;
         self.verified_round = None;
+        self.capacity = capacity::Capacity::default();
         self.stable_since = None;
+        self.resumed = false;
     }
 
     pub(in crate::rtc) fn invalidate(&mut self) {
@@ -204,12 +221,54 @@ impl Live {
             && self.pair.as_ref().is_some_and(direct);
         if !authorized || self.verified.is_none_or(|at| now - at >= LEASE) {
             self.stable_since = authorized.then_some(now);
+            // A hipótese é consumida uma única vez na prova de retorno. A
+            // preparação continua dependente da prova e do recuo reais.
+            self.resumed = authorized
+                && self.negotiated.pause
+                && self.resume_until.take().is_some_and(|limit| now < limit);
         }
         if self.economy || msg["direct"] != true || !self.negotiated.pause {
             self.resume_until = None;
         }
         self.verified = authorized.then_some(sent);
         self.verified_round = authorized.then_some(round);
+    }
+
+    fn measure(&mut self, generation: u64, msg: &Value, now: Instant, lab: &Switch) {
+        // A resposta só é amostrada uma vez, depois da autorização desta
+        // geração e rodada. Estatísticas jamais renovam a prova por conta própria.
+        let before = self.verified_round;
+        self.reply(generation, msg, now);
+        if !self.negotiated.capacity || self.verified.is_none() {
+            self.capacity = capacity::Capacity::default();
+            return;
+        }
+        if before == self.verified_round {
+            return;
+        }
+        let Some(sent) = self.verified else { return };
+        let (main_kbps, main_active, queue_bytes) = lab.delivery_sample();
+        self.capacity.observe(
+            capacity::Sample {
+                remote: &msg["sample"],
+                sent,
+                main_kbps,
+                main_active,
+                queue_bytes: Some(queue_bytes),
+            },
+            now,
+        );
+        #[cfg(test)]
+        if std::env::var("KEEP_TEST_TRACE").as_deref() == Ok("1") {
+            route_trace(
+                generation,
+                None,
+                self.verified_round,
+                "capacity",
+                Some(queue_bytes),
+                &self.capacity.snapshot(now).to_string(),
+            );
+        }
     }
 
     pub(in crate::rtc) fn allowed(
@@ -227,9 +286,7 @@ impl Live {
 
     pub(super) fn ready(&self, now: Instant) -> bool {
         self.retry.ready(now)
-            && self.stable_since.is_some_and(|at| {
-                now - at >= PERIOD || self.resume_until.is_some_and(|limit| now < limit)
-            })
+            && self.stable_since.is_some_and(|at| now - at >= PERIOD || self.resumed)
     }
 
     pub(super) fn pause(&mut self, now: Instant, healthy: bool) {
@@ -352,7 +409,7 @@ impl Host {
         let issued =
             live.pending.iter().find(|(n, _)| Some(*n) == reply["round"].as_u64()).map(|p| p.1);
         let now = Instant::now();
-        live.reply(generation, reply, now);
+        live.measure(generation, reply, now, &v.lab);
         #[cfg(test)]
         route_trace(
             generation,
@@ -651,6 +708,74 @@ mod proof_tests {
         downgraded["round"] = json!(fresh);
         live.reply(1, &downgraded, now + PERIOD * 2);
         assert!(live.allowed(1, &pair, now + PERIOD * 2));
+    }
+
+    #[test]
+    fn fhd_live_hidden_resume_does_not_expire_halfway_through_ready() {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.11".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let start = Instant::now();
+        let mut live = Live::new(1);
+        live.offer.pause = true;
+        let grant = |round: u64| {
+            json!({"type":"route_status","round":round,"direct":true,
+            "preference":"auto","full":true,"ext":{"pause":1}})
+        };
+        let round = live.check(Some(&pair), start).unwrap();
+        live.reply(1, &grant(round), start);
+        live.pause(start, true);
+        let resume = start + Duration::from_millis(9600);
+        let round = live.check(Some(&pair), resume).unwrap();
+        live.reply(1, &grant(round), resume);
+        assert!(live.ready(resume + Duration::from_millis(390)));
+        assert!(live.ready(resume + Duration::from_millis(410)));
+        live.revoke();
+        let round = live.check(Some(&pair), resume + PERIOD).unwrap();
+        live.reply(1, &grant(round), resume + PERIOD);
+        assert!(!live.ready(resume + PERIOD));
+    }
+
+    #[test]
+    fn fhd_capacity_only_accepts_current_proven_reports() {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.14".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let mut pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let mut live = Live::new(1);
+        live.offer.capacity = true;
+        let now = Instant::now();
+        let round = live.check(Some(&pair), now).unwrap();
+        let mut grant = json!({"type":"route_status","round":round,
+            "direct":true,"preference":"auto","full":true,"ext":{"capacity":1},
+            "sample":{"ms":500,"video":125000,"data":0,"rtt":100}});
+        let switch = Switch::default();
+        live.measure(2, &grant, now, &switch);
+        assert!(live.capacity.snapshot(now)["lightKbps"].is_null());
+        live.measure(1, &grant, now, &switch);
+        assert_eq!(live.capacity.snapshot(now)["lightKbps"], 2000);
+        assert_eq!(live.capacity.snapshot(now)["decision"], "Measure");
+        grant["sample"]["video"] = json!(937500);
+        live.measure(1, &grant, now, &switch);
+        assert_eq!(live.capacity.snapshot(now)["lightKbps"], 2000);
+        pair.remote.port += 1;
+        live.observe(Some(&pair));
+        assert!(live.capacity.snapshot(now)["lightKbps"].is_null());
+        let stale = live.check(Some(&pair), now + PERIOD).unwrap();
+        grant["round"] = json!(stale);
+        live.measure(1, &grant, now + PERIOD + LEASE, &switch);
+        assert!(live.capacity.snapshot(now + PERIOD + LEASE)["lightKbps"].is_null());
     }
 
     #[test]

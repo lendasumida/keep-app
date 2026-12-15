@@ -32,6 +32,8 @@ const HEADER: usize = 26;
 const FRAME: usize = 2 * 1024 * 1024;
 const MESSAGE: usize = 16 * 1024;
 
+#[path = "rtc_fhd_capacity.rs"]
+mod capacity;
 #[path = "rtc_fhd_live.rs"]
 mod live;
 #[cfg(test)]

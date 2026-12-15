@@ -144,6 +144,12 @@ impl Switch {
         if self.mode == LabMode::Data { self.rate } else { 0 }
     }
 
+    pub(super) fn delivery_sample(&self) -> (u32, bool, usize) {
+        let active = self.mode == LabMode::Data && self.first_presented.is_some();
+        let queued = self.queue.iter().map(|p| p.frame.data.len()).sum();
+        (self.main_rate, active, queued)
+    }
+
     fn required_rate(&self) -> u32 {
         self.main_rate.max(self.configured)
     }
@@ -551,15 +557,38 @@ impl Host {
                 return false;
             };
             let rate = v.lab.required_rate();
-            if v.lab.mode != LabMode::Rtp
-                || v.lab.residual
-                || !allowed
-                || !v.can_leave_light(self)
-                || self.probe.lock().unwrap().owner().is_some()
-                || stream.format != (1920, 1080, 60)
+            let blocked = if v.lab.mode != LabMode::Rtp {
+                Some("active")
+            } else if v.lab.residual {
+                Some("draining")
+            } else if !allowed {
+                Some("route")
+            } else if !v.can_leave_light(self) {
+                Some(if v.evidence.suspect() {
+                    "rtp-loss"
+                } else if v.negative_until.is_some_and(|end| self.video_now() < end) {
+                    "rtp-backoff"
+                } else if v.full_in_window {
+                    "rtp-queue"
+                } else if v.lab.light_epoch != Some(v.epoch.load(Ordering::Acquire)) {
+                    "light-idr"
+                } else {
+                    "light"
+                })
+            } else if self.probe.lock().unwrap().owner().is_some() {
+                Some("room-probe")
+            } else if stream.format != (1920, 1080, 60)
                 || v.lab.main_rate < crate::bitrate::FLOOR_KBPS
-                || rate > spare
             {
+                Some("format")
+            } else if rate > spare {
+                Some("budget")
+            } else {
+                None
+            };
+            if let Some(_reason) = blocked {
+                #[cfg(test)]
+                route_trace(generation, Some(v.lab.epoch), None, "blocked", None, _reason);
                 return false;
             }
             let Some(epoch) = v.lab.epoch.checked_add(1) else { return false };

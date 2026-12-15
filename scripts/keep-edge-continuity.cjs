@@ -153,7 +153,7 @@ function selectsLight(row, previous) {
 }
 
 function playerModule(path) {
-  return /^\/(fhd(Viewer|Receiver|Playback|Route|Evidence)|route|rtc)$/.test(path);
+  return /^\/(fhd(Viewer|Receiver|Playback|Route|Evidence|Capacity)|route|rtc)$/.test(path);
 }
 
 // Conservative duration of a contiguous decoded run. A lone output with no

@@ -107,7 +107,7 @@ test("stable light selection needs recent proof, actual progress and Auto, no st
 });
 
 test("the local module list remains closed", () => {
-  for (const path of ["/rtc", "/route", "/fhdViewer", "/fhdReceiver", "/fhdPlayback", "/fhdRoute", "/fhdEvidence"]) {
+  for (const path of ["/rtc", "/route", "/fhdViewer", "/fhdReceiver", "/fhdPlayback", "/fhdRoute", "/fhdEvidence", "/fhdCapacity"]) {
     assert.equal(playerModule(path), true);
   }
   for (const path of ["/", "/fhdViewer.ts", "/../rtc", "//fhdRoute", "/fhdSecret", "/rtc/child", "/index"]) {
