@@ -21,7 +21,9 @@ function phase(cold, duration = 60000) {
   const viewer = light => ({ height: light ? 540 : 1080, pair: 'host/host', fps: light ? 29.6 : 59.7,
     presentedFps: light ? 29.5 : 59.5, stable: { ...stats }, elapsed: duration })
   return { phase: cold ? 'limitedJoin' : 'start', reference: true, peakReservedKbps: 44000,
-    networkWindow: { complete: true, config: { rtt: 100, kbps: 3500, openKbps: null, jitterMs: 0, lossEvery: 0,
+    networkWindow: { complete: true, elapsedMs: duration, sentPackets: 10000, sentBytes: duration * 275,
+      cappedMs: cold ? duration : 0, limitedMs: cold ? duration : 0, cappedPackets: cold ? 10000 : 0,
+      config: { rtt: 100, kbps: 3500, openKbps: null, jitterMs: 0, lossEvery: 0,
       reorderEvery: 0, reorderMs: 15, uploadKbps: 0, uploadPeriodMs: 1000, uploadMs: 150 }, sentKbps: 2200 },
     failures: [], inconclusive: false, continuity: [{ ...stats }, { ...stats, joinMs: cold ? 1300 : null }],
     ...(cold ? { limitedJoin: [viewer(false), viewer(true)] } : { results: [viewer(false), viewer(false)],
@@ -603,4 +605,159 @@ test('explicitly unproven exposure and inconsistent decoder holds override a pos
   })))
   assert.ok(report.runs.every(run => !run.phases[0].deviceWindow.complete))
   assert.equal(group(report, 'start').B.resumeMs.inconclusive, 3)
+})
+
+test('o retorno só é creditado após a prova de rede e uma janela leve na mesma execução', () => {
+  for (const edit of [
+    cold => { delete cold.networkWindow },
+    cold => { cold.networkWindow.config.rtt = 0 },
+    cold => { cold.networkWindow.complete = false },
+    cold => { cold.failures.push('inconclusive-network-window') },
+    cold => { cold.limitedJoin[1].stable.visibleMs = 1 },
+    cold => { cold.limitedJoin[1].height = 1080 },
+    cold => { cold.continuity[1].incomplete = true }
+  ]) {
+    const report = edgeReport([1, 2, 3].map(id => trial(id, edit)))
+    const { A, B } = group(report, 'start')
+    assert.equal(B.requirements.recovery, 'inconclusivo', String(edit))
+    assert.deepEqual(B.resumeMs, { count: 0, failed: 0, inconclusive: 3, median: null, p95: null, max: null })
+    assert.equal(A.requirements.cadence, 'aprovado')
+    assert.equal(B.requirements.cadence, 'aprovado')
+  }
+})
+
+test('aceita um defeito exclusivo de A como isolado e mantém atrasos comprovados mesmo sem exposição', () => {
+  const report = edgeReport([trial(1, cold => {
+    cold.limitedJoin[0].height = 540
+    cold.failures.push('peer-A-lost-FHD', 'incomplete-coverage')
+  }), trial(2, (cold, next) => {
+    delete cold.networkWindow
+    next.recovery.resumeMs = 28000
+  }), trial(3, (cold, next) => {
+    delete cold.networkWindow
+    next.recovery.resumeMs = 31000
+  })])
+  assert.equal(group(report, 'limitedJoin').A.requirements.continuity, 'reprovado')
+  assert.equal(group(report, 'start').B.requirements.recovery, 'reprovado')
+  assert.deepEqual(group(report, 'start').B.resumeMs,
+    { count: 1, failed: 1, inconclusive: 1, median: 9000, p95: 9000, max: 9000 })
+})
+
+test('a declaração de exposição sozinha não prova o tráfego nem a duração do limite', () => {
+  for (const bad of [
+    { sentPackets: 0 }, { sentBytes: 0 }, { cappedPackets: 0 },
+    { limitedMs: 59000 }, { cappedMs: 59000 }, { elapsedMs: 1, limitedMs: 1, cappedMs: 1 },
+    { sentBytes: undefined }, { sentPackets: undefined }, { cappedMs: undefined },
+    { socketErrors: 1 }, { returnPath: { cancelledPackets: 1 } }
+  ]) {
+    const report = edgeReport([1, 2, 3].map(id => trial(id, cold => Object.assign(cold.networkWindow, bad))))
+    assert.ok(report.runs.every(run => !run.phases[0].networkWindow.complete), JSON.stringify(bad))
+    assert.equal(group(report, 'limitedJoin').B.requirements.cadence, 'inconclusivo')
+    assert.equal(group(report, 'start').B.resumeMs.inconclusive, 3)
+  }
+  const valid = edgeReport([1, 2, 3].map(id => trial(id, cold => {
+    // Network snapshots and the browser callback use different clocks.
+    Object.assign(cold.networkWindow, { elapsedMs: 59997, limitedMs: 59997, cappedMs: 59997 })
+  })))
+  assert.equal(group(valid, 'start').B.requirements.recovery, 'aprovado')
+})
+
+function hotTrial(id, edit = () => {}) {
+  const meta = metadata(id)
+  for (const p of meta.params) if (['KEEP_ROUTE_ONLY', 'KEEP_TEST_COLD'].includes(p.Name)) p.Value = '0'
+  meta.params.push({ Name: 'KEEP_TEST_RECOVERY_MS', Value: '60000' })
+  const start = phase(false), light = phase(true), auto = phase(false), loss = phase(true), recovered = phase(false)
+  delete start.released
+  delete start.recovery
+  for (const row of [light, loss]) {
+    row.results = row.limitedJoin
+    delete row.limitedJoin
+  }
+  light.phase = 'light'
+  auto.phase = 'auto'
+  loss.phase = 'loss'
+  loss.playerDrops = 7
+  loss.networkWindow = phase(false).networkWindow
+  recovered.phase = 'recovered'
+  const rows = [start, light, auto, loss, recovered]
+  edit(rows, meta)
+  return { log: [...rows.map(edge), passed].join('\n'), metadata: meta }
+}
+
+test('a queda de banda e a perda no player precisam de provas próprias para cada recuperação', () => {
+  const report = edgeReport([hotTrial(1), hotTrial(2, rows => { rows[1].networkWindow.limitedMs = 0 }),
+    hotTrial(3, rows => { rows[3].playerDrops = 0 })])
+  assert.equal(group(report, 'start').B.requirements.recovery, undefined)
+  for (const phase of ['auto', 'recovered']) {
+    const { A, B } = group(report, phase)
+    assert.equal(A.requirements.cadence, 'aprovado')
+    assert.equal(B.requirements.recovery, 'inconclusivo')
+    assert.deepEqual(B.resumeMs, { count: 2, failed: 0, inconclusive: 1, median: 9000, p95: 9000, max: 9000 })
+  }
+})
+
+test('uma fase liberada ainda pode ter teto, perdas, reordenação, variação e upload', () => {
+  function residual(mode, change) {
+    return [1, 2, 3].map(id => (mode === 'start'
+      ? trial(id, (cold, next, meta) => expose([cold, next], meta))
+      : hotTrial(id, expose)))
+    function expose(rows, meta) {
+      for (const [name, value] of Object.entries({ OPEN_KBPS: 15000, LOSS_EVERY: 100,
+        REORDER_EVERY: 40, JITTER_MS: 10, UPLOAD_KBPS: 2000 })) {
+        meta.params.push({ Name: 'KEEP_TEST_' + name, Value: String(value) })
+      }
+      for (const row of rows) {
+        const w = row.networkWindow
+        Object.assign(w.config, { openKbps: 15000, lossEvery: 100, reorderEvery: 40, jitterMs: 10, uploadKbps: 2000 })
+        Object.assign(w, { cappedMs: w.elapsedMs, cappedPackets: 10000,
+          forcedLosses: { data: 30 }, reordered: { video: 15 }, jitterAbove: 42, jitterBelow: 29,
+          uploadBytes: 20000, uploadOffers: 10, uploadBusyBytes: 0 })
+        if (row.phase === mode) Object.assign(w, change)
+      }
+    }
+  }
+  for (const phase of ['start', 'auto']) {
+    const { B } = group(edgeReport(residual(phase)), phase)
+    assert.equal(B.requirements.recovery, 'aprovado')
+    for (const change of [{ cappedMs: 0 }, { limitedMs: 60000 }, { forcedLosses: {} },
+      { reordered: { video: 0 } }, { jitterBelow: 0 }, { uploadOffers: 0 }]) {
+      const { B } = group(edgeReport(residual(phase, change)), phase)
+      assert.equal(B.requirements.recovery, 'inconclusivo', JSON.stringify(change))
+      assert.equal(B.resumeMs.inconclusive, 3)
+    }
+  }
+})
+
+test('um registro de rede não agrupa sem o respectivo simulador no manifesto', () => {
+  const data = [1, 2, 3].map(id => hotTrial(id, (_, meta) => {
+    meta.params = meta.params.filter(p => !['KEEP_TEST_NET', 'KEEP_TEST_RTT_MS'].includes(p.Name))
+  }))
+  const report = edgeReport(data)
+  assert.equal(report.groups.length, 0)
+  assert.ok(report.runs.every(r => r.failures.includes('invalid-metadata')))
+})
+
+test('a fase livre dispensa disputa sem teto e preserva um erro de rede registrado', () => {
+  for (const reason of ['invalid-network-rate', 'invalid-loss-count', 'test-net-udp-failure']) {
+    const report = edgeReport([1, 2, 3].map(id => trial(id, (cold, next, meta) => {
+      meta.params.push({ Name: 'KEEP_TEST_UPLOAD_KBPS', Value: '2000' })
+      cold.networkWindow.config.uploadKbps = next.networkWindow.config.uploadKbps = 2000
+      Object.assign(cold.networkWindow, { uploadBytes: 1500, uploadOffers: 0, uploadBusyBytes: 725.5 })
+      if (id === 2) cold.failures.push(reason)
+    })))
+    assert.deepEqual(group(report, 'start').B.resumeMs,
+      { count: 2, failed: 0, inconclusive: 1, median: 9000, p95: 9000, max: 9000 }, reason)
+  }
+})
+
+test('mensagens de falha de exposição não viram êxito com contadores contraditórios', () => {
+  const report = edgeReport([hotTrial(1, rows => { rows[1].failures = ['timeout-light'] }),
+    hotTrial(2, rows => { rows[1].failures = ['wrong-profile'] }),
+    hotTrial(3, rows => { rows[1].failures = ['unexpected-B-state-light'] }),
+    hotTrial(4, rows => { rows[3].failures = ['missing-player-drops'] }),
+    hotTrial(5, rows => { rows[3].playerDrops = 0.1 })])
+  const next = phase => group(report, phase).B.resumeMs
+  assert.equal(next('auto').inconclusive, 3)
+  assert.equal(next('recovered').inconclusive, 2)
+  assert.equal(next('auto').failed + next('recovered').failed, 0)
 })

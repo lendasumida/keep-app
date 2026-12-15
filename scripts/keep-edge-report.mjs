@@ -129,9 +129,48 @@ function networkStats(w) {
     returnPath: pick(w.returnPath, trafficKeys),
     ...Object.fromEntries(byKind.map(k => [k, pick(w[k], packetKinds)])),
     config: pick(w.config, networkKeys),
-    missing: array(w.missing).filter(k => ['traffic', 'bandwidth', 'jitter', 'loss', 'reorder', 'upload', 'transport'].includes(k)),
+    missing: array(w.missing).filter(k => ['snapshots', 'traffic', 'bandwidth', 'jitter', 'loss', 'reorder', 'upload', 'transport'].includes(k)),
     complete: w.complete === true && (w.missing === undefined || Array.isArray(w.missing) && w.missing.length === 0)
   }
+}
+
+// Stored windows contain only the deltas calculated by net.window.
+// Check actual traffic and the requested effects again before crediting exposure.
+function checkNetworkWindow(w, raw, config, phase, visibleMs) {
+  if (!w?.complete) return
+  const limited = phase === 'limitedJoin' || phase === 'light'
+  const cap = limited ? config.kbps : config.openKbps
+  const positive = n => Number.isSafeInteger(n) && n > 0
+  const observed = counts => packetKinds.some(k => positive(counts[k]))
+  const covered = (ms, active) => ms !== null && Math.abs(ms - (active ? w.elapsedMs : 0)) <= 0.001
+  // The browser measures the full visible minute. The proxy is read separately
+  // in the same sampling cycle (250 ms); its own cap must span its entire clock.
+  if (!(w.elapsedMs > 0) || visibleMs !== null && Math.abs(w.elapsedMs - visibleMs) > 250 ||
+      Object.entries(config).some(([k, v]) => raw.config?.[k] !== v)) w.missing.push('snapshots')
+  if (!positive(w.sentBytes) || !positive(w.sentPackets)) w.missing.push('traffic')
+  if (!covered(w.cappedMs, cap) || !covered(w.limitedMs, limited) ||
+      (cap ? !positive(w.cappedPackets) : w.cappedPackets !== 0)) w.missing.push('bandwidth')
+  if (config.jitterMs && !(positive(w.jitterAbove) && positive(w.jitterBelow))) w.missing.push('jitter')
+  if (config.lossEvery && !observed(w.forcedLosses)) w.missing.push('loss')
+  if (config.reorderEvery && !observed(w.reordered)) w.missing.push('reorder')
+  if (config.uploadKbps && cap && !(w.uploadBytes > 0 && (positive(w.uploadOffers) || w.uploadBusyBytes > 0)))
+    w.missing.push('upload')
+  if (raw.socketErrors || raw.sendErrors || raw.cancelledPackets || raw.returnPath?.cancelledPackets)
+    w.missing.push('transport')
+  w.complete = !w.missing.length
+}
+
+function confirmedLight(previous, phase, plan, deviceWindow) {
+  const prior = { start: 'limitedJoin', auto: 'light', recovered: 'loss' }[phase]
+  if (!prior || previous?.phase !== prior || previous.inconclusive || !previous.networkWindow?.complete) return false
+  const { A, B, failures, playerDrops, deviceWindow: initial } = previous
+  if (B.window.incomplete || B.continuity.incomplete || !(B.window.durationMs >= plan.durationMs(prior))) return false
+  if (failures.includes('timeout-' + prior) || failures.includes('unexpected-B-state-' + prior) ||
+      (failures.includes('wrong-profile') && A.window.height === 1080)) return false
+  if (prior === 'loss' && (failures.includes('missing-player-drops') ||
+      !Number.isSafeInteger(playerDrops) || playerDrops <= 0)) return false
+  return !deviceWindow || (initial?.complete === true && deviceWindow.complete &&
+    deviceWindow.atMs - initial.atMs >= Math.max(B.window.durationMs, B.window.elapsed ?? 0))
 }
 
 function summarize(row, { plan, network }, previous) {
@@ -146,6 +185,7 @@ function summarize(row, { plan, network }, previous) {
       (row.recovery.resumeMs === null || numeric(row.recovery.resumeMs) !== null) }
   const w = row.networkWindow
   const networkWindow = networkStats(w)
+  if (network) checkNetworkWindow(networkWindow, w, network, phase, B.window.durationMs)
   const duration = plan?.durationMs(phase), pilot = !(duration >= 60000)
   const failures = array(row.failures).map(flag)
   const deviceWindow = plan?.device && devices.deviceWindow(plan.device, phase, row.deviceWindow)
@@ -154,24 +194,21 @@ function summarize(row, { plan, network }, previous) {
     deviceWindow.complete &&= row.deviceWindow?.complete === true && !unproven
     if (!deviceWindow.complete && !unproven) failures.push('inconclusive-device-window')
   }
-  if (deviceWindow && phase === 'start') {
-    // A restored API is independently observable. Qualifying a return also
-    // requires the preceding exposure on B's clock in this same trial.
-    const initial = previous?.deviceWindow, stable = previous?.B.window
-    B.recovery.exposureConfirmed = previous?.phase === 'limitedJoin' && initial.complete &&
-      !previous.inconclusive && !stable.incomplete && !previous.B.continuity.incomplete &&
-      deviceWindow.complete && stable.durationMs >= plan.durationMs('limitedJoin') &&
-      deviceWindow.atMs - initial.atMs >= Math.max(stable.durationMs, stable.elapsed ?? 0)
-  }
+  // Crediting a return requires the preceding light window in this trial.
+  // Keep A's failures and B's new stable cadence independent of that proof.
+  if (network && released) B.recovery.exposureConfirmed = confirmedLight(previous, phase, plan, deviceWindow)
   for (const v of [A, B]) if (!(v.window.durationMs >= duration)) v.window.incomplete = true
   const partial = [A, B].some(v => v.continuity.incomplete || v.window.incomplete) ||
     B.recovery?.exposureConfirmed === false || (released && !pilot && !B.recovery.complete)
   // Older pilots had no network window. Their measured entry/fallback
   // times remain diagnostic even though the run cannot qualify.
   const legacyPilot = Boolean(pilot && network && !w)
-  const inconclusive = row.incomplete === true || row.inconclusive === true ||
-    failures.includes('inconclusive-device-window') || failures.includes('unknown-failure') || (!partial && failures.includes('incomplete-coverage')) ||
-    Boolean(network && !legacyPilot && (!networkWindow?.complete || Object.entries(network).some(([k, v]) => w.config?.[k] !== v)))
+  const badNetwork = failures.some(f => ['inconclusive-network-window', 'invalid-loss-count',
+    'invalid-network-rate', 'test-net-udp-failure'].includes(f))
+  const inconclusive = row.incomplete === true || row.inconclusive === true || badNetwork ||
+    failures.includes('inconclusive-device-window') || failures.includes('unknown-failure') ||
+    (!partial && failures.includes('incomplete-coverage')) ||
+    Boolean(network && !legacyPilot && !networkWindow?.complete)
   return { phase, pilot, released, reference: row.reference === true, incomplete: legacyPilot || partial || inconclusive, inconclusive,
     failures, ...pick(row, ['transitionMs', 'peakReservedKbps', 'lost', 'playerDrops']),
     losses: pick(row.losses, packetKinds), networkWindow, ...(deviceWindow && { deviceWindow }), A, B }
@@ -256,6 +293,7 @@ function parse({ log, metadata }, index) {
     if ('status' in row || !('phase' in row)) continue
     if (!phases.includes(row.phase)) { failures.add('invalid-phase'); continue }
     if ('deviceWindow' in row && !plan?.device) failures.add('invalid-metadata')
+    if ('networkWindow' in row && !network) failures.add('invalid-metadata')
     const report = summarize(row, config, reports.at(-1))
     reports.push(report)
     for (const reason of report.failures) failures.add(reason)
