@@ -80,7 +80,7 @@ pub(in crate::rtc) struct Switch {
     #[cfg(test)]
     buffered: usize,
     slow: bool,
-    standby_warned: bool,
+    standby_warned: Option<Instant>,
     flight: Flight,
     // Idade do trabalho ainda sem saída, independente da cadeia de IDR.
     waiting_since: Option<Instant>,
@@ -122,6 +122,7 @@ struct Flight {
     // Piso, quantidade antes do primeiro fragmento e escrita completa da mesma AU.
     previous: Option<(usize, usize, usize)>,
     partial_growth: Option<usize>,
+    early_hint: bool,
     last_rate: u32,
     standby_delta: bool,
 }
@@ -144,6 +145,7 @@ impl Flight {
         kbps: u32,
         progress: Instant,
     ) -> FlightAction {
+        self.early_hint = false;
         if let Some((at, peak)) = *hold {
             if now.saturating_duration_since(at) >= Duration::from_millis(20) {
                 return FlightAction::Stop;
@@ -210,6 +212,12 @@ impl Flight {
                 }
                 if growth < written - written / 64 {
                     self.partial_growth = Some(growth);
+                    // O quadro anterior já começou com uma imagem extra
+                    // na fila e drenou só em parte. Se o último desenho
+                    // não avançou, antecipar apenas o aviso ao RTP leve.
+                    self.early_hint = spacing.is_some_and(|gap| since_ack >= gap)
+                        && prior >= base.saturating_add(typical)
+                        && bytes >= base.saturating_add(typical * 5 / 4);
                 }
             }
         }
@@ -342,18 +350,21 @@ impl Switch {
     // Um ACK tardio isolado é normal. Com pressão simultânea, pedir uma
     // chave normal para o RTP já em reserva, sem gastar o reparo de retorno.
     fn warn_standby(&mut self, now: Instant, holding: bool) -> bool {
+        let early = std::mem::take(&mut self.flight.early_hint);
         if !self.overlap || !self.standby_running() || self.first_presented.is_none() {
             return false;
         }
         let Some(progress) = self.progress else { return false };
         let pressure = self.slow || holding;
-        if now.saturating_duration_since(progress) < Duration::from_millis(35) {
-            if !pressure {
-                self.standby_warned = false;
-            }
-            return false;
+        let recent = now.saturating_duration_since(progress) < Duration::from_millis(35);
+        if recent && !pressure && self.standby_warned.is_some_and(|last| progress > last) {
+            self.standby_warned = None;
         }
-        pressure && !std::mem::replace(&mut self.standby_warned, true)
+        if self.standby_warned.is_none() && (early || (pressure && !recent)) {
+            self.standby_warned = Some(progress);
+            return true;
+        }
+        false
     }
 
     pub(super) fn standby_running(&self) -> bool {
@@ -2505,6 +2516,47 @@ fn fhd_switch_stale_drain_cannot_be_rescued_by_an_early_ack() {
 }
 
 #[cfg(test)]
+#[test]
+fn fhd_switch_standby_uses_partial_drain_for_a_hint_before_holding() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for scenario in ["pressure", "progress", "rate", "key", "bunched", "low", "inactive"] {
+        let mut s = Switch {
+            overlap: true,
+            cut: true,
+            warm_rtp: scenario != "inactive",
+            mode: LabMode::Data,
+            progress: Some(t),
+            first_presented: Some(t),
+            flight: Flight { baseline: 115386, frames: 300, ..Default::default() },
+            ..Default::default()
+        };
+        let mut hold = None;
+        let prior = if scenario == "low" { 131500 } else { 133750 };
+        let gap = if scenario == "bunched" { 8 } else { 16 };
+        for (ms, q) in [(0, 117031), (15, prior), (15 + gap, 141164)] {
+            if ms > 15 && scenario == "progress" {
+                s.progress = Some(at(ms - 5));
+            }
+            let rate = if ms > 15 && scenario == "rate" { 8100 } else { 8000 };
+            let action = s.flight.admission(&mut hold, at(ms), q, rate, s.progress.unwrap());
+            assert_eq!(action, FlightAction::Send);
+            assert_eq!(
+                s.warn_standby(at(ms), false),
+                ms > 15 && scenario == "pressure",
+                "{scenario}"
+            );
+            assert!(!s.warn_standby(at(ms + 1), false));
+            s.flight.committed(16719, ms != 15 || scenario != "key");
+        }
+        if scenario == "pressure" {
+            assert_eq!(s.flight.admission(&mut hold, at(47), 155557, 8000, t), FlightAction::Hold);
+            assert!(!s.warn_standby(at(47), true));
+            assert_eq!(s.mode, LabMode::Data);
+        }
+    }
+}
+
 #[test]
 fn fhd_switch_requests_a_normal_light_key_only_once_per_standby_pressure_episode() {
     let now = Instant::now();
