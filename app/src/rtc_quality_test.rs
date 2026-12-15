@@ -2685,6 +2685,79 @@ async fn priority_controller_route_change() {
 }
 
 #[tokio::test]
+async fn direct_new_viewer_starts_and_stays_on_main_with_low_remb() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 11_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    for mixed in [false, true] {
+        let (host, mut signals) = priority_host().await;
+        let mut viewers = Vec::new();
+        for name in ["a", "b", "c"] {
+            viewers.push(connect_before_feedback(&host, &mut signals, name, false, false).await);
+        }
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let routes = host.selected_routes().await;
+        let cycle = |routes: &HashMap<_, _>, s| {
+            host.feedback_for_routes(CAP, CAP, true, routes, limits, at(s))
+        };
+        let light = |ms| {
+            let mut frame = idr(ms, 85);
+            frame.light_generation = Some(0);
+            frame.bitrate_kbps = 1_500;
+            host.send_video(Light, frame);
+        };
+        cycle(&routes, 0);
+        host.send_video(Main, main_idr(0, CAP));
+        for (_, rx) in &mut viewers {
+            assert_eq!(next_marker(rx).await, 81);
+        }
+        if mixed {
+            let reports = host.lock()["a"].reports.clone();
+            for s in 1..=3 {
+                reports.lock().unwrap().estimate_at(1_500, at(s));
+                reports.lock().unwrap().record_loss(0.05, at(s));
+                assert_eq!(cycle(&routes, s).wants_light, s == 3);
+            }
+            light(3_000);
+            assert_eq!(next_marker(&mut viewers[0].1).await, 85);
+        }
+
+        let (late, mut rx) =
+            connect_before_feedback(&host, &mut signals, "late", false, false).await;
+        let routes = host.selected_routes().await;
+        assert!(!routes["late"].1);
+        cycle(&routes, 4);
+        if mixed {
+            // O encoder leve pode responder ao pedido de IDR antes do principal.
+            light(4_100);
+            cycle(&routes, 5);
+            light(5_100);
+        }
+        host.send_video(Main, main_idr(5_200, CAP));
+        cycle(&routes, 6);
+        host.send_video(Main, main_idr(6_100, CAP));
+        assert_eq!(next_marker(&mut rx).await, 81, "sala mista={mixed}");
+        let reports = host.lock()["late"].reports.clone();
+        for s in 7..=306 {
+            reports.lock().unwrap().estimate_at(1_500, at(s));
+            reports.lock().unwrap().record_loss(0.0, at(s));
+            let q = cycle(&routes, s);
+            assert_eq!(q.profiles[0].viewers, if mixed { 3 } else { 4 });
+            let peers = host.lock();
+            let v = peers["late"].video.as_ref().unwrap();
+            assert_eq!((v.profile, v.pending, v.reserved), (Main, None, CAP));
+            assert_eq!(v.router.streams[0].unwrap().format, (1920, 1080, 60));
+        }
+        host.close().await;
+        late.close().await.unwrap();
+        for (pc, _) in viewers {
+            pc.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn priority_low_remb_cancels_pending_main_with_spare_capacity() {
     use VideoProfile::{Light, Main};
     let (host, mut signals) = priority_host().await;

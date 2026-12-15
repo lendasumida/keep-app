@@ -420,7 +420,8 @@ impl RoomProbe {
         // Um SPS desconhecido pode iniciar a sala, mas não tomar o lugar
         // de um fluxo ativo. O Host solicita IDR mesmo sem conceder vaga.
         let fallback_active = room.iter().any(|c| c.active == Some(Main) && !c.direct);
-        let light_active = room.iter().any(|c| c.active == Some(Light));
+        let active_lights = room.iter().filter(|c| c.active == Some(Light)).count() as u32;
+        let light_active = active_lights != 0;
         // Até o último escritor drenar, preservar a taxa atual dos leves.
         // Uma promoção substitui apenas o leve do próprio candidato.
         let data_reserved = has_data || retiring_kbps > 0;
@@ -439,7 +440,10 @@ impl RoomProbe {
         };
         let mut held: u32 = room.iter().map(keep_light).sum();
         let protect = fallback_active || light_active;
-        let admit_main = |c: &Candidate| c.main && !c.prefer_light && (!protect || c.known_main);
+        let admit_main = |c: &Candidate| {
+            let new_direct = c.direct && c.active.is_none() && !fallback_active && !data_reserved;
+            c.main && !c.prefer_light && (!protect || c.known_main || new_direct)
+        };
         for c in room.iter_mut() {
             c.probe_block = None;
             if c.main {
@@ -455,7 +459,10 @@ impl RoomProbe {
         // Somente participantes já confirmados ou a primeira tentativa.
         for c in room.iter_mut().filter(|c| c.direct && admit_main(c)) {
             let others = held - keep_light(c);
-            let post = cap.min(common.saturating_sub(others) / (group.main + 1));
+            // Enquanto o primeiro IDR não confirma o formato, só usar a sobra
+            // depois de preservar a taxa dos leves que já estão na sala.
+            let reserved = if c.known_main { others } else { active_lights * light_rate };
+            let post = cap.min(common.saturating_sub(reserved) / (group.main + 1));
             if post < FLOOR_KBPS {
                 continue;
             }
@@ -777,6 +784,31 @@ mod tests {
             RoomProbe::default().decide(Instant::now(), room, limits, 34000, true, |_, _| false);
         assert!(plan.loan.is_none());
         plan.ceilings
+    }
+
+    #[test]
+    fn new_direct_main_respects_the_active_light_budget_before_its_first_idr() {
+        for (common, expected) in [(12_999, Light), (13_000, Main)] {
+            let limits = super::super::PolicyLimits {
+                configured: 11_000,
+                common,
+                light_rate: 2_000,
+                min_main_for_fps: 2_000,
+            };
+            let newcomer = Candidate {
+                direct: true,
+                known_main: false,
+                light: Some(true),
+                active: None,
+                stable: false,
+                ..indirect(1, Main)
+            };
+            let mut room = [indirect(0, Light), newcomer];
+            RoomProbe::default().decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+            for c in room {
+                assert_eq!(c.target, Some(if c.generation == 0 { Light } else { expected }));
+            }
+        }
     }
 
     #[test]
