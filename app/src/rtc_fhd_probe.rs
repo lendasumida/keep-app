@@ -90,6 +90,7 @@ struct Reading {
     health_ms: Option<u32>,
     assembly_us: Option<u32>,
     assembled: Option<u32>,
+    quiet_us: Option<u32>,
 }
 
 #[derive(Default)]
@@ -134,8 +135,14 @@ impl Samples {
             && r.health_ms.is_some()
             && let (Some(us), Some(n)) = (r.assembly_us, r.assembled)
             && n >= 2
-            && us >= 18000
-            && us >= n.saturating_mul(4000)
+            && match r.quiet_us {
+                // Medir a piora sobre o intervalo sem sonda do mesmo par.
+                // RTT alto ou espaçamento natural do RTP não bastam.
+                Some(floor) => {
+                    us >= 10000 && us >= n.saturating_mul(floor.saturating_add(1500).max(2000))
+                }
+                None => us >= 18000 && us >= n.saturating_mul(4000),
+            }
         {
             return Err(Outcome::Limited);
         }

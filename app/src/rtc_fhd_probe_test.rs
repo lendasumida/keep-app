@@ -291,3 +291,21 @@ fn fhd_probe_warmup_keeps_total_deadline_and_confirmation_bytes() {
     assert!(!can_confirm(Duration::from_millis(3920), Some(105), 370_000, 13000));
     assert!(!can_confirm(Duration::from_secs(3), Some(105), 1_030_000, 13000));
 }
+
+#[test]
+fn fhd_probe_uses_the_same_links_quiet_assembly_as_control() {
+    for (quiet, loaded, frames, verdict) in [
+        (100, 15376, 5, Err(Outcome::Limited)),
+        (300, 19252, 6, Err(Outcome::Limited)),
+        (4400, 25000, 5, Ok(())),
+        (400, 6500, 5, Ok(())),
+    ] {
+        let mut s = Samples::default();
+        let mut m = report(7, 40, 100, 22500);
+        m["healthMs"] = json!(180);
+        m["quietUs"] = json!(quiet);
+        m["assemblyUs"] = json!(loaded);
+        m["assembled"] = json!(frames);
+        assert_eq!(s.add(&serde_json::from_value(m).unwrap(), 25000, 0), verdict);
+    }
+}
