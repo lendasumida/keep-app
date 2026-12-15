@@ -55,7 +55,7 @@ fn aggregate_only(value: &Value) -> bool {
     const FIELDS: &str = "
         results role profile windows durationMs decodedFps presentedFps maxGapMs nativeMissed
         opposite incomplete audioPackets proofs packetsLost concealedSamples switchesPerMinute
-        firstFrameMs flashFrames maxUnobservedMs peakPlayableMs switches audio sync diagnostics
+        firstFrameMs flashFrames fallbackCount hiddenMainCount maxUnobservedMs peakPlayableMs switches audio sync diagnostics
         verdict status sampleRate gaps gapSamples playedSamples maxGapSamples pairs p95Ms maxMs
         firstMs lastMs driftMs minOffsetMs maxOffsetMs amplitudeMs expected missingAudio missingVideo
         absent duplicates untimed unseen outside audioOutside unmatched irregular capture captureGaps
@@ -500,7 +500,8 @@ mod contract {
     #[test]
     fn untrusted_pipes_cannot_print_identifiers_and_media() {
         let sample = json!({"role":"A","profile":"main","diagnostics":{"output":"none"},
-            "windows":[{"maxGapMs":23.2}],"sync":{"pairs":180,"status":"aprovada"}});
+            "windows":[{"maxGapMs":23.2}], "fallbackCount":1, "hiddenMainCount":1,
+            "sync":{"pairs":180,"status":"aprovada"}});
         assert!(aggregate_only(&sample));
         for secret in [
             json!({"id":123}),
