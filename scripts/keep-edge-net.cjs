@@ -66,6 +66,7 @@ module.exports = async function network() {
 
   let limited = false;
   let bytes = 0, dropped = 0, queued = 0, tokens = 0, last = 0;
+  let offeredBytes = 0, returnBytes = 0, peakQueue = 0, packets = 0;
   const losses = { video: 0, audio: 0, data: 0, other: 0 };
   function recordLoss(packet) {
     // Only count the outer datagram headers. The local host uses PT 102
@@ -97,21 +98,31 @@ module.exports = async function network() {
   const timer = setInterval(() => { if (queue.length) drain(); }, 2);
   hostSide.on("message", (packet, from) => {
     if (from.address !== address || from.port !== hostPort || !viewerPort) return;
+    offeredBytes += packet.length;
+    packets++;
     if (!limited) return send(packet);
     if (queued + packet.length > 24000) return recordLoss(packet);
     queue.push(packet);
     queued += packet.length;
+    peakQueue = Math.max(peakQueue, queued);
     drain();
   });
   viewerSide.on("message", (packet, from) => {
-    if (from.address === address && from.port === viewerPort && hostPort)
+    if (from.address === address && from.port === viewerPort && hostPort) {
+      returnBytes += packet.length;
       deliver(hostSide, packet, hostPort);
+    }
   });
 
   return {
     url: "stun:" + address + ":" + stun.address().port,
     limit(value) { limited = value; drain(); },
-    snapshot() { return { bytes, dropped, losses: { ...losses }, rtt, kbps: limited ? 3500 : null }; },
+    snapshot() {
+      // IPv4 on the local proxy. Count all outbound UDP datagrams, including
+      // SRTP/DTLS, audio, control and 20 + 8 bytes of IP / UDP headers.
+      return { bytes, dropped, losses: { ...losses }, rtt, kbps: limited ? 3500 : null, queued, peakQueue,
+        offeredBytes, wireBytes: offeredBytes + packets * 28, returnBytes };
+    },
     // Restrict signaling to the two mapped endpoints, so no direct shortcut
     // between local processes can bypass the bandwidth limit.
     signal(data, toHost) {

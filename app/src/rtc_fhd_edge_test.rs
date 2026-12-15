@@ -79,8 +79,11 @@ async fn route_details(host: &Host, name: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requer Edge, Node e KEEP_WEB_TEST com Playwright"]
 async fn edge_adaptive_two_viewers() {
+    let scripts = std::env::var_os("KEEP_TEST_SCRIPTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts"));
     let mut node = Command::new("node")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/keep-edge-route.cjs"))
+        .arg(scripts.join("keep-edge-route.cjs"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -130,12 +133,19 @@ async fn edge_adaptive_two_viewers() {
     host.ice.lock().await.put(Instant::now(), if stun { default_stun() } else { Vec::new() });
     host.offer_to("A".into());
     host.offer_to("B".into());
+    let generations = {
+        let peers = host.lock();
+        [peers["A"].generation, peers["B"].generation]
+    };
+    writeln!(wire, "{}", json!({"generations":generations})).unwrap();
     let mut tick = interval(Duration::from_nanos(16_666_667));
     let mut audio = interval(FRAME_DURATION);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     audio.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut frames = 0u64;
     let mut samples = vec![];
+    let mut limited_join = false;
+    let mut peak_charge = 0;
     let end = tokio::time::sleep(Duration::from_secs(550));
     tokio::pin!(end);
     let success = loop {
@@ -145,13 +155,14 @@ async fn edge_adaptive_two_viewers() {
                 writeln!(wire, "{signal}").unwrap();
             }
             reply = replies.recv() => {
-                let Some(message) = reply else { break false };
+                let Some(mut message) = reply else { break false };
                 if let Some(name) = message["name"].as_str() {
                     host.handle_signal(name, message["data"].clone()).await;
                 } else if message["done"] == true {
                     break true;
                 } else {
                     // Somente contadores, dimensões e tipos ICE. Nenhum endereço ou SDP.
+                    message["peakReservedKbps"] = json!(peak_charge);
                     eprintln!("EDGE {message}");
                     if message.get("status").is_some() {
                         for name in ["A", "B"] {
@@ -159,6 +170,11 @@ async fn edge_adaptive_two_viewers() {
                         }
                     }
                     if message.get("failure").is_some() { break false; }
+                    if message.get("limitedJoin").is_some() {
+                        limited_join = true;
+                        assert!(message["initialFullFrames"].is_u64());
+                        assert_eq!(message["limitedJoin"].as_array().unwrap().len(), 2);
+                    }
                     if message.get("results").is_some() { samples.push(message); }
                 }
             }
@@ -180,6 +196,8 @@ async fn edge_adaptive_two_viewers() {
                     let q = host.quality_feedback(12000, 12000, true, limits).await;
                     assert!(q.charged_kbps <= 50000);
                 }
+                peak_charge = peak_charge.max(host.charged_kbps(&host.lock()));
+                assert!(peak_charge <= 50000, "reserva total {peak_charge} kbps");
                 frames += 1;
                 let elapsed = Duration::from_nanos(frames * 16_666_667);
                 let mut frame = main_idr(0, 12000);
@@ -203,15 +221,24 @@ async fn edge_adaptive_two_viewers() {
     let status = node.wait().unwrap();
     assert!(status.success() && success, "a bancada não completou a sequência");
     let route_only = std::env::var("KEEP_ROUTE_ONLY").as_deref() == Ok("1");
+    assert_eq!(
+        limited_join,
+        std::env::var("KEEP_TEST_COLD").as_deref() == Ok("1")
+            && std::env::var("KEEP_TEST_NET").as_deref() == Ok("1")
+    );
     assert_eq!(samples.len(), if route_only { 1 } else { 5 });
     let duration = std::env::var("KEEP_SAMPLE_MS").map(|s| s.parse().unwrap()).unwrap_or(4000);
     for (index, (sample, height)) in samples.iter().zip([1080, 540, 1080, 540, 1080]).enumerate() {
+        assert_eq!(sample["continuity"].as_array().unwrap().len(), 2);
         let results = &sample["results"];
         assert_eq!(results[0]["height"], 1080);
         assert_eq!(results[1]["height"], height);
         for row in results.as_array().unwrap() {
+            let measured = if index < 3 { duration } else { 3000 };
+            let reference = sample["reference"] == true;
             assert!(
-                valid_sample(row, if index < 3 { duration } else { 3000 }),
+                valid_sample(row, measured)
+                    || (reference && row["elapsed"].as_f64().unwrap() >= measured as f64),
                 "amostra insuficiente {row}"
             );
         }
@@ -220,19 +247,25 @@ async fn edge_adaptive_two_viewers() {
 
 fn valid_sample(row: &Value, duration: u64) -> bool {
     let minimum = if row["height"] == 1080 { 57.0 } else { 28.5 };
-    row["elapsed"].as_u64().unwrap() >= duration
-        && (duration < 60000 || row["fps"].as_f64().unwrap() >= minimum)
+    row["elapsed"].as_f64().unwrap() >= duration as f64
+        && (duration < 60000
+            || (row["fps"].as_f64().unwrap() >= minimum
+                && row["presentedFps"].as_f64().is_some_and(|rate| rate >= minimum)))
 }
 
 #[test]
 fn edge_window_requires_both_viewers_to_complete_the_requested_duration() {
-    let a = json!({"height":1080, "elapsed":60001, "fps":60});
+    let a = json!({"height":1080, "elapsed":60001, "fps":60, "presentedFps":59});
     let mut b = json!({"height":540, "elapsed":59999, "fps":10});
     assert!(valid_sample(&a, 60000));
     assert!(!valid_sample(&b, 60000));
     b["fps"] = json!(30);
     assert!(!valid_sample(&b, 60000));
     b["elapsed"] = json!(60000);
+    assert!(!valid_sample(&b, 60000));
+    b["presentedFps"] = json!(27);
+    assert!(!valid_sample(&b, 60000));
+    b["presentedFps"] = json!(28.5);
     assert!(valid_sample(&b, 60000));
     b["fps"] = json!(28);
     assert!(!valid_sample(&b, 60000));

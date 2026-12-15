@@ -1,0 +1,175 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createTimeline, selectsLight, playerModule, playableTime, instrument } from "./keep-edge-continuity.cjs";
+
+const event = (kind, at, seq, extra = {}) => ({ kind, at, seq, ...extra });
+function run(rows, start, end) {
+  const timeline = createTimeline();
+  for (const row of rows) timeline.record(row);
+  return timeline.summarize(start, end);
+}
+
+test("troca_e_cauda_sem_quadro", () => {
+  const rows = [event("native", 0, 1), event("native", 33, 2), event("ready", 40), event("decoded", 80, 1)];
+  const tail = run(rows, 0, 303);
+  assert.equal(tail.maxGapMs, 270);
+  assert.equal(tail.gapsAtLeast250, 1);
+  assert.equal(tail.incomplete, true);
+  const full = run([...rows, event("draw", 303, 1)], 0, 303);
+  assert.equal(full.maxGapMs, 270);
+  assert.equal(full.gapsAtLeast250, 1);
+  assert.equal(full.incomplete, false);
+  assert.equal(full.switchMs, 263);
+  assert.equal(full.presented.main, 1);
+  assert.equal(full.presented.light, 2);
+  assert.equal(full.switches, 1);
+});
+
+test("exact thresholds, no invented frames and no double counting", () => {
+  const rows = [event("native", 0, 1), event("native", 135, 1), event("native", 150, 2),
+    event("native", 400, 3), event("draw", 410, 2, { epoch: 4 }), event("ack", 420, 2),
+    event("draw", 432, 2, { epoch: 4 }), event("draw", 460, 2, { epoch: 5 })];
+  const s = run(rows, 0, 500);
+  assert.equal(s.gapsOver150, 1);
+  assert.equal(s.gapsAtLeast250, 1);
+  assert.equal(s.maxGapMs, 250);
+  assert.deepEqual(s.presented, { main: 2, light: 3 });
+  assert.equal(s.switchesPerMinute, 120);
+  assert.equal(s.firstFrameMs, 0);
+  const empty = run([], 1000, 1300);
+  assert.equal(empty.firstFrameMs, null);
+  assert.equal(empty.maxGapMs, 300);
+  assert.equal(empty.incomplete, true);
+  assert.equal(empty.presentedFps, null);
+});
+
+test("real visibility, jumps in native counters, and callback order", () => {
+  const s = run([event("native", 0, 1), event("hidden", 30), event("draw", 550, 1),
+    event("visible", 1100), event("native", 1160, 19), event("native", 1190, 21)], 0, 1220);
+  assert.deepEqual(s.presented, { main: 0, light: 3 });
+  assert.equal(s.incomplete, true);
+  assert.equal(s.nativeMissed, 1);
+  assert.equal(s.maxGapMs, 60);
+  assert.equal(s.visibleMs, 150);
+  assert.equal(s.switches, 0);
+  const sorted = run([event("draw", 110, 2), event("native", 90, 8)], 70, 140);
+  assert.equal(sorted.maxGapMs, 30);
+  assert.equal(sorted.switches, 1);
+});
+
+test("a failed attempt cannot hide a gap between technologies or an unfinished return", () => {
+  const base = [event("native", 0, 9), event("limit", 4), event("ready", 28, null, {epoch: 6}),
+    event("draw", 40, 2, {epoch: 6}), event("fallback", 64, null, {reason: "stall", epoch: 6})];
+  const old = run([...base, event("native", 310, 9)], 0, 320);
+  assert.equal(old.flashFrames, 1);
+  assert.equal(old.maxGapMs, 280);
+  assert.equal(old.incomplete, true);
+  assert.equal(old.fallbackReason, "stall");
+  const recovered = run([...base, event("native", 320, 10), event("release", 323),
+    event("ready", 350), event("draw", 420, 1, {epoch: 7})], 0, 450);
+  assert.equal(recovered.maxGapMs, 280);
+  assert.equal(recovered.switches, 3);
+  assert.equal(recovered.flashFrames, 1);
+  assert.equal(recovered.resumeMs, 97);
+  assert.equal(recovered.returnMs, 256);
+  assert.equal(recovered.incomplete, false);
+});
+
+test("window boundaries retain predecessor without counting it as a new frame", () => {
+  const s = run([event("native", 0, 3), event("native", 12, 4), event("draw", 270, 2)], 150, 300);
+  assert.equal(s.maxGapMs, 258);
+  assert.equal(s.firstFrameMs, 120);
+  assert.equal(s.switches, 1);
+  assert.equal(s.presented.light, 0);
+  assert.equal(s.presented.main, 1);
+});
+
+test("only decoded contiguous media still available to draw is playable", () => {
+  const head = { frame: true, seq: 10, ptsUs: 80000, due: 10, arrived: 0 };
+  const two = { ...head, seq: 11, ptsUs: 96000, due: 26 };
+  const three = { ...head, seq: 12, ptsUs: 112000, due: 42 };
+  assert.equal(playableTime([head, two, three], 15), 43);
+  assert.equal(playableTime([head, {...two, frame: false}, three], 15), 0);
+  assert.equal(playableTime([head, three], 15), 0);
+  assert.equal(playableTime([head, two, three], 220), 0);
+  assert.equal(playableTime([], 30), 0);
+});
+
+test("stable light selection needs recent proof, actual progress and Auto, no stop required", () => {
+  const row = { at: 3600, height: 540, width: 960, state: "connected", canvas: false, nativeFrames: 16,
+    decoded: 20, proofAt: 2600, preference: "auto", directNow: true, stops: 0 };
+  const prev = { ...row, nativeFrames: 14, decoded: 18 };
+  assert.equal(selectsLight(row, prev), true);
+  for (const delta of [{proofAt: null}, {proofAt: 2100}, {proofAt: 4500}, {directNow: false}, {preference: "light"},
+    { state: "checking" }, {nativeFrames: 14}, {decoded: 18}, {canvas: true}]) {
+    assert.equal(selectsLight({...row, ...delta}, prev), false);
+  }
+});
+
+test("the local module list remains closed", () => {
+  for (const path of ["/rtc", "/route", "/fhdViewer", "/fhdReceiver", "/fhdPlayback", "/fhdRoute", "/fhdEvidence"]) {
+    assert.equal(playerModule(path), true);
+  }
+  for (const path of ["/", "/fhdViewer.ts", "/../rtc", "//fhdRoute", "/fhdSecret", "/rtc/child", "/index"]) {
+    assert.equal(playerModule(path), false);
+  }
+});
+
+test("a missing draw observer or duplicated decoder anchor invalidates the bench", () => {
+  assert.throws(() => instrument("/fhdViewer", "renamed"), /invalid-bench-anchor/);
+  assert.throws(() => instrument("/fhdPlayback", "slot.frame = frame; slot.frame = frame;"), /invalid-bench-anchor/);
+  assert.equal(instrument("/rtc", "untouched"), "untouched");
+});
+
+test("a hot drop counts a new flash only after falling back to light", () => {
+  const s = run([event("draw", 0, 1), event("limit", 1, null, { hot: true }),
+    event("draw", 2, 2), event("native", 30, 9), event("draw", 90, 3)], 1, 120);
+  assert.equal(s.flashFrames, 1);
+});
+
+test("an earlier release does not measure an unrelated recovery or lose the cause of a local rejection", () => {
+  const events = [event("native",0,1),event("release",10),event("draw",100,0,{epoch:1}),
+    event("reject",120,0,{epoch:1,reason:"expired"}),event("reject",121,0,{epoch:1}),
+    event("stop",126,0,{epoch:1,reason:"other"}),event("native",150,2),event("draw",260,0,{epoch:2})];
+  assert.equal(run(events,0,114).resumeMs,90);
+  const later = run(events,115,300);
+  assert.equal(later.resumeMs,null);
+  assert.equal(later.fallbackReason,"expired");
+  assert.equal(later.returnMs,30);
+});
+
+test("missed callbacks are an uncertain bound, not a confirmed pause", () => {
+  const s = run([event("native",0,1), event("native",300,10)],0,320);
+  assert.equal(s.maxGapMs,20);
+  assert.equal(s.maxUnobservedMs,300);
+  assert.equal(s.nativeMissed,8);
+  assert.equal(s.gapsAtLeast250,0);
+  assert.equal(s.incomplete,true);
+});
+
+test("a late native callback captured under the canvas cannot end a visual fallback", () => {
+  const events=[event("draw",0,1,{epoch:2}),event("show",0),event("hide",202,{epoch:2}),
+    event("native",170,22),event("native",270,23),event("stop",280,0,{epoch:2,reason:"lag"})];
+  const s=run(events,0,310);
+  assert.equal(s.maxGapMs,270);
+  assert.equal(s.returnMs,68);
+  assert.equal(s.fallbackCount,1);
+  assert.equal(s.fallbackReason,"lag");
+  assert.equal(s.presented.light,1);
+});
+
+test("ignore retired epochs and permit a fresh sequence on a new generation", () => {
+  const events=[event("draw",1,2,{epoch:1,generation:1}),
+    event("ready",50,null,{epoch:3,generation:1}),
+    event("draw",60,3,{epoch:2,generation:1}),
+    event("draw",90,0,{epoch:3,generation:1}),
+    event("stop",100,0,{epoch:2,generation:1}),
+    event("ready",130,null,{epoch:1,generation:2}),
+    event("draw",140,0,{epoch:1,generation:2}),
+    event("draw",150,4,{epoch:3,generation:1})];
+  const s=run(events,0,170);
+  assert.equal(s.presented.main,3);
+  assert.equal(s.incomplete,false);
+  assert.equal(s.maxGapMs,89);
+  assert.equal(run(events,0,72).incomplete,true);
+});
