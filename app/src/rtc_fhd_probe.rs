@@ -529,12 +529,13 @@ impl Host {
         };
         #[cfg(not(any(test, feature = "standby")))]
         let plan = ProbePlan::for_path(main, useful, spare);
-        let Some(plan) = plan else {
+        let Some(mut plan) = plan else {
             state.finish(now, round, Outcome::Unknown);
             #[cfg(test)]
             route_trace(generation, None, Some(round), "probe-skip", None, "cost");
             return false;
         };
+        plan.limit_first_screen(state.unknowns);
         let loan = self.probe.lock().unwrap_or_else(|e| e.into_inner()).owner().is_some();
         let Some(reservation) = Reservation::take(&self.probe_kbps, plan.extra_kbps, spare, loan)
         else {

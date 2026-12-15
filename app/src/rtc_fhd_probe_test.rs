@@ -317,6 +317,35 @@ fn fhd_probe_uses_the_same_links_quiet_assembly_as_control() {
 }
 
 #[test]
+fn fhd_probe_shortens_only_the_first_screen_when_two_full_windows_cannot_fit() {
+    for (light, mid) in [(1500, 3000), (2000, 2500), (0, 4000)] {
+        let mut plan = ProbePlan::for_path(20000, light, 25000).unwrap();
+        let mut second = ProbePlan::for_path(20000, light, 25000).unwrap();
+        let before = plan.wire_bytes();
+        plan.limit_first_screen(0);
+        second.limit_first_screen(1);
+        assert!(!plan.full && !second.full);
+        assert_eq!(plan.target_kbps, 25000);
+        assert!(plan.steps.contains(&mid));
+        assert_eq!(plan.steps.last(), Some(&4000));
+        assert_eq!(plan.extra_kbps, 4000);
+        assert_eq!(
+            plan.total_bytes,
+            plan.steps.iter().map(|rate| (u64::from(*rate) * 100).div_ceil(8)).sum::<u64>()
+        );
+        assert!(plan.wire_bytes() < before);
+        assert_eq!(second.extra_kbps, 20000);
+        assert_eq!(second.wire_bytes(), before);
+    }
+    for (main, spare) in [(12000, 13000), (20000, 1800)] {
+        let mut plan = ProbePlan::for_path(main, 2000, spare).unwrap();
+        let before = (plan.full, plan.extra_kbps, plan.steps.clone(), plan.wire_bytes());
+        plan.limit_first_screen(0);
+        assert_eq!((plan.full, plan.extra_kbps, plan.steps.clone(), plan.wire_bytes()), before);
+    }
+}
+
+#[test]
 fn fhd_probe_rate_above_the_budget_still_checks_the_light_without_confirming() {
     let plan = ProbePlan::for_path(20000, 1500, 25000).unwrap();
     assert!(!plan.full);

@@ -391,8 +391,24 @@ impl ProbePlan {
             };
             steps.push((last * 2).min(extra_kbps).min(ceiling));
         }
-        let total_bytes = steps.iter().map(|&rate| (u64::from(rate) * 100).div_ceil(8)).sum();
+        let total_bytes = Self::ramp_bytes(&steps);
         Some(Self { full: false, target_kbps, extra_kbps, steps, total_bytes })
+    }
+
+    fn ramp_bytes(steps: &[u32]) -> u64 {
+        steps.iter().map(|&rate| (u64::from(rate) * 100).div_ceil(8)).sum()
+    }
+
+    // Se a confirmação não cabe, preservar o degrau intermediário e
+    // observar a pressão sobre o leve antes de liberar a sala. A primeira
+    // triagem nunca aprova uma subida. A segunda ainda explora a taxa toda.
+    pub(super) fn limit_first_screen(&mut self, unknowns: u8) {
+        if self.full || unknowns != 0 || self.extra_kbps <= 4000 {
+            return;
+        }
+        self.steps.retain(|&rate| rate <= 4000);
+        self.extra_kbps = self.steps.last().copied().unwrap_or_default();
+        self.total_bytes = Self::ramp_bytes(&self.steps);
     }
 
     // A sessão entrega janelas não sobrepostas da mesma tentativa, já
