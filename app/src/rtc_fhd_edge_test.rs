@@ -5,6 +5,8 @@
 //! KEEP_TEST_FAULT_DRAIN_MS=0 dispensa a observação extra após falha com KEEP_TEST_TRACE=1.
 //! KEEP_TEST_LOAD=1 completa os quadros com NAL de preenchimento para transmitir 12 e 2 Mbps.
 //! KEEP_TEST_GOP=1 intercala deltas reais e recalcula a política de qualidade a cada segundo.
+//! Com KEEP_TEST_LOAD=1, KEEP_TEST_MAIN_KBPS=4320..20000 e KEEP_TEST_LIGHT_KBPS=1500 ou 2000
+//! definem a carga. KEEP_TEST_MAIN_RAMP=1 sobe de 4320 até a taxa principal a cada segundo.
 use super::*;
 use VideoProfile::{Light, Main};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -15,13 +17,82 @@ use std::{
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use webrtc::stats::StatsReportType;
 
-fn payload(mut frame: Vec<u8>, bytes: usize) -> Vec<u8> {
-    if std::env::var("KEEP_TEST_LOAD").as_deref() == Ok("1") && frame.len() + 6 <= bytes {
+struct BenchRates {
+    main: u32,
+    light: u32,
+    custom: bool,
+    ramp: Option<crate::bitrate::Controller>,
+    bytes: u64,
+    credit: i64,
+}
+
+impl BenchRates {
+    fn parse(
+        [main, light, ramp]: [Option<&str>; 3],
+        load: bool,
+    ) -> std::result::Result<Self, &'static str> {
+        if !matches!(ramp, None | Some("0" | "1")) {
+            return Err("KEEP_TEST_MAIN_RAMP deve ser 0 ou 1");
+        }
+        let custom = main.is_some() || light.is_some() || ramp == Some("1");
+        if custom && !load {
+            return Err("as taxas de teste exigem KEEP_TEST_LOAD=1");
+        }
+        let ceiling = main
+            .unwrap_or("12000")
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (4320..=20000).contains(v))
+            .ok_or("KEEP_TEST_MAIN_KBPS deve estar entre 4320 e 20000")?;
+        let light = match light.unwrap_or("2000") {
+            "1500" => 1500,
+            "2000" => 2000,
+            _ => return Err("KEEP_TEST_LIGHT_KBPS deve ser 1500 ou 2000"),
+        };
+        let mut rates = Self {
+            main: ceiling,
+            light,
+            custom,
+            ramp: (ramp == Some("1")).then(|| crate::bitrate::Controller::new(ceiling)),
+            bytes: 0,
+            credit: 0,
+        };
+        rates.advance();
+        Ok(rates)
+    }
+
+    fn advance(&mut self) {
+        self.bytes = 0;
+        if let Some(controller) = &mut self.ramp {
+            // Rampa determinística do emissor em rede saudável, independente do limite em B.
+            self.main = controller.update(Default::default());
+        }
+    }
+
+    fn pad_main(&mut self, data: &mut Vec<u8>) {
+        // Saldo em sexagésimos de byte. O IDR natural pode consumir parte
+        // da cota dos deltas seguintes. Nunca truncar uma imagem H.264.
+        self.credit += i64::from(self.main) * 125;
+        pad(data, (self.credit.max(0) / 60) as usize);
+        self.credit -= data.len() as i64 * 60;
+        self.bytes += data.len() as u64;
+    }
+
+    fn offer(&self, elapsed: Duration) -> u32 {
+        if self.custom {
+            (self.bytes * 8 / elapsed.as_millis().max(1) as u64).min(u64::from(self.main)) as u32
+        } else {
+            self.main
+        }
+    }
+}
+
+fn pad(frame: &mut Vec<u8>, bytes: usize) {
+    if frame.len() + 6 <= bytes {
         frame.extend_from_slice(&[0, 0, 0, 1, 12]);
         frame.resize(bytes - 1, 0xff);
         frame.push(0x80);
     }
-    frame
 }
 
 struct Pictures {
@@ -31,7 +102,11 @@ struct Pictures {
 
 impl Pictures {
     fn new(boot: &Value, key: &str, deltas: &str, bytes: usize) -> Self {
-        let decode = |row: &Value| payload(STANDARD.decode(row.as_str().unwrap()).unwrap(), bytes);
+        let decode = |row: &Value| {
+            let mut data = STANDARD.decode(row.as_str().unwrap()).unwrap();
+            pad(&mut data, bytes);
+            data
+        };
         let mut units = vec![decode(&boot[key])];
         for row in boot[deltas].as_array().unwrap() {
             let unit = decode(row);
@@ -103,6 +178,13 @@ pub(super) async fn local_host(stun: bool) -> Result<(Arc<Host>, mpsc::Unbounded
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requer Edge, Node e KEEP_WEB_TEST com Playwright"]
 async fn edge_adaptive_two_viewers() {
+    let load = std::env::var("KEEP_TEST_LOAD").as_deref() == Ok("1");
+    let params =
+        ["KEEP_TEST_MAIN_KBPS", "KEEP_TEST_LIGHT_KBPS", "KEEP_TEST_MAIN_RAMP"].map(|name| {
+            std::env::var_os(name)
+                .map(|value| value.into_string().unwrap_or_else(|_| panic!("{name} inválida")))
+        });
+    let mut rates = BenchRates::parse(params.each_ref().map(Option::as_deref), load).unwrap();
     let pair = std::env::var("KEEP_TEST_PHASES").as_deref() == Ok("pair");
     let route_only = !pair && std::env::var("KEEP_ROUTE_ONLY").as_deref() == Ok("1");
     let cold = !pair
@@ -128,6 +210,8 @@ async fn edge_adaptive_two_viewers() {
     };
     let mut node = Command::new("node")
         .arg(bench_scripts().join("keep-edge-route.cjs"))
+        .env("KEEP_TEST_MAIN_KBPS", rates.main.to_string())
+        .env("KEEP_TEST_LIGHT_KBPS", rates.light.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -146,8 +230,23 @@ async fn edge_adaptive_two_viewers() {
     });
     let boot = timeout(Duration::from_secs(30), replies.recv()).await.unwrap().unwrap();
     assert_eq!(boot["boot"], true, "falha no Edge {:?}", boot["failure"]);
-    let mut big = Pictures::new(&boot, "big", "mainDeltas", 25000);
-    let mut small = Pictures::new(&boot, "small", "lightDeltas", 8333);
+    let fixed = load && !rates.custom;
+    let mut big = Pictures::new(&boot, "big", "mainDeltas", if fixed { 25000 } else { 0 });
+    let mut small = Pictures::new(&boot, "small", "lightDeltas", if fixed { 8333 } else { 0 });
+    if rates.custom {
+        assert!(
+            big.units.iter().map(Vec::len).sum::<usize>() * 60
+                <= rates.main as usize * 125 * big.units.len(),
+            "o GOP original excede a taxa inicial"
+        );
+        // O RTP omite as NALs de preenchimento isoladas. Conferir o SEI
+        // colocado antes da imagem pelo gerador JS (arredondamento de 1 B).
+        let light_bytes = rates.light as usize * 125 / 30;
+        assert!(
+            small.units.iter().all(|u| u.len().abs_diff(light_bytes) <= 1),
+            "carga RTP incompatível com a taxa leve"
+        );
+    }
     let moving = std::env::var("KEEP_TEST_GOP").as_deref() == Ok("1");
     if moving {
         assert_eq!((big.units.len(), small.units.len()), (30, 15));
@@ -176,6 +275,7 @@ async fn edge_adaptive_two_viewers() {
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     audio.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut frames = 0u64;
+    let mut last_feedback = Instant::now();
     let mut samples = vec![];
     let mut limited_join = false;
     let mut peak_charge = 0;
@@ -234,16 +334,24 @@ async fn edge_adaptive_two_viewers() {
             _ = tick.tick() => {
                 if frames == 0 {
                     if host.connected() != 2 { continue; }
-                    let mut first = main_idr(0, 12000);
+                    let mut first = main_idr(0, rates.main);
                     first.data = big.units[0].clone();
+                    if rates.custom {pad(&mut first.data, rates.main as usize * 125 / 60);}
                     host.send_video(Main, first);
                 }
-                if frames == 0 || (moving && frames.is_multiple_of(60)) {
+                if frames == 0 || ((moving || rates.custom) && frames.is_multiple_of(60)) {
                     let limits = PolicyLimits {
-                        configured: 20000, common: 50000, light_rate: 2000, min_main_for_fps: 2000
+                        configured: 20000, common: 50000, light_rate: rates.light, min_main_for_fps: 2000
                     };
-                    let q = host.quality_feedback(12000, 12000, true, limits).await;
+                    let now = Instant::now();
+                    let offer = rates.offer(now - last_feedback);
+                    last_feedback = now;
+                    let q = host.quality_feedback(rates.main, offer, true, limits).await;
                     assert!(q.charged_kbps <= 50000);
+                    if rates.custom && frames > 0 {
+                        eprintln!("EDGE-RATE frame={frames} main={} light={} offer={offer} bytes={}", rates.main, rates.light, rates.bytes);
+                        rates.advance();
+                    }
                 }
                 peak_charge = peak_charge.max(host.charged_kbps(&host.lock()));
                 assert!(peak_charge <= 50000, "reserva total {peak_charge} kbps");
@@ -257,15 +365,17 @@ async fn edge_adaptive_two_viewers() {
                 }
                 frames += 1;
                 let elapsed = Duration::from_nanos(frames * 16_666_667);
-                let mut frame = main_idr(0, 12000);
+                let mut frame = main_idr(0, rates.main);
                 frame.time = elapsed;
                 big.fill(&mut frame, &host.keyframes[Main.index()]);
+                if rates.custom {rates.pad_main(&mut frame.data);}
                 host.send_video(Main, frame);
                 if frames.is_multiple_of(2) {
                     let mut frame = idr(0, 84);
                     small.fill(&mut frame, &host.keyframes[Light.index()]);
                     frame.time = elapsed;
-                    frame.bitrate_kbps = 2000;
+                    frame.bitrate_kbps = rates.light;
+                    if rates.custom {frame.encoder_format.as_mut().unwrap().bitrate_kbps = rates.light;}
                     frame.light_generation = Some(host.light_generation.load(Ordering::Acquire));
                     host.send_video(Light, frame);
                 }
@@ -304,6 +414,56 @@ fn valid_sample(row: &Value, duration: u64) -> bool {
         && (duration < 60000
             || (row["fps"].as_f64().unwrap() >= minimum
                 && row["presentedFps"].as_f64().is_some_and(|rate| rate >= minimum)))
+}
+
+#[test]
+fn edge_rates_preserve_the_original_load_and_reject_invalid_profiles() {
+    let legacy = BenchRates::parse([None; 3], false).unwrap();
+    assert_eq!((legacy.main, legacy.light, legacy.custom), (12000, 2000, false));
+    for invalid in [
+        [Some("4319"), None, None],
+        [Some("20001"), None, None],
+        [Some(""), None, None],
+        [None, Some("1750"), None],
+        [None, None, Some("true")],
+    ] {
+        assert!(BenchRates::parse(invalid, true).is_err());
+    }
+    assert!(BenchRates::parse([Some("4320"), None, None], false).is_err());
+}
+
+#[test]
+fn edge_rates_match_the_payload_and_offer_for_each_encoder_step() {
+    let mut rates = BenchRates::parse([Some("5000"), Some("1500"), Some("1")], true).unwrap();
+    assert_eq!(rates.light, 1500);
+    for expected in [4320, 4665, 5000, 5000] {
+        assert_eq!(rates.main, expected);
+        let mut bytes = 0;
+        for i in 0..60 {
+            let mut data = vec![7; if i == 0 { 12000 } else { 500 }];
+            rates.pad_main(&mut data);
+            if i == 0 {
+                assert_eq!(data, vec![7; 12000]);
+            }
+            bytes += data.len();
+        }
+        assert_eq!(bytes, expected as usize * 125);
+        assert_eq!(rates.offer(Duration::from_secs(1)), expected);
+        rates.advance();
+    }
+}
+
+#[test]
+fn edge_rates_high_fixed_profile_counts_bytes_over_real_elapsed_time() {
+    let mut rates = BenchRates::parse([Some("20000"), None, None], true).unwrap();
+    for _ in 0..60 {
+        let mut data = vec![0; 9000];
+        rates.pad_main(&mut data);
+    }
+    assert_eq!(rates.offer(Duration::from_millis(1250)), 16000);
+    rates.advance();
+    assert_eq!(rates.main, 20000);
+    assert_eq!(rates.offer(Duration::from_secs(1)), 0);
 }
 
 #[test]

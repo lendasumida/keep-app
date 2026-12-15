@@ -17,16 +17,16 @@ const sample = Number(process.env.KEEP_SAMPLE_MS ?? 4000);
 
 // The RTP payloader drops standalone H.264 filler NALs. A filler payload
 // in an SEI before the slice survives packetization, so the limited link
-// really has to carry a 2 Mbps fallback stream. The image stays unchanged.
-function lightPayload(frame) {
+// carries the selected fallback rate. The image stays unchanged.
+function lightPayload(frame, bytes = 8333) {
   const raw = Buffer.from(frame);
   if (process.env.KEEP_TEST_LOAD !== "1") return raw;
   const slice = raw.findIndex((value, i) =>
     [1, 5].includes(value & 31) && raw[i - 1] === 1 && raw[i - 2] === 0 && raw[i - 3] === 0);
   const pos = slice - (raw[slice - 4] === 0 ? 4 : 3);
-  if (pos < 0 || raw.length > 8250) return raw;
-  let size = 8333 - raw.length - 8;
-  while (size + Math.floor(size / 255) + 8 + raw.length > 8333) size--;
+  if (pos < 0 || raw.length > Math.min(8250, bytes - 8)) return raw;
+  let size = bytes - raw.length - 8;
+  while (size + Math.floor(size / 255) + 8 + raw.length > bytes) size--;
   const sei = Buffer.concat([Buffer.from([0, 0, 0, 1, 6, 3]), Buffer.alloc(Math.floor(size / 255), 255),
     Buffer.from([size % 255]), Buffer.alloc(size, 255), Buffer.from([128])]);
   return Buffer.concat([raw.subarray(0, pos), sei, raw.subarray(pos)]);
@@ -480,6 +480,11 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
 async function run() {
   if (!Number.isInteger(sample) || sample < 2000 || sample > 120000) throw Error("invalid-sample");
   const plan = require("./keep-edge-windows.cjs").phasePlan(process.env, sample);
+  const mainKbps = Number(process.env.KEEP_TEST_MAIN_KBPS ?? 12000);
+  const lightKbps = Number(process.env.KEEP_TEST_LIGHT_KBPS ?? 2000);
+  if (!Number.isInteger(mainKbps) || mainKbps < 4320 || mainKbps > 20000) throw Error("invalid-test-main-kbps");
+  if (![1500, 2000].includes(lightKbps)) throw Error("invalid-test-light-kbps");
+  const padLight = frame => lightPayload(frame, Math.floor(lightKbps * 125 / 30));
   const browser = await chromium.launch({ channel: "msedge", headless: true, timeout: 15000,
     args: ["--mute-audio", "--disable-background-networking", "--disable-sync", "--disable-breakpad",
       "--disable-crash-reporter"] });
@@ -489,12 +494,12 @@ async function run() {
     const pages = await Promise.all([viewer(browser, "A", false), viewer(browser, "B", true, network)]);
     const moving = process.env.KEEP_TEST_GOP === "1";
     const [[big, ...mainDeltas], [small, ...lightDeltas]] = await Promise.all([
-      pages[0].evaluate(sequence, { width: 1920, height: 1080, framerate: 60, bitrate: 12000000, codec: "avc1.42c02a", moving }),
-      pages[1].evaluate(sequence, { width: 960, height: 540, framerate: 30, bitrate: 2000000, codec: "avc1.42c01f", moving })
+      pages[0].evaluate(sequence, { width: 1920, height: 1080, framerate: 60, bitrate: mainKbps * 1000, codec: "avc1.42c02a", moving }),
+      pages[1].evaluate(sequence, { width: 960, height: 540, framerate: 30, bitrate: lightKbps * 1000, codec: "avc1.42c01f", moving })
     ]);
     const base64 = bytes => Buffer.from(bytes).toString("base64");
-    write({ boot: true, big: base64(big), small: base64(lightPayload(small)),
-      mainDeltas: mainDeltas.map(base64), lightDeltas: lightDeltas.map(lightPayload).map(base64) });
+    write({ boot: true, big: base64(big), small: base64(padLight(small)),
+      mainDeltas: mainDeltas.map(base64), lightDeltas: lightDeltas.map(padLight).map(base64) });
     const measurement = measure(pages, network, plan).catch(error => {
       const reason = /^[a-zA-Z0-9-]+$/.test(error.message) ? error.message : error.name;
       write({ failure: reason });
