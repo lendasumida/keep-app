@@ -97,8 +97,42 @@ enum AfterTimeout {
     SkipSlot,
 }
 
+// A extensão já conhece os dois tamanhos. A cauda usa relatórios a
+// cada 250 ms, sem poder servir como prova de capacidade.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pulse {
+    Step,
+    Tail,
+    Proof,
+}
+
+impl Pulse {
+    fn duration(self) -> u16 {
+        if self == Self::Step { 100 } else { 2000 }
+    }
+
+    fn can_skip(self, total: u32, slot: u16, sent: u32) -> bool {
+        self != Self::Proof || can_still_confirm(total, slot, sent)
+    }
+
+    fn record(self, samples: &mut Samples, r: &Reading, sent: u32, queued: usize) -> Check<()> {
+        let old = (samples.video, samples.bytes);
+        samples.add(r, sent, queued)?;
+        if self == Self::Tail {
+            if samples.video <= old.0 || samples.bytes <= old.1 {
+                return Err(Outcome::Limited);
+            }
+            samples.windows.clear();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Samples {
+    stalled_low: bool,
+    write_timeout: bool,
+    tail_ready: bool,
     video: u32,
     bytes: u32,
     rtt: Option<u32>,
@@ -115,6 +149,22 @@ struct Samples {
 }
 
 impl Samples {
+    fn tail_due(
+        &self,
+        plan: &ProbePlan,
+        elapsed: Duration,
+        used: usize,
+        retry_at_target: bool,
+    ) -> bool {
+        // Outra repetição teria de esperar ao menos 180 ms pelo leve e
+        // uma viagem de ida e volta antes dos dois segundos de prova.
+        let retry = Duration::from_millis(180 + u64::from(self.rtt.unwrap_or(0)));
+        plan.full
+            && (self.stalled_low || retry_at_target)
+            && self.tail_ready
+            && !can_confirm(elapsed.saturating_add(retry), self.rtt, used, plan.extra_kbps)
+    }
+
     fn queue_floor(&self) -> usize {
         // Variação normal de uma parcela sobre o volume em trânsito não indica fila.
         16 * 1024 + self.rtt.unwrap_or_default() as usize * self.bytes_per_ms
@@ -139,6 +189,8 @@ impl Samples {
         }
         match duration {
             100 => {
+                self.stalled_low |= self.bytes_per_ms <= 500;
+                self.write_timeout = true;
                 self.partial_step = true;
                 Ok(if self.drained_repeat {
                     AfterTimeout::SkipSlot
@@ -180,6 +232,8 @@ impl Samples {
     }
 
     fn next_step(&mut self) {
+        self.write_timeout = false;
+        self.tail_ready = false;
         self.partial_step = false;
         self.video = 0;
         self.bytes = 0;
@@ -337,6 +391,12 @@ impl Samples {
                 .zip(r.assembly_us)
                 .is_some_and(|(n, us)| n >= 3 && us < 18_000 && us < n.saturating_mul(3500))
             && self.rtt.zip(r.rtt).is_some_and(|(prev, last)| last <= prev);
+        self.tail_ready = self.drained_repeat
+            && self.write_timeout
+            && self
+                .min_quiet
+                .zip(r.assembled.zip(r.assembly_us))
+                .is_some_and(|(floor, (n, us))| us < n.saturating_mul(floor.saturating_add(750)));
         self.rtt = r.rtt;
         self.queue = Some(excess);
         self.rtt_grew = rtt_up;
@@ -854,7 +914,7 @@ impl Attempt {
             progress.drained_repeat = false;
             let mut step = None;
             loop {
-                let start = self.burst(&dc, rate, 100, &mut progress, end).await?;
+                let start = self.burst(&dc, rate, Pulse::Step, &mut progress, end).await?;
                 let increase = rate < plan.extra_kbps && progress.admit_step(rate, 0).is_ok();
                 let due = ramp_due(&mut step, start, increase, dc.buffered_amount().await);
                 if due > Instant::now() {
@@ -862,6 +922,19 @@ impl Attempt {
                 }
                 match progress.admit_step(rate, dc.buffered_amount().await) {
                     Ok(()) => break,
+                    Err(Outcome::Unknown)
+                        if progress.tail_due(
+                            plan,
+                            began.elapsed(),
+                            self.cost.0,
+                            !self.first_screen && rate == plan.extra_kbps,
+                        ) =>
+                    {
+                        // A mesma taxa continua sob o mesmo orçamento e prazo.
+                        // A rampa parcial jamais aceita a transição.
+                        self.burst(&dc, rate, Pulse::Tail, &mut progress, end).await?;
+                        return Err(Outcome::Unknown);
+                    }
                     Err(Outcome::Unknown) => continue,
                     Err(other) => return Err(other),
                 }
@@ -870,7 +943,7 @@ impl Attempt {
         if !plan.full || !can_confirm(began.elapsed(), progress.rtt, self.cost.0, plan.extra_kbps) {
             return Err(Outcome::Unknown);
         }
-        self.burst(&dc, plan.extra_kbps, 2000, &mut progress, end).await?;
+        self.burst(&dc, plan.extra_kbps, Pulse::Proof, &mut progress, end).await?;
         self.validate(None).await?;
         Ok(progress.verdict(plan))
     }
@@ -879,10 +952,11 @@ impl Attempt {
         &mut self,
         dc: &RTCDataChannel,
         kbps: u32,
-        duration: u16,
+        pulse: Pulse,
         samples: &mut Samples,
         end: Instant,
     ) -> Check<Instant> {
+        let duration = pulse.duration();
         let last_id = self.channels.probe_id.load(Ordering::Relaxed);
         let id = last_id.checked_add(1).ok_or(Outcome::Unknown)?;
         self.channels
@@ -919,7 +993,7 @@ impl Attempt {
                     #[cfg(test)]
                     route_trace(self.generation,None,Some(round),"probe-report",Some(queued),
                       &format!("kbps={kbps} sent={offered} {r:?}"));
-                    samples.add(&r,offered,queued)?;
+                    pulse.record(samples,&r,offered,queued)?;
                     received=r.ms;
                 }
                 tick=ticks.recv(), if !complete=>{
@@ -949,7 +1023,7 @@ impl Attempt {
                         // e só as escritas concluídas entram em sent e nos dois pisos.
                         match samples.short_write(duration,first_write.is_some(),Instant::now(),lease,expires.min(end))? {
                             AfterTimeout::WaitForReport => complete=true,
-                            AfterTimeout::SkipSlot if duration == 100 || can_still_confirm(total,slot,sent[usize::from(slot/200)]) => {},
+                            AfterTimeout::SkipSlot if pulse.can_skip(total,slot,sent[usize::from(slot/200)]) => {},
                             AfterTimeout::SkipSlot => return Err(Outcome::Unknown),
                         }
                         continue;

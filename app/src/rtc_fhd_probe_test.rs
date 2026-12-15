@@ -910,3 +910,96 @@ fn fhd_probe_rechecks_pressure_with_enough_fresh_light_frames() {
     };
     assert_eq!(s.add(&r, 162650, 0), Err(Outcome::Unknown));
 }
+
+#[test]
+fn fhd_probe_tail_never_replaces_a_possible_confirmation_or_escalates_a_signal() {
+    let now = Instant::now();
+    let until = now + WATCHDOG;
+    let p = ProbePlan::for_path(12000, 2000, 20000).unwrap();
+    assert_eq!(p.extra_kbps, 13000);
+    let at = Duration::from_millis(3900);
+    for case in [
+        "recovered",
+        "clock",
+        "partial_rx",
+        "rtt",
+        "slow",
+        "queued",
+        "orphan",
+        "pressure",
+        "too_few",
+        "low",
+        "no_reference",
+    ] {
+        let mut s = Samples {
+            rtt: Some(71),
+            bytes_per_ms: if case == "low" { 500 } else { 1000 },
+            stalled_low: true,
+            ..Default::default()
+        };
+        if case == "clock" {
+            s.finish_slots(100000, 100, [95000, 0]).unwrap();
+        } else {
+            assert_eq!(
+                s.short_write(100, true, now, until, until),
+                Ok(AfterTimeout::WaitForReport)
+            );
+        }
+        let sent = if case == "clock" { 95000 } else { 40000 };
+        let mut r: Reading = serde_json::from_value(report(23, 144, 100, sent)).unwrap();
+        r.health_ms = if case == "orphan" { None } else { Some(180) };
+        r.rtt = Some(if case == "rtt" { 72 } else { 71 });
+        r.assembly_us = Some(match case {
+            "slow" => 5400,
+            "pressure" => 15000,
+            _ => 571,
+        });
+        r.assembled = Some(if case == "too_few" { 2 } else { 5 });
+        r.quiet_us = (case != "no_reference").then_some(118);
+        if case == "partial_rx" {
+            r.bytes -= 1;
+        }
+        s.add(&r, sent, usize::from(case == "queued")).unwrap();
+        assert!(!s.tail_due(&p, Duration::from_secs(3), 300000, false));
+        assert_eq!(s.tail_due(&p, at, 300000, false), case == "recovered", "{case}");
+        assert_eq!(s.admit_step(8000, 0), Err(Outcome::Unknown));
+        if case == "recovered" {
+            s.stalled_low = false;
+            assert!(!s.tail_due(&p, at, 300000, false));
+            assert!(s.tail_due(&p, at, 300000, true));
+        }
+        s.next_step();
+        assert!(!s.tail_due(&p, at, 300000, false));
+    }
+}
+
+#[test]
+fn fhd_probe_a_tail_keeps_the_watchdog_data_but_cannot_prove_capacity() {
+    let mut s = Samples::default();
+    let p = ProbePlan::for_path(12000, 2000, 20000).unwrap();
+    let r = |ms: u32| serde_json::from_value::<Reading>(report(51, 3, ms, ms * 1625)).unwrap();
+    assert_eq!(Pulse::Tail.duration(), 2000);
+    assert!(Pulse::Tail.can_skip(3250000, 120, 0));
+    assert!(!Pulse::Proof.can_skip(3250000, 120, 0));
+    for ms in (250..=2000).step_by(250) {
+        Pulse::Tail.record(&mut s, &r(ms), ms * 1625, 0).unwrap();
+        assert!(s.windows.is_empty());
+    }
+    assert_eq!(s.verdict(&p), Outcome::Unknown);
+    for case in ["loss", "audio", "concealed", "stalled_video", "stalled_data", "missing"] {
+        let mut s = Samples::default();
+        let mut sample = r(250);
+        match case {
+            "loss" => sample.loss = Some(1),
+            "audio" => sample.audio_loss = Some(1),
+            "concealed" => sample.concealed = Some(1),
+            "stalled_video" => sample.video = Some(0),
+            "stalled_data" => sample.bytes = 0,
+            _ => sample.video = None,
+        }
+        assert_eq!(
+            Pulse::Tail.record(&mut s, &sample, 250 * 1625, 0),
+            Err(if case == "missing" { Outcome::Unknown } else { Outcome::Limited })
+        );
+    }
+}
