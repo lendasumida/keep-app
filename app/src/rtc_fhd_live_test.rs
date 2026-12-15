@@ -4,6 +4,10 @@ use VideoProfile::{Light, Main};
 use tokio::time::{sleep, timeout};
 use webrtc::data_channel::{RTCDataChannel, data_channel_message::DataChannelMessage};
 
+fn expects_pause() -> bool {
+    std::env::var("KEEP_TEST_V1").as_deref() != Ok("1")
+}
+
 const FIRST: &str = "primeiro";
 const SECOND: &str = "segundo";
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -129,10 +133,14 @@ impl Viewer {
     async fn answer_check(&mut self, direct: bool, preference: &str, full: bool) {
         let check = self.text().await;
         assert_eq!(check["type"], "route_check");
-        assert_eq!(
-            check.as_object().unwrap().len(),
-            if check["proof"].is_string() { 3 } else { 2 }
+        assert!(
+            check
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| matches!(k.as_str(), "type" | "round" | "proof" | "ext"))
         );
+        assert_eq!(check["ext"]["pause"] == 1, expects_pause());
         assert!(check["round"].as_u64().is_some_and(|n| n > 0 && n < (1 << 53)));
         self.send(status(&check["round"], direct, preference, full)).await;
     }
@@ -188,6 +196,68 @@ async fn wait_for(mut observed: impl FnMut() -> bool) {
     while !observed() {
         sleep(Duration::from_millis(5)).await;
     }
+}
+
+#[tokio::test]
+async fn fhd_live_hidden_keeps_real_backoff() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        host.send_video(Main, main_idr(0, 12000));
+        assert!(host.quality_feedback(12000, 12000, true, limits_for(15000)).await.wants_light);
+        light(&host, 100);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+        let epoch = loop {
+            let mut msg = viewer.text().await;
+            if msg["type"] == "hello" {
+                msg["type"] = json!("ready");
+                viewer.send(msg.clone()).await;
+                break msg["epoch"].clone();
+            }
+            assert_eq!(msg["ext"]["pause"] == 1, expects_pause());
+            let mut reply = status(&msg["round"], true, "auto", true);
+            reply["ext"] = json!({"pause":1,"future":47});
+            viewer.send(reply).await;
+        };
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 15000).await;
+        let pause = json!({"type":"reject","epoch":epoch,"reason":"hidden"});
+        viewer.send(pause.clone()).await;
+        viewer.send(pause).await;
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
+        let accepted = host.lock()[FIRST].video.as_ref().unwrap().lab.snapshot(Instant::now())["reason"] == "hidden";
+        assert_eq!(accepted, expects_pause());
+        let resumed = Instant::now();
+        light(&host, 400);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+        // A conexão só pode voltar depois de nova prova. Ocultar não cria
+        // os cinco segundos de recuo usados na primeira falha de entrega.
+        let limit = if expects_pause() { 2900 } else { 8000 };
+        let next = timeout(Duration::from_millis(limit), async {
+            loop {
+                let msg = viewer.text().await;
+                match msg["type"].as_str().unwrap() {
+                    "route_check" => {
+                        let mut reply = status(&msg["round"], true, "auto", true);
+                        reply["ext"] = msg["ext"].clone();
+                        viewer.send(reply).await;
+                    }
+                    "stop" => assert_eq!(msg["epoch"], epoch),
+                    "hello" => break msg["epoch"].clone(),
+                    _ => panic!("controle inesperado"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(epoch, next);
+        if !expects_pause() {
+            assert!(resumed.elapsed() >= Duration::from_millis(4500));
+        }
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -1731,7 +1801,8 @@ async fn fhd_live_proof_changes_per_round_and_keeps_endpoints_private() {
             let proof = msg["proof"].as_str().expect("prova da rota no modo adaptativo");
             assert_eq!(proof.len(), 64);
             assert!(proof.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-            assert_eq!(msg.as_object().unwrap().len(), 3);
+            assert_eq!(msg.as_object().unwrap().len(), 3 + usize::from(expects_pause()));
+            assert_eq!(msg["ext"]["pause"] == 1, expects_pause());
             assert!(msg.to_string().len() <= 512);
         }
         assert_ne!(first["proof"], second["proof"]);

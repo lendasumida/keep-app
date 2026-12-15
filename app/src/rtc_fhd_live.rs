@@ -11,15 +11,52 @@ use webrtc::{
 const PERIOD: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_millis(1500);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EndCause {
+    Hidden,
+    Economy,
+    Route,
+    Delivery,
+    Other,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Extensions {
+    pub(super) pause: bool,
+}
+
+impl Extensions {
+    fn supported() -> Self {
+        let enabled = cfg!(any(test, feature = "continuity"));
+        #[cfg(test)]
+        let enabled = enabled && std::env::var("KEEP_TEST_V1").as_deref() != Ok("1");
+        Self { pause: enabled }
+    }
+
+    fn echo(self, ext: &Value) -> Self {
+        Self { pause: self.pause && ext["pause"].as_u64() == Some(1) }
+    }
+
+    fn advertise(self, text: &mut Value) {
+        if self.pause {
+            text["ext"]["pause"] = json!(1);
+        }
+    }
+}
+
 pub(in crate::rtc) struct Live {
     generation: u64,
     round: u64,
     pair: Option<RTCIceCandidatePair>,
     pending: VecDeque<(u64, Instant)>,
     verified: Option<Instant>,
+    verified_round: Option<u64>,
     pub(in crate::rtc) economy: bool,
     retry: Retry,
     stable_since: Option<Instant>,
+    offer: Extensions,
+    pub(super) negotiated: Extensions,
+    resume_until: Option<Instant>,
 }
 
 fn direct(pair: &RTCIceCandidatePair) -> bool {
@@ -59,9 +96,13 @@ impl Live {
             pair: None,
             pending: VecDeque::new(),
             verified: None,
+            verified_round: None,
             economy: false,
             retry: Retry::default(),
             stable_since: None,
+            offer: Extensions::supported(),
+            negotiated: Extensions::default(),
+            resume_until: None,
         }
     }
 
@@ -73,14 +114,34 @@ impl Live {
         {
             message["proof"] = Value::String(proof);
         }
+        self.offer.advertise(&mut message);
         message.to_string()
     }
 
-    pub(in crate::rtc) fn invalidate(&mut self) {
+    pub(super) fn revoke(&mut self) {
         self.pending.clear();
         self.verified = None;
+        self.verified_round = None;
         self.stable_since = None;
+    }
+
+    pub(in crate::rtc) fn invalidate(&mut self) {
+        self.revoke();
+        self.negotiated = Extensions::default();
         self.pair = None;
+        self.resume_until = None;
+    }
+
+    pub(super) fn can_pause(&self, round: Option<u64>, now: Instant) -> bool {
+        self.negotiated.pause
+            // O aviso pode cruzar a próxima pergunta. Só revoga a última
+            // prova aceita ou uma pergunta ainda válida, nunca uma anterior.
+            && round.is_none_or(|n| {
+                self.verified_round == Some(n) || self.pending.iter().any(|&(r, at)| {
+                    r == n && now.saturating_duration_since(at) < LEASE
+                })
+            })
+            && self.verified.is_some_and(|at| now.saturating_duration_since(at) < LEASE)
     }
 
     pub(in crate::rtc) fn observe(&mut self, pair: Option<&RTCIceCandidatePair>) {
@@ -123,12 +184,19 @@ impl Live {
         if now - sent >= LEASE {
             return;
         }
+        let previous = self.negotiated;
+        self.negotiated = self.offer.echo(&msg["ext"]);
         let preference = msg["preference"].as_str();
         if matches!(preference, Some("light" | "auto"))
             && msg["direct"].is_boolean()
             && msg["full"].is_boolean()
         {
             self.economy = preference == Some("light");
+        }
+        if previous.pause && !self.negotiated.pause {
+            self.revoke();
+            self.resume_until = None;
+            return;
         }
         let authorized = preference == Some("auto")
             && msg["direct"] == true
@@ -137,7 +205,11 @@ impl Live {
         if !authorized || self.verified.is_none_or(|at| now - at >= LEASE) {
             self.stable_since = authorized.then_some(now);
         }
+        if self.economy || msg["direct"] != true || !self.negotiated.pause {
+            self.resume_until = None;
+        }
         self.verified = authorized.then_some(sent);
+        self.verified_round = authorized.then_some(round);
     }
 
     pub(in crate::rtc) fn allowed(
@@ -154,10 +226,24 @@ impl Live {
     }
 
     pub(super) fn ready(&self, now: Instant) -> bool {
-        self.retry.ready(now) && self.stable_since.is_some_and(|at| now - at >= PERIOD)
+        self.retry.ready(now)
+            && self.stable_since.is_some_and(|at| {
+                now - at >= PERIOD || self.resume_until.is_some_and(|limit| now < limit)
+            })
     }
 
-    pub(super) fn finished(&mut self, now: Instant, playback: Duration) {
+    pub(super) fn pause(&mut self, now: Instant, healthy: bool) {
+        // Registrar a hipótese no par atual, antes de drenar o escritor. Uma
+        // troca de rede durante a drenagem também a apaga definitivamente.
+        self.resume_until = (healthy && self.can_pause(None, now) && !self.economy)
+            .then_some(now + Duration::from_secs(10));
+        self.revoke();
+    }
+
+    pub(super) fn finished(&mut self, now: Instant, playback: Duration, cause: EndCause) {
+        if cause == EndCause::Hidden {
+            return;
+        }
         // A rota continua respondendo durante o recuo em 540p. Só a
         // apresentação sustentada do principal comprova a recuperação.
         if playback >= Duration::from_secs(30) {
@@ -282,7 +368,7 @@ impl Host {
             },
         );
         if live.verified.is_none() {
-            v.lab.cancel("route");
+            v.lab.cancel(if live.economy { "economy" } else { "route" });
         }
     }
 
@@ -307,6 +393,7 @@ impl Host {
                 }
                 #[cfg(test)]
                 let tick = Instant::now();
+                let Ok(limit) = channels.message_limit().await else { continue };
                 let pair = channels.selected().await;
                 #[cfg(test)]
                 let selected = Instant::now();
@@ -332,7 +419,17 @@ impl Host {
                         && v.incompatible
                         && live.ready(now)
                         && pair.is_some_and(|p| live.allowed(generation, p, now));
-                    (live.challenge(round, peer.viewer_ufrag.as_deref()), attempt)
+                    let mut text = live.challenge(round, peer.viewer_ufrag.as_deref());
+                    if text.len() > limit.min(512) {
+                        live.offer = Extensions::default();
+                        text = live.challenge(round, peer.viewer_ufrag.as_deref());
+                    }
+                    if text.len() > limit.min(512) {
+                        live.invalidate();
+                        v.lab.cancel("route");
+                        break;
+                    }
+                    (text, attempt)
                 };
                 #[cfg(test)]
                 let mark = |event: &str, size: Option<usize>, result: &str| {
@@ -416,15 +513,144 @@ mod proof_tests {
                 now += PERIOD;
             }
             assert!(live.ready(now));
-            live.finished(now, Duration::ZERO);
+            live.finished(now, Duration::ZERO, EndCause::Delivery);
             assert!(!live.retry.ready(now + Duration::from_secs(wait) - PERIOD));
             assert!(live.retry.ready(now + Duration::from_secs(wait)));
         }
-        live.finished(now, Duration::from_millis(29999));
+        live.finished(now, Duration::from_millis(29999), EndCause::Delivery);
         assert!(!live.retry.ready(now + Duration::from_secs(29)));
-        live.finished(now, Duration::from_secs(30));
+        live.finished(now, Duration::from_secs(30), EndCause::Delivery);
         assert!(!live.retry.ready(now + Duration::from_secs(4)));
         assert!(live.retry.ready(now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn fhd_live_hidden_preserves_failed_history_and_requires_a_new_direct_round() {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.4".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let status = |round: u64| json!({"type":"route_status","round":round,"direct":true,"preference":"auto","full":true,"ext":{"pause":1,"unsupported":1}});
+        for seconds in [1, 5, 30] {
+            let mut live = Live::new(1);
+            live.offer.pause = true;
+            let now = Instant::now();
+            live.finished(now, Duration::ZERO, EndCause::Delivery);
+            let ready = now + Duration::from_secs(5);
+            let round = live.check(Some(&pair), ready).unwrap();
+            live.reply(1, &status(round), ready);
+            assert!(live.can_pause(Some(round), ready));
+            assert!(!live.can_pause(Some(round), ready + LEASE));
+            let in_flight = live.check(Some(&pair), ready + PERIOD).unwrap();
+            // O envio do desafio seguinte pode cruzar a pausa.
+            assert!(live.can_pause(Some(round), ready + PERIOD));
+            assert!(!live.can_pause(Some(round - 1), ready + PERIOD));
+            assert!(live.can_pause(Some(in_flight), ready + PERIOD));
+            live.pause(ready + PERIOD, true);
+            assert!(!live.can_pause(Some(in_flight), ready + PERIOD));
+            live.finished(ready + PERIOD, Duration::from_secs(40), EndCause::Hidden);
+            live.reply(1, &status(in_flight), ready + PERIOD);
+            assert!(!live.allowed(1, &pair, ready + PERIOD));
+            let shown = ready + PERIOD + Duration::from_secs(seconds);
+            assert!(!live.ready(shown));
+            let fresh = live.check(Some(&pair), shown).unwrap();
+            live.reply(1, &status(fresh), shown);
+            assert!(live.allowed(1, &pair, shown));
+            assert_eq!(live.ready(shown), seconds < 10);
+            assert!(live.ready(shown + PERIOD));
+            live.finished(shown + PERIOD, Duration::ZERO, EndCause::Delivery);
+            assert!(!live.retry.ready(shown + PERIOD + Duration::from_secs(9)));
+            assert!(live.retry.ready(shown + PERIOD + Duration::from_secs(10)));
+        }
+    }
+
+    #[test]
+    fn fhd_live_hidden_does_not_fast_track_economy_or_a_changed_pair() {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.5".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let mut pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let mut live = Live::new(1);
+        live.offer.pause = true;
+        let mut now = Instant::now();
+        for change in ["economy", "pair", "unsupported", "missing"] {
+            let round = live.check(Some(&pair), now).unwrap();
+            let mut status = json!({"type":"route_status","round":round,"direct":true,"preference":"auto","full":true,"ext":{"pause":1}});
+            live.reply(1, &status, now);
+            live.pause(now, true);
+            if change == "pair" {
+                pair.remote.port += 1;
+            }
+            now += Duration::from_secs(1);
+            status["round"] = json!(live.check(Some(&pair), now).unwrap());
+            if change == "economy" {
+                status["preference"] = json!("light");
+            }
+            if change == "unsupported" {
+                status["ext"]["pause"] = json!(2);
+            }
+            if change == "missing" {
+                status.as_object_mut().unwrap().remove("ext");
+            }
+            live.reply(1, &status, now);
+            assert!(!live.ready(now));
+            assert_eq!(live.allowed(1, &pair, now), change == "pair");
+            // Uma drenagem antiga não pode recriar a hipótese em outra rota.
+            live.finished(now, Duration::from_secs(1), EndCause::Hidden);
+            assert!(live.resume_until.is_none());
+            assert_eq!(live.can_pause(None, now), change == "pair");
+            now += PERIOD;
+        }
+    }
+
+    #[test]
+    fn fhd_live_hidden_only_revokes_the_last_verified_or_outstanding_check() {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.8".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let start = Instant::now();
+        let mut live = Live::new(1);
+        live.offer.pause = true;
+        let grant = |round: u64| {
+            json!({"type":"route_status","round":round,
+            "direct":true,"preference":"auto","full":true,"ext":{"pause":1}})
+        };
+        let first = live.check(Some(&pair), start).unwrap();
+        live.reply(1, &grant(first), start);
+        let now = start + PERIOD;
+        let next = live.check(Some(&pair), now).unwrap();
+        assert!(live.can_pause(Some(first), now));
+        live.reply(1, &grant(next), now);
+        assert!(!live.can_pause(Some(first), now));
+        assert!(live.can_pause(Some(next), now));
+        live.pause(now, true);
+        live.finished(now + PERIOD, Duration::from_secs(2), EndCause::Hidden);
+        assert_eq!(live.resume_until, Some(now + Duration::from_secs(10)));
+        let fresh = live.check(Some(&pair), now + PERIOD).unwrap();
+        let mut downgraded = grant(fresh);
+        downgraded.as_object_mut().unwrap().remove("ext");
+        live.reply(1, &downgraded, now + PERIOD);
+        assert!(!live.allowed(1, &pair, now + PERIOD));
+        let fresh = live.check(Some(&pair), now + PERIOD * 2).unwrap();
+        downgraded["round"] = json!(fresh);
+        live.reply(1, &downgraded, now + PERIOD * 2);
+        assert!(live.allowed(1, &pair, now + PERIOD * 2));
     }
 
     #[test]

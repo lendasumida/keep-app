@@ -85,6 +85,8 @@ struct Session {
     timely: Option<(u32, Instant)>,
     // Progresso mais recente e pior espera da rodada ainda não consumida.
     presented: Option<Presented>,
+    // Último fragmento que send() confirmou nesta época.
+    committed: Option<u32>,
 }
 
 pub(super) struct Channels {
@@ -92,6 +94,7 @@ pub(super) struct Channels {
     control: Arc<RTCDataChannel>,
     video: Arc<RTCDataChannel>,
     session: Mutex<Session>,
+    negotiated_limit: std::sync::OnceLock<usize>,
 }
 
 impl Session {
@@ -244,8 +247,13 @@ impl Channels {
                 }),
             )
             .await?;
-        let pair =
-            Arc::new(Self { pc: Arc::downgrade(pc), control, video, session: Mutex::default() });
+        let pair = Arc::new(Self {
+            pc: Arc::downgrade(pc),
+            control,
+            video,
+            session: Mutex::default(),
+            negotiated_limit: std::sync::OnceLock::new(),
+        });
         let weak = Arc::downgrade(&pair);
         let id = viewer.to_owned();
         pair.control.on_message(Box::new(move |msg| {
@@ -257,6 +265,9 @@ impl Channels {
             {
                 // A prova é da conexão, inclusive antes do hello e após stop.
                 // Não adquirir peers enquanto se detém o mutex da sessão.
+                if msg.data.len() > pair.control_limit() {
+                    return Box::pin(async {});
+                }
                 if reply["type"] == "route_status" {
                     #[cfg(test)]
                     route_trace(
@@ -268,6 +279,10 @@ impl Channels {
                         "received",
                     );
                     host.route_status(&id, generation, &reply);
+                } else if reply["type"] == "pause"
+                    || reply["type"] == "reject" && reply["reason"] == "hidden"
+                {
+                    host.on_fhd_pause(&id, generation, &pair, reply, msg.data.len());
                 } else {
                     let now = host.video_now();
                     pair.session.lock().unwrap().message(reply, msg.data.len(), now);
@@ -283,14 +298,27 @@ impl Channels {
             && self.video.ready_state() == RTCDataChannelState::Open
     }
 
-    pub(super) async fn hello(&self, epoch: u32, codec: &str) -> Result<()> {
-        ensure!(self.open());
+    fn control_limit(&self) -> usize {
+        self.negotiated_limit.get().copied().unwrap_or(0).min(512)
+    }
+
+    async fn message_limit(&self) -> Result<usize> {
+        if let Some(&limit) = self.negotiated_limit.get() {
+            return Ok(limit);
+        }
         let pc = self.pc.upgrade().ok_or_else(|| anyhow::anyhow!("peer encerrado"))?;
         let local = pc.local_description().await.ok_or_else(|| anyhow::anyhow!("sem oferta"))?;
         let remote =
             pc.remote_description().await.ok_or_else(|| anyhow::anyhow!("sem resposta"))?;
         let limit = advertised(&local.sdp)?.min(advertised(&remote.sdp)?);
+        Ok(*self.negotiated_limit.get_or_init(|| limit))
+    }
+
+    pub(super) async fn hello(&self, epoch: u32, codec: &str) -> Result<()> {
+        ensure!(self.open());
+        let limit = self.message_limit().await?;
         let text = self.session.lock().unwrap().begin(epoch, codec, limit)?;
+        ensure!(text.len() <= self.control_limit());
         self.control.send_text(text).await?;
         Ok(())
     }

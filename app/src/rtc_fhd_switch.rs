@@ -117,6 +117,29 @@ impl Switch {
         true
     }
 
+    fn pause_failure(&self, session: &Session, now: Instant) -> Option<&'static str> {
+        if self
+            .delayed
+            .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(5))
+        {
+            return Some("lag");
+        }
+        if session.epoch != Some(self.epoch) {
+            return None;
+        }
+        let batch = session.presented.as_ref()?;
+        if session.committed? < batch.last.seq {
+            return None;
+        }
+        let gap = batch.first_received.saturating_duration_since(self.progress?);
+        if gap.max(batch.max_gap) >= STALL {
+            return Some("stall");
+        }
+        (batch.last.delay_round == self.delays
+            && (batch.max_wait > LAG || batch.expired_pending.is_some()))
+        .then_some("lag")
+    }
+
     pub(in crate::rtc) fn active_rate(&self) -> u32 {
         if self.mode == LabMode::Data { self.rate } else { 0 }
     }
@@ -279,6 +302,30 @@ impl Switch {
 
 #[cfg(test)]
 #[test]
+fn fhd_live_hidden_checks_committed_ack_before_revoking() {
+    let start = Instant::now();
+    let mut lab = Switch {
+        remote_timing: true,
+        progress: Some(start),
+        epoch: 1,
+        mode: LabMode::Data,
+        ..Default::default()
+    };
+    let mut s = Session { epoch: Some(1), phase: Phase::Ready, limit: 512, ..Default::default() };
+    let now = start + LAG + Duration::from_millis(1);
+    let au = Sent { seq: 4, pts_us: 21, at: start, delay_round: 0 };
+    s.sent.push_back(au);
+    s.message(json!({"type":"presented","epoch":1,"seq":4,"ptsUs":21}), 50, now);
+    assert_eq!(lab.pause_failure(&s, now), None);
+    s.committed = Some(4);
+    assert_eq!(lab.pause_failure(&s, now), Some("lag"));
+    lab.delays = 1;
+    assert_eq!(lab.pause_failure(&s, now), None);
+    s.presented.as_mut().unwrap().max_gap = STALL;
+    assert_eq!(lab.pause_failure(&s, now), Some("stall"));
+}
+
+#[test]
 fn fhd_switch_retry_accounts_for_flight_time_and_requires_several_unconfirmed_frames() {
     let at = Instant::now();
     let frame = Sent { seq: 0, pts_us: 0, at, delay_round: 0 };
@@ -431,6 +478,50 @@ impl Host {
             plan.ceilings[0] = plan.ceilings[0].min(available / mains);
         }
         plan
+    }
+
+    // Ordem única de travas: peers antes da sessão. Um reject da versão
+    // anterior encerra a época, mas só um aviso negociado evita o recuo.
+    pub(super) fn on_fhd_pause(
+        &self,
+        id: &str,
+        generation: u64,
+        channels: &Arc<Channels>,
+        msg: Value,
+        len: usize,
+    ) {
+        let mut peers = self.lock();
+        let Some(peer) = peers.get_mut(id).filter(|p| p.generation == generation) else { return };
+        let Some(v) = peer.video.as_mut() else { return };
+        if !v.fhd.as_ref().is_some_and(|c| Arc::ptr_eq(c, channels)) {
+            return;
+        }
+        let Some(live) = v.live.as_mut() else { return };
+        let now = Instant::now();
+        let mut session = channels.session.lock().unwrap();
+        let hidden = msg["reason"] == "hidden";
+        let paused = if msg["type"] == "pause" {
+            matches!(v.lab.mode, LabMode::Rtp | LabMode::Preparing)
+                && msg["round"].as_u64().is_some_and(|n| live.can_pause(Some(n), now))
+        } else {
+            let current = session.epoch == Some(v.lab.epoch)
+                && msg["epoch"] == v.lab.epoch
+                && session.phase != Phase::Closed
+                && len <= session.limit;
+            session.message(msg, len, self.video_now());
+            current && live.can_pause(None, now)
+        };
+        if paused && hidden {
+            let failure = v.lab.pause_failure(&session, self.video_now());
+            let healthy = v.lab.mode == LabMode::Data
+                && failure.is_none()
+                && v.lab
+                    .first_presented
+                    .zip(v.lab.progress)
+                    .is_some_and(|(first, last)| last > first);
+            live.pause(now, healthy);
+            v.lab.cancel(failure.unwrap_or("hidden"));
+        }
     }
 
     pub(in crate::rtc) async fn start_fhd(self: &Arc<Self>, id: &str) -> bool {
@@ -811,6 +902,12 @@ impl DataWriter {
                 );
             }
             ensure!(sent?? == packet.len());
+            if last {
+                let mut session = self.channels.session.lock().unwrap();
+                if session.epoch == Some(self.epoch) {
+                    session.committed = Some(seq);
+                }
+            }
             #[cfg(test)]
             if host.gate.data_hold.swap(false, Ordering::AcqRel) {
                 host.gate.data_entered.notify_one();
@@ -840,6 +937,14 @@ impl DataWriter {
             && let Some(v) = self.current(&mut host.lock()).and_then(|p| p.video.as_mut())
         {
             v.lab.cancel("stopped");
+            // Um ACK pode chegar durante o último send. Só agora sabemos
+            // se o envio que o originou foi concluído com sucesso.
+            if v.lab.reason == Some("hidden")
+                && let Some(reason) =
+                    v.lab.pause_failure(&self.channels.session.lock().unwrap(), host.video_now())
+            {
+                v.lab.reason = Some(reason);
+            }
             if v.lab.track_progress()
                 && let Some(reason @ ("lag" | "stall")) = v.lab.reason
             {
@@ -913,7 +1018,15 @@ impl DataWriter {
                         .map_or(Duration::ZERO, |(first, last)| {
                             last.saturating_duration_since(first)
                         });
-                    live.finished(Instant::now(), playback);
+                    use super::live::EndCause;
+                    let cause = match v.lab.reason {
+                        Some("hidden") => EndCause::Hidden,
+                        Some("economy") => EndCause::Economy,
+                        Some("route" | "transport") => EndCause::Route,
+                        Some("lag" | "stall") => EndCause::Delivery,
+                        _ => EndCause::Other,
+                    };
+                    live.finished(Instant::now(), playback, cause);
                 }
                 v.lab.mode = LabMode::Rtp;
                 v.lab.residual = !drained;
