@@ -632,22 +632,38 @@ fn loses_card(before: bool, after: bool) -> bool {
 // Um pedido de recuperação do perfil leve vale apenas por uma geração.
 // O encoder pode combinar pedidos de vários espectadores no mesmo IDR.
 #[derive(Default)]
-pub(crate) struct LightRepair(Mutex<Option<(Instant, u64)>>);
+pub(crate) struct LightRepair {
+    urgent: Mutex<Option<(Instant, u64)>>,
+    hint: Mutex<Option<(Instant, u64)>>,
+}
 
 impl LightRepair {
     pub(crate) fn request(&self, now: Instant, generation: u64) {
-        *lock(&self.0) = Some((now, generation));
+        *lock(&self.urgent) = Some((now, generation));
+    }
+
+    pub(crate) fn hint(&self, now: Instant, generation: u64) {
+        *lock(&self.hint) = Some((now, generation));
     }
 
     fn consume(&self, now: Instant, generation: u64) -> bool {
-        let mut pending = lock(&self.0);
+        Self::recent(&self.urgent, now, generation, Duration::from_millis(150))
+    }
+
+    fn recent(
+        slot: &Mutex<Option<(Instant, u64)>>,
+        now: Instant,
+        generation: u64,
+        ttl: Duration,
+    ) -> bool {
+        let mut pending = lock(slot);
         let Some((at, source)) = *pending else { return false };
         // Uma imagem já enfileirada não pode gastar o pedido da geração seguinte.
         if generation != source {
             return false;
         }
         *pending = None;
-        now.saturating_duration_since(at) < Duration::from_millis(150)
+        now.saturating_duration_since(at) < ttl
     }
 }
 
@@ -655,6 +671,7 @@ impl LightRepair {
 #[derive(Default)]
 pub(crate) struct KeyframeGate {
     last_request: Option<Instant>,
+    last_hint: Option<Instant>,
     last_recovery: Option<Instant>,
     recovering: bool,
 }
@@ -667,6 +684,9 @@ impl KeyframeGate {
         repair: &LightRepair,
         generation: u64,
     ) -> bool {
+        // O aviso só interessa à próxima captura. Se já há uma chave ou o
+        // encoder está ocupado, descartá-lo sem criar dívida de recuperação.
+        let hint = LightRepair::recent(&repair.hint, now, generation, Duration::from_millis(50));
         // Uma perda local já exige uma chave. O pedido de retorno não
         // pode cortar o intervalo mínimo nem deixar uma duplicata.
         if self.recovering {
@@ -688,7 +708,19 @@ impl KeyframeGate {
             wanted.swap(false, Ordering::AcqRel);
             return true;
         }
-        self.take(now, wanted)
+        if self.take(now, wanted) {
+            return true;
+        }
+        if hint
+            && self.last_hint.is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_SPACING)
+            && self
+                .last_request
+                .is_none_or(|at| now.saturating_duration_since(at) >= KEYFRAME_SPACING)
+        {
+            self.last_hint = Some(now);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn take(&mut self, now: Instant, wanted: &AtomicBool) -> bool {
@@ -2737,6 +2769,39 @@ mod tests {
         assert!(!gate.take_light(at(320), &wanted, &repair, 7));
         assert!(!gate.take_light(at(719), &wanted, &repair, 7));
         assert!(gate.take_light(at(720), &wanted, &repair, 7));
+    }
+
+    #[test]
+    fn light_keyframes_ignore_late_hints_and_never_consume_another_viewers_request() {
+        let wanted = AtomicBool::new(false);
+        let repair = LightRepair::default();
+        let mut gate = KeyframeGate::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        repair.hint(at(0), 7);
+        assert!(!gate.take_light(at(15), &wanted, &repair, 6));
+        assert!(gate.take_light(at(33), &wanted, &repair, 7));
+        repair.hint(at(35), 7);
+        assert!(!gate.take_light(at(50), &wanted, &repair, 7));
+        // Uma PLI de C ainda tem a mesma cota. A antecipação de B não a usa.
+        wanted.store(true, Ordering::Release);
+        assert!(gate.take_light(at(60), &wanted, &repair, 7));
+        repair.hint(at(520), 7);
+        assert!(!gate.take_light(at(549), &wanted, &repair, 7));
+        assert!(!gate.take_light(at(560), &wanted, &repair, 7));
+        repair.hint(at(580), 7);
+        assert!(!gate.take_light(at(640), &wanted, &repair, 7));
+        repair.hint(at(650), 7);
+        assert!(gate.take_light(at(651), &wanted, &repair, 7));
+        repair.request(at(660), 7);
+        assert!(gate.take_light(at(670), &wanted, &repair, 7));
+        repair.request(at(710), 7);
+        assert!(!gate.take_light(at(769), &wanted, &repair, 7));
+        assert!(gate.take_light(at(770), &wanted, &repair, 7));
+        repair.hint(at(1300), 7);
+        repair.request(at(1300), 7);
+        assert!(gate.take_light(at(1301), &wanted, &repair, 7));
+        assert!(!gate.take_light(at(1310), &wanted, &repair, 7));
     }
 
     #[test]

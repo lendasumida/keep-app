@@ -1323,7 +1323,6 @@ impl DataWriter {
                         && frame.bitrate_kbps <= self.charged
                 );
                 let now = host.video_now();
-                let standby = v.lab.standby_running() && v.standby_active(host);
                 let lab = &mut v.lab;
                 // Antes da primeira escrita + 100 ms, o receptor não pode
                 // ter vencido esta chave. Depois, atender ao pedido mesmo
@@ -1376,18 +1375,6 @@ impl DataWriter {
                         anyhow::bail!("janela de entrega esgotada");
                     }
                 }
-                if standby && lab.warn_standby(now, waiting) {
-                    host.request_keyframe(Light);
-                    #[cfg(test)]
-                    route_trace(
-                        self.generation,
-                        Some(self.epoch),
-                        None,
-                        "standby-key",
-                        Some(amount),
-                        if waiting { "hold" } else { "pressure" },
-                    );
-                }
                 #[cfg(test)]
                 if lab.slow
                     && let Some(progress) = lab.progress
@@ -1434,7 +1421,24 @@ impl DataWriter {
                     lab.cancel("lag");
                     anyhow::bail!("prazo de montagem esgotado");
                 }
-                (lab.slow || starting || waiting, v.live.as_ref().and_then(Live::proof_deadline))
+                let slow = lab.slow || starting || waiting;
+                if lab.warn_standby(now, waiting)
+                    && v.standby_active(host)
+                    && let Some(generation) =
+                        v.router.streams[Light.index()].and_then(|s| s.generation)
+                {
+                    host.light_repair.hint(now, generation);
+                    #[cfg(test)]
+                    route_trace(
+                        self.generation,
+                        Some(self.epoch),
+                        None,
+                        "standby-key",
+                        Some(amount),
+                        if waiting { "hold" } else { "pressure" },
+                    );
+                }
+                (slow, v.live.as_ref().and_then(Live::proof_deadline))
             };
             if slow {
                 sleep(POLL).await;
