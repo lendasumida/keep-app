@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Ui, vec2};
 use keep::{
-    config::{MonitorCapture, UI_SCALES},
+    config::{MicrophoneSound, MonitorCapture, UI_SCALES},
     hotkey::Hotkey,
     server::{RelayReport, RelayState, RelayUsage},
     shell,
@@ -284,9 +284,40 @@ impl KeepApp {
                 pixel_switch(ui, &mut self.config.sounds, "Sons da transmissão", ACCENT_GLOW);
                 help(
                     ui,
-                    "Um som curto avisa que a live abriu, fechou, falhou ou que alguém entrou \
-                     para assistir, mesmo com o Keep escondido.",
+                    "Avisa quando a live começa, termina ou falha, mesmo com o Keep escondido. \
+                     Também controla os sons de entrada e do microfone. Ao transmitir o áudio \
+                     do computador, esses sons podem ir para a live. As notificações do \
+                     Windows seguem o som do sistema.",
                 );
+            });
+            // Subordinados à chave geral: recuados e desabilitados quando ela está desligada.
+            ui.indent("sons_subordinados", |ui| {
+                ui.add_enabled_ui(self.config.sounds, |ui| {
+                    pixel_switch(
+                        ui,
+                        &mut self.config.join_sound,
+                        "Som de entrada de espectadores",
+                        ACCENT_GLOW,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(body_text("Som do microfone", 13.0, TEXT_SECONDARY));
+                        help(
+                            ui,
+                            "Pixel: toques curtos. Voz: a gravação original do Keep. Sem som: só a \
+                             lateral mostra a mudança.",
+                        );
+                    });
+                    pixel_segmented(
+                        ui,
+                        "Som do microfone",
+                        &mut self.config.microphone_sound,
+                        &[
+                            (MicrophoneSound::Pixel, "Pixel"),
+                            (MicrophoneSound::Voice, "Voz"),
+                            (MicrophoneSound::Off, "Sem som"),
+                        ],
+                    );
+                });
             });
             ui.horizontal(|ui| {
                 ui.label(body_text("Tamanho da interface", 13.0, TEXT_SECONDARY));

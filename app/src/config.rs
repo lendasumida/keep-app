@@ -151,6 +151,16 @@ pub enum SavedSource {
     Window { app: String, title: String },
 }
 
+/// Retorno local ao mudar o estado do mic. Não altera o áudio enviado.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MicrophoneSound {
+    #[default]
+    Pixel,
+    Voice,
+    Off,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -182,8 +192,12 @@ pub struct Config {
     pub microphone_hotkey_keys: Hotkey,
     /// Fechar recolhe a janela sem sair do Keep. A chave antiga do TOML continua valendo.
     pub minimize_to_tray: bool,
-    /// Avisos sonoros da transmissão e da entrada de espectadores.
+    /// Chave geral dos sons do Keep.
     pub sounds: bool,
+    /// Som curto quando alguém entra para assistir. Depende de `sounds`.
+    pub join_sound: bool,
+    /// Retorno ao alternar o mic: Pixel, Voz original ou nada. Depende de `sounds`.
+    pub microphone_sound: MicrophoneSound,
     /// Mostra a transmissão na lista de lives de quem está no mesmo servidor do Discord.
     pub list_me: bool,
     /// O bot avisa no canal do Discord quando a transmissão começa.
@@ -225,6 +239,8 @@ impl Default for Config {
             microphone_hotkey_keys: Hotkey::microphone_default(),
             minimize_to_tray: false,
             sounds: true,
+            join_sound: true,
+            microphone_sound: MicrophoneSound::default(),
             list_me: true,
             announce: true,
             ui_scale: 100,
