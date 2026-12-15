@@ -68,7 +68,7 @@ async function sequence({ width, height, framerate, bitrate, codec, moving }) {
   return pictures;
 }
 
-async function client({ late, stun, mapped, trace, av }) {
+async function client({ late, stun, mapped, trace, av, margin }) {
   const routeEvents = [], media = [];
   const mark = (kind, extra = {}) => media.push({ kind, at: performance.now(), generation: window.keepGeneration, ...extra });
   window.keepMedia = (kind, { seq, ptsUs, epoch }, slots) => {
@@ -212,7 +212,7 @@ async function client({ late, stun, mapped, trace, av }) {
     }
     return send.call(this, data);
   };
-  const view = bindFhdViewer(pc, { video, canvas, preference: "auto", remoteRelays,
+  const view = bindFhdViewer(pc, { video, canvas, preference: "auto", remoteRelays, margin,
     isCurrent: () => true, onQuality: () => {},
     onRouteTrace: event => {
       if (trace) routeEvents.push({ ...event, generation: window.keepGeneration });
@@ -297,7 +297,9 @@ async function viewer(browser, name, late, network, installAv) {
   });
   await page.goto("https://keep.test/");
   if (installAv) await installAv(page, name);
-  await page.evaluate(client, { late, trace: process.env.KEEP_TEST_TRACE === "1",
+  const margin = process.env.KEEP_TEST_MARGIN;
+  if (margin !== undefined && !["fixed", "adaptive"].includes(margin)) throw Error("invalid-margin");
+  await page.evaluate(client, { late, margin, trace: process.env.KEEP_TEST_TRACE === "1",
     stun: !installAv && process.env.KEEP_TEST_STUN === "1", mapped: network?.url, av: !!installAv });
   return page;
 }

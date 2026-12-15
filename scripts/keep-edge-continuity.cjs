@@ -155,7 +155,7 @@ function selectsLight(row, previous) {
 }
 
 function playerModule(path) {
-  return /^\/(fhd(Viewer|Receiver|Playback|Route|Evidence|Capacity)|route|rtc)$/.test(path);
+  return /^\/(fhd(Viewer|Receiver|Playback|Route|Evidence|Capacity|Margin)|route|rtc)$/.test(path);
 }
 
 // Conservative duration of a contiguous decoded run. A lone output with no
@@ -186,7 +186,9 @@ function instrument(path, source) {
   }
   if (path === "/fhdPlayback") {
     after("slot.frame = frame;", 'window.keepMedia("decoded", slot, slots);');
-    after("function push(unit: AccessUnit) {", 'window.keepMedia(unit.key ? "key" : "assembled", unit);');
+    const push = source.includes("function push(unit: AccessUnit, completedMs?: number) {")
+      ? "function push(unit: AccessUnit, completedMs?: number) {" : "function push(unit: AccessUnit) {";
+    after(push, 'window.keepMedia(unit.key ? "key" : "assembled", unit);');
     after("slots.length = queue.length = bytes = 0;", 'window.keepMedia("reset", {}, slots);');
     after("slots.shift();", 'window.keepMedia("consumed", latest, slots);');
   }
