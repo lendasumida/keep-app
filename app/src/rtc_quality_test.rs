@@ -1141,6 +1141,7 @@ use webrtc::interceptor::{self as ic, stream_info::StreamInfo};
 pub(super) struct Gate {
     pub(super) clock: Mutex<Option<Instant>>,
     pub(super) data_hold: AtomicBool,
+    pub(super) data_pre_hold: AtomicBool,
     pub(super) data_entered: tokio::sync::Notify,
     pub(super) data_release: tokio::sync::Notify,
     pub(super) data_buffer: AtomicU32,

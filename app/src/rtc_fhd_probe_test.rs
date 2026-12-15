@@ -507,3 +507,16 @@ fn fhd_probe_only_lends_standby_capacity_to_one_current_writer() {
     s.consume();
     assert_eq!(s.standby_capacity(now), None);
 }
+
+#[test]
+fn fhd_probe_last_slot_cannot_outlive_the_overall_deadline() {
+    let end = Instant::now() + DEADLINE;
+    let start = end - Duration::from_millis(2);
+    assert_eq!(slot_deadline(start, 0, end + WATCHDOG, end), end);
+    let early = end - Duration::from_millis(1);
+    assert_eq!(slot_deadline(start, 0, early, end), early);
+    assert_eq!(
+        slot_deadline(start, 0, end + WATCHDOG, end + WATCHDOG),
+        start + Duration::from_millis(5)
+    );
+}

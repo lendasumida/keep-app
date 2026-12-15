@@ -139,20 +139,17 @@ impl Flight {
         progress: Instant,
     ) -> FlightAction {
         if let Some((at, peak)) = *hold {
+            if now.saturating_duration_since(at) >= Duration::from_millis(20) {
+                return FlightAction::Stop;
+            }
             let normal = kbps as usize * 1000 / 480;
             let drained = peak.saturating_sub(bytes) >= normal
                 || bytes <= self.baseline.saturating_add(normal / 2);
-            if progress >= at
-                && drained
-                && progress.saturating_duration_since(at) < Duration::from_millis(20)
-            {
+            if progress >= at && progress <= now && drained {
                 self.previous = None;
                 self.rising = None;
                 *hold = None;
                 return FlightAction::Send;
-            }
-            if now.saturating_duration_since(at) >= Duration::from_millis(20) {
-                return FlightAction::Stop;
             }
             return FlightAction::Hold;
         }
@@ -885,7 +882,7 @@ impl Host {
                 && len <= session.limit;
             session.message(msg, len, self.video_now());
             let may_pause = current && live.can_pause(None, now);
-            if current && (!hidden || !may_pause) && v.lab.overlap {
+            if current && (!hidden || !may_pause) {
                 v.lab.cancel("stopped");
             }
             may_pause
@@ -1416,10 +1413,12 @@ impl DataWriter {
             let (until, cause) = write_deadline(now, assembling, lease);
             let sent = tokio::select! {
                 biased;
-                _ = self.cancelled.notified(), if self.overlap => anyhow::bail!("envio revogado"),
+                _ = self.cancelled.notified() => anyhow::bail!("envio revogado"),
                 result = before_deadline(until, async {
                     #[cfg(test)]
-                    if self.overlap && host.gate.data_hold.swap(false, Ordering::AcqRel) {
+                    if host.gate.data_pre_hold.swap(false, Ordering::AcqRel)
+                        || (self.overlap && host.gate.data_hold.swap(false, Ordering::AcqRel))
+                    {
                         host.gate.data_entered.notify_one();
                         host.gate.data_release.notified().await;
                     }
@@ -2105,4 +2104,39 @@ fn fhd_switch_write_uses_the_earliest_media_and_route_deadline() {
     assert_eq!(write_deadline(now, Some(at(80)), Some(at(70))), (at(70), "route"));
     assert_eq!(write_deadline(now, Some(at(80)), Some(at(80))), (at(80), "route"));
     assert_eq!(write_deadline(now, Some(at(80)), Some(at(101))), (at(80), "lag"));
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_stale_drain_cannot_be_rescued_by_an_early_ack() {
+    let now = Instant::now();
+    for (delay, ack, expected) in [
+        (19, 5, FlightAction::Send),
+        (20, 5, FlightAction::Stop),
+        (40, 5, FlightAction::Stop),
+        (40, 22, FlightAction::Stop),
+    ] {
+        let mut f = Flight { baseline: 99724, ..Default::default() };
+        let mut hold = Some((now, 175364));
+        assert_eq!(
+            f.admission(
+                &mut hold,
+                now + Duration::from_millis(18),
+                175364,
+                12000,
+                now + Duration::from_millis(5)
+            ),
+            FlightAction::Hold
+        );
+        assert_eq!(
+            f.admission(
+                &mut hold,
+                now + Duration::from_millis(delay),
+                150312,
+                12000,
+                now + Duration::from_millis(ack)
+            ),
+            expected
+        );
+    }
 }

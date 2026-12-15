@@ -1148,6 +1148,15 @@ fn answer_accepts_video(sdp: &str) -> bool {
 }
 
 impl Peer {
+    // Sob a trava da sala, antes de retirar esta geração. O escritor de
+    // dados e a sonda podem estar esperando espaço fora de `feedback`.
+    // As reservas em voo continuam com seus donos até a drenagem.
+    fn retire_delivery(&mut self) {
+        if let Some(video) = &mut self.video {
+            video.reset_transport();
+        }
+    }
+
     fn connected(&self) -> bool {
         self.answered
             && self
@@ -1836,7 +1845,11 @@ impl Host {
     /// Cria (ou recria) a conexão de um espectador e envia a oferta.
     pub fn offer_to(self: &Arc<Self>, viewer: String) {
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
-        let previous = self.lock().insert(
+        let mut peers = self.lock();
+        if let Some(previous) = peers.get_mut(&viewer) {
+            previous.retire_delivery();
+        }
+        let previous = peers.insert(
             viewer.clone(),
             Peer {
                 generation,
@@ -1853,6 +1866,7 @@ impl Host {
                 relays: HashSet::new(),
             },
         );
+        drop(peers);
         close_later(previous.and_then(|mut p| p.pc.take()));
         let host = self.clone();
         tokio::spawn(async move {
@@ -2166,20 +2180,24 @@ impl Host {
     }
 
     pub fn remove(&self, viewer: &str) {
-        let removed = self.lock().remove(viewer);
-        close_later(removed.and_then(|mut p| p.pc.take()));
+        self.remove_generation(viewer, None);
     }
 
     /// Remove o espectador só se a tentativa `generation` ainda for a atual. Conferir e
     /// remover sob a mesma trava: entre duas, uma tentativa nova pode entrar no lugar.
     fn remove_if(&self, viewer: &str, generation: u64) {
+        self.remove_generation(viewer, Some(generation));
+    }
+
+    fn remove_generation(&self, viewer: &str, generation: Option<u64>) {
         let removed = {
             let mut peers = self.lock();
-            if peers.get(viewer).is_some_and(|peer| peer.generation == generation) {
-                peers.remove(viewer)
-            } else {
-                None
+            let Some(peer) = peers.get_mut(viewer) else { return };
+            if generation.is_some_and(|expected| peer.generation != expected) {
+                return;
             }
+            peer.retire_delivery();
+            peers.remove(viewer)
         };
         close_later(removed.and_then(|mut peer| peer.pc.take()));
     }
@@ -2187,7 +2205,13 @@ impl Host {
     /// Fecha todas as conexões ao mesmo tempo, com 2 s no total: um espectador travado não
     /// pode atrasar o encerramento de quem sobra.
     pub async fn close(&self) {
-        let peers: Vec<Peer> = self.lock().drain().map(|(_, peer)| peer).collect();
+        let peers: Vec<Peer> = {
+            let mut peers = self.lock();
+            for peer in peers.values_mut() {
+                peer.retire_delivery();
+            }
+            peers.drain().map(|(_, peer)| peer).collect()
+        };
         let closes = peers.into_iter().map(|mut peer| {
             let pc = peer.pc.take();
             peer.audio = None;

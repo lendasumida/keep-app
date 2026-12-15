@@ -435,6 +435,23 @@ impl Live {
     }
 }
 
+impl PeerVideo {
+    pub(in crate::rtc) fn check_delivery_route(
+        &mut self,
+        pair: Option<&RTCIceCandidatePair>,
+        now: Instant,
+    ) -> Option<u64> {
+        let live = self.live.as_mut()?;
+        let round = live.check(pair, now);
+        // Uma escrita em espera pode acordar antes do callback de ICE.
+        // Revogar sob o mesmo lock em que a prova perdeu a validade.
+        if pair.is_none_or(|p| !live.allowed(live.generation, p, now)) {
+            self.lab.cancel("route");
+        }
+        round
+    }
+}
+
 impl Peer {
     pub(super) fn transport_connected(
         &self,
@@ -602,9 +619,9 @@ impl Host {
                     };
                     let pair = pair.as_ref().filter(|_| peer.transport_connected(&channels.pc));
                     let Some(v) = &mut peer.video else { break };
-                    let Some(live) = &mut v.live else { break };
                     let now = Instant::now();
-                    let Some(round) = live.check(pair, now) else { break };
+                    let Some(round) = v.check_delivery_route(pair, now) else { break };
+                    let Some(live) = &mut v.live else { break };
                     #[cfg(test)]
                     {
                         trace = (round, now, live.verified);

@@ -4,6 +4,9 @@ use VideoProfile::{Light, Main};
 use tokio::time::{sleep, timeout};
 use webrtc::data_channel::{RTCDataChannel, data_channel_message::DataChannelMessage};
 
+#[path = "rtc_fhd_retire_test.rs"]
+mod retire_test;
+
 fn expects_pause() -> bool {
     std::env::var("KEEP_TEST_V1").as_deref() != Ok("1")
 }
@@ -2107,4 +2110,68 @@ async fn fhd_switch_overlap_blocked_media_reports_delivery_lag_and_never_queues_
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_live_legacy_writer_releases_unsent_data_on_revocation() {
+    for cause in ["economy", "route", "stop", "reject", "disconnected", "switched"] {
+        timeout(TIMEOUT, async {
+            let (host, mut signals) = room().await;
+            let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+            let epoch = start(&host, &mut viewer).await;
+            let check = viewer.text().await;
+            assert_eq!(check["type"], "route_check");
+            host.gate.data_pre_hold.store(true, Ordering::Release);
+            host.send_video(Main, main_idr(200, 12000));
+            host.gate.data_entered.notified().await;
+            if matches!(cause, "disconnected" | "switched") {
+                let sender = host.lock()[FIRST].pc.clone().unwrap();
+                let mut pair = sender
+                    .dtls_transport()
+                    .ice_transport()
+                    .get_selected_candidate_pair()
+                    .await
+                    .unwrap();
+                pair.remote.port = pair.remote.port.saturating_sub(1);
+                let seen = (cause == "switched").then_some(&pair);
+                host.lock()
+                    .get_mut(FIRST)
+                    .unwrap()
+                    .video
+                    .as_mut()
+                    .unwrap()
+                    .check_delivery_route(seen, Instant::now())
+                    .unwrap();
+            } else if matches!(cause, "stop" | "reject") {
+                viewer.send(json!({"type":cause, "epoch":epoch.as_u64().unwrap()+1})).await;
+                sleep(Duration::from_millis(10)).await;
+                assert!(host.lock()[FIRST].video.as_ref().unwrap().lab.cut);
+                viewer.send(json!({"type":cause, "epoch":epoch})).await;
+            } else {
+                let economy = cause == "economy";
+                viewer
+                    .send(status(
+                        &check["round"],
+                        economy,
+                        if economy { "light" } else { "auto" },
+                        !economy,
+                    ))
+                    .await;
+            }
+            let stop = timeout(Duration::from_millis(175), viewer.text())
+                .await
+                .expect("o cancelamento deve acordar a escrita antes do prazo de 250 ms");
+            assert_eq!(stop["type"], "stop");
+            assert_eq!(stop["epoch"], epoch);
+            host.gate.data_release.notify_one();
+            wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
+            light(&host, 300);
+            assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+            assert!(viewer.messages.try_recv().is_err());
+            viewer.pc.close().await.unwrap();
+            host.close().await;
+        })
+        .await
+        .unwrap();
+    }
 }

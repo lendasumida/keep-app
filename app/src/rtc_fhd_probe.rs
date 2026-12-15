@@ -578,9 +578,9 @@ impl Attempt {
         let result = tokio::select! {
             biased;
             _ = cancel.notified()=>Outcome::Revoked,
-            measured=timeout(DEADLINE,self.measure(&plan))=>match measured {
-                Ok(Ok(value))|Ok(Err(value))=>value,
-                Err(_)=>Outcome::Unknown
+            measured=before_deadline(start+DEADLINE,self.measure(&plan, start))=>match measured {
+                Some(Ok(value))|Some(Err(value))=>value,
+                None=>Outcome::Unknown
             },
         };
         #[cfg(test)]
@@ -683,8 +683,8 @@ impl Attempt {
         }
     }
 
-    async fn measure(&mut self, plan: &ProbePlan) -> Check<Outcome> {
-        let began = Instant::now();
+    async fn measure(&mut self, plan: &ProbePlan, began: Instant) -> Check<Outcome> {
+        let end = began + DEADLINE;
         let start_at = began + Duration::from_millis(125);
         let dc = timeout(WATCHDOG, self.open()).await.map_err(|_| Outcome::Unknown)??;
         let limit = self.channels.message_limit().await.map_err(|_| Outcome::Unknown)?.min(MESSAGE);
@@ -702,7 +702,7 @@ impl Attempt {
             // e drenagem. Não abre novo prazo nem renova o saldo de bytes.
             let mut step = None;
             loop {
-                let start = self.burst(&dc, rate, 100, &mut progress).await?;
+                let start = self.burst(&dc, rate, 100, &mut progress, end).await?;
                 let increase = rate < plan.extra_kbps
                     && !progress.repeat_pressure
                     && ramp(rate, progress.bytes, 0).is_ok();
@@ -721,7 +721,7 @@ impl Attempt {
         if !plan.full || !can_confirm(began.elapsed(), progress.rtt, self.cost.0, plan.extra_kbps) {
             return Err(Outcome::Unknown);
         }
-        self.burst(&dc, plan.extra_kbps, 2000, &mut progress).await?;
+        self.burst(&dc, plan.extra_kbps, 2000, &mut progress, end).await?;
         self.validate(None).await?;
         Ok(progress.verdict(plan))
     }
@@ -732,6 +732,7 @@ impl Attempt {
         kbps: u32,
         duration: u16,
         samples: &mut Samples,
+        end: Instant,
     ) -> Check<Instant> {
         let last_id = self.channels.probe_id.load(Ordering::Relaxed);
         let id = last_id.checked_add(1).ok_or(Outcome::Unknown)?;
@@ -778,7 +779,7 @@ impl Attempt {
                         complete=true;
                         continue;
                     };
-                    let deadline=(start+Duration::from_millis(5*u64::from(slot+1))).min(expires);
+                    let deadline=slot_deadline(start,slot,expires,end);
                     let part=|n:u16| (u64::from(total)*u64::from(n)/u64::from(slots)) as u32;
                     let len=part(slot+1)-part(slot);
                     let bytes=packet(key,slot,len as usize);
@@ -787,7 +788,7 @@ impl Attempt {
                     let now=Instant::now();
                     if now>=lease {return Err(Outcome::Revoked);}
                     if now>=deadline {
-                        if slot==0 || now>=expires {return Err(Outcome::Unknown);}
+                        if slot==0 || now>=expires || now>=end {return Err(Outcome::Unknown);}
                         continue;
                     }
                     if !self.cost.spend(len as usize) {return Err(Outcome::Unknown);}
@@ -808,6 +809,10 @@ impl Attempt {
         }
         first_write.ok_or(Outcome::Unknown)
     }
+}
+
+fn slot_deadline(start: Instant, slot: u16, expires: Instant, end: Instant) -> Instant {
+    (start + Duration::from_millis(5 * u64::from(slot + 1))).min(expires).min(end)
 }
 
 fn can_confirm(elapsed: Duration, rtt: Option<u32>, used: usize, extra: u32) -> bool {
