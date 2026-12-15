@@ -181,35 +181,16 @@ impl KeepApp {
             self.log_out();
         }
     }
+    /// Os quatro destinos do link juntos: o aviso no chat, a barra lateral do Keep, o
+    /// status e o botão do perfil. O acesso pelo link vale mesmo com todos desligados.
     fn discord_settings(&mut self, ui: &mut Ui) {
+        let mut review = false;
         section(ui, &self.assets, Some(PixelIcon::Discord), "DISCORD", None, |ui| {
             ui.horizontal(|ui| {
-                pixel_switch(
-                    ui,
-                    &mut self.config.discord_status,
-                    "Mostrar no meu status",
-                    ACCENT_GLOW,
-                );
-                help(
-                    ui,
-                    "Enquanto você transmite, o seu perfil mostra que está ao vivo. Precisa do \
-                     Discord para desktop aberto neste computador.",
-                );
+                // A mesma escolha da chave do rodapé.
+                pixel_switch(ui, &mut self.config.announce, "Avisar no chat", ACCENT_GLOW);
+                help(ui, "Envia o link ao canal do servidor quando a live começa.");
             });
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(self.config.discord_status, |ui| {
-                    pixel_switch(
-                        ui,
-                        &mut self.config.discord_watch_button,
-                        "Botão \"Assistir\" no status",
-                        ACCENT_GLOW,
-                    );
-                });
-                help(ui, "Quem abrir o seu perfil consegue entrar na sala.");
-            });
-            if self.config.discord_status && self.config.discord_watch_button {
-                ui.colored_label(YELLOW, "Qualquer pessoa que veja o seu perfil pode assistir.");
-            }
             ui.horizontal(|ui| {
                 let idle = matches!(self.stream, Stream::Idle);
                 ui.add_enabled_ui(idle, |ui| {
@@ -225,7 +206,48 @@ impl KeepApp {
             if let Some(problem) = &self.live_list.problem {
                 ui.colored_label(YELLOW, format!("Lista de lives: {problem}"));
             }
+            ui.horizontal(|ui| {
+                pixel_switch(
+                    ui,
+                    &mut self.config.discord_status,
+                    "Mostrar no meu status",
+                    ACCENT_GLOW,
+                );
+                help(
+                    ui,
+                    "Enquanto você transmite, o seu perfil mostra que está ao vivo. Precisa do \
+                     Discord para desktop aberto neste computador.",
+                );
+            });
+            // Depende do status; desligá-lo não apaga esta escolha.
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.add_enabled_ui(self.config.discord_status, |ui| {
+                    pixel_switch(
+                        ui,
+                        &mut self.config.discord_watch_button,
+                        "Botão \"Assistir\" no status",
+                        ACCENT_GLOW,
+                    );
+                });
+                help(ui, "Quem abrir o seu perfil consegue entrar na sala.");
+            });
+            if self.config.discord_status && self.config.discord_watch_button {
+                ui.colored_label(YELLOW, "Qualquer pessoa que veja o seu perfil pode assistir.");
+            }
+            ui.colored_label(
+                YELLOW,
+                "Quem receber o link pode entrar, mesmo com os avisos desligados.",
+            );
+            let link = RichText::new("Conferir o que vai ao ar").color(ACCENT_GLOW).underline();
+            let link = ui.add(egui::Button::new(link).frame(false));
+            focus_ring(ui, &link, link.rect, CornerRadius::same(PIXEL_RADIUS));
+            review = link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         });
+        if review {
+            self.go_to(Screen::Stream, ui.input(|i| i.time));
+            self.open_review();
+        }
     }
 
     fn hotkey_settings(&mut self, ui: &mut Ui) {

@@ -121,6 +121,16 @@ impl From<StoredAudioSelection> for AudioSelection {
     }
 }
 
+/// O motivo de não transmitir o som do computador sem um app a deixar de fora.
+pub const EXCEPT_REQUIRED: &str = "Escolha qual app fica de fora. O som do computador só volta a ser transmitido depois dessa escolha.";
+
+impl AudioSelection {
+    /// O app a deixar de fora, quando há um nome de verdade: ausente ou em branco não vale.
+    pub fn valid_exception(&self) -> Option<&str> {
+        self.except.as_deref().filter(|s| !s.trim().is_empty())
+    }
+}
+
 impl Default for AudioSelection {
     fn default() -> Self {
         Self {

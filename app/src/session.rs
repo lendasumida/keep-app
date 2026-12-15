@@ -41,6 +41,12 @@ pub(crate) const VIDEO_QUEUE: usize = 4;
 const AUDIO_QUEUE: usize = 25;
 pub const VPS_CEILING_KBPS: u32 = 15_000;
 
+/// O teto de envio que a sessão aplica: na VPS, o limite pedido até `VPS_CEILING_KBPS`;
+/// na conexão direta, o limite pedido.
+pub fn upload_limit_kbps(max_bitrate_kbps: u32, vps: bool) -> u32 {
+    if vps { max_bitrate_kbps.min(VPS_CEILING_KBPS) } else { max_bitrate_kbps }
+}
+
 #[derive(Default)]
 pub(crate) struct LightRecovery {
     progress: Option<(u64, Instant)>,
@@ -531,7 +537,7 @@ impl Session {
         open_room: impl FnOnce() -> Result<VpsRoom>,
     ) -> Result<Self> {
         let runtime = runtime()?;
-        let ceiling = options.max_bitrate_kbps.min(VPS_CEILING_KBPS);
+        let ceiling = upload_limit_kbps(options.max_bitrate_kbps, true);
         let (video_tx, video_rx) = mpsc::channel(VIDEO_QUEUE);
         let video_full_drops = Arc::new(AtomicU64::new(0));
         let video = VideoPipeline::start_verified(
@@ -664,9 +670,8 @@ impl Session {
 
     /// Formato e teto pedidos para a sala existente.
     pub fn set_quality(&self, mut quality: VideoQuality) {
-        if self.vps_room.is_some() {
-            quality.max_bitrate_kbps = quality.max_bitrate_kbps.min(VPS_CEILING_KBPS);
-        }
+        quality.max_bitrate_kbps =
+            upload_limit_kbps(quality.max_bitrate_kbps, self.vps_room.is_some());
         self.video.set_quality(quality);
     }
 
@@ -1236,6 +1241,15 @@ fn base36(mut value: u128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vps_caps_the_upload_limit_without_raising_a_lower_one() {
+        assert_eq!(upload_limit_kbps(20_000, true), 15_000);
+        assert_eq!(upload_limit_kbps(20_000, false), 20_000);
+        assert_eq!(upload_limit_kbps(10_500, true), 10_500);
+        assert_eq!(upload_limit_kbps(10_500, false), 10_500);
+        assert_eq!(upload_limit_kbps(VPS_CEILING_KBPS, true), 15_000);
+    }
 
     #[test]
     fn light_retry_needs_stable_output_to_reset_the_episode() {

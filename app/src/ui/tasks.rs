@@ -23,7 +23,8 @@ pub(super) enum Event {
     Login(Arc<AtomicBool>, Result<Account>),
     Avatar(egui::ColorImage),
     Started(Result<Box<Session>>, Box<Account>),
-    VpsAvailability(Option<bool>),
+    /// A vaga da VPS e a consulta a que ela responde.
+    VpsAvailability(u64, Option<bool>),
     VpsAnnounced(String, Result<()>, Box<Account>),
     Stopped,
     Update(Result<Option<Release>>),
