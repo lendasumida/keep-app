@@ -1040,13 +1040,12 @@ fn browser_feedback_uses_previous_target() {
 }
 
 #[test]
-fn browser_rejects_high_sps_even_at_30() {
+fn browser_accepts_higher_sps_and_rejects_unknown_level() {
     use VideoProfile::{Light, Main};
     let section = |fmtp: &str| {
         format!("m=video 9 RTP/AVP 102\na=mid:v\na=rtpmap:102 H264/90000\na=fmtp:102 {fmtp}\n")
     };
     let offer = section(OfferCase::Level42.fmtp());
-    // 4.0 comporta o tamanho e a cadência, mas não um SPS 4.2.
     let answer = section(&H264_FMTP.replace("42e01f", "42e028"));
     let caps = ReceiverCaps::new(&offer, &answer, 102).unwrap();
     assert!(caps.accepts([66, 192, 40], 1920, 1080, 30));
@@ -1055,6 +1054,9 @@ fn browser_rejects_high_sps_even_at_30() {
         Some(Stream { format: (1920, 1080, 30), sps: [66, 192, 42], generation: None });
     router.streams[Light.index()] =
         Some(Stream { format: (960, 540, 30), sps: [66, 192, 31], generation: Some(1) });
+    assert!(router.compatible(Main, &caps));
+    assert_eq!(router.eligible_profile(&caps, false, 8000, true), Some(Main));
+    router.streams[Main.index()].as_mut().unwrap().sps[2] = 43;
     assert!(!router.compatible(Main, &caps));
     assert_eq!(router.eligible_profile(&caps, false, 8000, false), None);
     assert_eq!(router.eligible_profile(&caps, false, 8000, true), Some(Light));

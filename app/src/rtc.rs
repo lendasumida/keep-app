@@ -389,10 +389,16 @@ struct Stream {
 #[derive(Default)]
 struct Router {
     streams: [Option<Stream>; 2],
+    #[cfg(test)]
+    rejected_sps: Option<[u8; 3]>,
 }
 impl Router {
     fn compatible(&self, p: VideoProfile, caps: &ReceiverCaps) -> bool {
         self.streams[p.index()].is_some_and(|s| {
+            #[cfg(test)]
+            if self.rejected_sps == Some(s.sps) {
+                return false;
+            }
             let (w, h, fps) = s.format;
             caps.accepts(s.sps, w, h, fps)
         })
