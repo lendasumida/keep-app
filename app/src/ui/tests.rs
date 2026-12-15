@@ -1826,6 +1826,53 @@ mod controls {
     }
 
     #[test]
+    fn ux_exclusion_start_checks_all_paths() {
+        let reason = keep::config::EXCEPT_REQUIRED;
+        for except in [None, Some(""), Some("   ")] {
+            // Botão: a seleção salva sem alvo desabilita o início e diz por quê.
+            let mut app = ready();
+            app.config.audio.mode = AudioMode::SystemExcept;
+            app.config.audio.except = except.map(str::to_owned);
+            assert!(!is_enabled(&mut app, START), "{except:?}");
+            assert!(shows(&mut app, reason), "{except:?}");
+            assert!(started().is_empty());
+
+            // Bandeja e atalho: o mesmo pedido recusa com o mesmo texto.
+            from_the_tray(&mut app);
+            assert_eq!(app.error.as_deref(), Some(reason), "{except:?}");
+            assert!(matches!(app.stream, Stream::Idle));
+            assert!(started().is_empty(), "{except:?}");
+
+            // Qualquer chamada direta a start_stream também recusa.
+            app.error = None;
+            app.start_stream();
+            assert_eq!(app.error.as_deref(), Some(reason), "{except:?}");
+            assert!(matches!(app.stream, Stream::Idle));
+            assert!(started().is_empty(), "{except:?}");
+        }
+
+        // A configuração válida ainda inicia, pelo botão e pela bandeja.
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = Some("discord.exe".to_owned());
+        assert!(is_enabled(&mut app, START));
+        assert!(!shows(&mut app, reason));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+        assert!(matches!(app.stream, Stream::Starting));
+
+        // Durante a live, Parar segue disponível mesmo com a seleção inválida.
+        let mut app = ready();
+        on_air(&mut app);
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = None;
+        assert!(is_enabled(&mut app, STOP));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["stop"]);
+        assert!(matches!(app.stream, Stream::Stopping));
+    }
+
+    #[test]
     fn the_tray_and_the_shortcut_say_why_they_cannot_start() {
         // Ninguém entrou: o aviso do Windows aparece, porque a janela não está à vista.
         let mut app = app_with_recorded_tasks();

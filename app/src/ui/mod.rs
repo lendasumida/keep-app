@@ -1011,10 +1011,22 @@ impl KeepApp {
         context.request_repaint_after(Duration::from_secs(8));
     }
 
+    /// Por que o áudio salvo não pode ir ao ar: "tudo, menos um app" sem o app. A única
+    /// fonte dessa regra para o botão, a bandeja e o atalho.
+    fn audio_start_error(&self) -> Option<&'static str> {
+        let audio = &self.config.audio;
+        (audio.mode == config::AudioMode::SystemExcept && audio.valid_exception().is_none())
+            .then_some(config::EXCEPT_REQUIRED)
+    }
+
     fn start_stream(&mut self) {
         let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
             return;
         };
+        if let Some(reason) = self.audio_start_error() {
+            self.fail_stream(reason.into());
+            return;
+        }
         let server = match self.server() {
             Ok(server) => server,
             Err(error) => {

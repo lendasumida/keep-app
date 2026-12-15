@@ -18,7 +18,7 @@ use super::{
     mixer::{Gain, SourceBuffer, soft_clip},
     sessions::{self, AudioApp, Process},
 };
-use crate::config::{AudioMode, AudioSelection};
+use crate::config::{AudioMode, AudioSelection, EXCEPT_REQUIRED};
 
 /// Intervalo para notar apps abertos, fechados ou troca de dispositivo.
 const RESCAN: Duration = Duration::from_millis(1500);
@@ -335,9 +335,7 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
 /// o que deveria ficar fora.
 fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKind, String> {
     let Some(exe) = exe else {
-        return Err("Escolha qual app deixar de fora. O som do computador só volta a ser \
-                    transmitido depois dessa escolha."
-            .to_owned());
+        return Err(EXCEPT_REQUIRED.to_owned());
     };
     let Some(processes) = processes else {
         return Err("Não foi possível conferir os programas abertos. O som do computador não \

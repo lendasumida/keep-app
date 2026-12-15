@@ -592,11 +592,18 @@ impl KeepApp {
                 self.account_row(ui);
                 let warning = self.selected_window_warning();
                 let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
-                let ready = self.source.is_some() && !blocked && self.start_guild().is_some();
+                let audio_error = self.audio_start_error();
+                let ready = self.source.is_some()
+                    && !blocked
+                    && self.start_guild().is_some()
+                    && audio_error.is_none();
                 if let Some(StartWarning::Blocked(text) | StartWarning::NoPictureYet(text)) =
                     warning
                 {
                     ui.colored_label(YELLOW, text);
+                }
+                if let Some(reason) = audio_error {
+                    ui.colored_label(YELLOW, reason);
                 }
                 if self.vps_selected() {
                     let free = self.vps_availability == Some(true);
