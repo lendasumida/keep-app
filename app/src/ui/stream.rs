@@ -1420,7 +1420,7 @@ mod tests {
         let focused = frame(&context, &[], |ui| app.quality_section(ui));
         assert!(has_ring(&focused));
         let names = labels(&focused);
-        let name = "Qualidade: 1080p · 60 fps · até 8 Mbps".to_owned();
+        let name = "Qualidade: 1080p · 60 fps · até 11 Mbps".to_owned();
         assert!(names.contains(&name), "{names:?}");
         assert!(!names.contains(&"Resolução".to_owned()), "já estava aberta");
 
@@ -1568,7 +1568,7 @@ mod tests {
 
     #[test]
     fn summarizes_the_quality() {
-        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 8 Mbps");
+        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 11 Mbps");
         let config = toml::from_str(
             "stretch = true\nresolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500",
         )
