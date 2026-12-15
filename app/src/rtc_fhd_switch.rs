@@ -119,7 +119,50 @@ struct Flight {
     // Piso, quantidade antes do primeiro fragmento e escrita completa da mesma AU.
     previous: Option<(usize, usize, usize)>,
 }
+#[derive(Debug, PartialEq, Eq)]
+enum FlightAction {
+    Send,
+    Hold,
+    Stop,
+}
+
 impl Flight {
+    // Uma confirmação já pode estar voltando quando o buffer sobe.
+    // Suspender novas escritas desta imagem por até um ciclo de 60 Hz
+    // mais uma verificação. A captura, a rota e o cancelamento continuam.
+    fn admission(
+        &mut self,
+        hold: &mut Option<(Instant, usize)>,
+        now: Instant,
+        bytes: usize,
+        kbps: u32,
+        progress: Instant,
+    ) -> FlightAction {
+        if let Some((at, peak)) = *hold {
+            let normal = kbps as usize * 1000 / 480;
+            let drained = peak.saturating_sub(bytes) >= normal
+                || bytes <= self.baseline.saturating_add(normal / 2);
+            if progress >= at
+                && drained
+                && progress.saturating_duration_since(at) < Duration::from_millis(20)
+            {
+                self.previous = None;
+                self.rising = None;
+                *hold = None;
+                return FlightAction::Send;
+            }
+            if now.saturating_duration_since(at) >= Duration::from_millis(20) {
+                return FlightAction::Stop;
+            }
+            return FlightAction::Hold;
+        }
+        if self.stalled(now, bytes, kbps, now.saturating_duration_since(progress)) {
+            *hold = Some((now, bytes));
+            return FlightAction::Hold;
+        }
+        FlightAction::Send
+    }
+
     fn committed(&mut self, bytes: usize) {
         if let Some((_, _, written)) = &mut self.previous {
             *written = bytes;
@@ -1239,11 +1282,13 @@ impl DataWriter {
         let mut parts = None;
         let mut first_write = None;
         let mut written = 0;
+        let mut hold = None;
+        let mut assembling = None;
         loop {
             let amount = self.buffered().await;
             let pair = self.channels.selected().await.ok_or_else(|| anyhow::anyhow!("route"))?;
             ensure!(self.channels.ready(self.epoch));
-            let slow = {
+            let (slow, lease) = {
                 let mut peers = host.lock();
                 ensure!(
                     host.charged_kbps(&peers)
@@ -1281,17 +1326,20 @@ impl DataWriter {
                 }
                 let (low, high) = lab.buffer_limits();
                 lab.slow = amount >= if lab.slow { low } else { high };
+                let mut waiting = false;
                 if lab.overlap
                     && lab.cut
                     && parts.is_none()
-                    && !lab.slow
+                    && (!lab.slow || hold.is_some())
                     && let Some(progress) = lab.progress
                     && lab.first_presented.is_some()
                 {
-                    let since = now.saturating_duration_since(progress);
-                    let stop = lab.flight.stalled(now, amount, lab.main_rate, since);
+                    let action =
+                        lab.flight.admission(&mut hold, now, amount, lab.main_rate, progress);
+                    let stop = action == FlightAction::Stop;
+                    waiting = action == FlightAction::Hold;
                     #[cfg(test)]
-                    if stop || std::env::var("KEEP_TEST_FLIGHT").as_deref() == Ok("1") {
+                    if waiting || stop || std::env::var("KEEP_TEST_FLIGHT").as_deref() == Ok("1") {
                         route_trace(
                             self.generation,
                             Some(self.epoch),
@@ -1299,10 +1347,11 @@ impl DataWriter {
                             "flight",
                             Some(amount),
                             &format!(
-                                "baseline={} idle={} stop={}",
+                                "baseline={} idle={} stop={} waiting={}",
                                 lab.flight.baseline,
-                                since.as_millis(),
-                                stop
+                                now.saturating_duration_since(progress).as_millis(),
+                                stop,
+                                waiting
                             ),
                         );
                     }
@@ -1321,7 +1370,7 @@ impl DataWriter {
                     && lab.first_presented.is_none()
                     && parts.is_none()
                     && amount >= BUFFER_START.max(low);
-                if !lab.slow && !starting && parts.is_none() {
+                if !lab.slow && !starting && !waiting && parts.is_none() {
                     if !lab.overlap {
                         ensure!(v.last_queued.is_none_or(|last| frame.time > last));
                     }
@@ -1334,7 +1383,11 @@ impl DataWriter {
                         v.last_queued = Some(frame.time);
                     }
                 }
-                lab.slow || starting
+                if assembling.is_some_and(|at| Instant::now() >= at) {
+                    lab.cancel("lag");
+                    anyhow::bail!("prazo de montagem esgotado");
+                }
+                (lab.slow || starting || waiting, v.live.as_ref().and_then(Live::proof_deadline))
             };
             if slow {
                 sleep(POLL).await;
@@ -1356,10 +1409,15 @@ impl DataWriter {
                     delay_round: pending.delay_round,
                 });
             }
+            let now = Instant::now();
+            if self.overlap {
+                assembling.get_or_insert(now + ASSEMBLY);
+            }
+            let (until, cause) = write_deadline(now, assembling, lease);
             let sent = tokio::select! {
                 biased;
                 _ = self.cancelled.notified(), if self.overlap => anyhow::bail!("envio revogado"),
-                result = timeout(LAG, async {
+                result = before_deadline(until, async {
                     #[cfg(test)]
                     if self.overlap && host.gate.data_hold.swap(false, Ordering::AcqRel) {
                         host.gate.data_entered.notify_one();
@@ -1368,18 +1426,23 @@ impl DataWriter {
                     self.channels.video.send(&packet).await
                 }) => result,
             };
-            #[cfg(test)]
-            if sent.is_err() {
+            let Some(sent) = sent else {
+                if let Some(v) = self.current(&mut host.lock()).and_then(|peer| peer.video.as_mut())
+                {
+                    v.lab.cancel(cause);
+                }
+                #[cfg(test)]
                 route_trace(
                     self.generation,
                     Some(self.epoch),
                     None,
                     "video-timeout",
                     Some(self.channels.video.buffered_amount().await),
-                    &format!("fragment={}", packet.len()),
+                    &format!("fragment={} cause={cause}", packet.len()),
                 );
-            }
-            ensure!(sent?? == packet.len());
+                anyhow::bail!("prazo do envio esgotado");
+            };
+            ensure!(sent? == packet.len());
             written += packet.len();
             if last {
                 let mut session = self.channels.session.lock().unwrap();
@@ -1605,6 +1668,18 @@ impl DataWriter {
             }
         }
         true
+    }
+}
+
+fn write_deadline(
+    now: Instant,
+    assembly: Option<Instant>,
+    lease: Option<Instant>,
+) -> (Instant, &'static str) {
+    let media = assembly.map_or(now + LAG, |end| end.min(now + LAG));
+    match lease {
+        Some(end) if end <= media => (end, "route"),
+        _ => (media, "lag"),
     }
 }
 
@@ -1957,4 +2032,77 @@ fn fhd_switch_probe_covers_small_encoder_jitter_without_spending_the_room_ceilin
     v.main_rate = 12_000;
     assert_eq!(v.probe_rate(now), Some(7_990));
     assert_eq!(v.probe_rate(now + Duration::from_millis(1500)), Some(12_000));
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_waits_for_drain_and_a_fresh_presentation_before_dismissing_pressure() {
+    let now = Instant::now();
+    let ago = now - Duration::from_millis(61);
+    let mut hold = None;
+    let mut f = Flight {
+        frames: 100,
+        baseline: 99724,
+        rising: Some((now - Duration::from_millis(16), 150312)),
+        ..Default::default()
+    };
+    assert_eq!(f.admission(&mut hold, now, 175364, 12000, ago), FlightAction::Hold);
+    // A notificação sozinha ou a drenagem parcial não bastam.
+    assert_eq!(
+        f.admission(&mut hold, now + Duration::from_millis(5), 175364, 12000, now),
+        FlightAction::Hold
+    );
+    assert_eq!(
+        f.admission(&mut hold, now + Duration::from_millis(10), 150312, 12000, ago),
+        FlightAction::Hold
+    );
+    assert_eq!(
+        f.admission(&mut hold, now + Duration::from_millis(15), 150312, 12000, now),
+        FlightAction::Send
+    );
+    assert_eq!(
+        f.admission(&mut hold, now + Duration::from_millis(31), 150312, 12000, now),
+        FlightAction::Send
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_pressure_without_real_progress_stops_on_the_original_short_deadline() {
+    for (drained, fresh) in [(0, true), (0, false), (24999, false), (1000, true)] {
+        let now = Instant::now();
+        let ago = now - Duration::from_millis(65);
+        let mut hold = None;
+        let mut f = Flight {
+            frames: 100,
+            baseline: 99724,
+            rising: Some((now - Duration::from_millis(16), 150312)),
+            ..Default::default()
+        };
+        assert_eq!(f.admission(&mut hold, now, 175364, 12000, ago), FlightAction::Hold);
+        for ms in [4, 10, 18, 20] {
+            assert_eq!(
+                f.admission(
+                    &mut hold,
+                    now + Duration::from_millis(ms),
+                    175364 - drained,
+                    12000,
+                    if fresh { now } else { ago }
+                ),
+                if ms == 20 { FlightAction::Stop } else { FlightAction::Hold }
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_write_uses_the_earliest_media_and_route_deadline() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    assert_eq!(write_deadline(now, None, None), (at(250), "lag"));
+    assert_eq!(write_deadline(now, Some(at(80)), None), (at(80), "lag"));
+    assert_eq!(write_deadline(now, Some(at(80)), Some(at(70))), (at(70), "route"));
+    assert_eq!(write_deadline(now, Some(at(80)), Some(at(80))), (at(80), "route"));
+    assert_eq!(write_deadline(now, Some(at(80)), Some(at(101))), (at(80), "lag"));
 }

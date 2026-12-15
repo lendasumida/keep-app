@@ -2078,3 +2078,33 @@ async fn fhd_probe_reducing_budget_cancels_b_before_displacing_a() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn fhd_switch_overlap_blocked_media_reports_delivery_lag_and_never_queues_after_stop() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = overlap_ready(&host, &mut viewer).await;
+        host.gate.data_hold.store(true, Ordering::Release);
+        host.send_video(Main, main_idr(200, 12000));
+        host.gate.data_entered.notified().await;
+        let stop = loop {
+            let msg = viewer.text().await;
+            if msg["type"] == "stop" {
+                break msg;
+            }
+            assert_eq!(msg["type"], "route_check");
+        };
+        assert_eq!(stop["epoch"], epoch);
+        assert_eq!(stop["reason"], "lag");
+        host.gate.data_release.notify_one();
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
+        light_delta(&host, 350);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 85);
+        assert!(!host.lock()[FIRST].video.as_ref().unwrap().lab.cut);
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}

@@ -454,6 +454,8 @@ impl Host {
             cancel,
             results,
             cost: Cost::default(),
+            #[cfg(test)]
+            accepted: 0,
         };
         tokio::spawn(attempt.run(reservation, plan));
         false
@@ -471,6 +473,8 @@ struct Attempt {
     cancel: Arc<Notify>,
     results: mpsc::Receiver<Reading>,
     cost: Cost,
+    #[cfg(test)]
+    accepted: usize,
 }
 
 type Check<T> = std::result::Result<T, Outcome>;
@@ -503,7 +507,7 @@ impl Attempt {
     }
 
     // Uma mudança de par, de perfil ou de titular invalida todo o ensaio.
-    async fn validate(&self, key: Option<(u32, u16)>) -> Check<u64> {
+    async fn validate(&self, key: Option<(u32, u16)>) -> Check<(u64, Instant)> {
         if self.channels.selected().await.as_ref() != Some(&self.pair) {
             return Err(Outcome::Revoked);
         }
@@ -537,7 +541,7 @@ impl Attempt {
         if let Some((id, duration)) = key {
             live.probing.active.as_mut().unwrap().expect(Key { id, round, duration });
         }
-        Ok(round)
+        Ok((round, live.proof_deadline().ok_or(Outcome::Revoked)?))
     }
 
     async fn open(&self) -> Check<Arc<RTCDataChannel>> {
@@ -580,12 +584,23 @@ impl Attempt {
             },
         };
         #[cfg(test)]
+        if self.accepted != self.cost.0 {
+            route_trace(
+                self.generation,
+                None,
+                None,
+                "probe-unsent",
+                Some(self.cost.0 - self.accepted),
+                "reserved",
+            );
+        }
+        #[cfg(test)]
         route_trace(
             self.generation,
             None,
             None,
             "probe-finish",
-            Some(self.cost.0),
+            Some(self.accepted),
             &format!("{result:?} elapsed={}", start.elapsed().as_millis()),
         );
         // Nunca liberar enquanto os dados continuam enfileirados. Só a
@@ -724,7 +739,7 @@ impl Attempt {
             .probe_id
             .compare_exchange(last_id, id, Ordering::Relaxed, Ordering::Relaxed)
             .map_err(|_| Outcome::Unknown)?;
-        let round = self.validate(Some((id, duration))).await?;
+        let (round, _) = self.validate(Some((id, duration))).await?;
         let key = Key { id, round, duration };
         let total = kbps * u32::from(duration) / 8;
         let slots = duration / 5;
@@ -768,16 +783,24 @@ impl Attempt {
                     let len=part(slot+1)-part(slot);
                     let bytes=packet(key,slot,len as usize);
                     if dc.buffered_amount().await>256*1024 {return Err(Outcome::Limited);}
-                    self.validate(None).await?;
+                    let (_,lease)=self.validate(None).await?;
                     let now=Instant::now();
+                    if now>=lease {return Err(Outcome::Revoked);}
                     if now>=deadline {
                         if slot==0 || now>=expires {return Err(Outcome::Unknown);}
                         continue;
                     }
                     if !self.cost.spend(len as usize) {return Err(Outcome::Unknown);}
-                    let count=tokio::time::timeout_at(deadline.into(),dc.send(&bytes)).await
-                        .map_err(|_|Outcome::Unknown)?.map_err(|_|Outcome::Unknown)?;
+                    let Some(write_result)=before_deadline(deadline.min(lease),dc.send(&bytes)).await else {
+                        #[cfg(test)]
+                        route_trace(self.generation,None,Some(round),"probe-timeout",Some(self.cost.0),
+                            &format!("kbps={kbps} slot={slot}"));
+                        return Err(if lease<=deadline {Outcome::Revoked} else {Outcome::Unknown});
+                    };
+                    let count=write_result.map_err(|_|Outcome::Unknown)?;
                     if count!=bytes.len(){return Err(Outcome::Unknown);}
+                    #[cfg(test)]
+                    { self.accepted+=count; }
                     if slot==0 {first_write=Some(Instant::now());}
                     sent[usize::from(slot/200)]+=len;
                 }

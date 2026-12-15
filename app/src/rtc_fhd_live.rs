@@ -317,6 +317,10 @@ impl Live {
         }
     }
 
+    pub(super) fn proof_deadline(&self) -> Option<Instant> {
+        self.verified.map(|sent| sent + LEASE)
+    }
+
     pub(in crate::rtc) fn allowed(
         &self,
         generation: u64,

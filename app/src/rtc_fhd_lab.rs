@@ -28,6 +28,23 @@ pub(super) fn route_trace(
     );
 }
 
+// Verificar o relógio também ao acordar. Um futuro de escrita pronto no
+// mesmo ciclo em que vence a autorização não pode enfileirar o fragmento.
+async fn before_deadline<T>(
+    until: Instant,
+    send: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let mut send = std::pin::pin!(send);
+    let guarded = std::future::poll_fn(|cx| {
+        if Instant::now() >= until {
+            std::task::Poll::Ready(None)
+        } else {
+            send.as_mut().poll(cx).map(Some)
+        }
+    });
+    tokio::time::timeout_at(until.into(), guarded).await.ok().flatten()
+}
+
 const HEADER: usize = 26;
 const FRAME: usize = 2 * 1024 * 1024;
 const MESSAGE: usize = 16 * 1024;
@@ -559,4 +576,25 @@ fn fhd_channel_sctp_limits_and_numeric_bounds() {
     let parts = fragment(Au { bytes: &big[1..], ..au }, 65536).unwrap();
     assert_eq!(parts.len(), 129);
     assert_eq!(parts.map(|p| p.len()).max(), Some(16384));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fhd_expired_authorization_never_polls_a_waiting_or_ready_send() {
+    let polled = AtomicBool::new(false);
+    let result = before_deadline(Instant::now(), async {
+        polled.store(true, Ordering::SeqCst);
+    })
+    .await;
+    assert!(result.is_none() && !polled.load(Ordering::SeqCst));
+    let pending = before_deadline(Instant::now() + Duration::from_millis(10), async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        polled.store(true, Ordering::SeqCst);
+    })
+    .await;
+    assert!(pending.is_none() && !polled.load(Ordering::SeqCst));
+    assert_eq!(
+        before_deadline(Instant::now() + Duration::from_millis(100), async { 42 }).await,
+        Some(42)
+    );
 }
