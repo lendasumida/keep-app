@@ -1,0 +1,309 @@
+// Bancada silenciosa. node scripts/keep-edge-report.mjs <log> ... > relatorio.json
+// readEdgeReport(paths) lê apenas cada arquivo indicado e o seu <log>.json.
+// edgeReport([{ log, metadata }]) aceita texto, Buffer ou metadata já decodificada.
+// runs segue a ordem de entrada, com índices a partir de 1. Cada fase distingue
+// a continuidade desde a mudança da janela estável usada para calcular a cadência.
+// "ok" é o resultado do processo. Referência pode terminar com falhas de qualidade.
+// Os bytes são a soma de probe-finish por geração. A reserva é um pico amostrado.
+// groups referencia runs por índice e avalia os requisitos por espectador.
+// Cada fase exige três inícios distintos, com os mesmos parâmetros e SHAs.
+// version.manifest é o SHA-256 dos pares nome/hash ordenados por nome.
+// probeDecisions conta apenas decisões finais, separadas do custo da sonda.
+// Áudio, sincronismo e captura ficam inconclusivos. B.resumeMs separa falhas
+// e observações incompletas da mediana, p95 por posto superior e pior sucesso.
+// joinMs mede a entrada. returnMs mede a volta ao leve em B durante light/loss.
+// Grupos pilot preservam esses dois tempos como diagnóstico. Somente resumeMs
+// exige 60 s contínuos com decodificação e apresentação em ao menos 57 fps.
+// Um índice duplicateOf indica nova leitura do mesmo início, fora dos grupos.
+import { continuityVerdict, trialSummary } from './keep-fhd-metrics.mjs'
+import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import windows from './keep-edge-windows.cjs'
+import net from './keep-edge-net.cjs'
+
+const phases = ['limitedJoin', 'start', 'light', 'auto', 'loss', 'recovered']
+const reasons = new Set(['lag', 'stall', 'stop', 'reject', 'fallback', 'other', 'hidden',
+  'decoder', 'timeout', 'route', 'capacity', 'queue', 'late', 'budget', 'unsupported'])
+const flags = new Set(['peer-A-lost-FHD', 'visible-gap', 'incomplete-coverage', 'cadence',
+  'wrong-profile', 'flashed-FHD-on-limited-link', 'missing-player-drops', 'missing-mDNS-or-proof',
+  'unconfirmed-late-path', 'test-net-udp-failure', 'inconclusive-network-window',
+  'invalid-loss-count', 'invalid-network-rate', 'invalid-test-pattern',
+  ...phases.flatMap(p => ['late-resume-', 'timeout-', 'interrupted-FHD-', 'unexpected-B-state-',
+    'no-media-or-proof-'].map(prefix => prefix + p))])
+const flag = value => flags.has(value) ? value : 'unknown-failure'
+const numeric = value => Number.isFinite(value) && value >= 0 ? value : null
+const pick = (obj, keys) => Object.fromEntries(keys.map(k => [k, numeric(obj?.[k])]))
+const array = value => Array.isArray(value) ? value : []
+const networkKeys = Object.keys(net.scenario({}))
+
+function decode(data) {
+  if (Buffer.isBuffer(data)) data = data.toString(data[1] === 0 || data[0] === 0xff ? 'utf16le' : 'utf8')
+  return typeof data === 'string' ? data.replace(/^\ufeff/, '') : ''
+}
+function json(text) {
+  try { return JSON.parse(text) } catch { return null }
+}
+
+// Do not copy paths, error strings, arbitrary environment variables or raw events.
+const numbers = ['KEEP_SAMPLE_MS', 'KEEP_ROUTE_ONLY', ...[
+  'COLD', 'NET', 'LOAD', 'GOP', 'STUN', 'PROBE', 'FLIGHT', 'PREPARE', 'WARM_RTP', 'CAPACITY', 'V1',
+  'TRACE', 'REFERENCE', 'MIN_JITTER', 'RECOVERY_MS', 'FAULT_DRAIN_MS', 'MAIN_RAMP', 'MAIN_KBPS',
+  'LIGHT_KBPS', 'KBPS', 'OPEN_KBPS', 'RTT_MS', 'JITTER_MS', 'LOSS_EVERY', 'REORDER_EVERY',
+  'REORDER_MS', 'UPLOAD_KBPS', 'UPLOAD_MS', 'UPLOAD_PERIOD_MS'
+].map(name => 'KEEP_TEST_' + name)]
+function digest(files) {
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return null
+  const pairs = Object.keys(files).sort()
+    .filter(k => k.length > 0 && typeof files[k] === 'string' && /^[a-f0-9]{64}$/i.test(files[k]))
+    .map(k => [k, files[k].toLowerCase()])
+  return pairs.length && pairs.length === Object.keys(files).length ? createHash('sha256').update(JSON.stringify(pairs)).digest('hex') : null
+}
+
+function settings(metadata) {
+  const meta = typeof metadata === 'string' || Buffer.isBuffer(metadata) ? json(decode(metadata)) : metadata
+  const version = { manifest: digest(meta?.sha256) }
+  for (const k of ['app', 'player', 'scripts', 'exe']) {
+    const value = meta?.[k]
+    version[k] = typeof value === 'string' && value.length === (k === 'exe' ? 64 : 40) &&
+      /^[a-f0-9]+$/i.test(value) ? value.toLowerCase() : null
+  }
+  const env = {}
+  let invalid = !version.app || !version.player || !version.exe || !version.scripts
+  for (const item of array(meta?.params)) {
+    const name = item?.Name, value = item?.Value
+    if (typeof name !== 'string' || ['KEEP_TEST_EVENTS', 'KEEP_TEST_SCRIPTS'].includes(name)) continue
+    if (Object.hasOwn(env, name)) invalid = true
+    if ((numbers.includes(name) && typeof value === 'string' && /^\d{1,8}$/.test(value)) ||
+        (name === 'KEEP_TEST_PATTERN' && value === 'text') ||
+        (name === 'KEEP_TEST_PHASES' && value === 'pair') ||
+        (name === 'KEEP_TEST_MARGIN' && ['control', 'fixed', 'adaptive'].includes(value))) env[name] = value
+    else if (name.startsWith('KEEP_')) invalid = true
+  }
+  const params = Object.fromEntries(Object.keys(env).sort().map(k => [k, env[k]]))
+  const start = typeof meta?.start === 'string' ? Date.parse(meta.start) : NaN
+  let plan, network
+  try {
+    plan = windows.phasePlan(params, Number(params.KEEP_SAMPLE_MS))
+    if (params.KEEP_TEST_NET === '1') network = net.scenario(params)
+  } catch { invalid = true }
+  return { version, params, start, plan, network,
+    invalid: invalid || !Number.isFinite(start) || !(Number(params.KEEP_SAMPLE_MS) >= 2000) }
+}
+
+function viewer(row, i, profile, cold) {
+  const c = row.continuity?.[i]
+  const result = (cold ? row.limitedJoin : row.results)?.[i]
+  const stable = result?.stable
+  const continuity = { ...pick(c, ['joinMs', 'firstFrameMs', 'switchMs', 'returnMs', 'maxGapMs',
+    'gapsOver150', 'gapsAtLeast250', 'maxUnobservedMs', 'nativeMissed', 'flashFrames', 'switches',
+    'switchesPerMinute', 'fallbackCount', 'hiddenMainCount', 'peakPlayableMs', 'visibleMs']),
+    presented: pick(c?.presented, ['main', 'light']),
+    fallbackReason: c?.fallbackReason == null ? null : reasons.has(c.fallbackReason) ? c.fallbackReason : 'other',
+    incomplete: c?.incomplete !== false || c?.nativeMissed !== 0 || numeric(c?.maxGapMs) === null }
+  const window = { ...pick(result, ['height', 'frames', 'presentedFps', 'elapsed', 'proofs', 'dropped', 'lostAudio']),
+    ...pick(stable, ['maxGapMs', 'nativeMissed', 'gapsOver150', 'gapsAtLeast250']),
+    durationMs: numeric(stable?.visibleMs), decodedFps: numeric(result?.fps),
+    incomplete: stable?.incomplete !== false || stable?.nativeMissed !== 0 ||
+      [result?.fps, result?.presentedFps, stable?.maxGapMs].some(n => numeric(n) === null) ||
+      result?.height !== (profile === 'main' ? 1080 : 540) }
+  const direct = typeof result?.pair === 'string' && /^(host|srflx|prflx)\/(host|srflx|prflx)$/.test(result.pair)
+  return { profile, continuity, window, direct }
+}
+
+function summarize(row, { plan, network }) {
+  const phase = row.phase, cold = phase === 'limitedJoin'
+  const light = cold || phase === 'light' || phase === 'loss'
+  const released = row.released === true || ['auto', 'recovered'].includes(phase) ||
+    (phase === 'start' && plan?.phases.includes('limitedJoin'))
+  const A = viewer(row, 0, 'main', cold)
+  const B = viewer(row, 1, light ? 'light' : 'main', cold)
+  if (released) B.recovery = { ...pick(row.recovery, ['resumeMs', 'sustainedMs']),
+    complete: row.recovery?.complete === true &&
+      (row.recovery.resumeMs === null || numeric(row.recovery.resumeMs) !== null) }
+  const w = row.networkWindow
+  const networkWindow = w ? { ...pick(w, ['elapsedMs', 'admittedKbps', 'sentKbps', 'limitedMs',
+    'cappedMs', 'sentBytes', 'droppedBytes', 'uploadBytes']), config: pick(w.config, networkKeys),
+    missing: array(w.missing).filter(k => ['traffic', 'bandwidth', 'jitter', 'loss', 'reorder', 'upload', 'transport'].includes(k)),
+    complete: w.complete === true && (w.missing === undefined || Array.isArray(w.missing) && w.missing.length === 0) } : null
+  const duration = plan?.durationMs(phase), pilot = !(duration >= 60000)
+  const failures = array(row.failures).map(flag)
+  for (const v of [A, B]) if (!(v.window.durationMs >= duration)) v.window.incomplete = true
+  const partial = [A, B].some(v => v.continuity.incomplete || v.window.incomplete) ||
+    (released && !pilot && !B.recovery.complete)
+  // Older pilots had no network window. Their measured entry/fallback
+  // times remain diagnostic even though the run cannot qualify.
+  const legacyPilot = Boolean(pilot && network && !w)
+  const inconclusive = row.incomplete === true || row.inconclusive === true ||
+    failures.includes('unknown-failure') || (!partial && failures.includes('incomplete-coverage')) ||
+    Boolean(network && !legacyPilot && (!networkWindow?.complete || Object.entries(network).some(([k, v]) => w.config?.[k] !== v)))
+  return { phase, pilot, released, reference: row.reference === true, incomplete: legacyPilot || partial || inconclusive, inconclusive,
+    failures, ...pick(row, ['transitionMs', 'peakReservedKbps', 'lost', 'playerDrops']),
+    losses: pick(row.losses, ['audio', 'video', 'data', 'other']), networkWindow, A, B }
+}
+
+function parse({ log, metadata }, index) {
+  const config = settings(metadata)
+  const { version, params, network, invalid, plan, start } = config
+  const failures = new Set(), reports = [], probeBytes = {}, probeDecisions = {}
+  let peakReservedKbps = null, test = 'unknown'
+  if (invalid) failures.add('invalid-metadata')
+  if (!version.manifest) failures.add('missing-manifest')
+  for (const line of decode(log).split(/\r?\n/)) {
+    if (/^test result: ok\. 1 passed; 0 failed\b/.test(line)) test = 'ok'
+    if (/^test result: FAILED\b/.test(line)) test = 'failed'
+    const route = line.startsWith('EDGE-ROUTE ')
+    if (!route && !line.startsWith('EDGE ')) continue
+    const row = json(line.slice(route ? 11 : 5))
+    if (!row || typeof row !== 'object') { failures.add('malformed-record'); continue }
+    if (route) {
+      if (row.side !== 'host') continue
+      const { generation, queueBytes } = row
+      if (row.event === 'probe-decision' && Number.isSafeInteger(generation) && generation >= 0 &&
+          typeof row.outcome === 'string') {
+        const match = /^(Confirmed|Unknown|Limited|Revoked) covers=(?:true|false) elapsed=\d+$/.exec(row.outcome)
+        if (match) {
+          const counts = probeDecisions[generation] ??= {}
+          counts[match[1]] = (counts[match[1]] ?? 0) + 1
+        }
+      } else if (row.event === 'probe-finish') {
+        if ([generation, queueBytes].every(n => Number.isSafeInteger(n) && n >= 0))
+          probeBytes[generation] = (probeBytes[generation] ?? 0) + queueBytes
+        else failures.add('invalid-probe')
+      }
+      continue
+    }
+    if (numeric(row.peakReservedKbps) !== null) peakReservedKbps = Math.max(peakReservedKbps ?? 0, row.peakReservedKbps)
+    if ('failure' in row) {
+      failures.add('bench-error')
+      failures.add(flag(row.failure))
+    }
+    if ('status' in row || !('phase' in row)) continue
+    if (!phases.includes(row.phase)) { failures.add('invalid-phase'); continue }
+    const report = summarize(row, config)
+    reports.push(report)
+    for (const reason of report.failures) failures.add(reason)
+  }
+  const missing = plan?.phases.join() !== reports.map(r => r.phase).join()
+  if (missing) failures.add('incomplete-sequence')
+  for (const phase of plan?.phases ?? []) {
+    if (!reports.some(r => r.phase === phase)) reports.push(summarize({ phase, incomplete: true }, config))
+  }
+  const broken = invalid || !version.manifest || missing || test !== 'ok' ||
+    ['invalid-phase', 'malformed-record', 'bench-error', 'invalid-probe'].some(k => failures.has(k))
+  if (broken) for (const report of reports) report.inconclusive = true
+  const incomplete = broken || reports.some(r => r.incomplete)
+  return { start, run: { index, version, params, network, test, incomplete, failures: [...failures],
+    peakReservedKbps, probeBytes, probeDecisions, phases: reports } }
+}
+
+const worst = states => states.includes('reprovado') ? 'reprovado' :
+  states.every(s => s === 'aprovado') ? 'aprovado' : 'inconclusivo'
+
+function distribution(trials) {
+  const inconclusive = trials.filter(t => t === undefined).length
+  return { ...trialSummary(trials.filter(t => t !== undefined)), inconclusive }
+}
+
+function assess(entries, role) {
+  // Use every attempt. A fourth (or later) observation is assessed with
+  // the preceding two. A duplicate start can never fill a missing slot.
+  const stable = entries.map(({ report }) => {
+    const w = report[role].window
+    return { ...w, incomplete: w.incomplete || report.inconclusive || report.pilot }
+  })
+  const assessments = entries.map(({ run, report }, i) => {
+    const { phase, released, A, B } = report
+    const { profile, continuity: c, recovery } = report[role]
+    const offset = Math.max(0, i - 2)
+    const direct = A.direct && B.direct
+    const { requirements } = continuityVerdict({
+      version: run.version.app, scenario: phase, role, profile, ...c,
+      windows: stable.slice(offset, offset + 3),
+      reservedKbps: run.peakReservedKbps, relayKbps: direct ? 0 : null, vpsKbps: direct ? 0 : null,
+      ...(role === 'B' && released && { released, recovery })
+    })
+    if (role !== 'B' || !['limitedJoin', 'light'].includes(phase)) delete requirements.flash
+    if (role === 'A' && report.failures.includes('peer-A-lost-FHD')) requirements.continuity = 'reprovado'
+    if (role === 'B' && report.failures.includes('flashed-FHD-on-limited-link')) requirements.flash = 'reprovado'
+    if (role === 'B' && report.failures.includes('wrong-profile')) requirements.cadence = 'reprovado'
+    if (role === 'B' && released) {
+      // Only this trial's stable window qualifies its return. An explicit
+      // failure takes precedence over missing evidence in another field.
+      const w = stable[i]
+      const slow = w.durationMs >= 60000 && [w.decodedFps, w.presentedFps].some(n => n !== null && n < 57)
+      if (report.failures.includes('wrong-profile') || report.failures.includes('late-resume-' + phase) ||
+          slow || w.maxGapMs >= 250) {
+        requirements.recovery = 'reprovado'
+      } else if (requirements.recovery === 'aprovado' && (w.incomplete || c.incomplete || !(w.durationMs >= 60000))) {
+        requirements.recovery = 'inconclusivo'
+      }
+    }
+    return requirements
+  })
+  const requirements = {}
+  const covered = stable.length >= 3 && stable.every(w => !w.incomplete && w.durationMs >= 60000)
+  for (const key of new Set(assessments.flatMap(Object.keys))) {
+    const state = worst(assessments.map(a => a[key]))
+    requirements[key] = state === 'aprovado' && !covered ? 'inconclusivo' : state
+  }
+  const result = { profile: entries[0].report[role].profile, requirements, verdict: worst(Object.values(requirements)) }
+  const { phase } = entries[0].report
+  const first = entries[0].run.phases[0].phase === phase
+  function timings(field) {
+    return distribution(entries.map(({ report }, i) => {
+      const { continuity, recovery } = report[role]
+      const state = assessments[i].recovery
+      if (field === 'resumeMs') {
+        if (state === 'reprovado') return null
+        return state === 'aprovado' ? recovery.resumeMs : undefined
+      }
+      if (continuity[field] === null && report.failures.includes('timeout-' + phase)) return null
+      if (report.inconclusive || continuity.incomplete) return undefined
+      return continuity[field] ?? undefined
+    }))
+  }
+  if (first) result.joinMs = timings('joinMs')
+  if (role === 'B' && ['light', 'loss'].includes(phase)) result.returnMs = timings('returnMs')
+  if (requirements.recovery) result.resumeMs = timings('resumeMs')
+  return result
+}
+
+export function edgeReport(inputs) {
+  const runs = [], byPhase = new Map(), seen = new Map()
+  for (const input of inputs) {
+    const { run, start } = parse(input, runs.length + 1)
+    runs.push(run)
+    if (run.failures.includes('invalid-metadata')) continue
+    if (seen.has(start)) { run.duplicateOf = seen.get(start); continue }
+    seen.set(start, run.index)
+    const included = new Set()
+    for (const report of run.phases) {
+      if (included.has(report.phase)) continue
+      included.add(report.phase)
+      const key = JSON.stringify([run.version, run.params, report.phase, run.version.manifest ? null : run.index])
+      if (!byPhase.has(key)) byPhase.set(key, [])
+      byPhase.get(key).push({ run, report })
+    }
+  }
+  const groups = Array.from(byPhase.values(), entries => ({
+    phase: entries[0].report.phase, pilot: entries[0].report.pilot, runs: entries.map(e => e.run.index),
+    A: assess(entries, 'A'), B: assess(entries, 'B')
+  }))
+  return { runs, groups }
+}
+
+function read(path) {
+  try { return readFileSync(path) } catch { return null }
+}
+function* files(paths) {
+  for (const path of paths) yield { log: read(path), metadata: read(path + '.json') }
+}
+export function readEdgeReport(paths) {
+  return edgeReport(files(paths))
+}
+
+if (import.meta.main) {
+  const paths = process.argv.slice(2)
+  if (paths.length) console.log(JSON.stringify(readEdgeReport(paths), null, 2))
+  else { console.error('Uso: node scripts/keep-edge-report.mjs <log> ...'); process.exitCode = 2 }
+}

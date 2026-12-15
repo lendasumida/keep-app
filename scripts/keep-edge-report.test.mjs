@@ -1,0 +1,368 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { edgeReport, readEdgeReport } from './keep-edge-report.mjs'
+
+const secret = 'private.example/unsafe'
+const passed = 'test result: ok. 1 passed; 0 failed; 0 ignored'
+const edge = value => 'EDGE ' + JSON.stringify(value)
+const wire = (text, encoding) => Buffer.from('\ufeff' + text, encoding)
+
+function metadata(id, sample = 60000) {
+  return { app: 'a'.repeat(40), player: 'b'.repeat(40), exe: 'C'.repeat(64),
+    scripts: 'e'.repeat(40), sha256: { [secret]: 'd'.repeat(64) }, start: new Date(1700000000000 + id * 1000).toISOString(),
+    params: Object.entries({ KEEP_SAMPLE_MS: sample, KEEP_ROUTE_ONLY: 1, KEEP_TEST_COLD: 1,
+      KEEP_TEST_NET: 1, KEEP_TEST_RTT_MS: 100, KEEP_TEST_REFERENCE: 1, KEEP_TEST_GOP: 1,
+      KEEP_TEST_EVENTS: secret }).map(([Name, value]) => ({ Name, Value: String(value) })) }
+}
+
+function phase(cold, duration = 60000) {
+  const stats = { maxGapMs: 70, incomplete: false, nativeMissed: 0, fallbackCount: 0,
+    hiddenMainCount: 0, visibleMs: duration, switches: 1, switchesPerMinute: 1, flashFrames: 0 }
+  const viewer = light => ({ height: light ? 540 : 1080, pair: 'host/host', fps: light ? 29.6 : 59.7,
+    presentedFps: light ? 29.5 : 59.5, stable: { ...stats }, elapsed: duration })
+  return { phase: cold ? 'limitedJoin' : 'start', reference: true, peakReservedKbps: 44000,
+    networkWindow: { complete: true, config: { rtt: 100, kbps: 3500, openKbps: null, jitterMs: 0, lossEvery: 0,
+      reorderEvery: 0, reorderMs: 15, uploadKbps: 0, uploadPeriodMs: 1000, uploadMs: 150 }, sentKbps: 2200 },
+    failures: [], inconclusive: false, continuity: [{ ...stats }, { ...stats, joinMs: cold ? 1300 : null }],
+    ...(cold ? { limitedJoin: [viewer(false), viewer(true)] } : { results: [viewer(false), viewer(false)],
+      released: true, recovery: { complete: true, resumeMs: 9000, sustainedMs: 60000 } }) }
+}
+
+function trial(id, edit = () => {}, duration = 60000) {
+  const cold = phase(true, duration), release = phase(false, duration), meta = metadata(id, duration)
+  edit(cold, release, meta)
+  return { log: [edge(cold), edge(release), passed].join('\r\n'), metadata: meta }
+}
+
+test('UTF-16LE e UTF-8 preservam as falhas em referência e separam a transição da janela estável', () => {
+  const pilot = trial(1, cold => {
+    cold.failures = ['visible-gap']
+    Object.assign(cold.continuity[1], { maxGapMs: 306.6, fallbackReason: 'lag', switchesPerMinute: 3.5 })
+  }, 16000)
+  const probe = (generation, queueBytes) => 'EDGE-ROUTE ' + JSON.stringify({
+    event: 'probe-finish', side: 'host', generation, queueBytes })
+  const log = [probe(2, 123), probe(1, 100), probe(2, 456), edge({ status: [], peakReservedKbps: 49500 }), pilot.log].join('\n')
+  for (const encoding of ['utf8', 'utf16le']) {
+    const { runs: [run] } = edgeReport([{ log: wire(log, encoding), metadata: wire(JSON.stringify(pilot.metadata), encoding) }])
+    assert.equal(run?.test, 'ok')
+    assert.deepEqual(run.failures, ['visible-gap'])
+    assert.equal(run.peakReservedKbps, 49500)
+    assert.deepEqual(run.probeBytes, { 1: 100, 2: 579 })
+    const { A, B, networkWindow, pilot: diagnostic } = run.phases[0]
+    assert.equal(diagnostic, true)
+    assert.equal(networkWindow.config.rtt, 100)
+    assert.equal(A.profile, 'main')
+    assert.equal(B.profile, 'light')
+    assert.equal(B.continuity.joinMs, 1300)
+    assert.equal(B.continuity.switchesPerMinute, 3.5)
+    assert.equal(B.continuity.fallbackReason, 'lag')
+    assert.equal(B.continuity.maxGapMs, 306.6)
+    assert.equal(B.window.maxGapMs, 70)
+    assert.equal(B.window.decodedFps, 29.6)
+    assert.equal(B.window.presentedFps, 29.5)
+  }
+})
+
+test('não expõe caminhos, campos extras, valores livres, erros nem SHAs inválidos', () => {
+  const bad = trial(1, (cold, release, meta) => {
+    meta.app = secret
+    meta.params.push({ Name: 'KEEP_TEST_PROBE', Value: secret })
+    Object.assign(cold.continuity[1], { joinMs: secret, fallbackReason: secret })
+    cold.networkWindow.config.extra = secret
+    cold.failures = [secret]
+    release.recovery.sustainedMs = secret
+  })
+  bad.log += '\n' + edge({ failure: secret }) + '\nEDGE {broken ' + secret
+  const report = edgeReport([bad, { log: edge({ phase: secret, failures: [secret] }) }])
+  assert.equal(report.runs.length, 2)
+  assert.equal(report.runs[0].version.app, null)
+  assert.equal(report.runs[0].incomplete, true)
+  assert.ok(report.runs[0].failures.includes('unknown-failure'))
+  assert.equal(report.runs[1].test, 'unknown')
+  assert.equal(JSON.stringify(report).includes(secret), false)
+  const missing = readEdgeReport([secret])
+  assert.equal(missing.runs[0].incomplete, true)
+  assert.equal(JSON.stringify(missing).includes(secret), false)
+})
+function group(report, phase) {
+  const match = report.groups.find(g => g.phase === phase)
+  assert.ok(match, 'fase ausente')
+  return match
+}
+
+test('três janelas completas avaliam A e B separadamente, sem inferir áudio ou sincronismo', () => {
+  const report = edgeReport([trial(1), trial(2, cold => {
+    Object.assign(cold.continuity[1], { maxGapMs: 250, flashFrames: 2 })
+  }), trial(3)])
+  const cold = group(report, 'limitedJoin')
+  assert.deepEqual(cold.runs, [1, 2, 3])
+  assert.equal(cold.A.requirements.continuity, 'aprovado')
+  assert.equal(cold.A.requirements.flash, undefined)
+  assert.equal(cold.B.requirements.flash, 'reprovado')
+  assert.equal(cold.B.requirements.cadence, 'aprovado')
+  assert.equal(cold.B.requirements.continuity, 'reprovado')
+  assert.equal(cold.B.verdict, 'reprovado')
+  const { A, B } = group(report, 'start')
+  assert.equal(A.requirements.recovery, undefined)
+  assert.equal(B.requirements.recovery, 'aprovado')
+  assert.equal(B.requirements.audio, 'inconclusivo')
+  assert.equal(B.requirements.sync, 'inconclusivo')
+  assert.equal(B.requirements.budget, 'aprovado')
+  assert.equal(B.verdict, 'inconclusivo')
+})
+
+test('não junta repetições, versões, controles ou pilotos para atingir três minutos', () => {
+  const report = edgeReport([trial(1), trial(2), trial(1),
+    trial(3, (a, b, meta) => { meta.exe = '1'.repeat(64) }),
+    trial(4, (a, b, meta) => meta.params.push({ Name: 'KEEP_TEST_FLIGHT', Value: '1' })),
+    trial(5, undefined, 18000), trial(6, undefined, 18000), trial(7, undefined, 18000)])
+  const groups = report.groups.filter(g => g.phase === 'start')
+  assert.equal(groups.length, 4)
+  assert.equal(report.runs[2].duplicateOf, 1)
+  assert.deepEqual(groups[0].runs, [1, 2])
+  for (const g of groups) {
+    assert.equal(g.B.requirements.cadence, 'inconclusivo')
+    assert.equal(g.B.requirements.recovery, 'inconclusivo')
+  }
+})
+
+test('distingue falta de cobertura e atrasos dos retornos completos, inclusive depois da terceira observação', () => {
+  const trials = [17000, 10000, 21000, 12000, 31000, null, 5000].map((resumeMs, i) =>
+    trial(i, (cold, release) => {
+      release.recovery.resumeMs = resumeMs
+      if (i === 6) Object.assign(release.recovery, { complete: false, sustainedMs: 1000 })
+      if (i === 5) release.results[1].fps = 56
+    }))
+  const { A, B } = group(edgeReport(trials), 'start')
+  assert.deepEqual(B.resumeMs, { count: 4, failed: 2, inconclusive: 1, median: 14500, p95: 21000, max: 21000 })
+  assert.equal(B.requirements.recovery, 'reprovado')
+  assert.equal(B.requirements.cadence, 'reprovado')
+  assert.equal(A.requirements.cadence, 'aprovado')
+})
+
+test('interrupção sem janela final continua contabilizada e pico alto derruba o orçamento', () => {
+  const failed = trial(3, (cold, release) => {
+    release.failures = ['timeout-start', 'late-resume-start']
+    release.incomplete = true
+    release.peakReservedKbps = 51000
+    release.recovery = { complete: true, resumeMs: null, sustainedMs: 0 }
+    delete release.results
+  })
+  const { A, B } = group(edgeReport([trial(1), trial(2), failed]), 'start')
+  assert.equal(A.requirements.budget, 'reprovado')
+  assert.equal(B.requirements.cadence, 'inconclusivo')
+  assert.equal(B.resumeMs.failed, 1)
+  assert.equal(B.requirements.recovery, 'reprovado')
+})
+test('uma fase repetida no mesmo log nunca preenche os três postos', () => {
+  const repeated = trial(1)
+  const [cold, start] = repeated.log.split('\r\n')
+  repeated.log = [cold, start, start, start, passed].join('\n')
+  const report = edgeReport([repeated])
+  assert.equal(report.runs[0].incomplete, true)
+  assert.equal(report.runs[0].phases.length, 4)
+  const release = group(report, 'start')
+  assert.deepEqual(release.runs, [1])
+  assert.equal(release.B.requirements.recovery, 'inconclusivo')
+  assert.equal(release.B.resumeMs.count, 0)
+})
+
+test('faltas na fase, na rede ou no fim do arquivo impedem contar um retorno', () => {
+  const truncated = trial(1)
+  truncated.log = truncated.log.split('\r\n')[0]
+  const report = edgeReport([truncated, trial(2, (cold, release) => { release.incomplete = true }),
+    trial(3, (cold, release) => { release.networkWindow.config.rtt = 60 }), trial(4)])
+  assert.equal(report.runs[0].test, 'unknown')
+  assert.ok(report.runs[0].failures.includes('incomplete-sequence'))
+  const release = group(report, 'start')
+  assert.equal(release.B.resumeMs.inconclusive, 3)
+  assert.equal(release.B.resumeMs.count, 1)
+  assert.equal(release.B.requirements.recovery, 'inconclusivo')
+})
+
+test('avalia perda de A isoladamente e conta tentativas sem retorno no perfil leve', () => {
+  const warm = [1, 2, 3].map(id => {
+    const meta = metadata(id)
+    meta.params.push({ Name: 'KEEP_TEST_PHASES', Value: 'pair' })
+    const start = phase(false), light = phase(true), auto = phase(false)
+    delete start.released
+    delete start.recovery
+    start.continuity[0].joinMs = id * 100
+    if (id === 2) start.continuity[0].hiddenMainCount = 1
+    light.phase = 'light'
+    light.results = light.limitedJoin
+    delete light.limitedJoin
+    if (id === 1) light.failures = ['timeout-light']
+    else light.continuity[1].returnMs = 100 * id
+    auto.phase = 'auto'
+    return { log: [edge(start), edge(light), edge(auto), passed].join('\n'), metadata: meta }
+  })
+  const report = edgeReport(warm)
+  assert.equal(group(report, 'start').A.requirements.continuity, 'reprovado')
+  assert.equal(group(report, 'start').B.requirements.continuity, 'aprovado')
+  assert.equal(group(report, 'start').B.requirements.recovery, undefined)
+  assert.equal(group(report, 'start').A.joinMs.median, 200)
+  assert.deepEqual(group(report, 'light').B.returnMs,
+    { count: 2, failed: 1, inconclusive: 0, median: 250, p95: 300, max: 300 })
+})
+
+test('manifestos distinguem variantes com os mesmos commits e ignoram ordem e caixa do hash', () => {
+  function variant(id, guard, prepare, reverse = false) {
+    return trial(id, (cold, release, meta) => {
+      if (!prepare) meta.params.push({ Name: 'KEEP_TEST_PREPARE', Value: '0' })
+      const files = [[secret, 'a'.repeat(64)], ['fhdViewer.ts', (guard ? 'b' : 'c').repeat(64)]]
+      meta.sha256 = Object.fromEntries(reverse ? files.reverse().map(([k, v]) => [k, v.toUpperCase()]) : files)
+    })
+  }
+  const report = edgeReport([variant(1, false, false), variant(2, true, false), variant(3, true, true),
+    variant(4, false, true), variant(5, true, true, true)])
+  assert.deepEqual(report.groups.filter(g => g.phase === 'start').map(g => g.runs), [[1], [2], [3, 5], [4]])
+  assert.match(report.runs[0].version.manifest, /^[a-f0-9]{64}$/)
+  assert.equal(JSON.stringify(report).includes(secret), false)
+})
+
+test('sem entradas SHA256 válidas o ensaio não qualifica nem se mistura a outra variante', () => {
+  const report = edgeReport([1, 2, 3].map(i => trial(i, (a, b, meta) => {
+    meta.sha256 = i === 1 ? undefined : { [secret]: 'invalid' }
+  })))
+  assert.ok(report.runs.every(run => run.incomplete && run.version.manifest === null))
+  assert.ok(report.groups.every(g => g.runs.length === 1 && g.B.requirements.cadence === 'inconclusivo'))
+})
+
+test('um leitor pode liberar cada buffer antes de entregar a próxima execução', () => {
+  function* logs() {
+    const first = trial(1)
+    const log = Buffer.from(first.log)
+    yield { log, metadata: first.metadata }
+    log.fill(0)
+    yield trial(2)
+  }
+  assert.deepEqual(edgeReport(logs()).runs.map(run => run.test), ['ok', 'ok'])
+  assert.equal(readEdgeReport(new Set([secret])).runs.length, 1)
+})
+
+test('padrão de texto e decisões de sonda reconhecem somente os rótulos seguros, sem cobrar duas vezes', () => {
+  const probe = (event, generation, outcome) => 'EDGE-ROUTE ' + JSON.stringify({
+    event, generation, outcome, side: 'host', queueBytes: 42 })
+  const input = trial(1, (cold, release, meta) => {
+    meta.params.push({ Name: 'KEEP_TEST_PATTERN', Value: 'text' })
+    cold.failures.push('invalid-test-pattern')
+  })
+  input.log = [probe('probe-finish', 2, 'Confirmed elapsed=500'),
+    probe('probe-decision', 2, 'Confirmed covers=true elapsed=500'),
+    probe('probe-decision', 2, 'Unknown covers=false elapsed=501'),
+    probe('probe-decision', 1, 'Limited covers=false elapsed=502'),
+    probe('probe-decision', 1, 'Revoked covers=true elapsed=503'),
+    probe('probe-decision', 1, 'Confirmed covers=true elapsed=504 ' + secret), input.log].join('\n')
+  const { runs: [run] } = edgeReport([input])
+  assert.equal(run.params.KEEP_TEST_PATTERN, 'text')
+  assert.ok(run.failures.includes('invalid-test-pattern'))
+  assert.deepEqual(run.probeBytes, { 2: 42 })
+  assert.deepEqual(run.probeDecisions, { 1: { Limited: 1, Revoked: 1 }, 2: { Confirmed: 1, Unknown: 1 } })
+  assert.equal(JSON.stringify(run).includes(secret), false)
+})
+
+test('cobertura incompleta ou falha desconhecida não qualifica a retomada com duas janelas válidas', () => {
+  for (const corrupt of [
+    release => {
+      Object.assign(release.continuity[1], { incomplete: true, nativeMissed: 2 })
+      release.failures.push('incomplete-coverage')
+    },
+    release => { release.results[1].fps = null },
+    release => { release.results[1].presentedFps = null },
+    release => { release.results[1].stable.maxGapMs = null },
+    release => { release.failures.push('incomplete-coverage') },
+    release => { release.failures.push(secret) }
+  ]) {
+    const report = edgeReport([trial(1), trial(2, (_, release) => corrupt(release)), trial(3)])
+    assert.equal(report.runs[1].incomplete, true)
+    const { B } = group(report, 'start')
+    assert.equal(B.requirements.recovery, 'inconclusivo')
+    assert.equal(B.resumeMs.count, 2)
+    assert.equal(B.resumeMs.inconclusive, 1)
+    assert.equal(B.resumeMs.failed, 0)
+  }
+})
+
+test('um minuto de retomada exige 57 fps decodificados e exibidos sem pausa de 250 ms', () => {
+  const attempts = [trial(1), trial(2, (_, release) => { release.results[1].fps = 56.9 }),
+    trial(3, (_, release) => { release.results[1].presentedFps = 56.9 }),
+    trial(4, (_, release) => { release.results[1].stable.maxGapMs = 250 }),
+    trial(5, (_, release) => {
+      release.results[1].stable.maxGapMs = 300
+      release.failures = ['incomplete-coverage']
+      release.continuity[1].incomplete = true
+    }), trial(6, (_, release) => {
+      Object.assign(release.results[1], { fps: 57, presentedFps: 57 })
+      release.results[1].stable.maxGapMs = 249
+    })]
+  const { A, B } = group(edgeReport(attempts), 'start')
+  assert.equal(A.requirements.recovery, undefined)
+  assert.equal(B.requirements.recovery, 'reprovado')
+  assert.deepEqual(B.resumeMs, { count: 2, failed: 4, inconclusive: 0, median: 9000, p95: 9000, max: 9000 })
+})
+
+test('pilotos conservam os tempos observados de entrada e volta ao leve sem confirmar retomada', () => {
+  const start = phase(false, 14000), light = phase(true, 14000), auto = phase(false, 14000)
+  delete start.released
+  delete start.recovery
+  start.continuity[0].joinMs = 2300
+  start.continuity[1].joinMs = 2410
+  light.phase = 'light'
+  light.results = light.limitedJoin
+  delete light.limitedJoin
+  light.continuity[1].returnMs = 202.5
+  auto.phase = 'auto'
+  auto.recovery = { complete: false, resumeMs: 10000, sustainedMs: 14000 }
+  const meta = metadata(1, 14000)
+  meta.params.push({ Name: 'KEEP_TEST_PHASES', Value: 'pair' })
+  const report = edgeReport([{ log: [edge(start), edge(light), edge(auto), passed].join('\n'), metadata: meta }])
+  assert.ok(report.groups.every(g => g.pilot))
+  assert.equal(group(report, 'start').A.joinMs.median, 2300)
+  assert.equal(group(report, 'start').B.joinMs.median, 2410)
+  assert.equal(group(report, 'light').B.returnMs.median, 202.5)
+  assert.equal(group(report, 'auto').B.resumeMs.count, 0)
+  assert.equal(group(report, 'auto').B.resumeMs.inconclusive, 1)
+})
+
+test('pilotos anteriores à observação da rede preservam a entrada medida sem aprovar a cobertura', () => {
+  const early = trial(1, (cold, release) => {
+    delete cold.networkWindow
+    delete release.networkWindow
+    delete release.recovery
+  }, 10000)
+  const partial = trial(2, cold => {
+    delete cold.networkWindow
+    cold.continuity[1].incomplete = true
+  }, 10000)
+  const report = edgeReport([early, partial])
+  const cold = group(report, 'limitedJoin')
+  assert.ok(report.runs[0].incomplete)
+  assert.equal(cold.B.joinMs.count, 1)
+  assert.equal(cold.B.joinMs.median, 1300)
+  assert.equal(cold.B.joinMs.inconclusive, 1)
+  assert.equal(cold.B.requirements.cadence, 'inconclusivo')
+})
+
+
+test('um arquivo malformado ou o commit de scripts ausente não completam um grupo', () => {
+  for (const change of [m => { m.sha256['viewer.ts'] = 'bad' }, m => { delete m.scripts }]) {
+    const r = edgeReport([trial(1), trial(2, (_, __, meta) => change(meta)), trial(3)])
+    assert.equal(r.runs[1].incomplete, true)
+    assert.ok(r.groups.every(g => g.runs.length < 3))
+    assert.ok(r.groups.filter(g => g.phase === 'start').every(g => g.B.requirements.recovery !== 'aprovado'))
+  }
+})
+
+test('o perfil errado reprova a retomada mesmo com fps alto e uma rede contraditória não a comprova', () => {
+  for (const wrong of [false, true]) {
+    const r = edgeReport([trial(1), trial(2, (_, release) => {
+      if (wrong) release.failures.push('wrong-profile')
+      else release.networkWindow.missing = ['bandwidth']
+    }), trial(3)])
+    const { B } = group(r, 'start')
+    assert.equal(B.requirements.recovery, wrong ? 'reprovado' : 'inconclusivo')
+    assert.equal(B.resumeMs.count, 2)
+    assert.equal(B.resumeMs[wrong ? 'failed' : 'inconclusive'], 1)
+  }
+})
