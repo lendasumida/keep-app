@@ -1003,3 +1003,94 @@ fn fhd_probe_a_tail_keeps_the_watchdog_data_but_cannot_prove_capacity() {
         );
     }
 }
+
+#[test]
+fn fhd_probe_tail_saves_time_and_bytes_for_the_last_complete_health_interval() {
+    let tail = |ms, used| Pulse::Tail.send_ms(13000, Duration::from_millis(ms), Some(70), used);
+    let block = 13000 * 250 / 8 + 50 * PROBE_HEADER;
+    // Além dos primeiros 5 ms, a leitura pode levar 10 ms, a revalidação 115 ms e a
+    // atualização de contadores em cada segundo inteiro mais 60 ms.
+    assert_eq!(tail(2261, 0), Ok(2000));
+    assert_eq!(tail(2260, 0), Ok(1750));
+    assert_eq!(tail(2110, 0), Ok(1750));
+    assert_eq!(tail(1261, 0), Ok(1000));
+    assert_eq!(tail(1260, 0), Ok(750));
+    assert_eq!(tail(451, 0), Ok(250));
+    assert_eq!(tail(450, 0), Err(Outcome::Unknown));
+    assert_eq!(tail(4000, MAX_WIRE - block), Ok(250));
+    assert_eq!(tail(4000, MAX_WIRE - block + 1), Err(Outcome::Unknown));
+    assert_eq!(Pulse::Tail.send_ms(13000, DEADLINE, None, 0), Err(Outcome::Unknown));
+    assert_eq!(Pulse::Proof.send_ms(13000, DEADLINE, None, 0), Ok(2000));
+    assert_eq!(Pulse::Step.send_ms(500, DEADLINE, None, 0), Ok(100));
+}
+
+#[test]
+fn fhd_probe_tail_waits_for_last_damage_even_below_the_proof_floor() {
+    let mut s = Samples::default();
+    for ms in (250..=1750).step_by(250) {
+        let r = serde_json::from_value::<Reading>(report(51, 3, ms, ms * 800)).unwrap();
+        Pulse::Tail.record(&mut s, &r, ms * 800, 0).unwrap();
+    }
+    let sent = [800000, 800000];
+    assert_eq!(Pulse::Proof.finish(&mut s, 3250000, sent), Err(Outcome::Unknown));
+    assert_eq!(Pulse::Tail.finish(&mut s, 3250000, sent), Ok(()));
+    let mut r = serde_json::from_value::<Reading>(report(51, 3, 2000, 1600000)).unwrap();
+    r.audio_loss = Some(1);
+    assert_eq!(Pulse::Tail.record(&mut s, &r, 1600000, 0), Err(Outcome::Limited));
+}
+
+#[test]
+fn fhd_probe_a_single_delivered_slot_is_not_a_sustained_recovery() {
+    let p = ProbePlan::for_path(12000, 2000, 20000).unwrap();
+    let now = Instant::now();
+    let until = now + WATCHDOG;
+    let mut s = Samples { rtt: Some(70), bytes_per_ms: 500, ..Default::default() };
+    s.short_write(100, true, now, until, until).unwrap();
+    s.next_step();
+    s.bytes_per_ms = 1000;
+    let mut r: Reading = serde_json::from_value(report(1, 40, 100, 5000)).unwrap();
+    r.health_ms = Some(180);
+    r.assembly_us = Some(600);
+    r.assembled = Some(5);
+    r.quiet_us = Some(120);
+    r.rtt = Some(70);
+    let late = Duration::from_millis(3900);
+    s.short_write(100, true, now, until, until).unwrap();
+    s.add(&r, r.bytes, 0).unwrap();
+    assert!(!s.tail_due(&p, late, 400000, false));
+    s.next_step();
+    s.short_write(100, true, now, until, until).unwrap();
+    r.bytes = 40000;
+    s.add(&r, r.bytes, 0).unwrap();
+    assert!(s.tail_due(&p, late, 400000, false));
+}
+
+#[test]
+fn fhd_probe_repeated_short_low_delivery_then_drained_write_allows_exploration() {
+    let p = ProbePlan::for_path(12000, 2000, 20000).unwrap();
+    let now = Instant::now();
+    let until = now + WATCHDOG;
+    for (first, second, expected) in
+        [(37500, 40000, true), (37500, 45000, false), (45000, 45000, false)]
+    {
+        let mut s = Samples { rtt: Some(70), bytes_per_ms: 500, ..Default::default() };
+        let mut r: Reading = serde_json::from_value(report(1, 40, 100, first)).unwrap();
+        r.health_ms = Some(180);
+        r.assembly_us = Some(720);
+        r.assembled = Some(5);
+        r.quiet_us = Some(118);
+        r.rtt = Some(70);
+        for b in [first, second, 45000] {
+            s.next_step();
+            r.bytes = b;
+            s.add(&r, 50000, 0).unwrap();
+        }
+        assert!(s.admit_step(4000, 0).is_ok());
+        s.next_step();
+        s.bytes_per_ms = 1000;
+        s.short_write(100, true, now, until, until).unwrap();
+        r.bytes = 40000;
+        s.add(&r, 40000, 0).unwrap();
+        assert_eq!(s.tail_due(&p, Duration::from_millis(3910), 300000, false), expected);
+    }
+}

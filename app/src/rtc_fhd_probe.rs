@@ -111,6 +111,38 @@ impl Pulse {
         if self == Self::Step { 100 } else { 2000 }
     }
 
+    fn send_ms(self, kbps: u32, left: Duration, rtt: Option<u32>, used: usize) -> Check<u16> {
+        if self != Self::Tail {
+            return Ok(self.duration());
+        }
+        // A primeira escrita pode levar 5 ms. Em fhdCapacity.ts, além
+        // da tolerância de coleta (10 ms), o player tem 115 ms para
+        // revalidar a rota e mais 60 ms para atualizar contadores em
+        // cada segundo inteiro. O prazo externo de 6 s é exclusivo.
+        let overhead = u64::from(rtt.ok_or(Outcome::Unknown)?) + 5 + 10 + 115;
+        for n in (1..=8u16).rev() {
+            let ms = n * 250;
+            let cache_ms = if ms % 1000 == 0 { 60 } else { 0 };
+            let cost =
+                u64::from(kbps) * u64::from(ms) / 8 + u64::from(n) * 50 * PROBE_HEADER as u64;
+            if cost <= MAX_WIRE.saturating_sub(used) as u64
+                && Duration::from_millis(u64::from(ms) + overhead + cache_ms) < left
+            {
+                return Ok(ms);
+            }
+        }
+        Err(Outcome::Unknown)
+    }
+
+    fn finish(self, samples: &mut Samples, total: u32, sent: [u32; 2]) -> Check<()> {
+        if self == Self::Tail {
+            // Mesmo sem exposição suficiente para uma prova, esperar
+            // a leitura de saúde da última parcela sem voltar a escrever.
+            return Ok(());
+        }
+        samples.finish_slots(total, self.duration(), sent)
+    }
+
     fn can_skip(self, total: u32, slot: u16, sent: u32) -> bool {
         self != Self::Proof || can_still_confirm(total, slot, sent)
     }
@@ -131,6 +163,7 @@ impl Pulse {
 #[derive(Default)]
 struct Samples {
     stalled_low: bool,
+    short_low: bool,
     write_timeout: bool,
     tail_ready: bool,
     video: u32,
@@ -391,12 +424,31 @@ impl Samples {
                 .zip(r.assembly_us)
                 .is_some_and(|(n, us)| n >= 3 && us < 18_000 && us < n.saturating_mul(3500))
             && self.rtt.zip(r.rtt).is_some_and(|(prev, last)| last <= prev);
+        let quiet_rtp =
+            self.min_quiet.zip(r.assembled.zip(r.assembly_us)).is_some_and(|(floor, (n, us))| {
+                n >= 3 && us < n.saturating_mul(floor.saturating_add(750))
+            });
+        // A escrita pode caber no buffer local mesmo com a janela
+        // pequena. Exigir duas leituras abaixo do piso de 4 Mbps,
+        // sem pressão no RTP, antes de aceitar esse outro indício.
+        if self.bytes_per_ms == 500
+            && r.ms == 100
+            && r.health_ms == Some(180)
+            && quiet_rtp
+            && !self.repeat_pressure
+            && video > 0
+            && ramp(4000, r.bytes, queued) == Err(Outcome::Unknown)
+        {
+            self.stalled_low |= self.short_low;
+            self.short_low = true;
+        }
+        // Uma parcela isolada pouco diz. Exigir ao menos o volume
+        // de meio degrau numa ida e volta (de um quadro leve a um pulso).
+        let horizon = r.rtt.unwrap_or_default().clamp(34, 100);
         self.tail_ready = self.drained_repeat
             && self.write_timeout
-            && self
-                .min_quiet
-                .zip(r.assembled.zip(r.assembly_us))
-                .is_some_and(|(floor, (n, us))| us < n.saturating_mul(floor.saturating_add(750)));
+            && quiet_rtp
+            && u64::from(sent) * 2 >= u64::from(horizon) * self.bytes_per_ms as u64;
         self.rtt = r.rtt;
         self.queue = Some(excess);
         self.rtt_grew = rtt_up;
@@ -972,11 +1024,13 @@ impl Attempt {
         samples.bytes_per_ms = (kbps as usize).div_ceil(8);
         let start = Instant::now();
         let mut first_write = None;
-        let mut ticks = paced_ticks(start, slots);
+        let send_ms =
+            pulse.send_ms(kbps, end.saturating_duration_since(start), samples.rtt, self.cost.0)?;
+        let mut ticks = paced_ticks(start, send_ms / 5);
         let mut last = start;
         let mut received = 0;
         let mut complete = false;
-        while !complete || received < u32::from(duration) {
+        while !complete || received < u32::from(send_ms) {
             let expires = last + WATCHDOG;
             tokio::select! {
                 biased;
@@ -998,7 +1052,7 @@ impl Attempt {
                 }
                 tick=ticks.recv(), if !complete=>{
                     let Some(slot)=tick else {
-                        samples.finish_slots(total,duration,sent)?;
+                        pulse.finish(samples,total,sent)?;
                         complete=true;
                         continue;
                     };
