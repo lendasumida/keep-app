@@ -317,6 +317,23 @@ fn fhd_probe_uses_the_same_links_quiet_assembly_as_control() {
 }
 
 #[test]
+fn fhd_probe_spares_a_useless_increase_after_a_slow_first_screen() {
+    // Na bancada, as repetições consumiram 4,1 s até entregar o degrau
+    // de 4 Mbps. A próxima carga de 8 Mbps já não podia confirmar 13 Mbps.
+    let plan = ProbePlan::for_path(12000, 2000, 14000).unwrap();
+    assert!(plan.full && plan.steps.contains(&4000) && plan.steps.contains(&8000));
+    let step = |first, rate, ms, bytes| {
+        screen_step(first, rate, &plan, Duration::from_millis(ms), Some(118), bytes)
+    };
+    assert_eq!(step(true, 8000, 4100, 300_000), Err(Outcome::Unknown));
+    assert_eq!(step(true, 4000, 4100, 300_000), Ok(()));
+    assert_eq!(step(false, 8000, 4100, 300_000), Ok(()));
+    assert_eq!(step(true, 8000, 3000, 300_000), Ok(()));
+    assert_eq!(step(true, 8000, 3000, 1_030_000), Err(Outcome::Unknown));
+    assert_eq!(step(false, 8000, 3000, 1_030_000), Ok(()));
+}
+
+#[test]
 fn fhd_probe_shortens_only_the_first_screen_when_two_full_windows_cannot_fit() {
     for (light, mid) in [(1500, 3000), (2000, 2500), (0, 4000)] {
         let mut plan = ProbePlan::for_path(20000, light, 25000).unwrap();

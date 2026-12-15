@@ -550,6 +550,7 @@ impl Host {
             pair: pair.clone(),
             main,
             light,
+            first_screen: state.unknowns == 0,
             cancel,
             results,
             cost: Cost::default(),
@@ -569,6 +570,7 @@ struct Attempt {
     pair: RTCIceCandidatePair,
     main: u32,
     light: u32,
+    first_screen: bool,
     cancel: Arc<Notify>,
     results: mpsc::Receiver<Reading>,
     cost: Cost,
@@ -796,6 +798,7 @@ impl Attempt {
         tokio::time::sleep_until(start_at.into()).await;
         let mut progress = Samples::default();
         for &rate in &plan.steps {
+            screen_step(self.first_screen, rate, plan, began.elapsed(), progress.rtt, self.cost.0)?;
             // O espaçamento de 500 ms começa no primeiro envio de cada
             // taxa. A mesma taxa pode ser repetida após resposta saudável
             // e drenagem. Não abre novo prazo nem renova o saldo de bytes.
@@ -917,6 +920,23 @@ impl Attempt {
 
 fn slot_deadline(start: Instant, slot: u16, expires: Instant, end: Instant) -> Instant {
     (start + Duration::from_millis(5 * u64::from(slot + 1))).min(expires).min(end)
+}
+
+// Repetir um degrau pode esgotar o tempo ou os bytes da confirmação
+// mesmo em um plano que cabia no início. Na primeira triagem, conservar
+// a verificação do leve até 4 Mbps. A segunda ainda testa a oferta completa.
+fn screen_step(
+    first: bool,
+    rate: u32,
+    plan: &ProbePlan,
+    elapsed: Duration,
+    rtt: Option<u32>,
+    used: usize,
+) -> Check<()> {
+    if first && rate > 4000 && !can_confirm(elapsed, rtt, used, plan.extra_kbps) {
+        return Err(Outcome::Unknown);
+    }
+    Ok(())
 }
 
 fn can_confirm(elapsed: Duration, rtt: Option<u32>, used: usize, extra: u32) -> bool {
