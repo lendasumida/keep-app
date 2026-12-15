@@ -465,13 +465,13 @@ impl Switch {
             .map(|(rate, _)| rate.min(self.main_rate))
     }
 
-    pub(super) fn delivery_sample(&self, _now: Instant) -> (u32, bool, usize) {
-        let active = self.mode == LabMode::Data && self.first_presented.is_some();
+    pub(super) fn delivery_sample(&self, _now: Instant) -> (u32, Option<Instant>, usize) {
+        let active_since = self.first_presented.filter(|_| self.mode == LabMode::Data);
         let queued = self.queue.iter().map(|p| p.frame.data.len()).sum();
         let rate = self.main_rate;
         #[cfg(any(test, feature = "capacity-probe"))]
         let rate = self.offer_kbps(_now).unwrap_or(rate);
-        (rate, active, queued)
+        (rate, active_since, queued)
     }
 
     #[cfg(any(test, feature = "capacity-probe"))]

@@ -21,7 +21,7 @@ pub(super) struct Sample<'a> {
     pub(super) sent: Instant,
     /// Taxa útil gerada. A reserva configurada pertence à contabilidade da sala.
     pub(super) main_kbps: u32,
-    pub(super) main_active: bool,
+    pub(super) main_since: Option<Instant>,
     pub(super) queue_bytes: Option<usize>,
 }
 
@@ -105,7 +105,8 @@ fn fresh(sent: Instant, now: Instant) -> bool {
 
 impl Capacity {
     pub(super) fn observe(&mut self, sample: Sample<'_>, now: Instant) -> Decision {
-        let Sample { remote, sent, main_kbps, main_active, queue_bytes } = sample;
+        let Sample { remote, sent, main_kbps, main_since, queue_bytes } = sample;
+        let main_active = main_since.is_some();
         if !fresh(sent, now) || self.latest.is_some_and(|old| sent <= old) {
             return self.decision(now);
         }
@@ -131,9 +132,15 @@ impl Capacity {
         let last_rtt = self.last.as_ref().and_then(|d| d.rtt);
         let rtt_up = d.rtt.zip(last_rtt).is_some_and(|(a, b)| a > b);
         let deficit = u64::from(d.data) * 8 * 100 < u64::from(main_kbps) * u64::from(d.ms) * 95;
-        // Enquanto o principal toca, perdas simultâneas não interrompem
-        // a contagem de janelas com entrega insuficiente.
-        let signal = if main_active && deficit {
+        // O primeiro delta pode incluir a fase em que só havia RTP. Medir
+        // a idade no envio do desafio, sem somar o tempo da resposta e sem
+        // comparar relógios das duas pontas. Vale também para deltas somados.
+        let startup = main_since.is_some_and(|since| {
+            sent.saturating_duration_since(since) < Duration::from_millis(u64::from(d.ms))
+        });
+        // Perdas simultâneas não interrompem a contagem de janelas
+        // completas com entrega insuficiente.
+        let signal = if main_active && !startup && deficit {
             Signal::Deficit
         } else if d.audio_loss.unwrap_or(0) > 0 || d.concealed.unwrap_or(0) > 0 {
             Signal::Audio
@@ -145,7 +152,7 @@ impl Capacity {
             Signal::Rtt
         } else if !main_active && d.data == 0 {
             if d.video > 0 { Signal::Light } else { Signal::Unknown }
-        } else if main_kbps == 0 {
+        } else if main_kbps == 0 || startup {
             Signal::Unknown
         } else if deficit {
             Signal::Deficit
@@ -440,7 +447,7 @@ mod tests {
     const TICK: Duration = Duration::from_millis(500);
 
     fn sample(remote: &Value, sent: Instant) -> Sample<'_> {
-        Sample { remote, sent, main_kbps: 12_000, main_active: false, queue_bytes: None }
+        Sample { remote, sent, main_kbps: 12_000, main_since: None, queue_bytes: None }
     }
 
     #[test]
@@ -460,7 +467,7 @@ mod tests {
         d["rtt"] = json!(101);
         d["data"] = json!(750000);
         now += TICK;
-        meter.observe(Sample { main_active: true, ..sample(&d, now) }, now);
+        meter.observe(Sample { main_since: Some(start), ..sample(&d, now) }, now);
         assert!(meter.healthy_standby(now));
         assert!(!meter.healthy_standby(now + LEASE));
         assert!(!meter.long_light(now));
@@ -475,12 +482,50 @@ mod tests {
             let mut bad = d.clone();
             bad[key] = value;
             now += TICK;
-            meter.observe(Sample { main_active: true, ..sample(&bad, now) }, now);
+            meter.observe(Sample { main_since: Some(start), ..sample(&bad, now) }, now);
             assert!(!meter.healthy_standby(now), "{key}");
             assert_eq!(
                 meter.standby_pressure(now),
                 matches!(key, "loss" | "audioLoss" | "concealed")
             );
+        }
+    }
+
+    #[test]
+    fn fhd_capacity_startup_is_not_a_full_interval_of_main_data() {
+        let start = Instant::now();
+        let mut meter = Capacity::default();
+        // 184 ms do primeiro intervalo de medição ainda eram só RTP.
+        for (elapsed, ms, kbps, expected) in [
+            (309, 493, 15_000, Measure),
+            (802, 493, 18_806, Measure),
+            (1322, 520, 18_625, Measure),
+            (1822, 500, 18_625, ReturnLight),
+        ] {
+            let at = start + Duration::from_millis(elapsed);
+            let d = json!({"ms": ms, "video": 90_000, "data": ms * kbps / 8, "rtt": 127,
+                "loss":0, "audioLoss":0, "concealed":0});
+            let row = Sample { main_kbps: 20_000, main_since: Some(start), ..sample(&d, at) };
+            // O segundo retorno já tem idade aparente superior aos 986 ms
+            // medidos. O tempo de volta não é tempo de vídeo transmitido.
+            let received = at + Duration::from_millis(225);
+            assert_eq!(meter.observe(row, received), expected, "{elapsed}");
+            if elapsed >= 802 {
+                assert_eq!(meter.healthy_standby(received), expected != ReturnLight);
+            }
+        }
+        // Não há carência para perda, ocultação ou falta de dados.
+        for field in ["audioLoss", "concealed", "loss"] {
+            for ms in [490, 500] {
+                let mut meter = Capacity::default();
+                let mut d = json!({"ms":ms,"video":92000,"data":110000,"rtt":127,
+                    "loss":0,"audioLoss":0,"concealed":0});
+                d[field] = json!(1);
+                let row = Sample { main_since: Some(start), ..sample(&d, start) };
+                meter.observe(row, start);
+                assert!(meter.standby_pressure(start), "{field}");
+                assert!(!meter.healthy_standby(start));
+            }
         }
     }
 
@@ -533,7 +578,10 @@ mod tests {
                 let mut meter = Capacity::default();
                 let mut at = Instant::now();
                 for want in [Measure, expected, expected] {
-                    let row = Sample { main_active, ..sample(&delta, at) };
+                    let row = Sample {
+                        main_since: main_active.then_some(at - LEASE),
+                        ..sample(&delta, at)
+                    };
                     assert_eq!(meter.observe(row, at), want);
                     at += TICK;
                 }
@@ -599,7 +647,7 @@ mod tests {
             let mut at = Instant::now();
             let delta = json!({"ms":500,"video":0,"data":750000,"rtt":rtt,"hint":3500});
             for want in [Measure, TryMain, TryMain] {
-                let row = Sample { main_active: true, ..sample(&delta, at) };
+                let row = Sample { main_since: Some(at - LEASE), ..sample(&delta, at) };
                 assert_eq!(meter.observe(row, at), want);
                 at += TICK;
             }
@@ -614,7 +662,7 @@ mod tests {
         let zero = json!({"ms":1000,"video":0,"data":0});
         let loss = json!({"ms":1000,"video":0,"data":0,"loss":1,"audioLoss":2,"concealed":1920});
         for (delta, want) in [(&zero, Measure), (&loss, ReturnLight)] {
-            let row = Sample { main_active: true, ..sample(delta, at) };
+            let row = Sample { main_since: Some(at - LEASE), ..sample(delta, at) };
             assert_eq!(meter.observe(row, at), want);
             at += TICK * 2;
         }
@@ -640,7 +688,7 @@ mod tests {
             assert_eq!(meter.snapshot(at)["blockedBy"], reason);
             for want in [Measure, ReturnLight] {
                 at += TICK;
-                let row = Sample { main_active: true, ..sample(&bad, at) };
+                let row = Sample { main_since: Some(at - LEASE), ..sample(&bad, at) };
                 assert_eq!(meter.observe(row, at), want);
             }
         }

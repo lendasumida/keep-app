@@ -302,13 +302,13 @@ impl Live {
             return;
         }
         let Some(sent) = self.verified else { return };
-        let (main_kbps, main_active, queue_bytes) = lab.delivery_sample(now);
+        let (main_kbps, main_since, queue_bytes) = lab.delivery_sample(now);
         self.capacity.observe(
             capacity::Sample {
                 remote: &msg["sample"],
                 sent,
                 main_kbps,
-                main_active,
+                main_since,
                 queue_bytes: Some(queue_bytes),
             },
             now,

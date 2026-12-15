@@ -192,7 +192,7 @@ fn fhd_probe_light_baseline_counts_useful_video_and_missing_audio_is_never_a_zer
                         remote,
                         sent: at,
                         main_kbps: 12000,
-                        main_active: false,
+                        main_since: None,
                         queue_bytes: Some(0),
                     },
                     at,
