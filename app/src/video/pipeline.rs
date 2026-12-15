@@ -119,6 +119,7 @@ pub(crate) struct LightControl {
     /// Zero desliga o codificador. Os demais valores pedem a variante leve.
     pub bitrate_kbps: AtomicU32,
     pub keyframe_wanted: Arc<AtomicBool>,
+    pub repair: Arc<LightRepair>,
     /// Só um worker de hardware vivo admite uma nova tentativa.
     pub retryable: AtomicBool,
     pub unavailable: AtomicBool,
@@ -628,16 +629,69 @@ fn loses_card(before: bool, after: bool) -> bool {
     before && !after
 }
 
+// Um pedido de recuperação do perfil leve vale apenas por uma geração.
+// O encoder pode combinar pedidos de vários espectadores no mesmo IDR.
+#[derive(Default)]
+pub(crate) struct LightRepair(Mutex<Option<(Instant, u64)>>);
+
+impl LightRepair {
+    pub(crate) fn request(&self, now: Instant, generation: u64) {
+        *lock(&self.0) = Some((now, generation));
+    }
+
+    fn consume(&self, now: Instant, generation: u64) -> bool {
+        let mut pending = lock(&self.0);
+        let Some((at, source)) = *pending else { return false };
+        // Uma imagem já enfileirada não pode gastar o pedido da geração seguinte.
+        if generation != source {
+            return false;
+        }
+        *pending = None;
+        now.saturating_duration_since(at) < Duration::from_millis(150)
+    }
+}
+
 /// Atende pedidos de quadro completo, sem exagerar.
 #[derive(Default)]
-struct KeyframeGate {
+pub(crate) struct KeyframeGate {
     last_request: Option<Instant>,
     last_recovery: Option<Instant>,
     recovering: bool,
 }
 
 impl KeyframeGate {
-    fn take(&mut self, now: Instant, wanted: &AtomicBool) -> bool {
+    pub(crate) fn take_light(
+        &mut self,
+        now: Instant,
+        wanted: &AtomicBool,
+        repair: &LightRepair,
+        generation: u64,
+    ) -> bool {
+        // Uma perda local já exige uma chave. O pedido de retorno não
+        // pode cortar o intervalo mínimo nem deixar uma duplicata.
+        if self.recovering {
+            if !self.take(now, wanted) {
+                return false;
+            }
+            if repair.consume(now, generation) {
+                wanted.swap(false, Ordering::AcqRel);
+            }
+            return true;
+        }
+        if self
+            .last_recovery
+            .is_none_or(|at| now.saturating_duration_since(at) >= RECOVERY_KEYFRAME_SPACING)
+            && repair.consume(now, generation)
+        {
+            self.last_recovery = Some(now);
+            self.last_request = Some(now);
+            wanted.swap(false, Ordering::AcqRel);
+            return true;
+        }
+        self.take(now, wanted)
+    }
+
+    pub(crate) fn take(&mut self, now: Instant, wanted: &AtomicBool) -> bool {
         if self.recovering {
             if self.last_recovery.is_some_and(|at| now - at < RECOVERY_KEYFRAME_SPACING) {
                 return false;
@@ -2662,6 +2716,49 @@ mod tests {
         assert!(!loses_card(true, true));
         assert!(!loses_card(false, false), "quem já está em software não é afetado");
         assert!(!loses_card(false, true));
+    }
+
+    #[test]
+    fn light_keyframes_tolerate_a_bounded_return_without_accelerating_regular_feedback() {
+        let wanted = AtomicBool::new(true);
+        let mut gate = KeyframeGate::default();
+        let repair = LightRepair::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(gate.take_light(at(0), &wanted, &repair, 7));
+        repair.request(at(19), 7);
+        assert!(gate.take_light(at(20), &wanted, &repair, 7));
+        repair.request(at(90), 7);
+        assert!(!gate.take_light(at(119), &wanted, &repair, 7));
+        assert!(gate.take_light(at(120), &wanted, &repair, 7));
+        repair.request(at(200), 7);
+        assert!(gate.take_light(at(220), &wanted, &repair, 7));
+        wanted.store(true, Ordering::Release);
+        assert!(!gate.take_light(at(320), &wanted, &repair, 7));
+        assert!(!gate.take_light(at(719), &wanted, &repair, 7));
+        assert!(gate.take_light(at(720), &wanted, &repair, 7));
+    }
+
+    #[test]
+    fn light_keyframes_expire_on_restart_and_never_relax_local_recovery() {
+        let wanted = AtomicBool::new(false);
+        let mut gate = KeyframeGate::default();
+        let repair = LightRepair::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        repair.request(at(0), 7);
+        assert!(!gate.take_light(at(10), &wanted, &repair, 8));
+        repair.request(at(15), 8);
+        assert!(!gate.take_light(at(180), &wanted, &repair, 8));
+        repair.request(at(200), 8);
+        assert!(!gate.take_light(at(201), &wanted, &repair, 7));
+        wanted.store(true, Ordering::Release);
+        gate.recovering = true;
+        assert!(gate.take_light(at(202), &wanted, &repair, 8));
+        gate.recovering = false;
+        assert!(!gate.take_light(at(251), &wanted, &repair, 8));
+        assert!(!gate.take_light(at(302), &wanted, &repair, 8));
+        assert!(!gate.take_light(at(802), &wanted, &repair, 8));
     }
 
     #[test]

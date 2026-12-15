@@ -127,8 +127,8 @@ impl Pictures {
         Self { units, next: 0 }
     }
 
-    fn fill(&mut self, frame: &mut VideoFrame, request: &AtomicBool) {
-        if request.swap(false, Ordering::AcqRel) {
+    fn fill(&mut self, frame: &mut VideoFrame, requested: bool) {
+        if requested {
             self.next = 0;
         }
         frame.keyframe = self.next == 0;
@@ -247,6 +247,8 @@ async fn edge_adaptive_two_viewers() {
     assert_eq!(boot["boot"], true, "falha no Edge {:?}", boot["failure"]);
     let fixed = load && !rates.custom;
     let mut big = Pictures::new(&boot, "big", "mainDeltas", if fixed { 25000 } else { 0 });
+    let mut light_gate = crate::video::pipeline::KeyframeGate::default();
+    let mut main_gate = crate::video::pipeline::KeyframeGate::default();
     let mut small = Pictures::new(&boot, "small", "lightDeltas", if fixed { 8333 } else { 0 });
     if rates.custom {
         assert!(
@@ -382,16 +384,20 @@ async fn edge_adaptive_two_viewers() {
                 let elapsed = Duration::from_nanos(frames * 16_666_667);
                 let mut frame = main_idr(0, rates.main);
                 frame.time = elapsed;
-                big.fill(&mut frame, &host.keyframes[Main.index()]);
+                big.fill(&mut frame, main_gate.take(Instant::now(), &host.keyframes[Main.index()]));
                 if rates.custom {rates.pad_main(&mut frame.data);}
                 host.send_video(Main, frame);
                 if frames.is_multiple_of(2) {
                     let mut frame = idr(0, 84);
-                    small.fill(&mut frame, &host.keyframes[Light.index()]);
+                    let generation = host.light_generation.load(Ordering::Acquire);
+                    let requested = light_gate.take_light(
+                        Instant::now(), &host.keyframes[Light.index()], &host.light_repair, generation,
+                    );
+                    small.fill(&mut frame, requested);
                     frame.time = elapsed;
                     frame.bitrate_kbps = rates.light;
                     if rates.custom {frame.encoder_format.as_mut().unwrap().bitrate_kbps = rates.light;}
-                    frame.light_generation = Some(host.light_generation.load(Ordering::Acquire));
+                    frame.light_generation = Some(generation);
                     host.send_video(Light, frame);
                 }
             }

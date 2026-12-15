@@ -110,6 +110,8 @@ const VIDEO_PAYLOAD_TYPE: u8 = 102;
 
 #[derive(Default)]
 struct Reports {
+    // Só o RTCP de vídeo deste espectador pode reforçar a recuperação do leve.
+    last_nack: Option<Instant>,
     /// Última estimativa de banda (REMB) deste navegador.
     estimate_kbps: Option<u32>,
     /// Estimativa que acabou de cair, ainda não tratada.
@@ -1306,6 +1308,7 @@ pub struct Host {
     ice: tokio::sync::Mutex<IceCache>,
     /// Ligado quando alguém precisa de um quadro completo.
     keyframes: [Arc<AtomicBool>; 2],
+    light_repair: Arc<crate::video::pipeline::LightRepair>,
     light_generation: Arc<AtomicU64>,
     idle_generation: Arc<AtomicU64>,
 }
@@ -1513,6 +1516,7 @@ impl Host {
             generations: AtomicU64::new(0),
             ice: Default::default(),
             keyframes: [keyframe_wanted, Arc::default()],
+            light_repair: Arc::default(),
             light_generation: Arc::default(),
             idle_generation: Arc::default(),
             probe: Default::default(),
@@ -1528,6 +1532,7 @@ impl Host {
 
     pub(crate) fn set_light_control(&mut self, control: &crate::video::pipeline::LightControl) {
         self.keyframes[VideoProfile::Light.index()] = control.keyframe_wanted.clone();
+        self.light_repair = control.repair.clone();
         self.light_generation = control.generation.clone();
         self.idle_generation = control.idle_generation.clone();
     }
@@ -3278,7 +3283,12 @@ fn handle_feedback(
             target.request();
         }
         let mut reports = reports.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(remb) = packet.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
+        use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
+        if matches!(target, FeedbackTarget::Viewer(..))
+            && packet.downcast_ref::<TransportLayerNack>().is_some_and(|n| !n.nacks.is_empty())
+        {
+            reports.last_nack = Some(Instant::now());
+        } else if let Some(remb) = packet.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
             reports.estimate((remb.bitrate / 1000.0) as u32);
         } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
             && let Some(worst) = report.reports.iter().map(|r| r.fraction_lost).max()
@@ -3684,6 +3694,27 @@ mod tests {
         assert_eq!(clock.advance(Duration::from_micros(50_000)), 3_000);
         assert_eq!(clock.advance(Duration::from_micros(33_333)), 0);
         assert_eq!(clock.advance(Duration::from_micros(66_667)), 1_500);
+    }
+
+    #[test]
+    fn fhd_light_nack_marks_only_the_viewers_current_video_feedback() {
+        use webrtc::rtcp::transport_feedbacks::transport_layer_nack::{
+            NackPair, TransportLayerNack,
+        };
+        let reports = Mutex::new(Reports::default());
+        let keyframe = Arc::new(AtomicBool::new(false));
+        let whip = FeedbackTarget::whip(true, &keyframe);
+        let target = FeedbackTarget::Viewer(std::sync::Weak::new(), "test".into(), 1);
+        let nack =
+            || Box::new(TransportLayerNack { nacks: vec![NackPair::new(1)], ..Default::default() });
+        let began = Instant::now();
+        handle_feedback(&[nack()], &reports, None, None);
+        handle_feedback(&[nack()], &reports, whip.as_ref(), None);
+        handle_feedback(&[Box::new(TransportLayerNack::default())], &reports, Some(&target), None);
+        assert!(reports.lock().unwrap().last_nack.is_none());
+        handle_feedback(&[nack()], &reports, Some(&target), None);
+        assert!(reports.lock().unwrap().last_nack.is_some_and(|at| at >= began));
+        assert!(!keyframe.load(Ordering::Acquire));
     }
 
     #[test]

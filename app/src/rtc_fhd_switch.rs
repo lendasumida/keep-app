@@ -625,6 +625,17 @@ impl PeerVideo {
             })
     }
 
+    fn holds_light_for_repair(&self) -> bool {
+        self.lab.mode == LabMode::Rtp
+            && !self.lab.warm_rtp
+            && !self.paused
+            && self.profile == Light
+            // Até o primeiro IDR entrar na fila, a vaga está em committed.
+            // Bytes residuais em voo, sozinhos, não concedem outra chave.
+            && self.reserved.max(self.committed) > 0
+            && self.grant[1] > 0
+    }
+
     fn standby_active(&self, host: &Host) -> bool {
         self.lab.warm_rtp
             && self.profile == Light
@@ -1461,32 +1472,46 @@ impl DataWriter {
         }
     }
 
-    // Em caso de perda do primeiro IDR ou de um dos seus deltas, um
-    // único ponto de recuperação evita esperar todo o GOP do perfil leve.
-    fn second_light_key(&self, rtp: u64, light: u64) {
+    // O primeiro IDR pode cruzar com a fila do canal de dados. Reforçar
+    // uma vez e só pedir outra chave se este receptor apontar perda.
+    fn repair_light_keys(&self, rtp: u64, light: u64, started: Instant) {
         let host = self.host.clone();
         let id = self.id.clone();
         let generation = self.generation;
         let epoch = self.epoch;
         tokio::spawn(async move {
-            sleep(Duration::from_millis(80)).await;
-            let Some(host) = host.upgrade() else { return };
-            let peers = host.lock();
-            if peers
-                .get(&id)
-                .filter(|p| p.generation == generation && p.connected())
-                .and_then(|p| p.video.as_ref())
-                .is_some_and(|v| {
+            for (delay, conditional) in [(95, false), (195, true)] {
+                tokio::time::sleep_until((started + Duration::from_millis(delay)).into()).await;
+                let Some(host) = host.upgrade() else { return };
+                let peers = host.lock();
+                let Some(peer) =
+                    peers.get(&id).filter(|p| p.generation == generation && p.connected())
+                else {
+                    return;
+                };
+                if !peer.video.as_ref().is_some_and(|v| {
                     v.lab.epoch == epoch
                         && v.epoch.load(Ordering::Acquire) == rtp
                         && host.light_generation.load(Ordering::Acquire) == light
+                        && v.holds_light_for_repair()
                         && v.can_request(Light)
-                        && v.lab.mode == LabMode::Rtp
-                        && !v.paused
-                        && v.profile == Light
-                })
-            {
-                host.request_keyframe(Light);
+                }) {
+                    return;
+                }
+                let nack = peer.reports.lock().unwrap_or_else(|e| e.into_inner()).last_nack;
+                let now = Instant::now();
+                if reinforce_due(started, now, conditional, nack) {
+                    host.light_repair.request(now, light);
+                    #[cfg(test)]
+                    route_trace(
+                        generation,
+                        Some(epoch),
+                        None,
+                        "light-repair",
+                        None,
+                        if conditional { "nack" } else { "reinforce" },
+                    );
+                }
             }
         });
     }
@@ -1556,13 +1581,13 @@ impl DataWriter {
                     {
                         let v = peers.get_mut(&self.id).unwrap().video.as_mut().unwrap();
                         v.resume_video(Light);
-                        host.request_keyframe(Light);
                         if self.overlap && matches!(v.lab.reason, Some("lag" | "stall")) {
-                            self.second_light_key(
-                                v.epoch.load(Ordering::Acquire),
-                                host.light_generation.load(Ordering::Acquire),
-                            );
+                            let light = host.light_generation.load(Ordering::Acquire);
+                            let started = Instant::now();
+                            host.light_repair.request(started, light);
+                            self.repair_light_keys(v.epoch.load(Ordering::Acquire), light, started);
                         }
+                        host.request_keyframe(Light);
                     } else {
                         peers.get_mut(&self.id).unwrap().video.as_mut().unwrap().pause_video();
                     }
@@ -1574,6 +1599,11 @@ impl DataWriter {
         }
         true
     }
+}
+
+fn reinforce_due(started: Instant, now: Instant, conditional: bool, nack: Option<Instant>) -> bool {
+    now.saturating_duration_since(started) <= Duration::from_millis(280)
+        && (!conditional || nack.is_some_and(|at| at >= started))
 }
 
 #[cfg(test)]
@@ -1856,4 +1886,44 @@ fn fhd_switch_factory_bitrate_only_keeps_both_copies_with_combined_evidence() {
     assert!(v.reserve_standby(spare, true, now));
     assert!(!v.reserve_standby(spare, true, now + Duration::from_millis(100)));
     assert!(!v.reserve_standby(DataBudget { aggregate: 9999, ..spare }, true, now));
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_reinforces_only_a_recent_return_and_requires_feedback_for_a_third_key() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    assert!(reinforce_due(start, at(95), false, None));
+    assert!(!reinforce_due(start, at(195), true, None));
+    assert!(!reinforce_due(start, at(195), true, Some(start - Duration::from_millis(1))));
+    assert!(reinforce_due(start, at(195), true, Some(at(115))));
+    assert!(!reinforce_due(start, at(281), true, Some(at(240))));
+    assert!(!reinforce_due(start, at(281), false, None));
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_reinforces_a_committed_light_copy_before_its_first_successful_key() {
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let mut v = PeerVideo::new(tx);
+    v.paused = false;
+    v.profile = Light;
+    v.grant[1] = 1_500;
+    v.invalidate();
+    v.committed = 1_500;
+    assert!(v.needs_keyframe && v.reserved == 0);
+    assert!(v.holds_light_for_repair());
+    v.committed = 0;
+    v.in_flight = 1_500;
+    assert!(!v.holds_light_for_repair());
+    v.reserved = 1_500;
+    assert!(v.holds_light_for_repair());
+    v.grant[1] = 0;
+    assert!(!v.holds_light_for_repair());
+    v.grant[1] = 1_500;
+    v.profile = Main;
+    assert!(!v.holds_light_for_repair());
+    v.profile = Light;
+    v.pause_video();
+    assert!(!v.holds_light_for_repair());
 }

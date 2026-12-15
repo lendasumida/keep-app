@@ -360,7 +360,12 @@ impl Encoding {
         if self.encoder.bitrate_kbps() != bitrate {
             self.encoder.set_bitrate(bitrate)?;
         }
-        if self.keyframes.take(Instant::now(), &control.keyframe_wanted) {
+        if self.keyframes.take_light(
+            Instant::now(),
+            &control.keyframe_wanted,
+            &control.repair,
+            image.generation,
+        ) {
             log::debug!("Light: pedido de IDR ao encoder");
             self.encoder.force_keyframe();
         }
