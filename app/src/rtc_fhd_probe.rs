@@ -91,6 +91,12 @@ struct Reading {
     quiet_us: Option<u32>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AfterTimeout {
+    WaitForReport,
+    SkipSlot,
+}
+
 #[derive(Default)]
 struct Samples {
     video: u32,
@@ -123,15 +129,21 @@ impl Samples {
         now: Instant,
         lease: Instant,
         expires: Instant,
-    ) -> Check<()> {
+    ) -> Check<AfterTimeout> {
         if now >= lease {
             return Err(Outcome::Revoked);
         }
-        if duration != 100 || !started || now >= expires {
+        if !started || now >= expires {
             return Err(Outcome::Unknown);
         }
-        self.partial_step = true;
-        Ok(())
+        match duration {
+            100 => {
+                self.partial_step = true;
+                Ok(AfterTimeout::WaitForReport)
+            }
+            2000 => Ok(AfterTimeout::SkipSlot),
+            _ => Err(Outcome::Unknown),
+        }
     }
 
     fn admit_step(&self, kbps: u32, queued: usize) -> Check<()> {
@@ -865,8 +877,13 @@ impl Attempt {
                         #[cfg(test)]
                         route_trace(self.generation,None,Some(round),"probe-timeout",Some(self.cost.0),
                             &format!("kbps={kbps} slot={slot}"));
-                        samples.short_write(duration,first_write.is_some(),Instant::now(),lease,expires.min(end))?;
-                        complete=true;
+                        // Nunca compensar a parcela expirada. O custo permanece cobrado
+                        // e só as escritas concluídas entram em sent e nos dois pisos.
+                        match samples.short_write(duration,first_write.is_some(),Instant::now(),lease,expires.min(end))? {
+                            AfterTimeout::WaitForReport => complete=true,
+                            AfterTimeout::SkipSlot if can_still_confirm(total,slot,sent[usize::from(slot/200)]) => {},
+                            AfterTimeout::SkipSlot => return Err(Outcome::Unknown),
+                        }
                         continue;
                     };
                     let count=write_result.map_err(|_|Outcome::Unknown)?;
@@ -939,6 +956,16 @@ fn paced_ticks(start: Instant, count: u16) -> mpsc::Receiver<u16> {
         }
     });
     rx
+}
+
+fn can_still_confirm(total: u32, slot: u16, offered: u32) -> bool {
+    // Mesma divisão inteira que a do emissor, em duas janelas de 200 parcelas.
+    if slot >= 400 {
+        return false;
+    }
+    let split = |index: u16| u64::from(total) * u64::from(index) / 400;
+    let remaining = split(if slot < 200 { 200 } else { 400 }) - split(slot + 1);
+    (u64::from(offered) + remaining) * 200 >= u64::from(total) * 95
 }
 
 fn exposed(total: u32, duration: u16, sent: [u32; 2]) -> bool {

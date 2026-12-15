@@ -573,7 +573,7 @@ fn fhd_probe_a_timed_out_ramp_write_can_only_warm_the_same_step() {
     let later = now + Duration::from_millis(100);
     let mut s = Samples::default();
     assert_eq!(s.short_write(100, false, now, later, later), Err(Outcome::Unknown));
-    assert_eq!(s.short_write(2000, true, now, later, later), Err(Outcome::Unknown));
+    assert_eq!(s.short_write(2000, false, now, later, later), Err(Outcome::Unknown));
     assert_eq!(s.short_write(100, true, now, later, now), Err(Outcome::Unknown));
     assert_eq!(s.short_write(100, true, now, now, later), Err(Outcome::Revoked));
     s.short_write(100, true, now, later, later).unwrap();
@@ -583,6 +583,32 @@ fn fhd_probe_a_timed_out_ramp_write_can_only_warm_the_same_step() {
     s.next_step();
     s.bytes = 48_000;
     assert_eq!(s.admit_step(4000, 0), Ok(()));
+}
+
+#[test]
+fn fhd_probe_skips_only_expired_confirmation_slots_and_credits_no_missing_bytes() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(10);
+    let mut s = Samples::default();
+    assert_eq!(s.short_write(2000, true, now, later, later), Ok(AfterTimeout::SkipSlot));
+    assert!(!s.partial_step);
+    assert_eq!(s.short_write(2000, true, now, now, later), Err(Outcome::Revoked));
+    assert_eq!(s.short_write(2000, true, now, later, now), Err(Outcome::Unknown));
+    assert_eq!(s.short_write(2000, false, now, later, later), Err(Outcome::Unknown));
+    assert_eq!(s.short_write(100, true, now, later, later), Ok(AfterTimeout::WaitForReport));
+    assert!(s.partial_step);
+    // Parcela de índice 23 perdida após uma primeira escrita válida a 9072 kbps.
+    const TOTAL: u32 = 2_268_000;
+    const SLOT: u32 = TOTAL / 400;
+    for base in [0, 200] {
+        assert!(can_still_confirm(TOTAL, base + 23, 23 * SLOT));
+        assert!(can_still_confirm(TOTAL, base + 23, 14 * SLOT));
+        assert!(!can_still_confirm(TOTAL, base + 23, 13 * SLOT));
+        assert!(can_still_confirm(TOTAL, base + 199, 190 * SLOT));
+        assert!(!can_still_confirm(TOTAL, base + 199, 190 * SLOT - 1));
+    }
+    assert_eq!(s.finish_slots(TOTAL, 2000, [200 * SLOT, 190 * SLOT]), Ok(()));
+    assert_eq!(s.finish_slots(TOTAL, 2000, [189 * SLOT, 200 * SLOT]), Err(Outcome::Unknown));
 }
 
 #[test]
