@@ -121,6 +121,7 @@ struct Flight {
     last: Option<Instant>,
     // Piso, quantidade antes do primeiro fragmento e escrita completa da mesma AU.
     previous: Option<(usize, usize, usize)>,
+    partial_growth: Option<usize>,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum FlightAction {
@@ -150,6 +151,7 @@ impl Flight {
                 || bytes <= self.baseline.saturating_add(normal / 2);
             if progress >= at && progress <= now && drained {
                 self.previous = None;
+                self.partial_growth = None;
                 self.rising = None;
                 *hold = None;
                 return FlightAction::Send;
@@ -173,6 +175,7 @@ impl Flight {
         let spacing = self.last.map(|at| now.saturating_duration_since(at));
         let previous = self.previous.take();
         if spacing.is_some_and(|gap| gap < Duration::from_millis(10)) {
+            self.partial_growth = None;
             return false;
         }
         self.last = Some(now);
@@ -181,6 +184,27 @@ impl Flight {
         // de capacidade ainda drena parte dela. Exigir uma escrita normal,
         // crescimento por dois quadros e atraso na confirmação de desenho.
         let typical = kbps as usize * 1000 / 480;
+        // Duas escritas regulares com drenagem parcial são um aviso
+        // anterior à fila cheia. Uma rajada sem nenhum crédito, um IDR ou
+        // um intervalo de captura irregular não compõem esta evidência.
+        let prior_growth = self.partial_growth.take();
+        if self.frames >= 30
+            && spacing.is_some_and(|d| d <= Duration::from_millis(27))
+            && let Some((base, prior, written)) = previous
+            && written > 0
+            && (typical * 3 / 4..=typical * 5 / 4).contains(&written)
+        {
+            let growth = bytes.saturating_sub(prior);
+            if (written / 8..written - written / 64).contains(&growth) {
+                if since_ack >= Duration::from_millis(35)
+                    && bytes >= base.saturating_add(typical * 5 / 4)
+                    && prior_growth.is_some_and(|last| last + growth >= typical * 2 / 3)
+                {
+                    return true;
+                }
+                self.partial_growth = Some(growth);
+            }
+        }
         // Um atraso isolado na confirmação pode coincidir com a entrega
         // parcial de uma AU em ritmo normal. Exigir mais de três períodos
         // sem progresso aqui. A fila crescente abaixo permanece independente.
@@ -1965,6 +1989,45 @@ fn fhd_switch_detects_a_partial_drain_only_after_a_normal_confirmed_write() {
             ),
             stop,
             "sent {sent}, dt {dt}, idle {idle}, queue {queue}"
+        );
+    }
+}
+
+#[test]
+fn fhd_switch_repeated_partial_drain_protects_a_stalled_subscriber_before_a_third_write() {
+    let start = Instant::now();
+    for (age, first, second, interval, sent, expect) in [
+        (46, 8000, 13000, 16, 16696, true),
+        (35, 8000, 13000, 12, 16696, true),
+        (34, 8000, 13000, 16, 16696, false),
+        (46, 8000, 13000, 31, 16696, false),
+        (46, 8000, 13000, 16, 58000, false),
+        (46, 8000, 13000, 16, 0, false),
+        (46, 0, 13000, 16, 16696, false),
+        (46, 8000, 0, 16, 16696, false),
+        (46, 16696, 13000, 16, 16696, false),
+    ] {
+        let mut flight = Flight { baseline: 109000, frames: 300, ..Default::default() };
+        let mut hold = None;
+        for (dt, queue, idle) in [(0, 119000, 15), (16, 119000 + first, 31)] {
+            let now = start + Duration::from_millis(dt);
+            assert_eq!(
+                flight.admission(&mut hold, now, queue, 8000, now - Duration::from_millis(idle)),
+                FlightAction::Send
+            );
+            flight.committed(sent);
+        }
+        let now = start + Duration::from_millis(16 + interval);
+        assert_eq!(
+            flight.admission(
+                &mut hold,
+                now,
+                119000 + first + second,
+                8000,
+                now - Duration::from_millis(age)
+            ),
+            if expect { FlightAction::Hold } else { FlightAction::Send },
+            "age={age}, first={first}, second={second}, interval={interval}, sent={sent}"
         );
     }
 }
