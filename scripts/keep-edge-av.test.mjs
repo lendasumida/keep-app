@@ -13,8 +13,10 @@ function receiver(options={},globals={}) {
   const runtime=vm.createContext({location:{origin:'https://keep.test'},
     document:{hidden:false,createElement:()=>({getContext:()=>scratch})},
     performance:{now:()=>now},setTimeout,clearTimeout,...globals})
-  const install=vm.runInContext('('+edge.installEdgeAv.toString()+')',runtime)
-  const installed=install({enabled:true,references,...options})
+  const page={evaluate(fn,args){
+    return vm.runInContext('('+fn.toString()+')',runtime)(args)
+  }}
+  const installed=edge.installEdgeAv(page,{enabled:true,references,...options})
   return {installed,meter:runtime.keepEdgeAv,at:ms=>{now=ms},runtime}
 }
 
@@ -123,7 +125,7 @@ test('calibração pelo pipe conserva só respostas da rodada, com tempos QPC v�
 
 // Substitutos sem saída ou API de captura. Exercitam o vínculo da faixa, os
 // limites do relógio e a tradução dos eventos gerados no worklet.
-function audioReceiver(options={},unsupported=false) {
+function audioReceiver(options={},unsupported=false,load=async()=>{}) {
   const track={kind:'audio',readyState:'live',id:'private-track'}
   const stream={getAudioTracks:()=>[track]},pc={getReceivers:()=>[{track}]}
   let node,ctx
@@ -132,7 +134,7 @@ function audioReceiver(options={},unsupported=false) {
     currentTime=3
     destination={}
     sampleRate=48000
-    audioWorklet={addModule:async()=>{}}
+    audioWorklet={addModule:async url=>{loaded.push(url);await load(url)}}
     constructor(args){this.target=args.sinkId;ctx=this}
     get sinkId(){return unsupported?'':this.target??''}
     getOutputTimestamp(){return {contextTime:3,performanceTime:3000}}
@@ -145,9 +147,49 @@ function audioReceiver(options={},unsupported=false) {
     disconnect(){}
     port={postMessage:({type})=>{if (type==='finish') node.port.onmessage({data:{type:'done'}})}}
   }
-  const r=receiver(options,{AudioContext:Context,AudioWorkletNode:Node,MediaStream:class {}})
-  return {...r,stream,pc,track,get ctx(){return ctx},emit:data=>node.port.onmessage({data})}
+  const loaded=[],revoked=[],blobs=[]
+  const URL={
+    createObjectURL(blob){blobs.push(blob);return 'blob:https://keep.test/owned'},
+    revokeObjectURL(url){revoked.push(url)}
+  }
+  const r=receiver(options,{AudioContext:Context,AudioWorkletNode:Node,MediaStream:class {},Blob,URL})
+  return {...r,stream,pc,track,loaded,revoked,blobs,get ctx(){return ctx},emit:data=>node.port.onmessage({data})}
 }
+
+test('o módulo fixo usa só um Blob local e revoga sua URL inclusive quando o carregamento falha',async()=>{
+  const expected=readFileSync(new URL('./keep-fhd-worklet.mjs',import.meta.url),'utf8')
+  for(const reject of [false,true]){
+    const r=audioReceiver({},false,async()=>{if(reject) throw Error('falha de carregamento')})
+    assert.equal(await r.meter.attach(r.pc,r.stream),!reject)
+    assert.deepEqual(r.loaded,['blob:https://keep.test/owned'])
+    assert.deepEqual(r.revoked,r.loaded)
+    assert.equal(r.blobs.length,1)
+    assert.equal(r.blobs[0].type,'text/javascript')
+    assert.equal(await r.blobs[0].text(),expected)
+    if(reject){
+      assert.equal(r.ctx.state,'closed')
+      assert.equal(r.meter.snapshot().failure,'audio')
+    }
+    await r.meter.finish()
+    assert.equal(r.revoked.length,1)
+  }
+})
+
+test('o prazo de carregamento também revoga o Blob e encerra o contexto mudo',async()=>{
+  const r=audioReceiver({},false,()=>new Promise(()=>{}))
+  r.runtime.setTimeout=reject=>queueMicrotask(reject)
+  assert.equal(await r.meter.attach(r.pc,r.stream),false)
+  assert.deepEqual(r.revoked,['blob:https://keep.test/owned'])
+  assert.equal(r.ctx.state,'closed')
+  assert.equal(r.meter.snapshot().attached,false)
+})
+
+test('o instalador não aceita código nem endereço do chamador',()=>{
+  for (const key of ['source','worklet','workletSource','workletUrl']) {
+    assert.equal(receiver({[key]:'globalThis.runTest=true'}).installed,false)
+  }
+  assert.equal(receiver({workletUrl:'/keep-fhd-worklet.mjs'}).installed,false)
+})
 
 test('receptor recusa faixa avulsa, origens ambíguas e saída silenciosa indisponível',async()=>{
   for (const foreign of [[],[{}],[{},{}],[{kind:'audio',readyState:'live'}]]) {

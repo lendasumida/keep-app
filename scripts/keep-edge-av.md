@@ -1,19 +1,19 @@
 # Receptor A/V da bancada local
 
-O módulo `keep-edge-av.cjs` é exclusivo do teste com o gerador de janela e áudio. A importação não inicia mídia. O teste unitário `node --test scripts/keep-edge-av.test.mjs` usa apenas vetores em memória e APIs simuladas.
+O módulo `keep-edge-av.cjs` é usado na bancada com o gerador de janela e no piloto interno de Opus. A importação não inicia mídia. O teste unitário `node --test scripts/keep-edge-av.test.mjs` usa apenas vetores em memória e APIs simuladas.
 
 ## Integração no controlador
 
 1. Na sessão reservada do gerador, programe na origem os IDs inclusivos das três janelas. Um exemplo de `references` é `[[1,60],[61,120],[121,180]]`. A mesma programação deve chegar ao navegador antes da recepção. Preserve uma página e um receptor por coleta.
-2. Sirva `/keep-fhd-worklet.mjs` como JavaScript somente em `https://keep.test`. Exponha na página a função assíncrona `keepAvClock`. Ela deve encaminhar o pedido pelo pipe privado do teste para o transmissor e resolver com a resposta do mesmo receptor e rodada.
+2. O instalador lê o módulo local `keep-fhd-worklet.mjs` e cria uma URL de Blob temporária na página isolada em `https://keep.test`. O Edge pode consultar um módulo de áudio por uma via que ignora a interceptação HTTP do teste. Exponha na página a função assíncrona `keepAvClock`. Ela deve encaminhar o pedido pelo pipe privado do teste para o transmissor e resolver com a resposta do mesmo receptor e rodada.
 3. Em Node, carregue e instale o receptor somente quando a medição estiver habilitada.
 
 ```js
 const {installEdgeAv, aggregateEdgeAv} = require('./keep-edge-av.cjs')
-const installed = await page.evaluate(installEdgeAv, {enabled: true, physicalOutput: false, references})
+const installed = await installEdgeAv(page, {enabled: true, physicalOutput: false, references})
 ```
 
-O retorno `false` indica que o receptor não foi instalado. Sem ativação, preserve a execução original com Opus silencioso. A bancada inicia o Edge com `--mute-audio`, mantém os elementos de vídeo mudos e usa um grafo Web Audio a 48 kHz em memória. O receptor recusa `physicalOutput: true`, `deviceId` e opções de seleção de saída. Ele exige a confirmação de `sinkId.type === 'none'` e encerra o grafo se a perder. O worklet preenche os canais de saída com zeros. A bancada mantém o volume do sistema intacto.
+O retorno `false` indica que o receptor não foi instalado. Sem ativação, preserve a execução original com Opus silencioso. A bancada inicia o Edge com `--mute-audio`, mantém os elementos de vídeo mudos e usa um grafo Web Audio a 48 kHz em memória. O receptor recusa `physicalOutput: true`, `deviceId` e opções de seleção de saída. Ele exige a confirmação de `sinkId.type === 'none'` e encerra o grafo se a perder. O worklet preenche os canais de saída com zeros. A bancada mantém o volume do sistema intacto. Antes de armar o gerador, exige que a contagem de amostras avance nos dois receptores durante o aquecimento.
 
 Na execução real autorizada, o gerador de teste emite uma portadora contínua de 375 Hz com pico 0,003 durante três minutos. A ela somam-se os 180 pulsos FSK de 72 ms com pico 0,025. O pico combinado máximo é 0,028. Apenas o gerador emite som. A execução exige o teste explícito e as três opções `KEEP_TEST_AV=1`, `KEEP_TEST_AV_TONES=1` e `KEEP_TEST_AV_PILOT=1`.
 

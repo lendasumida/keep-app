@@ -150,7 +150,7 @@ async function measure({ views, rpc, network, write, pause, now, aggregate }) {
   // live. Include the entire visible startup in the continuity/flash totals.
   const expires = now() + 45000;
   const join = await snapshots();
-  let previous = join, ready = 0;
+  let previous = join, warmup = join, ready = 0;
   while (ready < 4) {
     if (now() >= expires) throw Error("startup");
     await pause(250);
@@ -159,9 +159,13 @@ async function measure({ views, rpc, network, write, pause, now, aggregate }) {
       row.av.inputFrames > 0 && row.proofs > 0 && row.audio > previous[i].audio &&
       (light(i) ? selectsLight(row, previous[i]) :
         profileMatches(false, row) && row.acks > previous[i].acks));
+    if (stable && !ready) warmup = rows;
     ready = stable ? ready + 1 : 0;
     previous = rows;
   }
+  // Verify that each silent worklet is still consuming its track. The
+  // browser batches several render quanta, independently of our snapshots.
+  if (!previous.every((row, i) => row.av.inputFrames > warmup[i].av.inputFrames)) throw Error("receiver");
   await calibrate();
   const arm = await rpc.ask({ type: "av_arm" });
   const lead = (arm.startQpcUs - arm.sendQpcUs) / 1000;
@@ -240,19 +244,15 @@ async function run() {
     if (!authorized(process.env, init)) throw Error("authorization");
     const shared = require("./keep-edge-route.cjs");
     const { installEdgeAv, aggregateEdgeAv } = require("./keep-edge-av.cjs");
-    const worklet = require("node:fs").readFileSync(require.resolve("./keep-fhd-worklet.mjs"), "utf8");
     write = shared.write;
     rpc = requests(write);
     const install = async (page, name) => {
-      // A later handler takes precedence over the shared page's deny-by-default route.
-      await page.context().route("https://keep.test/keep-fhd-worklet.mjs", route =>
-        route.fulfill({ contentType: "text/javascript", body: worklet }));
       await page.exposeFunction("keepAvClock", request => {
         if (request?.type !== "av_clock" || !Number.isSafeInteger(request.nonce) ||
             request.nonce < 1 || request.nonce > 12) throw Error("clock-probe");
         return rpc.ask({ type: "av_clock", name, nonce: request.nonce });
       });
-      const ok = await page.evaluate(installEdgeAv, receiverOptions);
+      const ok = await installEdgeAv(page, receiverOptions);
       if (!ok) throw Error("install");
     };
     browser = await shared.chromium.launch(browserOptions(process.env));
@@ -370,6 +370,24 @@ function selfTest() {
     }
     return { source, receiver };
   }
+
+  test("the source stays silent if either receiver stops processing before arming", async () => {
+    for (const stalled of [0, 1]) {
+      let now = 100, arms = 0;
+      const views = [0, 1].map(i => ({
+        async snapshot() {
+          return { at: now, media: [], state: "connected", muted: true, attached: true,
+            av: { attached: true, inputFrames: i === stalled ? (now === 100 ? 0 : 128) : now * 48 },
+            canvas: true, width: 1920, height: 1080, proofs: now, audio: now, acks: now };
+        },
+        async calibrate() { return { samples: 6 }; }
+      }));
+      const rpc = { ask() { arms++; throw Error("armed"); } };
+      await assert.rejects(measure({ views, rpc, write() {}, pause: ms => { now += ms; },
+        now: () => now }), /receiver/);
+      assert.equal(arms, 0);
+    }
+  });
 
   test("three 60 s windows, two calibrations per viewer and one protected lifetime", async () => {
     for (const [limited, repeated] of [[false, false], [true, false], [false, true]]) {

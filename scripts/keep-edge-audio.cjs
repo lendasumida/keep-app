@@ -114,17 +114,14 @@ async function summarizePilot(receiver, before, after, completed, cold) {
 function createPilot(env) {
   if (env.KEEP_TEST_AUDIO_PILOT !== "1" || env.KEEP_TEST_STUN === "1") throw Error("invalid-test-audio-pilot");
   const { installEdgeAv } = require("./keep-edge-av.cjs");
-  const worklet = require("node:fs").readFileSync(require.resolve("./keep-fhd-worklet.mjs"), "utf8");
   let first, last, cold;
   const counters = rows => rows.map(({ attached, muted, at, audio, packetsLost, concealedSamples }) =>
     ({ attached, muted, at, audio, packetsLost, concealedSamples }));
   return {
     async install(page) {
-      await page.context().route("https://keep.test/keep-fhd-worklet.mjs", route =>
-        route.fulfill({ contentType: "text/javascript", body: worklet }));
       // Reuse the A/V receiver's accepted ID range and silent sink guards.
       // No markers are generated, observed or credited in this audio-only test.
-      const ok = await page.evaluate(installEdgeAv, { enabled: true, physicalOutput: false,
+      const ok = await installEdgeAv(page, { enabled: true, physicalOutput: false,
         references: [[1, 60], [61, 120], [121, 180]] });
       if (!ok) throw Error("invalid-test-audio-pilot");
     },

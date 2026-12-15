@@ -1,12 +1,16 @@
 "use strict";
 
+// O arquivo local é fixo. As opções do ensaio não selecionam código nem URL.
+function installEdgeAv(page, options) {
+  const worklet = require("node:fs").readFileSync(require.resolve("./keep-fhd-worklet.mjs"), "utf8");
+  return page.evaluate(installReceiver, { options, worklet });
+}
+
 // Serializada por page.evaluate. Não pode depender do escopo do Node.
-function installEdgeAv(options) {
-  const workletUrl = "/keep-fhd-worklet.mjs";
+function installReceiver({options, worklet}) {
   if (options?.enabled !== true || globalThis.location?.origin !== "https://keep.test" ||
-      globalThis.keepEdgeAv || (options.workletUrl !== undefined && options.workletUrl !== workletUrl) ||
-      (options.physicalOutput !== undefined && options.physicalOutput !== false) ||
-      Object.keys(options).some(k => !["enabled", "references", "workletUrl", "physicalOutput"].includes(k))) return false;
+      globalThis.keepEdgeAv || (options.physicalOutput !== undefined && options.physicalOutput !== false) ||
+      Object.keys(options).some(k => !["enabled", "references", "physicalOutput"].includes(k))) return false;
   const ranges = options.references;
   const id = n => Number.isInteger(n) && n >= 1 && n <= 511;
   if (!Array.isArray(ranges) || ranges.length !== 3 || ![...ranges].every((r, i) =>
@@ -176,7 +180,13 @@ function installEdgeAv(options) {
         await closeAudio();
         return fail("sink");
       }
-      await bounded(ctx.audioWorklet.addModule(workletUrl));
+      // No Edge, o carregador do worklet pode ignorar a interceptação da página.
+      const url = URL.createObjectURL(new Blob([worklet], {type: "text/javascript"}));
+      try {
+        await bounded(ctx.audioWorklet.addModule(url));
+      } finally {
+        URL.revokeObjectURL(url);
+      }
       if (data.failure || !checkSink()) return false;
       if (ctx.state !== "running") await bounded(ctx.resume());
       if (data.failure || !checkSink()) return false;

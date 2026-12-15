@@ -23,6 +23,22 @@ function entry(env, launch = true) {
   return { launches, messages, route: target.exports };
 }
 
+test("synthetic observation uses the fixed local module without a network route", async () => {
+  const watcher = pilot.createPilot({ KEEP_TEST_AUDIO_PILOT: "1" });
+  const source = fs.readFileSync(require.resolve("./keep-fhd-worklet.mjs"), "utf8");
+  let calls = 0;
+  const page = { evaluate(fn, params) {
+    calls++;
+    assert.equal(params.worklet, source);
+    assert.equal(params.options.physicalOutput, false);
+    assert.equal(params.options.enabled, true);
+    return true;
+  } };
+  await watcher.install(page);
+  assert.equal(calls, 1);
+  await assert.rejects(watcher.install({ evaluate: async () => false }), /invalid-test-audio-pilot/);
+});
+
 function graph(changes = {}) {
   // 3 s at 48 kHz. The first 50 ms precede actual playout.
   return {
