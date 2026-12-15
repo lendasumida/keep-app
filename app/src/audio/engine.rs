@@ -335,14 +335,14 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
 /// o que deveria ficar fora.
 fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKind, String> {
     let Some(exe) = exe else {
-        return Err("Escolha qual app deixar de fora. O som do computador não está sendo \
-                    transmitido até haver um app válido escolhido."
+        return Err("Escolha qual app deixar de fora. O som do computador só volta a ser \
+                    transmitido depois dessa escolha."
             .to_owned());
     };
     let Some(processes) = processes else {
         return Err("Não foi possível conferir os programas abertos. O som do computador não \
-                    está sendo transmitido, para o app deixado de fora não vazar. Ele volta quando for \
-                    possível conferir de novo."
+                    está sendo transmitido, para o app deixado de fora não vazar. O som do computador volta quando for \
+                    possível conferir os programas abertos de novo."
             .to_owned());
     };
     let roots = sessions::root_pids(processes, exe);
@@ -354,7 +354,8 @@ fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKin
     sessions::covering_root(processes, &roots).map(CaptureKind::AllExcept).ok_or_else(|| {
         format!(
             "{} está aberto mais de uma vez, e o Windows só deixa uma cópia de fora. O som do \
-             computador não está sendo transmitido; feche as outras cópias para ele voltar.",
+             computador não está sendo transmitido; ele volta quando só uma cópia ficar aberta: feche as \
+             outras ou reabra o app.",
             AudioApp::display_name(exe)
         )
     })
@@ -706,6 +707,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn each_blocked_reason_says_what_brings_the_computer_sound_back() {
+        let selection = |except: Option<&str>| AudioSelection {
+            mode: AudioMode::SystemExcept,
+            except: except.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut twice = processes();
+        twice.push(Process { pid: 30, parent: 1, exe: "discord.exe".into() });
+        let choose = (
+            "Escolha qual app deixar de fora.",
+            "só volta a ser transmitido depois dessa escolha.",
+        );
+        let listing = (
+            "Não foi possível conferir os programas abertos.",
+            "O som do computador volta quando for possível conferir os programas abertos de novo.",
+        );
+        let copies = (
+            "Discord está aberto mais de uma vez",
+            "ele volta quando só uma cópia ficar aberta: feche as outras ou reabra o app.",
+        );
+        let cases = [
+            (plan(&selection(None), Some(&processes())), choose),
+            (plan(&selection(Some("  ")), None), choose),
+            (plan(&selection(Some("discord.exe")), None), listing),
+            (plan(&selection(Some("discord.exe")), Some(&twice)), copies),
+        ];
+        for (plan, (start, resume)) in cases {
+            let reason = plan.blocked.unwrap();
+            assert!(reason.starts_with(start), "{reason}");
+            assert!(reason.contains(resume), "{reason}");
+            assert!(reason.contains("O som do computador"), "{reason}");
+            assert!(reason.chars().count() + 30 < 255, "{reason}");
+        }
+    }
+
+    #[test]
+    fn blocking_and_resuming_the_exclusion_drops_the_old_system_audio() {
+        let valid = AudioSelection {
+            mode: AudioMode::SystemExcept,
+            except: Some("discord.exe".into()),
+            ..Default::default()
+        };
+        let missing = AudioSelection { except: None, ..valid.clone() };
+        let list = processes();
+        let alive = || [CaptureKind::AllExcept(20)].into_iter();
+        // O plano bloqueado deixa de querer a captura em andamento: o motor a revoga e
+        // limpa a fila dela (`revoke` e `buffer.clear()` em `run`).
+        let kept = plan(&valid, Some(&list)).available_captures(alive(), &list);
+        assert!(kept.contains(&CaptureKind::AllExcept(20)));
+        assert!(plan(&missing, Some(&list)).available_captures(alive(), &list).is_empty());
+
+        let source = Arc::new(SourceBuffer::default());
+        let sources = Mutex::new(PublishedSources::new(
+            &valid,
+            vec![(CaptureKind::AllExcept(20), source.clone())],
+        ));
+        let mut selection = Mutex::new(valid.clone());
+        let mut mix = Mix::default();
+        let mut draw = |current: &AudioSelection| {
+            *selection.get_mut().unwrap() = current.clone();
+            mix.frame(&sources, &selection).to_vec()
+        };
+        source.push(&[0.25; FRAME_LEN * 2]);
+        assert!(draw(&valid).iter().all(|&s| s == 0.25));
+        // Bloqueado: o som que sobrou na fila é descartado, não tocado.
+        source.push(&[0.5; FRAME_LEN * 2]);
+        assert!(draw(&missing).iter().all(|&s| s == 0.0));
+        let mut left = [0.0; FRAME_LEN];
+        source.mix_into(&mut left);
+        assert!(left.iter().all(|&s| s == 0.0), "ainda há áudio antigo na fila");
+        // Reativado: o que entrou durante o bloqueio não aparece; só o som novo.
+        source.push(&[0.5; FRAME_LEN * 2]);
+        assert!(draw(&valid).iter().all(|&s| s == 0.0), "repetiu som antigo");
+        source.push(&[0.125; FRAME_LEN * 2]);
+        assert!(draw(&valid).iter().all(|&s| s == 0.125));
     }
 
     #[test]
