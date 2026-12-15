@@ -111,6 +111,27 @@ function viewer(row, i, profile, cold) {
   return { profile, continuity, window, direct }
 }
 
+// Valores da janela do simulador de B. Não inferir cabeçalhos nem completar
+// contadores de execuções antigas com zeros. A soma de desvios tem sinal.
+const trafficKeys = ['sentBytes', 'sentPackets', 'sentWireBytes']
+const packetKinds = ['audio', 'video', 'data', 'other']
+const byKind = ['sent', 'offered', 'forcedLosses', 'queueLosses', 'oversizeLosses', 'held', 'reordered']
+
+function networkStats(w) {
+  if (!w) return null
+  return {
+    ...pick(w, ['elapsedMs', 'admittedKbps', 'sentKbps', 'limitedMs', 'cappedMs', 'cappedPackets',
+      ...trafficKeys, 'droppedBytes', 'propagationMs', 'jitterCount', 'jitterAbove', 'jitterBelow',
+      'uploadBytes', 'uploadOffers', 'uploadBusyBytes']),
+    jitterSumMs: Number.isFinite(w.jitterSumMs) ? w.jitterSumMs : null,
+    returnPath: pick(w.returnPath, trafficKeys),
+    ...Object.fromEntries(byKind.map(k => [k, pick(w[k], packetKinds)])),
+    config: pick(w.config, networkKeys),
+    missing: array(w.missing).filter(k => ['traffic', 'bandwidth', 'jitter', 'loss', 'reorder', 'upload', 'transport'].includes(k)),
+    complete: w.complete === true && (w.missing === undefined || Array.isArray(w.missing) && w.missing.length === 0)
+  }
+}
+
 function summarize(row, { plan, network }) {
   const phase = row.phase, cold = phase === 'limitedJoin'
   const light = cold || phase === 'light' || phase === 'loss'
@@ -122,10 +143,7 @@ function summarize(row, { plan, network }) {
     complete: row.recovery?.complete === true &&
       (row.recovery.resumeMs === null || numeric(row.recovery.resumeMs) !== null) }
   const w = row.networkWindow
-  const networkWindow = w ? { ...pick(w, ['elapsedMs', 'admittedKbps', 'sentKbps', 'limitedMs',
-    'cappedMs', 'sentBytes', 'droppedBytes', 'uploadBytes']), config: pick(w.config, networkKeys),
-    missing: array(w.missing).filter(k => ['traffic', 'bandwidth', 'jitter', 'loss', 'reorder', 'upload', 'transport'].includes(k)),
-    complete: w.complete === true && (w.missing === undefined || Array.isArray(w.missing) && w.missing.length === 0) } : null
+  const networkWindow = networkStats(w)
   const duration = plan?.durationMs(phase), pilot = !(duration >= 60000)
   const failures = array(row.failures).map(flag)
   for (const v of [A, B]) if (!(v.window.durationMs >= duration)) v.window.incomplete = true
@@ -139,7 +157,7 @@ function summarize(row, { plan, network }) {
     Boolean(network && !legacyPilot && (!networkWindow?.complete || Object.entries(network).some(([k, v]) => w.config?.[k] !== v)))
   return { phase, pilot, released, reference: row.reference === true, incomplete: legacyPilot || partial || inconclusive, inconclusive,
     failures, ...pick(row, ['transitionMs', 'peakReservedKbps', 'lost', 'playerDrops']),
-    losses: pick(row.losses, ['audio', 'video', 'data', 'other']), networkWindow, A, B }
+    losses: pick(row.losses, packetKinds), networkWindow, A, B }
 }
 
 // The in-memory pilot covers the run, including transitions. Keep it

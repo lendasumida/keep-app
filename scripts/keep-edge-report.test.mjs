@@ -63,6 +63,65 @@ test('UTF-16LE e UTF-8 preservam as falhas em referência e separam a transiçã
   }
 })
 
+test('preserva em cada janela a carga nos dois sentidos com cabeçalhos IPv4 e UDP', () => {
+  const t = trial(1, (cold, release) => {
+    Object.assign(cold.networkWindow, { sentBytes: 2800, sentPackets: 4, sentWireBytes: 2912,
+      returnPath: { sentBytes: 300, sentPackets: 2, sentWireBytes: 356 } })
+    Object.assign(release.networkWindow, { sentBytes: 11000, sentPackets: 10, sentWireBytes: 11280,
+      returnPath: { sentBytes: 500, sentPackets: 3, sentWireBytes: 584 } })
+  })
+  const [first, next] = edgeReport([t]).runs[0].phases.map(p => p.networkWindow)
+  assert.equal(first.sentBytes, 2800)
+  assert.equal(first.sentPackets, 4)
+  assert.equal(first.sentWireBytes, 2912)
+  assert.equal(first.returnPath.sentBytes, 300)
+  assert.equal(first.returnPath.sentPackets, 2)
+  assert.equal(first.returnPath.sentWireBytes, 356)
+  assert.equal(next.sentWireBytes, 11280)
+  assert.equal(next.returnPath.sentWireBytes, 584)
+})
+
+test('a variação assinada, as perdas, a reordenação e a disputa de upload sobrevivem ao resumo', () => {
+  const t = trial(2, cold => Object.assign(cold.networkWindow, {
+    propagationMs: 419, jitterCount: 8, jitterSumMs: -1.25, jitterAbove: 3, jitterBelow: 5,
+    uploadBytes: 1500, uploadOffers: 6, uploadBusyBytes: 903.25,
+    sent: { video: 3, audio: 2, data: 1, other: 2 },
+    forcedLosses: { video: 0, audio: 1, data: 2, other: 0 }, queueLosses: { video: 1 },
+    held: { data: 5 }, reordered: { video: 0, audio: 0, data: 3, other: 1 }
+  }))
+  const w = edgeReport([t]).runs[0].phases[0].networkWindow
+  assert.deepEqual([w.propagationMs, w.jitterCount, w.jitterSumMs, w.jitterAbove, w.jitterBelow], [419, 8, -1.25, 3, 5])
+  assert.deepEqual([w.uploadBytes, w.uploadOffers, w.uploadBusyBytes], [1500, 6, 903.25])
+  assert.deepEqual(w.sent, { video: 3, audio: 2, data: 1, other: 2 })
+  assert.deepEqual(w.forcedLosses, { video: 0, audio: 1, data: 2, other: 0 })
+  assert.equal(w.queueLosses.video, 1)
+  assert.equal(w.held.data, 5)
+  assert.deepEqual(w.reordered, { video: 0, audio: 0, data: 3, other: 1 })
+})
+
+test('campos de rede ausentes ou inválidos ficam desconhecidos e chaves externas não são exportadas', () => {
+  const t = trial(3, cold => Object.assign(cold.networkWindow, {
+    [secret]: 123, sentWireBytes: -2, jitterSumMs: secret, jitterCount: '4', uploadOffers: {},
+    returnPath: { [secret]: 555, sentBytes: secret, sentWireBytes: 0 },
+    forcedLosses: { [secret]: 333, video: -1, audio: secret, data: 0 },
+    reordered: { [secret]: 444, video: false, audio: [secret] }
+  }))
+  const r = edgeReport([t])
+  const [w, old] = r.runs[0].phases.map(p => p.networkWindow)
+  assert.equal(JSON.stringify(r).includes(secret), false)
+  assert.equal(w.sentWireBytes, null)
+  assert.equal(w.returnPath.sentBytes, null)
+  assert.equal(w.returnPath.sentWireBytes, 0)
+  assert.deepEqual(w.forcedLosses, { video: null, audio: null, data: 0, other: null })
+  assert.deepEqual(w.reordered, { video: null, audio: null, data: null, other: null })
+  assert.deepEqual([w.jitterSumMs, w.jitterCount, w.uploadOffers], [null, null, null])
+  assert.equal(old.sentWireBytes, null)
+  assert.equal(old.returnPath.sentWireBytes, null)
+  assert.equal(old.forcedLosses.audio, null)
+  assert.equal(old.jitterSumMs, null)
+  assert.equal(old.uploadBusyBytes, null)
+})
+
 test('não expõe caminhos, campos extras, valores livres, erros nem SHAs inválidos', () => {
   const bad = trial(1, (cold, release, meta) => {
     meta.app = secret
