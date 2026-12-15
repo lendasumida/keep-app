@@ -16,7 +16,7 @@
 // Grupos pilot preservam esses dois tempos como diagnóstico. Somente resumeMs
 // exige 60 s contínuos com decodificação e apresentação em ao menos 57 fps.
 // Um índice duplicateOf indica nova leitura do mesmo início, fora dos grupos.
-import { hostTraffic } from './keep-edge-wire.mjs'
+import { hostTraffic, hostIssues } from './keep-edge-wire.mjs'
 import { continuityVerdict, trialSummary } from './keep-fhd-metrics.mjs'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -231,12 +231,13 @@ function summarize(row, { plan, network }, previous) {
   return { phase, pilot, released, reference: row.reference === true, incomplete: legacyPilot || partial || inconclusive, inconclusive,
     failures, ...pick(row, ['transitionMs', 'peakReservedKbps', 'lost', 'playerDrops']),
     hostWire: hostTraffic(row.hostWire), phaseWire: hostTraffic(row.phaseWire),
+    wireIssues: { hostWire: hostIssues(row.hostWire), phaseWire: hostIssues(row.phaseWire) },
     losses: pick(row.losses, packetKinds), networkWindow, ...(deviceWindow && { deviceWindow }), A, B }
 }
 
 // The in-memory pilot covers the run, including transitions. Keep it
 // separate from the three-window capture and marker measurements.
-function pilotFor(blocks, role) {
+function pilotFor(blocks, role, reports) {
   const pair = blocks[0]
   const unknown = { internalOnly: true, physicalOutputVerified: false, verdict: 'inconclusivo' }
   if (blocks.length !== 1 || !Array.isArray(pair) || pair.length !== 2 ||
@@ -250,8 +251,14 @@ function pilotFor(blocks, role) {
     Number.isSafeInteger(played + gaps) && p.observedMs === (played + gaps) / 48 &&
     p.maxGapMs === 1000 * peak / 48000 && (p.gaps === 0 ? !peak && !gaps :
       peak > 0 && peak + p.gaps - 1 <= gaps && gaps <= p.gaps * peak)
+  // O contador começa na primeira linha de base e termina na última
+  // leitura. As fases seguintes já incluem a espera durante cada troca.
+  const spans = reports.map((r, i) => i ? r[role].continuity.visibleMs : r[role].window.durationMs)
+  const minimum = spans.reduce((sum, ms) => sum + ms, 0)
   const complete = valid && p.complete === true && p.uncertainAudio === false &&
     Number.isFinite(p.counterWindowMs) && p.counterWindowMs > 0 && p.observedMs >= p.counterWindowMs &&
+    Number.isFinite(minimum) && minimum > 0 && spans.every(ms => ms > 0) &&
+    minimum - p.counterWindowMs <= spans.length * minimum * Number.EPSILON &&
     p.audioPackets > 0 && count(p.audioPackets) && Number.isSafeInteger(p.packetsLost) &&
     count(p.concealedSamples) && played > 0
   const verdict = p.verdict === 'reprovado' || (valid && peak >= 4800) ? 'reprovado'
@@ -329,7 +336,7 @@ function parse({ log, metadata }, index) {
   if (broken) for (const report of reports) report.inconclusive = true
   let audioPilot
   if (params.KEEP_TEST_AUDIO_PILOT === '1') {
-    audioPilot = { A: pilotFor(pilotBlocks, 'A'), B: pilotFor(pilotBlocks, 'B') }
+    audioPilot = { A: pilotFor(pilotBlocks, 'A', reports), B: pilotFor(pilotBlocks, 'B', reports) }
     for (const pilot of Object.values(audioPilot)) {
       if (pilot.verdict === 'reprovado') failures.add('audio-pilot')
       if (pilot.verdict === 'inconclusivo') failures.add('inconclusive-audio-pilot')

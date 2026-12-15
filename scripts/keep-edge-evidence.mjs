@@ -193,6 +193,14 @@ function row(runs, sources, entry, group) {
     processFailed: samples.filter(s => s.run.test === 'failed').length,
     inconclusive: samples.filter(s => group === null || s.phase.pilot || s.phase.incomplete || s.phase.inconclusive).length }
   if (phase) {
+    for (const key of ['hostWire', 'phaseWire']) {
+      const metric = name => distribution(samples.map(s => s.phase[key]?.[name] ?? null))
+      const issues = name => total(samples.map(s => s.phase.wireIssues[key][name]))
+      result[key] = {
+        sentWireKbps: metric('sentWireKbps'), receivedWireKbps: metric('receivedWireKbps'),
+        sendErrors: issues('sendErrors'), unsupported: issues('unsupported'),
+      }
+    }
     result.losses = { total: total(samples.map(s => s.phase.lost)) }
     for (const key of ['data', 'video', 'audio', 'other']) {
       result.losses[key] = total(samples.map(s => s.phase.losses[key]))

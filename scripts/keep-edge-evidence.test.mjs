@@ -127,6 +127,27 @@ test('a tabela usa os mesmos grupos e vereditos e preserva a ordem dos argumento
   assert.doesNotMatch(JSON.stringify(report), /hidden\.invalid|unsafe|NODE_PATH|Host\/Host|\/Srflx/)
 })
 
+test('descreve a carga de rede sem preencher janelas ou fases ausentes com zero', () => {
+  const samples = [1, 2, 3].map(id => trial(id))
+  for (const [index, t] of samples.entries()) {
+    const before = { sentPackets: 0, receivedPackets: 0, sentBytes: 0, receivedBytes: 0,
+      sentWireBytes: 0, receivedWireBytes: 0, unsupported: 0, sendErrors: 0 }
+    const after = { ...before, sentPackets: 1000, sentBytes: 722000 + index * 75000,
+      sentWireBytes: 750000 + index * 75000, receivedPackets: 50, receivedBytes: 6100,
+      receivedWireBytes: 7500 }
+    const sample = { before, after, elapsedUs: 60000000 }
+    const phaseWire = { ...sample, after: { ...after, sendErrors: index } }
+    t.log = t.log.toString('utf16le').replace('EDGE {', 'EDGE {' +
+      JSON.stringify({ hostWire: sample, phaseWire }).slice(1, -1) + ',')
+  }
+  const { summary: [row] } = edgeEvidence(samples)
+  assert.deepEqual(row.hostWire.sentWireKbps, { count: 3, missing: 0, median: 110, p95: 120, worst: 120 })
+  assert.equal(row.hostWire.receivedWireKbps.median, 1)
+  assert.equal(row.phaseWire.sentWireKbps.missing, 2)
+  assert.equal(row.phaseWire.sentWireKbps.median, 100)
+  assert.equal(row.phaseWire.sendErrors.sum, 3)
+})
+
 test('as lacunas incluem as trocas, p95 usa o posto superior e o pior fps é o menor valor', () => {
   const inputs = Array.from({ length: 20 }, (_, i) => trial(i, { gap: i === 0 ? 301 : i * 5,
     fps: i === 0 ? 55 : 59, loss: i === 0 ? 4 : 0 }))

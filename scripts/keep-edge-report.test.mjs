@@ -453,15 +453,17 @@ test('o perfil errado reprova a retomada mesmo com fps alto e uma rede contradit
   }
 })
 
-function pilotTrial(id, modify = () => {}) {
+const pilotMs = 60000 + 9000 + 60000
+function pilotTrial(id, modify = () => {}, edit = () => {}) {
   const t = trial(id, (cold, release, meta) => {
+    edit(cold, release)
     cold.limitedJoin[1].concealedSamples = 640
     meta.params.push({ Name: 'KEEP_TEST_AUDIO_PILOT', Value: '1' })
   })
   const row = role => ({ internalOnly: true, continuityPilot: 'internal-opus', physicalOutputVerified: false,
-    role, verdict: 'aprovado', complete: true, uncertainAudio: false, sampleRate: 48000, observedMs: 120000,
-    counterWindowMs: 120000,
-    audioPackets: 6000, packetsLost: -1, concealedSamples: 8, gaps: 0, gapSamples: 0, playedSamples: 5760000,
+    role, verdict: 'aprovado', complete: true, uncertainAudio: false, sampleRate: 48000, observedMs: pilotMs,
+    counterWindowMs: pilotMs, audioPackets: pilotMs / 20, packetsLost: -1, concealedSamples: 8,
+    gaps: 0, gapSamples: 0, playedSamples: pilotMs * 48,
     maxGapSamples: 0, maxGapMs: 0, unknown: secret })
   const blocks = [[row('A'), row('B')]]
   modify(blocks)
@@ -470,7 +472,7 @@ function pilotTrial(id, modify = () => {}) {
 }
 
 test('internal pilot is recorded once per trial, preserving gaps even in reference mode', () => {
-  const t = pilotTrial(1, ([[, b]]) => Object.assign(b, { gaps: 1, gapSamples: 4800, playedSamples: 5755200,
+  const t = pilotTrial(1, ([[, b]]) => Object.assign(b, { gaps: 1, gapSamples: 4800, playedSamples: pilotMs * 48 - 4800,
     maxGapSamples: 4800, maxGapMs: 100, verdict: 'reprovado' }))
   const { runs: [r], groups } = edgeReport([t])
   assert.equal(r.test, 'ok')
@@ -500,19 +502,53 @@ test('missing, repeated, incomplete and inconsistent internal audio cannot pass'
 })
 
 test('o piloto cobre todo o intervalo positivo de contadores de cada receptor', () => {
-  for (const counterWindowMs of [undefined, null, 0, -1, '1000', 1000.001, 142309.6, 1000, 999]) {
+  const observedMs = pilotMs + 1
+  for (const counterWindowMs of [undefined, null, 0, -1, '129001', observedMs + 0.001, 142309.6, observedMs, pilotMs]) {
     const report = edgeReport([pilotTrial(1, ([[, b]]) => {
-      Object.assign(b, { playedSamples: 48000, observedMs: 1000, counterWindowMs })
+      Object.assign(b, { playedSamples: observedMs * 48, observedMs, counterWindowMs })
     })])
     const { A, B } = report.runs[0].audioPilot
-    const valid = counterWindowMs === 1000 || counterWindowMs === 999
+    const valid = counterWindowMs === observedMs || counterWindowMs === pilotMs
     assert.equal(B.complete, valid, String(counterWindowMs))
     assert.equal(B.verdict, valid ? 'aprovado' : 'inconclusivo')
     assert.equal(A.verdict, 'aprovado')
   }
   const failed = edgeReport([pilotTrial(1, ([[, b]]) => Object.assign(b, { counterWindowMs: null,
-    gaps: 1, gapSamples: 4800, playedSamples: 5755200, maxGapSamples: 4800, maxGapMs: 100 }))])
+    gaps: 1, gapSamples: 4800, playedSamples: pilotMs * 48 - 4800, maxGapSamples: 4800, maxGapMs: 100 }))])
   assert.equal(failed.runs[0].audioPilot.B.verdict, 'reprovado')
+})
+
+test('o piloto não aceita áudio e contadores truncados juntos, mesmo sem lacunas', () => {
+  for (const counterWindowMs of [1000, 120000, 128999.99]) {
+    const report = edgeReport([pilotTrial(1, ([[, b]]) => {
+      const observedMs = Math.ceil(counterWindowMs)
+      Object.assign(b, { playedSamples: observedMs * 48, audioPackets: Math.ceil(observedMs / 20), observedMs, counterWindowMs })
+    })])
+    const { A, B } = report.runs[0].audioPilot
+    assert.equal(A.verdict, 'aprovado')
+    assert.equal(B.verdict, 'inconclusivo', String(counterWindowMs))
+    assert.equal(B.complete, false)
+    assert.ok(report.runs[0].failures.includes('inconclusive-audio-pilot'))
+  }
+})
+
+test('o mínimo do piloto soma a primeira janela estável e as fases visíveis de cada receptor', () => {
+  const data = [
+    pilotTrial(1, undefined, (cold, release) => {
+      cold.continuity[1].visibleMs = 66500
+      release.continuity[1].visibleMs = 69000.00000000001
+      release.continuity[0].visibleMs = 69012
+    }),
+    pilotTrial(2, undefined, (cold, release) => {
+      delete cold.limitedJoin[0].stable.visibleMs
+      delete release.continuity[1].visibleMs
+    })
+  ]
+  const { runs: [offset, missing] } = edgeReport(data)
+  assert.equal(offset.audioPilot.A.verdict, 'inconclusivo')
+  assert.equal(offset.audioPilot.B.verdict, 'aprovado')
+  assert.equal(missing.audioPilot.A.verdict, 'inconclusivo')
+  assert.equal(missing.audioPilot.B.verdict, 'inconclusivo')
 })
 
 test('startup estimates retain signed uncertainty without substituting for a measured gap', () => {

@@ -1,12 +1,20 @@
 // Isolated libtest, one Host and two subscribers. Count actual candidate
 // datagrams independently from video reservations or the proxy of viewer B.
+function counter(sample, key) {
+  const a = sample?.before?.[key], b = sample?.after?.[key]
+  return Number.isSafeInteger(a) && Number.isSafeInteger(b) && a >= 0 && b >= a ? b - a : null
+}
+
+// Retain the reason that a rate could not be reported, including failed
+// connectivity checks during candidate discovery on the first phase.
+export function hostIssues(sample) {
+  return { unsupported: counter(sample, 'unsupported'), sendErrors: counter(sample, 'sendErrors') }
+}
+
 export function hostTraffic(sample) {
-  const { before, after, elapsedUs } = sample ?? {}
+  const elapsedUs = sample?.elapsedUs
   if (!Number.isSafeInteger(elapsedUs) || elapsedUs <= 0) return null
-  function delta(key) {
-    const a = before?.[key], b = after?.[key]
-    return Number.isSafeInteger(a) && Number.isSafeInteger(b) && a >= 0 && b >= a ? b - a : null
-  }
+  const delta = key => counter(sample, key)
   if (delta('unsupported') !== 0 || delta('sendErrors') !== 0) return null
   const elapsedMs = elapsedUs / 1000
   const out = { elapsedMs }
