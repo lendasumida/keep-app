@@ -1174,16 +1174,18 @@ fn profile_summary(status: &Status) -> String {
     let Some([main, light]) = status.profiles else {
         return "Aguardando métricas de vídeo…".into();
     };
-    let line = |name: &str, p: keep::session::ProfileStatus| {
-        let copies = if p.copies == 1 { "cópia" } else { "cópias" };
+    let line = |name: &str, p: keep::session::ProfileStatus, parallel: u32| {
+        let count = p.copies.saturating_add(parallel);
+        let copies = if count == 1 { "cópia" } else { "cópias" };
+        let extra = if parallel > 0 { format!(" ({parallel} em paralelo)") } else { String::new() };
         let measured = display_rate(p.measured_kbps.map(u64::from));
         let target = display_rate((p.target_kbps != 0).then_some(u64::from(p.target_kbps)));
-        format!("{name}: {} {copies}\n{measured} · alvo {target}", p.copies)
+        format!("{name}: {count} {copies}{extra}\n{measured} · alvo {target}")
     };
     format!(
         "Taxa medida no codificador\n{}\n{}\nTURN: {} · rota desconhecida: {}\nVídeo estimado: {}\nSem áudio ou overhead de rede.",
-        line("Principal", main),
-        line("Leve", light),
+        line("Principal", main, 0),
+        line("Leve", light, status.parallel_light_copies),
         main.turn + light.turn,
         main.unknown + light.unknown,
         display_rate(status.estimated_video_kbps())
@@ -1482,6 +1484,29 @@ mod tests {
         let status =
             Status { connected: 1, profiles: Some(Default::default()), ..Default::default() };
         assert!(live_warnings(&status).contains(&"Vídeo indisponível para parte da sala."));
+    }
+
+    #[test]
+    fn profile_summary_shows_parallel_traffic_without_counting_another_person() {
+        let mut status = Status {
+            connected: 3,
+            parallel_light_copies: 1,
+            profiles: Some(Default::default()),
+            ..Default::default()
+        };
+        let p = status.profiles.as_mut().unwrap();
+        p[0].copies = 2;
+        p[0].measured_kbps = Some(12000);
+        p[1].measured_kbps = Some(2000);
+        let text = profile_summary(&status);
+        assert!(text.contains("Leve: 1 cópia (1 em paralelo)"), "{text}");
+        assert!(text.contains("Vídeo estimado: 26 Mbps"));
+        assert_eq!(active_copies(&status), 2);
+        assert!(live_warnings(&status).contains(&"Vídeo indisponível para parte da sala."));
+        status.connected = 2;
+        assert!(!live_warnings(&status).contains(&"Vídeo indisponível para parte da sala."));
+        status.parallel_light_copies = 0;
+        assert!(!profile_summary(&status).contains("em paralelo"));
     }
 
     #[test]

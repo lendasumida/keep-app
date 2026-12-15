@@ -222,11 +222,22 @@ struct ProfileMeter {
     previous: Option<(Instant, u64)>,
     format: Option<(u32, u32, u32, bool)>,
     audience: Vec<AudienceEntry>,
+    parallel_light: Vec<u64>,
     active: [bool; 2],
 }
 
 impl ProfileMeter {
     const MAX_AGE: Duration = Duration::from_millis(1500);
+
+    // Uma segunda cópia altera a janela mesmo que o perfil em exibição
+    // permaneça o mesmo para todos os espectadores.
+    fn observe_parallel(&mut self, mut generations: Vec<u64>) {
+        generations.sort_unstable();
+        if self.parallel_light != generations {
+            self.previous = None;
+            self.parallel_light = generations;
+        }
+    }
 
     // O HUD recebe o formato a cada 100 ms, antes da próxima janela de bytes.
     fn current(
@@ -294,6 +305,8 @@ impl ProfileMeter {
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub profiles: Option<[ProfileStatus; 2]>,
+    /// RTP leve ativo junto ao Full HD, já incluído na audiência do principal.
+    pub parallel_light_copies: u32,
     pub phase: Phase,
     pub viewers: Vec<String>,
     /// Aumenta a cada atualização que trouxe mais espectadores durante a live.
@@ -307,7 +320,8 @@ pub struct Status {
 
 impl Status {
     pub fn estimated_video_kbps(&self) -> Option<u64> {
-        let [main, light] = self.profiles?;
+        let [main, mut light] = self.profiles?;
+        light.copies = light.copies.saturating_add(self.parallel_light_copies);
         let rate = |p: ProfileStatus| if p.copies == 0 { Some(0) } else { p.measured_kbps };
         Some(estimated_video_kbps(main.copies, rate(main)?, light.copies, rate(light)?))
     }
@@ -978,10 +992,14 @@ impl Driver {
                         0
                     };
                     self.light.bitrate_kbps.store(light_target, Ordering::Relaxed);
+                    profile_meter.observe_parallel(quality.parallel_light);
                     let profiles = profile_meter.sample(
                         now, (generation, &video), quality.audience, encoded_bytes, [target, light_target],
                     );
-                    self.update(|s| s.profiles = Some(profiles));
+                    self.update(|s| {
+                        s.profiles = Some(profiles);
+                        s.parallel_light_copies = profile_meter.parallel_light.len() as u32;
+                    });
                     if let Some(diag) = &mut diagnostics {
                         diag.sample(now, &video, generation, light_frames, crate::diagnostics::Summary {
                             audio: self.audio_probe.as_ref().and_then(|p| p.snapshot()),
@@ -1001,7 +1019,9 @@ impl Driver {
                     }
                 }
                 _ = meter.tick() => {
-                    let (connected, same_audience) = self.host.audience_status(&profile_meter.audience);
+                    let (connected, same_audience) = self.host.delivery_status(
+                        &profile_meter.audience, &profile_meter.parallel_light,
+                    );
                     let video = self.video.control.status();
                     let current = profile_meter.current(
                         Instant::now(), self.light.generation.load(Ordering::Acquire), &video, same_audience,
@@ -1011,6 +1031,7 @@ impl Driver {
                         s.connected = connected;
                         if !current {
                             s.profiles = None;
+                            s.parallel_light_copies = 0;
                         }
                         // O aceito pelo codificador, que pode não ser o pedido.
                         s.bitrate_kbps = video.bitrate_kbps;
@@ -1456,6 +1477,35 @@ mod tests {
             );
             assert_eq!(profiles[0].measured_kbps, (second == 3).then_some(1000));
         }
+    }
+
+    #[test]
+    fn profile_summary_parallel_light_costs_upload_without_another_viewer() {
+        let mut meter = ProfileMeter::default();
+        let start = Instant::now();
+        let mut sample = |second, parallel: Vec<u64>, low| {
+            let n = parallel.len() as u32;
+            meter.observe_parallel(parallel);
+            let profiles = meter.sample(
+                start + Duration::from_secs(second),
+                (1, &VideoStatus::default()),
+                vec![(7, 0, Some(false)), (8, 0, Some(false))],
+                [Some(1_500_000), low],
+                [12_000, 2_000],
+            );
+            assert_eq!((profiles[0].copies, profiles[1].copies), (2, 0));
+            Status { profiles: Some(profiles), parallel_light_copies: n, ..Default::default() }
+                .estimated_video_kbps()
+        };
+        assert_eq!(sample(0, vec![7], Some(250_000)), None);
+        assert_eq!(sample(1, vec![7], Some(250_000)), Some(26_000));
+        assert_eq!(sample(2, vec![7], None), None);
+        assert_eq!(sample(3, vec![8], Some(250_000)), None);
+        assert_eq!(sample(4, vec![8], Some(187_500)), Some(25_500));
+        assert_eq!(sample(5, vec![7, 8], Some(250_000)), None);
+        assert_eq!(sample(6, vec![8, 7], Some(250_000)), Some(28_000));
+        assert_eq!(sample(7, vec![], Some(250_000)), None);
+        assert_eq!(sample(8, vec![], None), Some(24_000));
     }
 
     #[test]

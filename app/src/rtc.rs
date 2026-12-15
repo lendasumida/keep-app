@@ -589,11 +589,25 @@ impl PeerVideo {
             })
     }
 
-    fn delivered(&self, light_generation: &AtomicU64) -> Option<VideoProfile> {
-        if self.live.is_some() && self.lab.active_rate() > 0 {
-            self.lab.key_sent.then_some(VideoProfile::Main)
+    // O IDR do principal ainda pode estar a caminho enquanto o RTP toca.
+    // A reserva para voltar ao leve não comprova que ele esteja sendo enviado.
+    fn data_delivery(&self, light_generation: &AtomicU64) -> Option<(VideoProfile, bool)> {
+        let light = self.profile == VideoProfile::Light
+            && self.active(light_generation)
+            && self.lab.light_epoch == Some(self.epoch.load(Ordering::Acquire))
+            && self.binding.lock().unwrap().paused.as_ref().is_some_and(|paused| !paused());
+        if self.lab.key_sent {
+            Some((VideoProfile::Main, light))
         } else {
-            self.active(light_generation).then_some(self.profile)
+            light.then_some((VideoProfile::Light, false))
+        }
+    }
+
+    fn delivered(&self, light_generation: &AtomicU64) -> Option<(VideoProfile, bool)> {
+        if self.live.is_some() && self.lab.active_rate() > 0 {
+            self.data_delivery(light_generation)
+        } else {
+            self.active(light_generation).then_some((self.profile, false))
         }
     }
 
@@ -996,6 +1010,8 @@ pub(crate) fn same_audience(
 pub(crate) struct QualityFeedback {
     pub charged_kbps: u32,
     pub audience: Vec<AudienceEntry>,
+    /// Gerações que recebem um segundo fluxo sem outro espectador.
+    pub parallel_light: Vec<u64>,
     pub copies: Vec<crate::diagnostics::CopyWindow>,
     pub profiles: [Feedback; 2],
     pub ceilings: [u32; 2],
@@ -2193,20 +2209,39 @@ impl Host {
             .count() as u32
     }
 
-    /// Mesmo percurso de `connected`, conferindo apenas a rota já conhecida pelo envio.
+    #[cfg(test)]
     pub(crate) fn audience_status(&self, expected: &[AudienceEntry]) -> (u32, bool) {
+        self.delivery_status(expected, &[])
+    }
+
+    /// Mesmo percurso de `connected`, conferindo a entrega e a rota já conhecida pelo envio.
+    pub(crate) fn delivery_status(
+        &self,
+        expected: &[AudienceEntry],
+        parallel_light: &[u64],
+    ) -> (u32, bool) {
         let peers = self.lock();
         let mut connected = 0;
+        let mut parallel = 0;
+        let mut same_parallel = true;
         let current = peers.values().filter_map(|peer| {
             if peer.pc.as_ref()?.connection_state() != RTCPeerConnectionState::Connected {
                 return None;
             }
             connected += 1;
+            if !peer.answered {
+                return None;
+            }
             let video = peer.video.as_ref()?;
-            let profile = video.delivered(&self.light_generation)?;
-            peer.answered.then_some((peer.generation, profile.index(), video.selected))
+            let (profile, extra) = video.delivered(&self.light_generation)?;
+            if extra {
+                parallel += 1;
+                same_parallel &= parallel_light.binary_search(&peer.generation).is_ok();
+            }
+            Some((peer.generation, profile.index(), video.selected))
         });
-        let same = same_audience(expected, current);
+        let same =
+            same_audience(expected, current) && same_parallel && parallel == parallel_light.len();
         (connected, same)
     }
 
@@ -2275,6 +2310,7 @@ impl Host {
         let mut signals = HashMap::new();
         let mut profiles = [Feedback::default(); 2];
         let mut audience = Vec::new();
+        let mut parallel_light = Vec::new();
         let mut copies = Vec::new();
         let generation = self.light_generation.load(Ordering::Acquire);
         let light_offer = self.light_offer.lock().unwrap().take_window(generation, now);
@@ -2665,14 +2701,20 @@ impl Host {
                 }
             }
             let v = peers[&c.id].video.as_ref().unwrap();
-            if let Some(profile) = v.delivered(&self.light_generation) {
+            let delivered = v.delivered(&self.light_generation);
+            if let Some((profile, extra)) = delivered {
                 audience.push((c.generation, profile.index(), v.selected));
-                if profile == Light || c.target == Some(Main) && (!direct || c.direct) {
-                    profiles[profile.index()].viewers += 1;
+                if extra {
+                    parallel_light.push(c.generation);
                 }
-            } else if c.fixed_main_kbps > 0 {
-                // A reserva já limita o controlador antes da primeira escrita completa.
+            }
+            if c.fixed_main_kbps > 0 {
+                // A reserva limita o controlador antes mesmo da primeira escrita completa.
                 profiles[Main.index()].viewers += 1;
+            } else if let Some((profile, _)) = delivered
+                && (profile == Light || c.target == Some(Main) && (!direct || c.direct))
+            {
+                profiles[profile.index()].viewers += 1;
             }
             if let Some(m) = &v.metrics {
                 let (estimate, loss, _, _, full, _) = signals[&c.generation];
@@ -2737,6 +2779,7 @@ impl Host {
             light_demand,
             copies,
             audience,
+            parallel_light,
             charged_kbps,
         }
     }
@@ -3327,6 +3370,42 @@ mod tests {
         assert_eq!(sdp.matches("a=msid:keep ").count(), 2);
         host.close().await;
         assert_eq!(host.connected(), 0);
+    }
+
+    #[test]
+    fn profile_summary_parallel_light_needs_two_active_streams_in_the_same_generation() {
+        use VideoProfile::{Light, Main};
+        let (queue, _rx) = mpsc::channel(1);
+        let mut v = PeerVideo::new(queue);
+        let generation = AtomicU64::new(4);
+        let sdp = format!(
+            "m=video 9 UDP/TLS/RTP/SAVPF 102\na=mid:v\na=rtpmap:102 H264/90000\na=fmtp:102 {H264_FMTP}\n"
+        );
+        v.binding.lock().unwrap().caps = Some(ReceiverCaps::new(&sdp, &sdp, 102).unwrap());
+        v.binding.lock().unwrap().paused = Some(Arc::new(|| false));
+        v.profile = Light;
+        v.router.streams[1] =
+            Some(Stream { format: (960, 540, 30), sps: [0x42, 0xc0, 31], generation: Some(4) });
+        v.lab.return_kbps = 2000;
+        assert_eq!(v.data_delivery(&generation), None);
+        v.reserved = 1500;
+        v.needs_keyframe = false;
+        v.lab.light_epoch = Some(v.epoch.load(Ordering::Acquire));
+        assert_eq!(v.data_delivery(&generation), Some((Light, false)));
+        v.lab.key_sent = true;
+        assert_eq!(v.data_delivery(&generation), Some((Main, true)));
+        generation.store(5, Ordering::Release);
+        assert_eq!(v.data_delivery(&generation), Some((Main, false)));
+        generation.store(4, Ordering::Release);
+        v.binding.lock().unwrap().paused = Some(Arc::new(|| true));
+        assert_eq!(v.data_delivery(&generation), Some((Main, false)));
+        v.binding.lock().unwrap().paused = Some(Arc::new(|| false));
+        v.epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(v.data_delivery(&generation), Some((Main, false)));
+        v.lab.light_epoch = Some(v.epoch.load(Ordering::Acquire));
+        assert_eq!(v.data_delivery(&generation), Some((Main, true)));
+        v.pause_video();
+        assert_eq!(v.data_delivery(&generation), Some((Main, false)));
     }
 
     #[test]
