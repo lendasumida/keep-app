@@ -55,7 +55,7 @@ pub(in crate::rtc) struct Switch {
     epoch: u32,
     rate: u32,
     main_rate: u32,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     offer: Option<(u32, Instant)>,
     queue: VecDeque<Pending>,
     chain: u64,
@@ -242,12 +242,12 @@ impl Switch {
         (self.main_rate, active, queued)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(in crate::rtc) fn observe_offer(&mut self, useful: u32, now: Instant) {
         self.offer = (useful > 0).then_some((useful, now));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn probe_rate(&self, now: Instant) -> Option<u32> {
         // A estimativa de demanda usa bytes gerados no último segundo.
         // Uma cena quase estática ainda precisa suportar a taxa de partida.
@@ -550,7 +550,7 @@ impl Host {
     // total - retiradas <= concessão. Não aumentar a concessão dos peers.
     pub(in crate::rtc) fn retiring_data(&self, peers: &HashMap<String, Peer>) -> u32 {
         let total = self.data_kbps.load(Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         let total = total + self.retiring_probe(peers);
         if total == 0 {
             return 0;
@@ -788,12 +788,12 @@ impl Host {
                 route_trace(generation, Some(v.lab.epoch), None, "blocked", None, _reason);
                 return false;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             if !self.probe_or_admit(id, generation, v, &channels, &pair, spare.aggregate) {
                 return false;
             }
             let Some(epoch) = v.lab.epoch.checked_add(1) else { return false };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             if let Some(live) = &mut v.live {
                 live.probing.consume();
             }

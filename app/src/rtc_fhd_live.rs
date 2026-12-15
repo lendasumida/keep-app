@@ -26,7 +26,7 @@ pub(super) struct Extensions {
     pub(super) pause: bool,
     pub(super) capacity: bool,
     pub(super) prepare: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) probe: bool,
 }
 
@@ -49,6 +49,8 @@ impl Extensions {
             prepare,
             #[cfg(test)]
             probe: prepare && measure && std::env::var("KEEP_TEST_PROBE").as_deref() == Ok("1"),
+            #[cfg(all(not(test), feature = "capacity-probe"))]
+            probe: prepare && measure,
         }
     }
 
@@ -57,7 +59,7 @@ impl Extensions {
             pause: self.pause && ext["pause"].as_u64() == Some(1),
             capacity: self.capacity && ext["capacity"].as_u64() == Some(1),
             prepare: self.prepare && ext["prepare"].as_u64() == Some(1),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             probe: self.probe
                 && self.prepare
                 && self.capacity
@@ -77,7 +79,7 @@ impl Extensions {
         if self.prepare {
             text["ext"]["prepare"] = json!(1);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         if self.probe {
             text["ext"]["probe"] = json!(1);
         }
@@ -99,7 +101,7 @@ pub(in crate::rtc) struct Live {
     resume_until: Option<Instant>,
     resumed: bool,
     capacity: capacity::Capacity,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) probing: probe::State,
 }
 
@@ -149,7 +151,7 @@ impl Live {
             resume_until: None,
             resumed: false,
             capacity: capacity::Capacity::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             probing: Default::default(),
         }
     }
@@ -167,7 +169,7 @@ impl Live {
     }
 
     pub(super) fn revoke(&mut self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         self.probing.revoke();
         self.pending.clear();
         self.verified = None;
@@ -256,7 +258,7 @@ impl Live {
             && msg["direct"] == true
             && msg["full"] == true
             && self.pair.as_ref().is_some_and(direct);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         if !self.negotiated.probe || !authorized || self.verified.is_none_or(|at| now - at >= LEASE)
         {
             self.probing.revoke();
@@ -326,7 +328,7 @@ impl Live {
             && direct(pair)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn probe_round(&self, now: Instant) -> Option<u64> {
         self.verified_round.filter(|_| {
             self.negotiated.probe
@@ -335,7 +337,7 @@ impl Live {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn probe_inputs(&self, now: Instant) -> (bool, bool, Option<u32>) {
         (self.resumed, self.capacity.healthy_light(now), self.capacity.useful_light(now))
     }
@@ -447,7 +449,7 @@ impl Host {
             return;
         }
         let common = self.common_kbps.load(Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         if self.probe_kbps.load(Ordering::Acquire) > 0
             && self.charged_kbps(peers) > self.rtp_budget(peers, common)
         {

@@ -1262,9 +1262,9 @@ pub struct Host {
     #[cfg(test)]
     fhd_viewer: Option<String>,
     probe: Mutex<RoomProbe>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     probe_kbps: Arc<AtomicU32>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     retired_probe: AtomicBool,
     light_rate: AtomicU32,
     light_offer: Mutex<LightOffer>,
@@ -1500,9 +1500,9 @@ impl Host {
             light_generation: Arc::default(),
             idle_generation: Arc::default(),
             probe: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             probe_kbps: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             retired_probe: Default::default(),
             light_rate: AtomicU32::new(0),
             light_offer: Mutex::default(),
@@ -1541,7 +1541,7 @@ impl Host {
         // A escrita de cada geração viva já está no total da sala.
         let writing = self.writing_kbps.load(Ordering::Relaxed);
         let writing = writing + self.data_kbps.load(Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         let writing = writing + self.probe_kbps.load(Ordering::Acquire);
         writing
             + peers
@@ -2320,7 +2320,7 @@ impl Host {
             v.select(selected);
             if v.fhd.is_some() {
                 v.lab.configured = limits.configured;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "capacity-probe"))]
                 v.lab.observe_offer(main_offer, now);
                 if v.lab.controls_rtp() {
                     *peer.reports.lock().unwrap_or_else(|e| e.into_inner()) = Reports::default();
@@ -2515,11 +2515,11 @@ impl Host {
         // codificação Main e continua reservado enquanto o escritor sai.
         let return_kbps: u32 =
             peers.values().filter_map(|p| p.video.as_ref()).map(|v| v.lab.return_kbps).sum();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         let reserved_probe = self.probe_kbps.load(Ordering::Acquire);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         let pressure = pressure || reserved_probe > 0;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "capacity-probe"))]
         let return_kbps = return_kbps + (reserved_probe - self.retiring_probe(&peers));
         let mut planning = limits;
         planning.common = planning

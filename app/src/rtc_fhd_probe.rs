@@ -392,6 +392,7 @@ impl Host {
         let Some(plan) = ProbePlan::for_path(main, useful.unwrap_or_default().min(light), spare)
         else {
             state.finish(now, round, Outcome::Unknown);
+            #[cfg(test)]
             route_trace(generation, None, Some(round), "probe-skip", None, "cost");
             return false;
         };
@@ -532,6 +533,7 @@ impl Attempt {
                 Err(_)=>Outcome::Unknown
             },
         };
+        #[cfg(test)]
         route_trace(
             self.generation,
             None,
@@ -686,6 +688,7 @@ impl Attempt {
                     }
                     let queued=dc.buffered_amount().await;
                     let offered=sent[0]+sent[1];
+                    #[cfg(test)]
                     route_trace(self.generation,None,Some(round),"probe-report",Some(queued),
                       &format!("kbps={kbps} sent={offered} {r:?}"));
                     samples.add(&r,offered,queued)?;
@@ -766,5 +769,6 @@ fn exposed(total: u32, duration: u16, sent: [u32; 2]) -> bool {
         .all(|&actual| u64::from(actual) * 100 * count as u64 >= u64::from(total) * 95)
 }
 
+#[cfg(test)]
 #[path = "rtc_fhd_probe_test.rs"]
 mod tests;

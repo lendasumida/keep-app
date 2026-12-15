@@ -36,7 +36,7 @@ const MESSAGE: usize = 16 * 1024;
 mod capacity;
 #[path = "rtc_fhd_live.rs"]
 mod live;
-#[cfg(test)]
+#[cfg(any(test, feature = "capacity-probe"))]
 #[path = "rtc_fhd_probe.rs"]
 mod probe;
 #[cfg(test)]
@@ -100,9 +100,9 @@ pub(super) struct Channels {
     pc: std::sync::Weak<RTCPeerConnection>,
     control: Arc<RTCDataChannel>,
     video: Arc<RTCDataChannel>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     probe: tokio::sync::OnceCell<Arc<RTCDataChannel>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     probe_id: AtomicU32,
     session: Mutex<Session>,
     negotiated_limit: std::sync::OnceLock<usize>,
@@ -269,9 +269,9 @@ impl Channels {
             pc: Arc::downgrade(pc),
             control,
             video,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             probe: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "capacity-probe"))]
             probe_id: Default::default(),
             session: Mutex::default(),
             negotiated_limit: std::sync::OnceLock::new(),
@@ -290,7 +290,7 @@ impl Channels {
                 if msg.data.len() > pair.control_limit() {
                     return Box::pin(async {});
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "capacity-probe"))]
                 if reply["type"] == "probe_result" {
                     host.on_probe_result(&id, generation, &pair, &reply);
                     return Box::pin(async {});

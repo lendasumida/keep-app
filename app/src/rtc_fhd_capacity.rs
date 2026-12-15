@@ -166,14 +166,14 @@ impl Capacity {
         self.decision(now)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn useful_light(&self, now: Instant) -> Option<u32> {
         self.sent.filter(|&at| fresh(at, now) && self.signal == Signal::Light)?;
         let d = self.last.as_ref()?;
         u32::try_from(u64::from(d.video) * 8 / u64::from(d.ms)).ok()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn healthy_light(&self, now: Instant) -> bool {
         self.signal == Signal::Light
             && self.partial.as_ref().is_none_or(|(_, d)| {
@@ -239,7 +239,7 @@ impl Capacity {
 
 // Apenas a aritmética da bancada. Não cria canal, não reserva banda, não
 // autoriza envio. Cada degrau de 100 ms exige resposta saudável antes do próximo.
-#[cfg(test)]
+#[cfg(any(test, feature = "capacity-probe"))]
 pub(super) struct ProbePlan {
     pub(super) full: bool,
     pub(super) target_kbps: u32,
@@ -248,7 +248,7 @@ pub(super) struct ProbePlan {
     pub(super) total_bytes: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "capacity-probe"))]
 #[derive(Clone, Copy)]
 pub(super) struct Window {
     pub(super) ms: u32,
@@ -257,7 +257,7 @@ pub(super) struct Window {
     pub(super) queue_grew: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "capacity-probe"))]
 impl ProbePlan {
     pub(super) fn new(main_kbps: u32, light_kbps: u32, spare_kbps: u32) -> Option<Self> {
         let target_kbps = main_kbps.checked_add(main_kbps.div_ceil(4))?;
