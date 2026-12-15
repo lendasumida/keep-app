@@ -103,7 +103,7 @@ struct Samples {
     repeat_pressure: bool,
     partial_step: bool,
     min_quiet: Option<u32>,
-    quiet_before_pressure: Option<u32>,
+    step_quiet: Option<u32>,
     windows: Vec<Window>,
 }
 
@@ -142,6 +142,16 @@ impl Samples {
         Ok(())
     }
 
+    fn finish_slots(&mut self, total: u32, duration: u16, sent: [u32; 2]) -> Check<()> {
+        if !exposed(total, duration, sent) {
+            return Err(Outcome::Unknown);
+        }
+        // Até uma única parcela de rampa pulada pelo relógio tem o mesmo
+        // efeito que uma escrita vencida. As duas janelas longas mantêm 95%.
+        self.partial_step = duration == 100 && sent[0] != total;
+        Ok(())
+    }
+
     fn next_step(&mut self) {
         self.partial_step = false;
         self.video = 0;
@@ -166,7 +176,12 @@ impl Samples {
         let repeat = std::mem::take(&mut self.repeat_pressure);
         // A repetição pode começar antes de o RTP acumular outra referência.
         // Uma linha de base nova (ou ausente) não apaga a pressão anterior.
-        let quiet = self.quiet_before_pressure.take().or(r.quiet_us);
+        let quiet = self.step_quiet.take().or(r.quiet_us);
+        // A repetição por entrega parcial pode chegar sem três quadros
+        // livres para calcular outra referência. Manter a do mesmo patamar.
+        if r.ms == 100 {
+            self.step_quiet = quiet;
+        }
         if let Some(q) = quiet {
             self.min_quiet = Some(self.min_quiet.map_or(q, |old| old.min(q)));
         }
@@ -203,7 +218,6 @@ impl Samples {
                 return Err(Outcome::Limited);
             }
             self.repeat_pressure = true;
-            self.quiet_before_pressure = quiet;
         }
         // Na passagem entre 2 e 4 Mbps, olhar também a recuperação
         // entre rajadas. Um atraso de base isolado pede confirmação, não
@@ -222,7 +236,7 @@ impl Samples {
                 return Err(Outcome::Limited);
             }
             self.repeat_pressure = true;
-            self.quiet_before_pressure = self.min_quiet;
+            self.step_quiet = self.min_quiet;
         }
         let Some(video) = r.video else {
             return Err(Outcome::Unknown);
@@ -754,6 +768,7 @@ impl Attempt {
             // O espaçamento de 500 ms começa no primeiro envio de cada
             // taxa. A mesma taxa pode ser repetida após resposta saudável
             // e drenagem. Não abre novo prazo nem renova o saldo de bytes.
+            progress.step_quiet = None;
             let mut step = None;
             loop {
                 let start = self.burst(&dc, rate, 100, &mut progress, end).await?;
@@ -826,7 +841,7 @@ impl Attempt {
                 }
                 tick=ticks.recv(), if !complete=>{
                     let Some(slot)=tick else {
-                        if !exposed(total,duration,sent){return Err(Outcome::Unknown);}
+                        samples.finish_slots(total,duration,sent)?;
                         complete=true;
                         continue;
                     };
@@ -891,9 +906,12 @@ fn ramp_due(first: &mut Option<Instant>, last: Instant, increase: bool, queued: 
 // Uma cauda que drenou sem perdas não mede um déficit sustentado e
 // também não autoriza dobrar a carga.
 fn ramp(kbps: u32, bytes: u32, queued: usize) -> Check<()> {
+    // O envio trunca primeiro o total da rampa e depois a posição
+    // de cada parcela. Comparar exatamente os 18 primeiros de 20 blocos.
+    let first_eighteen = (u64::from(kbps) * 100 / 8) * 18 / 20;
     if queued > 0 {
         Err(Outcome::Limited)
-    } else if u64::from(bytes) * 8 < u64::from(kbps) * 90 {
+    } else if u64::from(bytes) < first_eighteen {
         Err(Outcome::Unknown)
     } else {
         Ok(())

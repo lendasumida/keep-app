@@ -584,3 +584,50 @@ fn fhd_probe_a_timed_out_ramp_write_can_only_warm_the_same_step() {
     s.bytes = 48_000;
     assert_eq!(s.admit_step(4000, 0), Ok(()));
 }
+
+#[test]
+fn fhd_probe_ramp_compares_the_eighteen_complete_slots_on_the_wire() {
+    for (kbps, bytes) in [(2551, 28698), (13051, 146823), (4000, 45000), (3001, 33760)] {
+        let total = kbps * 100 / 8;
+        assert_eq!(bytes, total * 18 / 20);
+        assert_eq!(ramp(kbps, bytes, 0), Ok(()));
+        assert_eq!(ramp(kbps, bytes - 1, 0), Err(Outcome::Unknown));
+        assert_eq!(ramp(kbps, bytes, 1), Err(Outcome::Limited));
+        // O emissor continua obrigado a oferecer 95% do patamar.
+        assert!(!exposed(total, 100, [bytes, 0]));
+    }
+}
+
+#[test]
+fn fhd_probe_dropped_timer_slots_never_advance_the_ramp() {
+    let mut s = Samples::default();
+    assert_eq!(s.finish_slots(50_000, 100, [44_999, 0]), Err(Outcome::Unknown));
+    s.finish_slots(50_000, 100, [47_500, 0]).unwrap();
+    s.bytes = 47_500;
+    assert_eq!(s.admit_step(4000, 0), Err(Outcome::Unknown));
+    s.next_step();
+    s.finish_slots(50_000, 100, [50_000, 0]).unwrap();
+    s.bytes = 47_500;
+    assert_eq!(s.admit_step(4000, 0), Ok(()));
+    s.next_step();
+    s.finish_slots(1_000_000, 2000, [475_000, 490_000]).unwrap();
+    assert!(!s.partial_step);
+    assert_eq!(s.finish_slots(1_000_000, 2000, [474_999, 500_000]), Err(Outcome::Unknown));
+}
+
+#[test]
+fn fhd_probe_cwnd_repeats_use_the_current_steps_quiet_reference() {
+    let mut s = Samples { bytes_per_ms: 1643, ..Default::default() };
+    let mut m = report(7, 40, 100, 114948);
+    m["quietUs"] = json!(88);
+    m["healthMs"] = json!(180);
+    m["assemblyUs"] = json!(800);
+    m["assembled"] = json!(6);
+    s.add(&serde_json::from_value(m.clone()).unwrap(), 164212, 0).unwrap();
+    assert_eq!(s.admit_step(13137, 0), Err(Outcome::Unknown));
+    s.next_step();
+    m["bytes"] = json!(147790);
+    m["quietUs"] = Value::Null;
+    m["assemblyUs"] = json!(22835);
+    assert_eq!(s.add(&serde_json::from_value(m).unwrap(), 164212, 0), Err(Outcome::Limited));
+}
