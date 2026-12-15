@@ -1357,8 +1357,14 @@ fn exclusion_effect(audio: &AudioSelection, target: &str) -> String {
 
 /// O áudio que vale agora, gravado e publicado.
 fn in_use(audio: &AudioSelection) -> String {
-    let what = match audio.mode {
-        AudioMode::Apps if audio.apps.is_empty() => "nenhum app marcado".to_owned(),
+    format!("Em uso · {}", selection_text(audio))
+}
+
+/// O que a seleção gravada põe na live, em minúsculas: a única descrição, usada pela seção
+/// de áudio e pela revisão.
+pub(super) fn selection_text(audio: &AudioSelection) -> String {
+    match audio.mode {
+        AudioMode::Apps if audio.apps.is_empty() => "nenhum app".to_owned(),
         AudioMode::Apps => {
             let names: Vec<_> = audio.apps.iter().map(|exe| AudioApp::display_name(exe)).collect();
             names.join(", ")
@@ -1369,8 +1375,7 @@ fn in_use(audio: &AudioSelection) -> String {
         ),
         AudioMode::System => "todo o som do computador".to_owned(),
         AudioMode::Off => "nenhum som de apps".to_owned(),
-    };
-    format!("Em uso · {what}")
+    }
 }
 
 fn mode_label(mode: AudioMode) -> &'static str {

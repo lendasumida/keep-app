@@ -1034,6 +1034,83 @@ mod controls {
     }
 
     #[test]
+    fn ux_review_sound_and_audio_section_share_one_description() {
+        let cases = [
+            (AudioMode::Apps, None, "Nenhum app", "Em uso · nenhum app"),
+            (
+                AudioMode::SystemExcept,
+                None,
+                "Falta escolher o app de fora",
+                "Em uso · falta escolher o app de fora",
+            ),
+            (
+                AudioMode::System,
+                None,
+                "Todo o som do computador",
+                "Em uso · todo o som do computador",
+            ),
+            (AudioMode::Off, None, "Nenhum som de apps", "Em uso · nenhum som de apps"),
+            (
+                AudioMode::SystemExcept,
+                Some("discord.exe"),
+                "Tudo, menos Discord",
+                "Em uso · tudo, menos Discord",
+            ),
+        ];
+        for (mode, except, review, section) in cases {
+            let mut app = ready();
+            app.config.audio.mode = mode;
+            app.config.audio.apps.clear();
+            app.config.audio.except = except.map(str::to_owned);
+            click(&mut app, "Conferir");
+            assert!(shows(&mut app, review), "{mode:?}: {review}");
+            // A seção de áudio, com a troca aberta, diz o mesmo em minúsculas.
+            click(&mut app, "Voltar");
+            app.audio_draft = Some(crate::ui::ExclusionDraft { target: None });
+            assert!(shows(&mut app, section), "{mode:?}: {section}");
+        }
+    }
+
+    #[test]
+    fn ux_review_leaving_through_disclosure_rechecks_the_source() {
+        let mut app = with_the_game(false, false);
+        click(&mut app, "Conferir");
+        open_windows(Vec::new());
+        click(&mut app, "Divulgação");
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(!app.review_open);
+        // Relida ao sair: a janela fechada deu lugar ao monitor inteiro.
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert!(app.missing_source().is_some());
+    }
+
+    #[test]
+    fn ux_review_does_not_reopen_after_logout_or_another_screen() {
+        // Saindo da conta pelas Configurações depois de Divulgação.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        click(&mut app, "Divulgação");
+        assert!(app.log_out());
+        assert!(!app.review_open);
+        sign_in(&mut app);
+        click(&mut app, "Configurações");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(!app.review_open, "a revisão voltou sozinha depois do login");
+
+        // Das Configurações para outra tela e só então para a transmissão.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        click(&mut app, "Divulgação");
+        app.go_to(Screen::Guild, 0.0);
+        app.go_to(Screen::Stream, 0.0);
+        assert!(!app.review_open);
+        click(&mut app, "Configurações");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!app.review_open, "a revisão voltou sozinha mais tarde");
+    }
+
+    #[test]
     fn ux_review_only_replaces_the_idle_state_in_the_footer() {
         let mut app = ready();
         // Um erro continua no lugar do estado, e a revisão não aparece.
@@ -1123,6 +1200,8 @@ mod controls {
         app.config.audio.microphone = false;
         click(&mut app, "Conferir");
         let shown = texts(&mut app);
+        // A mesma descrição do "Em uso" da seção de áudio.
+        assert_eq!(texts(&mut app).iter().filter(|text| *text == "Nenhum app").count(), 1);
         for text in ["Nenhum app", "Mic desligado", "A transmissão fica sem som."] {
             assert!(shown.iter().any(|found| found == text), "{text}: {shown:?}");
         }

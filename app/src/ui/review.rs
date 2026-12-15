@@ -10,7 +10,8 @@ use keep::{
 use super::{
     ExclusionDraft, KeepApp, Screen, StartWarning, Stream,
     assets::{PixelAssets, PixelIcon},
-    screen_notice,
+    capitalize, screen_notice,
+    stream::selection_text,
     widgets::{
         GREEN, PIXEL_RADIUS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
         focus_ring, paint_dashed_rule, paint_sprite, pixel_icon_button, pixel_text,
@@ -99,17 +100,8 @@ fn sound_summary(audio: &AudioSelection, draft: Option<&ExclusionDraft>) -> (Str
             }
             None => "Troca pendente: falta escolher o app".to_owned(),
         },
-        (None, AudioMode::Apps) if audio.apps.is_empty() => "Nenhum app".to_owned(),
-        (None, AudioMode::Apps) => {
-            let names: Vec<_> = audio.apps.iter().map(|exe| AudioApp::display_name(exe)).collect();
-            names.join(", ")
-        }
-        (None, AudioMode::SystemExcept) => audio.valid_exception().map_or_else(
-            || "Falta escolher o app de fora".to_owned(),
-            |exe| format!("Tudo, menos {}", AudioApp::display_name(exe)),
-        ),
-        (None, AudioMode::System) => "Todo o som do PC".to_owned(),
-        (None, AudioMode::Off) => "Nenhum som de apps".to_owned(),
+        // A mesma descrição do "Em uso" da seção de áudio.
+        (None, _) => capitalize(&selection_text(audio)),
     };
     let mut details = Vec::new();
     if audio.mode != AudioMode::Off {
@@ -154,13 +146,12 @@ impl KeepApp {
 
     /// Sai da revisão para o controle de uma linha, lembrando de onde saiu.
     fn leave_review_for(&mut self, row: ReviewRow, now: f64) {
+        // Toda saída passa por aqui: a fonte é conferida de novo.
+        self.close_review();
         self.review_focus = Some(row);
         match row {
             ReviewRow::Disclosure => self.go_to(Screen::Settings, now),
-            ReviewRow::Screen | ReviewRow::Sound => {
-                self.review_jump = Some(row);
-                self.close_review();
-            }
+            ReviewRow::Screen | ReviewRow::Sound => self.review_jump = Some(row),
         }
     }
 

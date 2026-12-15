@@ -405,7 +405,10 @@ impl KeepApp {
             self.cancel_exclusion();
             self.review_open = false;
         }
-        // Quem foi da revisão às Configurações volta para ela; quem saiu da conta, não.
+        // Quem foi da revisão às Configurações volta para ela; ir a outra tela desiste.
+        if !matches!(screen, Screen::Settings | Screen::Stream) {
+            self.review_focus = None;
+        }
         if screen == Screen::Stream
             && self.account.is_some()
             && self.review_focus == Some(review::ReviewRow::Disclosure)
