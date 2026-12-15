@@ -101,7 +101,11 @@ export async function startProbe(video) {
   let stopped = false
   let timer, imageTimer, offer, sender, identity, updated, firstImage
   const report = {phase:'waiting', windows:[]}
-  const render = () => { summary.textContent = JSON.stringify(report,null,2) }
+  const render = () => {
+    summary.textContent = JSON.stringify(report,null,2)
+    // Bancada: devolver o resumo ao processo para registro.
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type:'report', report, ua:navigator.userAgent}))
+  }
   const fhdRows = []
   const observer = observeReceiver(pc,video,()=>sender?.profile,()=>{},document,sample,{fhd:true})
   function sample(row) {
@@ -161,13 +165,15 @@ export async function startProbe(video) {
     if (track.kind === 'video') video.play().catch(() => stop('Erro de reprodução', 'playback'))
   }
   pc.onicecandidate = ({ candidate }) => {
-    if (!stopped && candidate?.address === '127.0.0.1' && candidate.protocol === 'udp') {
+    if (!stopped && (candidate?.address === '127.0.0.1' || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(candidate?.address ?? '')) && candidate.protocol === 'udp') {
       send({ type: 'candidate', candidate })
     }
   }
   async function receive({ type, sdp, candidate, ...state }) {
     if (type === 'stop') return stop(state.reason)
     if (type === 'candidate') {
+      // Bancada: o Firefox não aceita sdpMid vazio; usar o índice da linha.
+      if (candidate && candidate.sdpMid === '') { candidate = {...candidate}; delete candidate.sdpMid }
       if (!pc.remoteDescription) pending.push(candidate)
       else await pc.addIceCandidate(candidate)
     } else if (type === 'offer' && !offered) {

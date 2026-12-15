@@ -772,7 +772,12 @@ async fn serve_at(mut stream: TcpStream, lab: Lab, domain: Option<&str>) -> Resu
 pub(super) fn local_settings() -> webrtc::api::setting_engine::SettingEngine {
     let mut settings = webrtc::api::setting_engine::SettingEngine::default();
     settings.set_include_loopback_candidate(true);
-    settings.set_ip_filter(Box::new(|ip| ip.is_loopback() && ip.is_ipv4()));
+    settings.set_ip_filter(Box::new(|ip| {
+        ip.is_ipv4()
+            && (ip.is_loopback()
+                || (std::env::var_os("KEEP_EXPERIMENTO_LAN").is_some()
+                    && matches!(ip, std::net::IpAddr::V4(v) if v.is_private())))
+    }));
     settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
     settings
 }
@@ -1384,6 +1389,7 @@ impl Bench {
                     let msg:Value=serde_json::from_str(&text)?;
                     match msg["type"].as_str(){
                         Some("stop")=>return Ok(stop_reason(&msg["reason"])),
+                        Some("report")=>{ eprintln!("RELATORIO {}", msg); }
                         Some("answer") if offered && answered.is_none() && msg["sdp"]["type"]=="answer"=>{
                             let Some(sdp)=msg["sdp"]["sdp"].as_str() else {return Ok("resposta inválida")};
                             if sdp.lines().any(|l|l.trim().to_ascii_lowercase().starts_with("a=candidate:")){
@@ -1395,7 +1401,7 @@ impl Bench {
                         }
                         Some("candidate")=>{
                             let line=msg["candidate"]["candidate"].as_str().unwrap_or_default();
-                            if line.split_ascii_whitespace().nth(4)==Some("127.0.0.1") && is_udp(line) {
+                            if line.split_ascii_whitespace().nth(4).is_some_and(|a| a=="127.0.0.1" || (std::env::var_os("KEEP_EXPERIMENTO_LAN").is_some() && a.parse::<std::net::Ipv4Addr>().is_ok_and(|v| v.is_private()))) && is_udp(line) {
                                 self.host.handle_signal(VIEWER,json!({"candidate":msg["candidate"]})).await;
                             }
                         }
