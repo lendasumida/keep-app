@@ -10,6 +10,7 @@ mod guilds;
 mod owner;
 #[cfg(debug_assertions)]
 mod preview;
+mod review;
 mod server_bar;
 mod settings;
 mod sidebar;
@@ -287,6 +288,12 @@ pub struct KeepApp {
     quality_draft: Option<VideoQuality>,
     /// A escolha do app que fica de fora, enquanto não é aplicada nem cancelada.
     audio_draft: Option<ExclusionDraft>,
+    /// Conferir está aberto no corpo da tela de transmissão, no lugar dos controles.
+    review_open: bool,
+    /// A linha da revisão de onde a pessoa saiu: o foco volta a ela.
+    review_focus: Option<review::ReviewRow>,
+    /// A seção que a revisão mandou mostrar, uma vez.
+    review_jump: Option<review::ReviewRow>,
     /// Escolhas feitas durante a live, ainda por confirmar pela captura.
     source_choices: Vec<(Source, keep::config::SavedSource)>,
     /// Quantas trocas que falharam a tela já acompanhou.
@@ -393,9 +400,17 @@ impl KeepApp {
             return;
         }
         let from = std::mem::replace(&mut self.screen, screen);
-        // A troca de áudio em edição não sobrevive à saída da tela.
+        // A troca de áudio em edição e a revisão não sobrevivem à saída da tela.
         if from == Screen::Stream {
             self.cancel_exclusion();
+            self.review_open = false;
+        }
+        // Quem foi da revisão às Configurações volta para ela; quem saiu da conta, não.
+        if screen == Screen::Stream
+            && self.account.is_some()
+            && self.review_focus == Some(review::ReviewRow::Disclosure)
+        {
+            self.review_open = true;
         }
         if self.animations {
             // O que a tela do servidor mostrava já foi apagado: começa pela metade, com
@@ -535,6 +550,9 @@ impl KeepApp {
             pinned: None,
             quality_draft: None,
             audio_draft: None,
+            review_open: false,
+            review_focus: None,
+            review_jump: None,
             source_choices: Vec::new(),
             rejected_seen: 0,
             apps: Vec::new(),

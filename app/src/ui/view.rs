@@ -34,10 +34,12 @@ impl KeepApp {
         self.capture_hotkey(ui);
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // Com uma lista aberta ou um campo em edição, o Esc é deles. Depois, fecha a
-            // tela ou a troca de áudio em edição.
+            // tela, a revisão ou a troca de áudio em edição.
             let busy = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
             if !busy {
-                if self.screen == Screen::Stream {
+                if self.screen == Screen::Stream && self.review_open {
+                    self.close_review();
+                } else if self.screen == Screen::Stream {
                     self.cancel_exclusion();
                 } else {
                     self.go_to(Screen::Stream, now);
@@ -412,6 +414,8 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::BeginResize(egui::ResizeDirection::East))
         }));
-        assert_eq!(thumb(resized).unwrap().top(), after_drag.top());
+        // A posição sai de contas em ponto flutuante: igual a menos de um centésimo de ponto.
+        let top = thumb(resized).unwrap().top();
+        assert!((top - after_drag.top()).abs() < 0.01, "{top} {after_drag:?}");
     }
 }

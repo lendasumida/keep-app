@@ -20,8 +20,9 @@ use keep::{
 };
 
 use super::{
-    ExclusionDraft, KeepApp, Screen, StartWarning, Stream,
+    ExclusionDraft, KeepApp, Mood, Screen, StartWarning, Stream,
     assets::{PixelAssets, PixelIcon},
+    review::ReviewRow,
     screen_notice,
     sidebar::PHOTO,
     status_color,
@@ -147,7 +148,20 @@ impl KeepApp {
         // o que ela não comporta), o que aparece (com a qualidade, que quase ninguém precisa
         // mexer) e o que se ouve.
         self.guild_panel(ui);
+        // Conferir é opcional e ocupa o corpo; o servidor, a lateral e o rodapé ficam.
+        if self.review_open {
+            self.review_panel(ui);
+            return;
+        }
+        // Vindo de uma linha da revisão, a seção dela aparece no topo.
+        let jump = self.review_jump.take();
+        if jump == Some(ReviewRow::Screen) {
+            ui.scroll_to_cursor(Some(Align::TOP));
+        }
         self.source_section(ui);
+        if jump == Some(ReviewRow::Sound) {
+            ui.scroll_to_cursor(Some(Align::TOP));
+        }
         self.audio_section(ui);
     }
 
@@ -263,14 +277,12 @@ impl KeepApp {
         });
     }
 
-    /// Uma linha com o resumo, dentro da fonte de vídeo; clicar mostra as opções.
-    pub(super) fn quality_section(&mut self, ui: &mut Ui) {
-        let id = ui.make_persistent_id("quality");
-        let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        // No ar, o resumo dá lugar ao que está sendo enviado.
+    /// O resumo da qualidade: no ar, o que está sendo enviado; antes, o limite que a sessão
+    /// vai aplicar no modo escolhido.
+    pub(super) fn quality_description(&self) -> String {
         let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
         let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
-        let description = match &self.stream {
+        match &self.stream {
             Stream::Live(session) if vps => {
                 let active = session.quality().1;
                 let format = sent.as_ref().map_or_else(
@@ -284,7 +296,16 @@ impl KeepApp {
                 let vps = self.vps_mode && self.vps_selected();
                 sent.as_ref().map_or_else(|| summary(&self.config, vps), live_summary)
             }
-        };
+        }
+    }
+
+    /// Uma linha com o resumo, dentro da fonte de vídeo; clicar mostra as opções.
+    pub(super) fn quality_section(&mut self, ui: &mut Ui) {
+        let id = ui.make_persistent_id("quality");
+        let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
+        let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
+        let description = self.quality_description();
         ui.add_space(2.0);
         ui.scope(|ui| {
             let row = ui
@@ -757,6 +778,19 @@ impl KeepApp {
                     ui.add(egui::Label::new(name).truncate().selectable(false));
                 });
                 ui.horizontal(|ui| {
+                    // Em espera, o lugar do estado leva a Conferir (ou de volta); erros,
+                    // atualização, preparação e o fim da live continuam à vista.
+                    if matches!(mood, Mood::Idle | Mood::Empty) {
+                        let review = if self.review_open { "Voltar" } else { "Conferir" };
+                        if review_link(ui, review).clicked() {
+                            if self.review_open {
+                                self.close_review();
+                            } else {
+                                self.open_review();
+                            }
+                        }
+                        return;
+                    }
                     let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
                     ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
                     let state = pixel_text(state, 10.0, color);
@@ -928,6 +962,23 @@ impl KeepApp {
     }
 }
 
+/// "Conferir" ou "Voltar", sublinhado, com a seta ao lado; o mesmo lugar nos dois, para o
+/// foco ficar nele.
+fn review_link(ui: &mut Ui, text: &str) -> egui::Response {
+    let label = RichText::new(text).font(body_font(13.0)).color(ACCENT_GLOW).underline();
+    let link = ui.add(egui::Button::new(label).frame(false).min_size(vec2(0.0, 18.0)));
+    let (area, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+    let center = area.center();
+    let arrow = [vec2(-2.0, -4.0), vec2(2.0, 0.0), vec2(-2.0, 4.0)];
+    ui.painter().add(egui::Shape::convex_polygon(
+        arrow.map(|offset| center + offset).to_vec(),
+        ACCENT_GLOW,
+        egui::Stroke::NONE,
+    ));
+    focus_ring(ui, &link, link.rect, CornerRadius::same(PIXEL_RADIUS));
+    link.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// O fundo da faixa ao vivo: vermelho-escuro pontilhado, com um filete em cima.
 fn live_strip(rect: Rect) -> Shape {
     let mut mesh = egui::Mesh::default();
@@ -960,7 +1011,7 @@ pub(super) enum AppGroup {
 impl AppGroup {
     fn title(&self) -> &'static str {
         match self {
-            Self::Playing => "TOCANDO AGORA",
+            Self::Playing => "TOCANDO NO PC",
             Self::Marked => "MARCADOS",
             Self::Others => "OUTROS",
         }

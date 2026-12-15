@@ -931,6 +931,360 @@ mod controls {
     }
 
     #[test]
+    fn ux_review_lists_destinations_independently() {
+        use crate::ui::review::disclosure_rows;
+        for bits in 0..16u8 {
+            let [announce, listed, status, watch] = [0, 1, 2, 3].map(|bit| bits & (1 << bit) != 0);
+            let rows = disclosure_rows(announce, listed, status, watch);
+            let chat = if announce { "Aviso com link" } else { "Sem aviso" };
+            assert_eq!(rows[0], ("Chat do Discord", chat));
+            let sidebar = if listed { "Mostra sua foto" } else { "Não aparece" };
+            assert_eq!(rows[1], ("Barra lateral do Keep", sidebar));
+            let profile = disclosure_rows(announce, listed, status, watch)[2].1;
+            assert_eq!(rows[2].0, "Perfil do Discord");
+            assert_eq!(
+                profile,
+                match (status, watch) {
+                    (false, _) => "Sem status",
+                    (true, false) => "Só o status",
+                    (true, true) => "Botão Assistir",
+                }
+            );
+
+            // Na tela: cada destino na sua linha, e o link vale mesmo com tudo desligado.
+            let mut app = ready();
+            app.config.announce = announce;
+            app.config.list_me = listed;
+            app.config.discord_status = status;
+            app.config.discord_watch_button = watch;
+            click(&mut app, "Conferir");
+            let shown = texts(&mut app);
+            for (label, value) in rows {
+                assert!(shown.iter().any(|text| text == label), "{bits}: {label} {shown:?}");
+                assert!(shown.iter().any(|text| text == value), "{bits}: {value} {shown:?}");
+            }
+            assert!(shown.iter().any(|text| text == "Quem receber o link pode entrar na live."));
+
+            // O destino: as chaves de cada linha, juntas nas Configurações.
+            click(&mut app, "Divulgação");
+            assert_eq!(app.screen, Screen::Settings, "{bits}");
+            assert_eq!(switch_on(&mut app, "Avisar no chat"), announce, "{bits}");
+            assert_eq!(switch_on(&mut app, "Aparecer na lista de lives"), listed, "{bits}");
+            assert_eq!(switch_on(&mut app, "Mostrar no meu status"), status, "{bits}");
+            let button = "Botão \"Assistir\" no status";
+            assert_eq!(switch_on(&mut app, button), watch, "{bits}");
+            assert_eq!(switch_enabled(&mut app, button), status, "{bits}");
+        }
+    }
+
+    /// O nome do controle com o foco do teclado.
+    fn focused(app: &mut KeepApp) -> Option<String> {
+        let output = draw(app, Vec::new());
+        let update = output.platform_output.accesskit_update?;
+        let (_, node) = update.nodes.iter().find(|(id, _)| *id == update.focus)?;
+        node.label().map(str::to_owned)
+    }
+
+    #[test]
+    fn ux_review_is_optional_and_each_row_opens_the_real_controls() {
+        let mut app = ready();
+        // Sem abrir a revisão, o início segue a um clique.
+        assert!(is_enabled(&mut app, START));
+        click(&mut app, "Conferir");
+        assert!(shows(&mut app, "O QUE VAI AO AR?"));
+        assert!(has_button(&mut app, "Voltar"));
+        assert!(!has_button(&mut app, "Conferir"));
+        assert!(is_enabled(&mut app, START), "conferir não é obrigatório");
+
+        // Tela: o seletor de verdade; ao voltar, o foco está na linha de onde saiu.
+        click(&mut app, "Tela");
+        assert!(!app.review_open);
+        assert!(has_button(&mut app, "Atualizar a lista"));
+        click(&mut app, "Conferir");
+        assert_eq!(focused(&mut app).as_deref(), Some("Tela"));
+
+        // Som: os controles de áudio de verdade, com a troca em rascunho.
+        click(&mut app, "Som");
+        assert!(!app.review_open);
+        assert!(texts(&mut app).iter().any(|text| text.starts_with("ÁUDIO")));
+        click(&mut app, "Conferir");
+        assert_eq!(focused(&mut app).as_deref(), Some("Som"));
+
+        // Divulgação: as chaves nas Configurações; voltar devolve a revisão e o foco.
+        click(&mut app, "Divulgação");
+        assert_eq!(app.screen, Screen::Settings);
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.review_open);
+        assert_eq!(focused(&mut app).as_deref(), Some("Divulgação"));
+
+        // Esc, a seta e Voltar fecham a revisão sem mudar nada.
+        let before = app.config.clone();
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!app.review_open);
+        click(&mut app, "Conferir");
+        click(&mut app, "Voltar (Esc)");
+        assert!(!app.review_open);
+        click(&mut app, "Conferir");
+        click(&mut app, "Voltar");
+        assert!(!app.review_open);
+        assert!(has_button(&mut app, "Conferir"));
+        assert_eq!(app.config, before);
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn ux_review_only_replaces_the_idle_state_in_the_footer() {
+        let mut app = ready();
+        // Um erro continua no lugar do estado, e a revisão não aparece.
+        app.error = Some("Falhou".to_owned());
+        assert!(shows(&mut app, "VERIFIQUE"));
+        assert!(!has_button(&mut app, "Conferir"));
+        app.error = None;
+        assert!(has_button(&mut app, "Conferir"));
+        app.stream = Stream::Starting;
+        assert!(shows(&mut app, "PREPARANDO"));
+        assert!(!has_button(&mut app, "Conferir"));
+    }
+
+    #[test]
+    fn ux_review_screen_is_checked_again_by_the_button_tray_and_shortcut() {
+        let missing =
+            "“Jogo” não está disponível. Abra a janela ou inicie a transmissão pelo Keep.";
+        let notice = "“Jogo” não está disponível: o Monitor 1 inteiro está selecionado.";
+        let mut app = with_the_game(false, false);
+        click(&mut app, "Conferir");
+        assert!(shows(&mut app, "Jogo"));
+        started();
+
+        // A janela fecha com a revisão aberta: o botão não aceita a fonte que mudou.
+        open_windows(Vec::new());
+        click(&mut app, START);
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(app.error.as_deref(), Some(missing));
+
+        // A revisão mostra o monitor inteiro no lugar, com o aviso de que a janela sumiu.
+        assert!(app.review_open);
+        assert!(shows(&mut app, "Monitor 1"));
+        assert!(shows(&mut app, notice));
+
+        // Bandeja e atalho (o mesmo pedido) não aceitam o monitor provisório.
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(missing));
+        assert!(started().is_empty());
+
+        // O botão aceita o monitor já mostrado com o aviso certo.
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn ux_review_screen_uses_the_shown_source_and_rechecks_on_leaving() {
+        let mut app = with_the_game(false, false);
+        click(&mut app, "Conferir");
+        assert_eq!(app.shown_source.as_ref().map(|source| source.id), Some(SourceId::Window(2)));
+        // Minimizada: a revisão diz que ainda não há imagem.
+        set_window_state(SourceId::Window(2), true, false);
+        assert!(shows(&mut app, "Jogo (minimizada)"));
+        assert!(texts(&mut app).iter().any(|text| text.contains("está minimizada")));
+        // Fechada: sair da revisão relê as janelas, e a tela mostra o monitor no lugar.
+        open_windows(Vec::new());
+        click(&mut app, "Voltar (Esc)");
+        assert!(!app.review_open);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert!(app.missing_source().is_some());
+    }
+
+    #[test]
+    fn ux_review_shows_a_pending_switch_without_moving_the_live_controls() {
+        let mut app = ready();
+        on_air(&mut app);
+        let stop = button_position(&mut app, STOP);
+        // Pelas Configurações, a revisão abre também no ar; o rodapé não muda.
+        click(&mut app, "Configurações");
+        click(&mut app, "Conferir o que vai ao ar");
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.review_open);
+        assert!(!has_button(&mut app, "Conferir"));
+        assert_eq!(button_position(&mut app, STOP), stop);
+        assert!(app.record_pending_source(SourceId::Monitor(1)).is_some());
+        assert!(shows(&mut app, "Confirmando a troca de tela…"));
+        assert_eq!(button_position(&mut app, STOP), stop);
+        click(&mut app, STOP);
+        assert_eq!(started(), ["stop"]);
+    }
+
+    #[test]
+    fn ux_review_sound_names_programs_and_microphone_even_when_silent() {
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::Apps;
+        app.config.audio.apps.clear();
+        app.config.audio.microphone = false;
+        click(&mut app, "Conferir");
+        let shown = texts(&mut app);
+        for text in ["Nenhum app", "Mic desligado", "A transmissão fica sem som."] {
+            assert!(shown.iter().any(|found| found == text), "{text}: {shown:?}");
+        }
+        app.config.audio.apps.insert("farol.exe".to_owned());
+        app.config.audio.volume = 0;
+        app.config.audio.microphone = true;
+        app.config.audio.microphone_volume = 0;
+        let shown = texts(&mut app);
+        for text in ["Farol", "Apps em 0% · Mic em 0%", "A transmissão fica sem som."] {
+            assert!(shown.iter().any(|found| found == text), "{text}: {shown:?}");
+        }
+        app.config.audio.volume = 80;
+        app.config.audio.microphone_volume = 100;
+        assert!(shows(&mut app, "Mic ligado"));
+        assert!(!shows(&mut app, "A transmissão fica sem som."));
+        // A troca ainda não aplicada aparece como pendente.
+        app.audio_draft = Some(crate::ui::ExclusionDraft { target: Some("discord.exe".into()) });
+        assert!(shows(&mut app, "Troca pendente: tudo, menos Discord"));
+    }
+
+    #[test]
+    fn ux_audio_list_says_what_is_playing_on_the_pc() {
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::Apps;
+        app.apps = vec![AudioApp { exe: "farol.exe".into(), playing: true }];
+        assert!(shows(&mut app, "TOCANDO NO PC"));
+    }
+
+    #[test]
+    fn ux_review_vps_says_the_password_only_when_known() {
+        let mut app = vps_ready();
+        app.config.announce = false;
+        app.config.list_me = true;
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+        click(&mut app, "Modo VPS");
+        click(&mut app, "Conferir");
+        let shown = texts(&mut app);
+        let has = |shown: &[String], text: &str| shown.iter().any(|found| found == text);
+        // Sem aviso no chat, o perfil ainda oferece Assistir; a VPS fica fora da lista.
+        for text in ["Sem aviso", "Fora da lista", "Botão Assistir", "Sala VPS", "Sem senha"] {
+            assert!(has(&shown, text), "{text}: {shown:?}");
+        }
+        assert!(has(&shown, "Quem receber o link pode entrar na live."));
+        assert!(!has(&shown, "Mostra sua foto"));
+
+        app.vps_room_password = "segredo".to_owned();
+        let shown = texts(&mut app);
+        assert!(has(&shown, "Com senha"), "{shown:?}");
+        assert!(has(&shown, "Quem receber o link precisará da senha para entrar na live."));
+        assert!(!shown.iter().any(|text| text.contains("segredo")), "{shown:?}");
+
+        // Só o status e sem status, com o Discord aberto ou fechado: a escolha é a mesma.
+        app.config.discord_watch_button = false;
+        assert!(shows(&mut app, "Só o status"));
+        app.config.discord_status = false;
+        assert!(shows(&mut app, "Sem status"));
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+
+        // No ar pela VPS: a senha não é mais conhecida e não há contagem.
+        let mut session = Session::inert(SourceId::Monitor(1), Phase::Live);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        session.link = format!("{}/assistir", keep::whip::ORIGIN);
+        app.stream = Stream::Live(Box::new(session));
+        app.vps_room_password.clear();
+        let shown = texts(&mut app);
+        assert!(has(&shown, "Fora da lista") && has(&shown, "Botão Assistir"), "{shown:?}");
+        for text in ["Sala VPS", "Sem senha", "Com senha"] {
+            assert!(!has(&shown, text), "{text}: {shown:?}");
+        }
+        assert!(has(
+            &shown,
+            "Quem receber o link pode entrar na live. Se a sala tiver senha, precisará dela."
+        ));
+        assert!(!shown.iter().any(|text| text.contains("assistindo")), "{shown:?}");
+    }
+
+    #[test]
+    fn ux_settings_group_the_four_discord_choices() {
+        let mut app = ready();
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+        click(&mut app, "Configurações");
+        let watch = "Botão \"Assistir\" no status";
+        for label in ["Avisar no chat", "Aparecer na lista de lives", "Mostrar no meu status"] {
+            assert!(switch_enabled(&mut app, label), "{label}");
+        }
+        // Desligar o status desativa o botão, mas lembra a escolha.
+        let status = switch_position(&mut app, "Mostrar no meu status");
+        click_at(&mut app, status);
+        assert!(!app.config.discord_status);
+        assert!(app.config.discord_watch_button);
+        assert!(!switch_enabled(&mut app, watch));
+        assert!(switch_on(&mut app, watch));
+        click_at(&mut app, status);
+        assert!(switch_enabled(&mut app, watch) && switch_on(&mut app, watch));
+
+        // A chave do chat é a mesma do rodapé.
+        let before = app.config.announce;
+        let chat = switch_position(&mut app, "Avisar no chat");
+        click_at(&mut app, chat);
+        assert_eq!(app.config.announce, !before);
+
+        // Com tudo desligado, o link continua valendo.
+        app.config.announce = false;
+        app.config.list_me = false;
+        app.config.discord_status = false;
+        assert!(shows(
+            &mut app,
+            "Quem receber o link pode entrar, mesmo com os avisos desligados."
+        ));
+
+        // A lista só muda em repouso.
+        on_air(&mut app);
+        assert!(!switch_enabled(&mut app, "Aparecer na lista de lives"));
+        app.stream = Stream::Idle;
+
+        // E dá acesso à mesma revisão.
+        click(&mut app, "Conferir o que vai ao ar");
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(shows(&mut app, "O QUE VAI AO AR?"));
+    }
+
+    #[test]
+    fn ux_review_fits_the_window_sizes_and_scales() {
+        for scale in [0.9, 1.0, 1.25, 1.5] {
+            for size in
+                [egui::vec2(440.0, 560.0), egui::vec2(440.0, 723.0), egui::vec2(500.0, 760.0)]
+            {
+                let mut app = ready();
+                // Servidor sem foto e nome extenso.
+                app.account.as_mut().unwrap().user.name =
+                    "Um nome de usuário muito comprido demais".into();
+                // O tamanho da interface muda os pixels por ponto; a janela, em pontos, nunca
+                // fica menor que o mínimo.
+                app.mailbox.context.set_zoom_factor(scale);
+                let points = size;
+                let at = rects_at(&mut app, "Conferir", points);
+                assert_eq!(at.len(), 1, "{scale} {size:?}");
+                assert!(at[0].right() <= points.x, "{scale} {size:?}: {at:?}");
+                app.open_review();
+                for label in ["Tela", "Som", "Divulgação", "Voltar", "Avisar no chat", START] {
+                    let rects = rects_at(&mut app, label, points);
+                    assert_eq!(rects.len(), 1, "{label} {scale} {size:?}");
+                    let rect = rects[0];
+                    assert!(
+                        rect.left() >= 0.0 && rect.right() <= points.x + 0.5,
+                        "{label} {scale} {size:?}: {rect:?}"
+                    );
+                }
+                // O rodapé segue inteiro: o botão principal embaixo, abaixo de Voltar e da chave.
+                let start = rects_at(&mut app, START, points)[0];
+                let back = rects_at(&mut app, "Voltar", points)[0];
+                let chat = rects_at(&mut app, "Avisar no chat", points)[0];
+                assert!(start.bottom() <= points.y + 0.5, "{scale} {size:?}");
+                assert!(start.top() > back.bottom() && start.top() > chat.bottom());
+            }
+        }
+    }
+
+    #[test]
     fn vps_switching_away_resets_selection_and_drops_a_late_availability() {
         let mut app = ready();
         let vps = keep::whip::GUILD_ID;
@@ -1225,7 +1579,7 @@ mod controls {
         let name = position(&mut app, "Prévia");
         let chip = position(&mut app, "Avisar no chat");
         assert!((name.y - chip.y).abs() < 2.0, "{name:?} {chip:?}");
-        assert!(position(&mut app, "EM ESPERA").y > name.y);
+        assert!(has_button(&mut app, "Conferir"));
         assert!(position(&mut app, "Iniciar transmissão (Ctrl+Shift+F9)").y > chip.y);
     }
 
