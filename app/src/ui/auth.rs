@@ -128,6 +128,8 @@ impl KeepApp {
         self.cancel_exclusion();
         // A revisão da conta que saiu não volta sozinha no próximo login.
         self.review_focus = None;
+        self.review_open = false;
+        self.review_jump = None;
         self.forget_vps_check();
         let forgotten = (self.system.forget_account)();
         self.usage = None;

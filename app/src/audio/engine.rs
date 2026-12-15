@@ -716,10 +716,8 @@ mod tests {
         };
         let mut twice = processes();
         twice.push(Process { pid: 30, parent: 1, exe: "discord.exe".into() });
-        let choose = (
-            "Escolha qual app deixar de fora.",
-            "só volta a ser transmitido depois dessa escolha.",
-        );
+        let choose =
+            ("Escolha qual app fica de fora.", "só volta a ser transmitido depois dessa escolha.");
         let listing = (
             "Não foi possível conferir os programas abertos.",
             "O som do computador volta quando for possível conferir os programas abertos de novo.",

@@ -741,6 +741,33 @@ mod controls {
     }
 
     #[test]
+    fn ux_footer_crowded_vps_keeps_warning_above_and_start_inside() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = vps_ready();
+        app.vps_mode = true;
+        app.vps_room_password = "s".repeat(128);
+        app.account.as_mut().unwrap().user.name = "Um nome de usuário muito comprido demais".into();
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = None;
+        let one = |app: &mut KeepApp, label: &str| {
+            let found = rects_at(app, label, size);
+            assert!(!found.is_empty(), "{label}");
+            found.into_iter().reduce(|a, b| a.union(b)).unwrap()
+        };
+        let chat = one(&mut app, "Avisar no chat");
+        let vps = one(&mut app, "Modo VPS");
+        let warning = one(&mut app, keep::config::EXCEPT_REQUIRED);
+        let vps_line = one(&mut app, "Até 11 Mbps · Com senha");
+        let password = one(&mut app, "Senha da live (opcional)");
+        let start = one(&mut app, START);
+        assert!(chat.bottom() <= vps.top() && vps.bottom() <= warning.top(), "chaves e aviso");
+        assert!(warning.bottom() <= vps_line.top(), "o aviso vem antes da linha da VPS");
+        assert!(vps_line.bottom() <= password.top(), "linha da VPS e senha");
+        assert!(password.bottom() <= start.top(), "senha e botão");
+        assert!(start.bottom() <= size.y && start.left() >= 0.0 && start.right() <= size.x);
+    }
+
+    #[test]
     fn ux_footer_ignores_stale_vps_check() {
         let mut app = vps_ready();
         app.vps_availability = None;
@@ -1108,6 +1135,50 @@ mod controls {
         click(&mut app, "Configurações");
         press(&mut app, Key::Escape, Modifiers::NONE);
         assert!(!app.review_open, "a revisão voltou sozinha mais tarde");
+
+        // Saindo da conta com a revisão aberta na própria tela da transmissão.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        app.review_jump = Some(crate::ui::review::ReviewRow::Sound);
+        assert!(app.log_out());
+        assert!(!app.review_open && app.review_jump.is_none());
+        // Sem conta, nada abre a revisão.
+        app.open_review();
+        assert!(!app.review_open);
+        sign_in(&mut app);
+        assert!(!app.review_open, "a revisão voltou sozinha depois do login");
+        assert!(has_button(&mut app, "Conferir"));
+
+        // Um login que chega com a revisão aberta também a fecha.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        app.account = None;
+        app.review_open = true;
+        app.system.save_account = |_| Ok(());
+        let attempt = Arc::new(AtomicBool::new(false));
+        app.login = Some(attempt.clone());
+        app.mailbox.post(Event::Login(attempt, Ok(Account::preview())));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(!app.review_open);
+    }
+
+    #[test]
+    fn ux_review_closes_when_the_stream_starts() {
+        for from_tray in [false, true] {
+            let mut app = ready();
+            click(&mut app, "Conferir");
+            assert!(app.review_open);
+            started();
+            if from_tray {
+                from_the_tray(&mut app);
+            } else {
+                click(&mut app, START);
+            }
+            assert_eq!(started(), ["start"], "{from_tray}");
+            assert!(matches!(app.stream, Stream::Starting), "{from_tray}");
+            assert!(!app.review_open, "a revisão ficou aberta ao iniciar ({from_tray})");
+        }
     }
 
     #[test]

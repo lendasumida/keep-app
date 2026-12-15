@@ -1114,6 +1114,8 @@ impl KeepApp {
         self.source_choices.clear();
         self.quality_draft = None;
         self.stream = Stream::Starting;
+        // O corpo volta ao normal: a revisão não fica aberta durante a transmissão.
+        self.review_open = false;
         // A vaga conferida acima vale para este início; a da próxima vem de nova consulta.
         self.forget_vps_check();
         let (listed, announce) = (self.config.list_me, self.config.announce);
@@ -1449,6 +1451,8 @@ impl KeepApp {
                         Some(Ok(account)) => {
                             self.relogin_notice = false;
                             self.cancel_exclusion();
+                            self.review_open = false;
+                            self.review_jump = None;
                             self.forget_vps_check();
                             self.account = Some(account);
                             self.fetch_avatar();

@@ -98,7 +98,7 @@ fn sound_summary(audio: &AudioSelection, draft: Option<&ExclusionDraft>) -> (Str
             Some(target) => {
                 format!("Troca pendente: tudo, menos {}", AudioApp::display_name(target))
             }
-            None => "Troca pendente: falta escolher o app".to_owned(),
+            None => "Troca pendente: falta escolher o app de fora".to_owned(),
         },
         // A mesma descrição do "Em uso" da seção de áudio.
         (None, _) => capitalize(&selection_text(audio)),
@@ -134,6 +134,9 @@ fn silent(audio: &AudioSelection) -> bool {
 impl KeepApp {
     /// Abre a revisão com a tela e a janela relidas.
     pub(super) fn open_review(&mut self) {
+        if self.account.is_none() {
+            return;
+        }
         self.refresh_sources();
         self.review_open = true;
     }

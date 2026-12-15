@@ -670,9 +670,6 @@ impl KeepApp {
             _ => {
                 let vps = self.vps_selected();
                 self.account_row(ui, vps);
-                if vps {
-                    self.vps_line(ui);
-                }
                 let warning = self.selected_window_warning();
                 let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
                 let audio_error = self.audio_start_error();
@@ -687,6 +684,10 @@ impl KeepApp {
                 }
                 if let Some(reason) = audio_error {
                     ui.colored_label(YELLOW, reason);
+                }
+                // Os avisos críticos vêm antes da linha da VPS.
+                if vps {
+                    self.vps_line(ui);
                 }
                 if vps && self.vps_mode {
                     let free = self.vps_availability == Some(true);
