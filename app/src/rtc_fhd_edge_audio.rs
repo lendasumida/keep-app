@@ -50,7 +50,7 @@ fn edge_audio_pilot_keeps_stereo_and_phase_across_twenty_millisecond_packets() {
     for sign in [1.0, -1.0, 1.0] {
         // Os picos em 32 e 96 são separados por meio período (64 amostras).
         assert_eq!(source.samples.len(), 1_920);
-        assert!(source.samples.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+        assert!(source.samples.as_chunks::<2>().0.iter().all(|pair| pair[0] == pair[1]));
         assert!((source.samples[32 * 2] - sign * 0.003).abs() < 1e-7);
         assert!((source.samples[96 * 2] + sign * 0.003).abs() < 1e-7);
         assert!((source.samples[928 * 2] - sign * 0.003).abs() < 1e-7);

@@ -542,9 +542,7 @@ fn fhd_probe_standby_tests_the_combined_rate_without_weakening_the_regular_proof
 #[test]
 fn fhd_probe_only_lends_standby_capacity_to_one_current_writer() {
     let now = Instant::now();
-    let mut s = State::default();
-    s.confirmed_rate = 8000;
-    s.confirmed_total = 10000;
+    let mut s = State { confirmed_rate: 8000, confirmed_total: 10000, ..Default::default() };
     s.finish(now, 7, Outcome::Unknown);
     assert_eq!(s.standby_capacity(now), None);
     s.finish(now, 8, Outcome::Confirmed);
