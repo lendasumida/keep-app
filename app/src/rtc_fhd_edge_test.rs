@@ -179,6 +179,9 @@ async fn edge_adaptive_two_viewers() {
     let mut samples = vec![];
     let mut limited_join = false;
     let mut peak_charge = 0;
+    let mut diagnostics = tokio::task::JoinSet::new();
+    let mut last_source = None;
+    let mut longest_source = Duration::ZERO;
     // Até 35 s para cada transição, uma observação extra de 30 s e folga para as leituras.
     let windows_ms = expected.iter().map(|(_, _, ms)| ms + 36_000).sum::<u64>()
         + if cold { duration + 36_000 } else { 0 };
@@ -200,9 +203,19 @@ async fn edge_adaptive_two_viewers() {
                     // Somente contadores, dimensões e tipos ICE. Nenhum endereço ou SDP.
                     message["peakReservedKbps"] = json!(peak_charge);
                     eprintln!("EDGE {message}");
+                    // Uma leitura de estatísticas não pode reter o relógio da fonte
+                    // compartilhada. Não enfileirar outra enquanto a antiga estiver viva.
                     if message.get("status").is_some() {
-                        for name in ["A", "B"] {
-                            route_details(&host, name).await;
+                        if let Some(done)=diagnostics.try_join_next(){done.unwrap();}
+                        if diagnostics.is_empty() {
+                            let watch=host.clone();
+                            diagnostics.spawn(async move {
+                                let began=Instant::now();
+                                for name in ["A","B"] {route_details(&watch,name).await;}
+                                if began.elapsed()>=Duration::from_millis(30){
+                                    eprintln!("EDGE-STATS elapsedMs={}",began.elapsed().as_millis());
+                                }
+                            });
                         }
                     }
                     if message.get("failure").is_some() { break false; }
@@ -234,6 +247,14 @@ async fn edge_adaptive_two_viewers() {
                 }
                 peak_charge = peak_charge.max(host.charged_kbps(&host.lock()));
                 assert!(peak_charge <= 50000, "reserva total {peak_charge} kbps");
+                let at=Instant::now();
+                if let Some(last)=last_source.replace(at){
+                    let gap=at.saturating_duration_since(last);
+                    longest_source=longest_source.max(gap);
+                    if gap>Duration::from_millis(45){
+                        eprintln!("EDGE-SOURCE frame={frames} gapMs={}",gap.as_millis());
+                    }
+                }
                 frames += 1;
                 let elapsed = Duration::from_nanos(frames * 16_666_667);
                 let mut frame = main_idr(0, 12000);
@@ -251,6 +272,8 @@ async fn edge_adaptive_two_viewers() {
             }
         }
     };
+    diagnostics.shutdown().await;
+    eprintln!("EDGE-SOURCE frames={frames} maxGapMs={}", longest_source.as_millis());
     let _ = writeln!(wire, "{}", json!({"finish":true}));
     drop(wire);
     host.close().await;
