@@ -78,6 +78,7 @@ pub(in crate::rtc) struct Switch {
     #[cfg(test)]
     buffered: usize,
     slow: bool,
+    standby_warned: bool,
     flight: Flight,
     // Idade do trabalho ainda sem saída, independente da cadeia de IDR.
     waiting_since: Option<Instant>,
@@ -286,6 +287,23 @@ impl Switch {
             return true;
         }
         u64::from(self.main_rate) * 3 >= u64::from(ceiling) * 16
+    }
+
+    // Um ACK tardio isolado é normal. Com pressão simultânea, pedir uma
+    // chave normal para o RTP já em reserva, sem gastar o reparo de retorno.
+    fn warn_standby(&mut self, now: Instant, holding: bool) -> bool {
+        if !self.overlap || !self.standby_running() || self.first_presented.is_none() {
+            return false;
+        }
+        let Some(progress) = self.progress else { return false };
+        let pressure = self.slow || holding;
+        if now.saturating_duration_since(progress) < Duration::from_millis(35) {
+            if !pressure {
+                self.standby_warned = false;
+            }
+            return false;
+        }
+        pressure && !std::mem::replace(&mut self.standby_warned, true)
     }
 
     pub(super) fn standby_running(&self) -> bool {
@@ -1305,6 +1323,7 @@ impl DataWriter {
                         && frame.bitrate_kbps <= self.charged
                 );
                 let now = host.video_now();
+                let standby = v.lab.standby_running() && v.standby_active(host);
                 let lab = &mut v.lab;
                 // Antes da primeira escrita + 100 ms, o receptor não pode
                 // ter vencido esta chave. Depois, atender ao pedido mesmo
@@ -1356,6 +1375,37 @@ impl DataWriter {
                         lab.cancel("lag");
                         anyhow::bail!("janela de entrega esgotada");
                     }
+                }
+                if standby && lab.warn_standby(now, waiting) {
+                    host.request_keyframe(Light);
+                    #[cfg(test)]
+                    route_trace(
+                        self.generation,
+                        Some(self.epoch),
+                        None,
+                        "standby-key",
+                        Some(amount),
+                        if waiting { "hold" } else { "pressure" },
+                    );
+                }
+                #[cfg(test)]
+                if lab.slow
+                    && let Some(progress) = lab.progress
+                    && std::env::var("KEEP_TEST_FLIGHT").as_deref() == Ok("1")
+                {
+                    route_trace(
+                        self.generation,
+                        Some(self.epoch),
+                        None,
+                        "flight",
+                        Some(amount),
+                        &format!(
+                            "baseline={} idle={} slow=true partial={}",
+                            lab.flight.baseline,
+                            now.saturating_duration_since(progress).as_millis(),
+                            parts.is_some()
+                        ),
+                    );
                 }
                 // A janela inicial do SCTP ainda está crescendo. Antes do
                 // primeiro desenho, evitar que a próxima chave fique atrás
@@ -2138,5 +2188,48 @@ fn fhd_switch_stale_drain_cannot_be_rescued_by_an_early_ack() {
             ),
             expected
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_requests_a_normal_light_key_only_once_per_standby_pressure_episode() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut s = Switch {
+        overlap: true,
+        cut: true,
+        warm_rtp: true,
+        mode: LabMode::Data,
+        slow: true,
+        progress: Some(now),
+        ..Default::default()
+    };
+    assert!(!s.warn_standby(at(35), false));
+    s.first_presented = Some(now);
+    assert!(!s.warn_standby(at(34), false));
+    assert!(s.warn_standby(at(35), false));
+    assert!(!s.warn_standby(at(55), true));
+    s.slow = false;
+    assert!(!s.warn_standby(at(56), false));
+    assert!(!s.warn_standby(at(57), true));
+    s.progress = Some(at(60));
+    assert!(!s.warn_standby(at(61), false));
+    assert!(!s.warn_standby(at(95), false));
+    assert!(s.warn_standby(at(95), true));
+    assert_eq!(s.mode, LabMode::Data);
+    assert!(s.standby_running());
+    for flag in 0..4 {
+        let mut inactive = Switch {
+            overlap: flag != 0,
+            cut: flag != 1,
+            warm_rtp: flag != 2,
+            mode: if flag == 3 { LabMode::Returning } else { LabMode::Data },
+            first_presented: Some(now),
+            progress: Some(now),
+            slow: true,
+            ..Default::default()
+        };
+        assert!(!inactive.warn_standby(at(48), true));
     }
 }
