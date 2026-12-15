@@ -149,14 +149,14 @@ test("player drops include the transition while loss accounting stays per proxy 
 
 // Exercise the actual reporting loop with two virtual page clocks. No browser,
 // media capture, UDP sockets, operator environment or wall-clock timers.
-async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, lightFps, onEdge = false } = {}) {
+async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, lightFps, onEdge = false, device, skipEvidence } = {}) {
   let now = 0, page, phase, begin = 0, drops = 0;
   const rows = [], entry = { exports: {} }, seq = [0, 0];
   const require = createRequire(import.meta.url);
   const imports = name => name === "@playwright/test" ? {} : require(name);
   imports.resolve = name => name;
   function snapshot() {
-    const light = page && phase === "loss";
+    const light = page && (phase === "loss" || device && phase === "auto");
     const first = now - begin === 250;
     const media = [];
     const push = (kind, at, epoch = 2) => media.push({ kind, at, epoch, seq: ++seq[page] });
@@ -168,7 +168,7 @@ async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, l
       push("show", begin + 12, 3); push("draw", begin + 12, 3);
       push("hide", begin + 26, 3); push("native", begin + 40, 3);
     }
-    const recovery = page && phase === "recovered";
+    const recovery = page && (phase === "recovered" || device && phase === "start");
     const lost = !page && loseA && now >= 500;
     const epoch = recovery ? 4 : 2;
     const start = recovery ? begin + 125 + releaseDelay : onEdge ? 0 : 50;
@@ -186,6 +186,9 @@ async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, l
     return { media, at: now, trial: { epoch, drawAt: start + 8 }, canvas: full, state: "connected",
       width: full ? 1920 : 960, height: full ? 1080 : 540, proofs: now, mdns: 1, heldChecks: 3,
       decoded: light && lightFps ? Math.floor(now * lightFps / 1000) : now,
+      ...(device && page && { proofAt: now, directNow: true, preference: light ? "light" : "auto",
+        device: { mode: device, active: light, atMs: begin, api: "native", checks: skipEvidence && light ? 0 : 3,
+          delayed: 0, pending: 0, conflicts: 0, maxHeldMs: 0 } }),
       audio: now, nativeFrames: now, dropped: drops, gaps: [] };
   }
   runInNewContext(readFileSync(new URL("./keep-edge-route.cjs", import.meta.url), "utf8"), {
@@ -196,15 +199,21 @@ async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, l
   // Page.evaluate serializes the function and runs it in the page, with no
   // access to the runner's similarly named snapshot() closure.
   const context = createContext({ performance: { now: () => now }, snapshot,
-    preference(value) { phase = value; if (value === "recovered") now += 5; return begin = now; } });
+    preference(value) { phase = value; if (value === "recovered" || device && value === "start") now += 5; return begin = now; } });
   const pages = [0, 1].map(i => ({ evaluate(fn, value) {
     page = i;
     return runInContext("(" + fn + ")", context)(value);
   } }));
-  const plan = { phases: ["start", "loss", "recovered"],
+  let proxySample, snapshots;
+  const network = device && {
+    limit(limited) { proxySample = sample(limited ? 40000 : null, 2000, limited); snapshots = 0; },
+    snapshot() { return ++snapshots === 1 ? proxySample.before : proxySample.after; },
+    window() { return proxySample.exposure; }
+  };
+  const plan = { device, phases: device ? ["limitedJoin", "start"] : ["start", "loss", "recovered"],
     durationMs: name => name === "recovered" || name === "loss" && lightFps ? 60000 : 2000 };
   let failure;
-  try { await entry.exports.measure(pages, null, plan); } catch (error) { failure = error.message; }
+  try { await entry.exports.measure(pages, network, plan); } catch (error) { failure = error.message; }
   return { rows, failure };
 }
 
@@ -272,4 +281,42 @@ test("a frame at the reference instant is not part of the next stable cadence wi
   const first = start.results[0];
   assert.equal(first.frames, Math.round(first.elapsed * 60 / 1000));
   assert.equal(first.stable.presented.main, first.frames);
+});
+
+test("device trials are exclusive to cold B on a clean 40 Mbps path", () => {
+  const env = { KEEP_TEST_NET: "1", KEEP_TEST_COLD: "1", KEEP_ROUTE_ONLY: "1",
+    KEEP_TEST_KBPS: "40000", KEEP_TEST_DEVICE: "light" };
+  for (const mode of ["light", "no-codecs", "slow-decoder"]) {
+    const plan = phasePlan({ ...env, KEEP_TEST_DEVICE: mode }, 60000);
+    assert.equal(plan.device, mode);
+    assert.deepEqual(plan.phases, ["limitedJoin", "start"]);
+  }
+  for (const override of [{ KEEP_TEST_DEVICE: "" }, { KEEP_TEST_DEVICE: "bogus" },
+    { KEEP_TEST_NET: "0" }, { KEEP_TEST_COLD: "0" }, { KEEP_ROUTE_ONLY: "0" },
+    { KEEP_TEST_PHASES: "pair" }, { KEEP_TEST_KBPS: "3500" }, { KEEP_TEST_OPEN_KBPS: "40000" },
+    { KEEP_TEST_LOSS_EVERY: "30" }, { KEEP_TEST_JITTER_MS: "3" }, { KEEP_TEST_REORDER_EVERY: "4" },
+    { KEEP_TEST_UPLOAD_KBPS: "2500" }]) {
+    assert.throws(() => phasePlan({ ...env, ...override }, 60000), /invalid-test-device/);
+  }
+});
+
+test("manual B starts light and recovery starts at actual release in B after the network switch", async () => {
+  const { rows, failure } = await reportedTrial({ device: "light" });
+  assert.equal(failure, undefined);
+  const cold = rows.find(row => row.limitedJoin);
+  assert.equal(cold.deviceWindow.complete, true);
+  assert.equal(cold.limitedJoin[0].height, 1080);
+  assert.equal(cold.limitedJoin[1].height, 540);
+  const released = rows.find(row => row.results);
+  assert.equal(released.deviceWindow.active, false);
+  assert.equal(released.deviceWindow.complete, true);
+  assert.equal(released.resumeMs, 125);
+});
+
+test("a missing device observation cannot qualify even if the selected profile is correct", async () => {
+  const { rows } = await reportedTrial({ device: "light", skipEvidence: true });
+  const cold = rows.find(row => row.limitedJoin);
+  assert.equal(cold.inconclusive, true);
+  assert.ok(cold.failures.includes("inconclusive-device-window"));
+  assert.equal(rows.find(row => row.results).deviceWindow.complete, true);
 });

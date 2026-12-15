@@ -128,6 +128,10 @@ test("stable light selection needs recent proof, actual progress and Auto, no st
     decoded: 20, proofAt: 2600, preference: "auto", directNow: true, stops: 0 };
   const prev = { ...row, nativeFrames: 14, decoded: 18 };
   assert.equal(selectsLight(row, prev), true);
+  const manual = { ...row, preference: "light" };
+  assert.equal(selectsLight(manual, prev, "light"), true);
+  assert.equal(selectsLight(row, prev, "light"), false);
+  assert.equal(selectsLight({ ...manual, proofAt: 2100 }, prev, "light"), false);
   for (const delta of [{proofAt: null}, {proofAt: 2100}, {proofAt: 4500}, {directNow: false}, {preference: "light"},
     { state: "checking" }, {nativeFrames: 14}, {decoded: 18}, {canvas: true}]) {
     assert.equal(selectsLight({...row, ...delta}, prev), false);

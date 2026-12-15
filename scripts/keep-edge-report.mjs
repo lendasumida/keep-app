@@ -21,6 +21,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import windows from './keep-edge-windows.cjs'
 import net from './keep-edge-net.cjs'
+import devices from './keep-edge-device.cjs'
 
 const phases = ['limitedJoin', 'start', 'light', 'auto', 'loss', 'recovered']
 const reasons = new Set(['lag', 'stall', 'stop', 'reject', 'fallback', 'other', 'hidden',
@@ -28,7 +29,7 @@ const reasons = new Set(['lag', 'stall', 'stop', 'reject', 'fallback', 'other', 
 const flags = new Set(['peer-A-lost-FHD', 'visible-gap', 'incomplete-coverage', 'cadence',
   'wrong-profile', 'flashed-FHD-on-limited-link', 'missing-player-drops', 'missing-mDNS-or-proof',
   'unconfirmed-late-path', 'test-net-udp-failure', 'inconclusive-network-window',
-  'invalid-loss-count', 'invalid-network-rate', 'invalid-test-pattern', 'audio-pilot',
+  'invalid-test-device', 'inconclusive-device-window', 'invalid-loss-count', 'invalid-network-rate', 'invalid-test-pattern', 'audio-pilot',
   ...phases.flatMap(p => ['late-resume-', 'timeout-', 'interrupted-FHD-', 'unexpected-B-state-',
     'no-media-or-proof-'].map(prefix => prefix + p))])
 const flag = value => flags.has(value) ? value : 'unknown-failure'
@@ -75,6 +76,7 @@ function settings(metadata) {
     if (typeof name !== 'string' || ['KEEP_TEST_EVENTS', 'KEEP_TEST_SCRIPTS'].includes(name)) continue
     if (Object.hasOwn(env, name)) invalid = true
     if ((numbers.includes(name) && typeof value === 'string' && /^\d{1,8}$/.test(value)) ||
+        (name === 'KEEP_TEST_DEVICE' && devices.modes.includes(value)) ||
         (name === 'KEEP_TEST_PATTERN' && value === 'text') ||
         (name === 'KEEP_TEST_PHASES' && value === 'pair') ||
         (name === 'KEEP_TEST_MARGIN' && ['control', 'fixed', 'adaptive'].includes(value))) env[name] = value
@@ -146,6 +148,11 @@ function summarize(row, { plan, network }) {
   const networkWindow = networkStats(w)
   const duration = plan?.durationMs(phase), pilot = !(duration >= 60000)
   const failures = array(row.failures).map(flag)
+  const deviceWindow = plan?.device && devices.deviceWindow(plan.device, phase, row.deviceWindow)
+  if (deviceWindow && (row.deviceWindow?.complete !== true || !deviceWindow.complete)) {
+    deviceWindow.complete = false
+    if (!failures.includes('inconclusive-device-window')) failures.push('inconclusive-device-window')
+  }
   for (const v of [A, B]) if (!(v.window.durationMs >= duration)) v.window.incomplete = true
   const partial = [A, B].some(v => v.continuity.incomplete || v.window.incomplete) ||
     (released && !pilot && !B.recovery.complete)
@@ -153,11 +160,11 @@ function summarize(row, { plan, network }) {
   // times remain diagnostic even though the run cannot qualify.
   const legacyPilot = Boolean(pilot && network && !w)
   const inconclusive = row.incomplete === true || row.inconclusive === true ||
-    failures.includes('unknown-failure') || (!partial && failures.includes('incomplete-coverage')) ||
+    failures.includes('inconclusive-device-window') || failures.includes('unknown-failure') || (!partial && failures.includes('incomplete-coverage')) ||
     Boolean(network && !legacyPilot && (!networkWindow?.complete || Object.entries(network).some(([k, v]) => w.config?.[k] !== v)))
   return { phase, pilot, released, reference: row.reference === true, incomplete: legacyPilot || partial || inconclusive, inconclusive,
     failures, ...pick(row, ['transitionMs', 'peakReservedKbps', 'lost', 'playerDrops']),
-    losses: pick(row.losses, packetKinds), networkWindow, A, B }
+    losses: pick(row.losses, packetKinds), networkWindow, ...(deviceWindow && { deviceWindow }), A, B }
 }
 
 // The in-memory pilot covers the run, including transitions. Keep it

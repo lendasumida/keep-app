@@ -165,8 +165,8 @@ function createTimeline() {
   return { record, summarize };
 }
 
-function selectsLight(row, previous) {
-  return !!previous && row.state === "connected" && row.preference === "auto" && row.directNow === true &&
+function selectsLight(row, previous, expectedPreference = "auto") {
+  return !!previous && row.state === "connected" && row.preference === expectedPreference && row.directNow === true &&
     Number.isFinite(row.proofAt) && row.at >= row.proofAt && row.at - row.proofAt < 1500 &&
     !row.canvas && row.height === 540 && row.width === 960 &&
     row.nativeFrames > previous.nativeFrames && row.decoded > previous.decoded;

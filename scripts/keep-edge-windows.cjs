@@ -16,6 +16,12 @@ function phasePlan(env, sample) {
   const routeOnly = !pair && env.KEEP_ROUTE_ONLY === "1";
   const cold = network && !pair && env.KEEP_TEST_COLD === "1";
   const effects = ["LOSS_EVERY", "REORDER_EVERY", "RTT_MS", "JITTER_MS", "UPLOAD_KBPS", "OPEN_KBPS"];
+  const device = env.KEEP_TEST_DEVICE;
+  if (device !== undefined && (!require("./keep-edge-device.cjs").modes.includes(device) ||
+      !cold || !routeOnly || env.KEEP_TEST_KBPS !== "40000" ||
+      effects.some(key => key !== "RTT_MS" && Number(env["KEEP_TEST_" + key]) > 0))) {
+    throw Error("invalid-test-device");
+  }
   if (!network && effects.some(key => Number(env["KEEP_TEST_" + key]) > 0)) throw Error("missing-network-proxy");
   if (routeOnly && !cold && Number(env.KEEP_TEST_UPLOAD_KBPS) > 0 && !Number(env.KEEP_TEST_OPEN_KBPS)) {
     throw Error("missing-upload-cap");
@@ -24,7 +30,7 @@ function phasePlan(env, sample) {
   if (!routeOnly && !pair) phases.push("loss", "recovered");
   if (cold) phases.unshift("limitedJoin");
   const durationMs = phase => phase === "loss" || phase === "recovered" ? recovery : sample;
-  return { phases, routeOnly, durationMs, faultDrainMs };
+  return { phases, routeOnly, durationMs, faultDrainMs, ...(device && { device }) };
 }
 
 function counterDelta(start, end) {

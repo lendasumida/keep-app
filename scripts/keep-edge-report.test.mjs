@@ -492,3 +492,30 @@ test('canceled probe slots are accounted separately from accepted bytes', () => 
   assert.equal(r.probeUnsentBytes[2], 8141)
   assert.equal(r.probeBytes[2], 34000)
 })
+
+function deviceTrial(id, edit = () => {}) {
+  return trial(id, (cold, release, meta) => {
+    meta.params.push({ Name: 'KEEP_TEST_DEVICE', Value: 'light' }, { Name: 'KEEP_TEST_KBPS', Value: '40000' })
+    for (const phase of [cold, release]) {
+      phase.networkWindow.config.kbps = 40000
+      phase.deviceWindow = { mode: 'light', active: phase === cold, atMs: phase === cold ? 15 : 61000,
+        api: 'native', checks: 118, conflicts: 0, delayed: 0, pending: 0, maxHeldMs: 0, complete: true, path: secret }
+    }
+    edit(cold, release, meta)
+  })
+}
+
+test('device evidence is sanitized and both phases must be independently confirmed', () => {
+  const { runs } = edgeReport([deviceTrial(1), deviceTrial(2, cold => { delete cold.deviceWindow }),
+    deviceTrial(3, (_, release) => { release.deviceWindow.checks = 0 }),
+    deviceTrial(4, cold => { cold.deviceWindow.complete = false }),
+    deviceTrial(5, (_, release) => { release.deviceWindow.api = secret }),
+    deviceTrial(6, (_, release, meta) => { meta.params.find(p => p.Name === 'KEEP_TEST_DEVICE').Value = secret })])
+  assert.equal(runs[0].params.KEEP_TEST_DEVICE, 'light')
+  assert.equal(runs[0].incomplete, false)
+  assert.equal(runs[0].phases[1].deviceWindow.atMs, 61000)
+  for (const run of runs.slice(1)) assert.equal(run.incomplete, true)
+  assert.equal(runs[1].phases[0].inconclusive, true)
+  assert.equal(runs[2].phases[1].inconclusive, true)
+  assert.equal(JSON.stringify(runs).includes(secret), false)
+})

@@ -2,6 +2,7 @@
 // KEEP_TEST_STUN=1 adds the app's public STUN discovery servers.
 // KEEP_TEST_NET=1 uses a test-only local NAT and limits B to 3.5 Mbps in Auto.
 // KEEP_TEST_COLD=1 also limits B from its very first packet through the initial trial.
+// KEEP_TEST_DEVICE=light|no-codecs|slow-decoder isolates a cold B on a 40000 kbps route-only trial.
 // KEEP_TEST_GOP=1 sends moving H.264 sequences and enables periodic feedback.
 // KEEP_TEST_AUDIO_PILOT=1 measures internal Opus playout on two muted, local receivers.
 // KEEP_TEST_PATTERN=text with GOP=1 adds KEEP and a proportionally matched moving bar.
@@ -90,6 +91,7 @@ async function sequence({ width, height, framerate, bitrate, codec, moving, patt
 }
 
 async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJitter }) {
+  const device = window.keepDevice;
   const routeEvents = [], media = [];
   const mark = (kind, extra = {}) => media.push({ kind, at: performance.now(), generation: window.keepGeneration, ...extra });
   window.keepMedia = (kind, { seq, ptsUs, epoch }, slots, completedMs) => {
@@ -231,11 +233,16 @@ async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJi
           hold = false;
           for (const candidate of pending.splice(0)) sendToHost({ candidate });
         }
+        if (device && info.directNow) {
+          const result = send.call(this, data);
+          device.observe(message);
+          return result;
+        }
       }
     }
     return send.call(this, data);
   };
-  const view = bindFhdViewer(pc, { video, canvas, preference: "auto", remoteRelays, margin,
+  const view = bindFhdViewer(pc, { video, canvas, preference: device?.preference ?? "auto", remoteRelays, margin,
     isCurrent: () => true, onQuality: () => {},
     onRouteTrace: event => {
       if (trace) routeEvents.push({ ...event, generation: window.keepGeneration });
@@ -275,6 +282,11 @@ async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJi
   };
   window.preference = value => {
     const at = performance.now();
+    if (device) {
+      if (value !== "start") return at;
+      view.setPreference("auto");
+      return device.release();
+    }
     interrupt = value === "loss";
     view.setPreference(value === "light" ? "light" : "auto");
     return at;
@@ -289,6 +301,7 @@ async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJi
     const rtp = kind => rows.find(row => row.type === "inbound-rtp" && row.kind === kind);
     const inbound = rtp("video");
     return {
+      ...(device && { device: device.snapshot() }),
       ...(trace && { nativeTiming: { delay: inbound?.jitterBufferDelay, target: inbound?.jitterBufferTargetDelay,
         minimum: inbound?.jitterBufferMinimumDelay, emitted: inbound?.jitterBufferEmittedCount } }),
       ...((av || audioPilot) && { attached: await avAudio, av: window.keepEdgeAv.snapshot(), muted: video.muted,
@@ -306,10 +319,10 @@ async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJi
       signalled: pc.localDescription?.sdp.includes(".local ") ?? false
     };
   };
-  window.cleanup = () => { queue.detach(); view.close(); pc.close(); };
+  window.cleanup = () => { queue.detach(); view.close(); device?.release(); pc.close(); };
 }
 
-async function viewer(browser, name, late, network, installAv, pilot) {
+async function viewer(browser, name, late, network, installAv, pilot, device) {
   if (pilot && installAv) throw Error("invalid-test-audio-pilot");
   const ctx = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false });
   const page = await ctx.newPage();
@@ -328,6 +341,7 @@ async function viewer(browser, name, late, network, installAv, pilot) {
     if (data) write({ name, data });
   });
   await page.goto("https://keep.test/");
+  if (device && name === "B" && !installAv) await page.evaluate(require("./keep-edge-device.cjs").installDevice, device);
   if (installAv) await installAv(page, name);
   if (pilot) await pilot.install(page);
   const margin = process.env.KEEP_TEST_MARGIN;
@@ -344,7 +358,7 @@ async function forwardSignal(pages, network, message) {
   if (data) await pages[message.to === "A" ? 0 : 1].evaluate(value => signal(value), data);
 }
 
-async function measurePhases(pages, network, { phases, routeOnly, durationMs, faultDrainMs }, pilot) {
+async function measurePhases(pages, network, { phases, routeOnly, durationMs, faultDrainMs, device }, pilot) {
   const { networkReport, counterDelta } = require("./keep-edge-windows.cjs");
   const trace = process.env.KEEP_TEST_TRACE === "1";
   const timelines = pages.map(() => createTimeline());
@@ -385,8 +399,8 @@ async function measurePhases(pages, network, { phases, routeOnly, durationMs, fa
     const marks = await Promise.all(pages.map(page => page.evaluate(() => performance.now())));
     if (network) network.limit(limited);
     const changed = await pages[1].evaluate(value => preference(value), limited ? "auto" : phase);
-    // The loss ends inside B, independently of the network simulator.
-    if (phase === "recovered" || (releasing && !network)) marks[1] = changed;
+    // Player loss and device effects end inside B, after the simulator switch.
+    if (phase === "recovered" || (releasing && (!network || device))) marks[1] = changed;
     if (limited || releasing) record(1, [{ kind: limited ? "limit" : "release", at: marks[1], hot: phase === "light" }]);
     const full = !cold && phase !== "light" && phase !== "loss";
     const duration = durationMs(phase);
@@ -410,12 +424,19 @@ async function measurePhases(pages, network, { phases, routeOnly, durationMs, fa
       if (limited && continuity[1].flashFrames > 0) failures.add("flashed-FHD-on-limited-link");
       if (continuity.some(s => s.maxGapMs >= 250)) failures.add("visible-gap");
       if (continuity.some(s => s.incomplete)) failures.add("incomplete-coverage");
-      if (!releasing) return { continuity };
+      const measured = { continuity };
+      if (device) {
+        const proof = require("./keep-edge-device.cjs").deviceWindow(device, phase, rows[1].device);
+        if (rows[0].device || (cold ? proof.atMs > marks[1] : proof.atMs !== marks[1])) proof.complete = false;
+        measured.deviceWindow = proof;
+        if (!proof.complete) failures.add("inconclusive-device-window");
+      }
+      if (!releasing) return measured;
       const { resumeMs, sustainedMs } = continuity[1];
       const late = resumeMs == null ? rows[1].at - marks[1] >= 30000 : resumeMs > 30000;
       if (late) failures.add("late-resume-" + phase);
       const complete = late || sustainedMs >= 60000;
-      return { continuity, released: true, resumeMs, recovery: { resumeMs, sustainedMs, complete } };
+      return { ...measured, released: true, resumeMs, recovery: { resumeMs, sustainedMs, complete } };
     }
     function interruptedReport(rows, failure, extra = {}) {
       failures.add(failure);
@@ -446,7 +467,7 @@ async function measurePhases(pages, network, { phases, routeOnly, durationMs, fa
             ...(missingDrops && { inconclusive: true }) });
         }
         if (cold) {
-          const qualified = selectsLight(b, previousLight);
+          const qualified = selectsLight(b, previousLight, device === "light" ? "light" : "auto");
           previousLight = b;
           if (!qualified) continue;
         }
@@ -521,6 +542,7 @@ async function measurePhases(pages, network, { phases, routeOnly, durationMs, fa
       if (!valid(b, full)) failures.add("wrong-profile");
       for (const failure of failures) allFailures.add(failure);
       const report = { phase, ...measured, ...traffic, playerDrops: drops, transitionMs, reference,
+        ...(measured.deviceWindow?.complete === false && { inconclusive: true }),
         failures: [...failures], load: after };
       if (cold) write({ ...report, limitedJoin: results, initialFullFrames: continuity[1].flashFrames });
       else write({ ...report, results });
@@ -570,7 +592,7 @@ async function run() {
   try {
     if (process.env.KEEP_TEST_NET === "1") network = await require("./keep-edge-net.cjs")();
     const pages = await Promise.all([viewer(browser, "A", false, undefined, undefined, pilot),
-      viewer(browser, "B", true, network, undefined, pilot)]);
+      viewer(browser, "B", true, network, undefined, pilot, plan.device)]);
     const [[big, ...mainDeltas], [small, ...lightDeltas]] = await Promise.all(
       pages.map((page, i) => page.evaluate(sequence, profiles[i]))
     );
