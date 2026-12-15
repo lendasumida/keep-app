@@ -122,6 +122,8 @@ struct Flight {
     // Piso, quantidade antes do primeiro fragmento e escrita completa da mesma AU.
     previous: Option<(usize, usize, usize)>,
     partial_growth: Option<usize>,
+    last_rate: u32,
+    standby_delta: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum FlightAction {
@@ -165,7 +167,8 @@ impl Flight {
         FlightAction::Send
     }
 
-    fn committed(&mut self, bytes: usize) {
+    fn committed(&mut self, bytes: usize, standby_delta: bool) {
+        self.standby_delta = standby_delta;
         if let Some((_, _, written)) = &mut self.previous {
             *written = bytes;
         }
@@ -184,25 +187,30 @@ impl Flight {
         // de capacidade ainda drena parte dela. Exigir uma escrita normal,
         // crescimento por dois quadros e atraso na confirmação de desenho.
         let typical = kbps as usize * 1000 / 480;
-        // Duas escritas regulares com drenagem parcial são um aviso
-        // anterior à fila cheia. Uma rajada sem nenhum crédito, um IDR ou
-        // um intervalo de captura irregular não compõem esta evidência.
+        // Com a reserva ativa, uma drenagem parcial seguida de uma
+        // drenagem parcial ou nula antecipa a fila cheia. Um lote inteiro
+        // sem crédito não inicia o sinal. Não somar IDRs nem taxas distintas.
         let prior_growth = self.partial_growth.take();
+        let last_rate = std::mem::replace(&mut self.last_rate, kbps);
         if self.frames >= 30
+            && self.standby_delta
+            && last_rate == kbps
             && spacing.is_some_and(|d| d <= Duration::from_millis(27))
             && let Some((base, prior, written)) = previous
             && written > 0
             && (typical * 3 / 4..=typical * 5 / 4).contains(&written)
         {
             let growth = bytes.saturating_sub(prior);
-            if (written / 8..written - written / 64).contains(&growth) {
+            if (written / 8..=written).contains(&growth) {
                 if since_ack >= Duration::from_millis(35)
                     && bytes >= base.saturating_add(typical * 5 / 4)
                     && prior_growth.is_some_and(|last| last + growth >= typical * 2 / 3)
                 {
                     return true;
                 }
-                self.partial_growth = Some(growth);
+                if growth < written - written / 64 {
+                    self.partial_growth = Some(growth);
+                }
             }
         }
         // Um atraso isolado na confirmação pode coincidir com a entrega
@@ -1603,7 +1611,8 @@ impl DataWriter {
                 if let Some(v) = self.current(&mut peers).and_then(|p| p.video.as_mut()) {
                     v.lab.key_sent |= frame.keyframe;
                     if pending.chain == v.lab.chain {
-                        v.lab.flight.committed(written);
+                        let standby_delta = !frame.keyframe && v.lab.standby_running();
+                        v.lab.flight.committed(written, standby_delta);
                     }
                     #[cfg(test)]
                     {
@@ -1979,7 +1988,7 @@ fn fhd_switch_detects_a_partial_drain_only_after_a_normal_confirmed_write() {
     ] {
         let mut flow = Flight { baseline: 183804, frames: 60, ..Default::default() };
         assert!(!flow.stalled(now, 207921, 12000, Duration::from_millis(46)));
-        flow.committed(sent);
+        flow.committed(sent, true);
         assert_eq!(
             flow.stalled(
                 now + Duration::from_millis(dt),
@@ -1989,6 +1998,37 @@ fn fhd_switch_detects_a_partial_drain_only_after_a_normal_confirmed_write() {
             ),
             stop,
             "sent {sent}, dt {dt}, idle {idle}, queue {queue}"
+        );
+    }
+}
+
+#[test]
+fn fhd_switch_repeated_partial_drain_can_be_followed_by_a_fully_blocked_write_only_in_that_order() {
+    let now = Instant::now();
+    // B at 12 Mbps: 16,809 bytes accumulated, then no credit at all.
+    for (middle, end, rate, deltas, pause) in [
+        (182869, 207921, 12000, [true, true], true),
+        (191112, 207921, 12000, [true, true], false),
+        (182869, 207922, 12000, [true, true], false),
+        (189869, 211921, 12960, [true, true], false),
+        (182869, 207921, 12000, [false, true], false),
+        (182869, 207921, 12000, [true, false], false),
+        (182869, 207921, 12000, [false, false], false),
+    ] {
+        let mut flight = Flight { baseline: 174795, frames: 300, ..Default::default() };
+        assert!(!flight.stalled(now, 166060, 12000, Duration::from_millis(14)));
+        flight.committed(25052, deltas[0]);
+        assert!(!flight.stalled(
+            now + Duration::from_millis(16),
+            middle,
+            12000,
+            Duration::from_millis(30)
+        ));
+        flight.committed(25052, deltas[1]);
+        assert_eq!(
+            flight.stalled(now + Duration::from_millis(30), end, rate, Duration::from_millis(44)),
+            pause,
+            "middle={middle} end={end} rate={rate}"
         );
     }
 }
@@ -2015,7 +2055,7 @@ fn fhd_switch_repeated_partial_drain_protects_a_stalled_subscriber_before_a_thir
                 flight.admission(&mut hold, now, queue, 8000, now - Duration::from_millis(idle)),
                 FlightAction::Send
             );
-            flight.committed(sent);
+            flight.committed(sent, true);
         }
         let now = start + Duration::from_millis(16 + interval);
         assert_eq!(
@@ -2037,7 +2077,7 @@ fn fhd_switch_partial_drain_with_fresh_presentation_must_not_cut_a_healthy_ramp(
     let now = Instant::now();
     let mut flow = Flight { baseline: 271178, frames: 309, ..Default::default() };
     assert!(!flow.stalled(now, 300000, 20000, Duration::from_millis(10)));
-    flow.committed(41744);
+    flow.committed(41744, true);
     assert!(!flow.stalled(
         now + Duration::from_millis(16),
         329306,
