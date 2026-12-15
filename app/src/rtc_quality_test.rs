@@ -2758,6 +2758,88 @@ async fn direct_new_viewer_starts_and_stays_on_main_with_low_remb() {
 }
 
 #[tokio::test]
+async fn light_retries_main_with_spare_bandwidth_after_real_loss() {
+    use VideoProfile::{Light, Main};
+    let rate = 11_000;
+    let (tx, mut signals) = mpsc::unbounded_channel();
+    let mut host = browser_test::local_host(tx, Arc::default(), OfferCase::R3).await.unwrap();
+    Arc::get_mut(&mut host).unwrap().enable_adaptive_delivery();
+    let (pc, mut rx) = connect_before_feedback(&host, &mut signals, "a", false, false).await;
+    let (other, mut other_rx) =
+        connect_before_feedback(&host, &mut signals, "b", false, false).await;
+    let routes = host.selected_routes().await;
+    assert!(!routes["a"].1);
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let reports = host.lock()["a"].reports.clone();
+    cycle(&host, 11_000, &routes, start);
+    host.send_video(Main, main_idr(0, rate));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    assert_eq!(next_marker(&mut other_rx).await, 81);
+    for s in 1..=3 {
+        reports.lock().unwrap().estimate_at(1_500, at(s));
+        reports.lock().unwrap().record_loss(0.05, at(s));
+        cycle(&host, 11_000, &routes, at(s));
+    }
+    let mut light = idr(3_000, 85);
+    light.light_generation = Some(0);
+    light.bitrate_kbps = 1_500;
+    host.send_video(Light, light);
+    assert_eq!(next_marker(&mut rx).await, 85);
+    // Com 100 kbps de vídeo, o REMB pode ficar muito abaixo de 1,5 Mbps.
+    for s in 4..=35 {
+        {
+            let mut peers = host.lock();
+            let v = peers.get_mut("a").unwrap().video.as_mut().unwrap();
+            assert!(v.fhd.is_some() && !v.lab.controls_rtp());
+            v.live.as_mut().unwrap().economy = s == 33;
+        }
+        // Uma escrita de uma geração removida ainda ocupa a saída.
+        if s == 34 {
+            host.writing_kbps.fetch_add(11_000, Ordering::Relaxed);
+        }
+        host.light_offer.lock().unwrap().record(0, at(s), 12_500);
+        reports.lock().unwrap().estimate_at(125, at(s));
+        reports.lock().unwrap().record_loss(0.0, at(s));
+        let q = cycle(&host, 11_000, &routes, at(s));
+        if s == 34 {
+            host.writing_kbps.fetch_sub(11_000, Ordering::Relaxed);
+        }
+        let peers = host.lock();
+        let v = peers["a"].video.as_ref().unwrap();
+        assert_eq!(v.profile, Light);
+        assert_eq!(v.pending.map(|p| p.0), (s == 35).then_some(Main), "s={s}");
+        assert_eq!(q.ceilings[0], rate);
+        assert!(!v.evidence.qualified(at(s), rate));
+    }
+    let mut loss = Reports::default();
+    loss.record_loss(0.20, at(35));
+    assert!(!host.lock()["a"].video.as_ref().unwrap().valid_at(Main, at(35), &Mutex::new(loss)));
+    host.send_video(Main, main_idr(35_010, rate));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    {
+        let mut peers = host.lock();
+        let v = peers.get_mut("a").unwrap().video.as_mut().unwrap();
+        assert_eq!(v.profile, Main);
+        // Alinhar o prazo iniciado pelo escritor ao relógio simulado do teste.
+        v.main_trial_until = Some(at(40));
+    }
+    let others = host.lock()["b"].reports.clone();
+    for s in 36..=37 {
+        others.lock().unwrap().estimate_at(1_500, at(s));
+        others.lock().unwrap().record_loss(0., at(s));
+        reports.lock().unwrap().record_loss(0.20, at(s));
+        let q = cycle(&host, rate, &routes, at(s));
+        assert_eq!(q.profiles[0].loss, 0.);
+        assert_eq!(q.wants_light, s == 37);
+        assert_eq!(host.lock()["b"].video.as_ref().unwrap().reserved, rate);
+    }
+    host.close().await;
+    pc.close().await.unwrap();
+    other.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn priority_low_remb_cancels_pending_main_with_spare_capacity() {
     use VideoProfile::{Light, Main};
     let (host, mut signals) = priority_host().await;

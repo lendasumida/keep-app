@@ -132,6 +132,11 @@ impl ProfileHealth {
         self.stable(now) && self.next_trial.is_none_or(|at| now >= at)
     }
 
+    pub(crate) fn retry_due(&self, now: std::time::Instant) -> bool {
+        self.next_trial.is_some_and(|at| now >= at)
+            && self.light_estimate.is_some_and(|rate| rate < LIGHT_START_KBPS)
+    }
+
     pub(crate) fn without_samples(&self) -> Self {
         Self { next_trial: self.next_trial, ..Self::default() }
     }

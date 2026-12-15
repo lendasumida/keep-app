@@ -120,6 +120,8 @@ struct Reports {
     fresh_estimate: Option<Instant>,
     // Últimos três REMBs para a parcela e transições anteriores para a saúde do leve.
     estimates: [Option<(u32, Instant)>; 3],
+    // O menor REMB pode sair das três últimas amostras antes da decisão.
+    lowest_estimate: Option<(u32, Instant)>,
     light_drop: Option<(u32, Instant)>,
     light_recovery: Option<(u32, Instant)>,
     fresh_loss: Option<(f32, Instant)>,
@@ -166,6 +168,9 @@ impl Reports {
         }
         self.estimate_kbps = Some(kbps);
         self.fresh_estimate = Some(at);
+        if self.lowest_estimate.is_none_or(|(old, time)| kbps <= old || at - time > FEEDBACK_TTL) {
+            self.lowest_estimate = Some((kbps, at));
+        }
         // A última queda apaga a sequência saudável. A primeira recuperação
         // determina se a perda da janela já pode iniciar outra sequência.
         if let Some(sample) = self.estimates[0] {
@@ -468,6 +473,7 @@ struct PeerVideo {
     full_in_window: bool,
 
     main_trial_until: Option<Instant>,
+    spare_trial: bool,
     write_failed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     pending_relay: bool,
@@ -525,6 +531,7 @@ impl PeerVideo {
         self.protected = false;
         self.pending = None;
         self.main_trial_until = None;
+        self.spare_trial = false;
         self.awaiting_main_trial = false;
 
         self.full_in_window = false;
@@ -551,6 +558,12 @@ impl PeerVideo {
             });
         }
         if self.proof == 0 {
+            if self.spare_trial && self.profile == VideoProfile::Light {
+                let r = reports.lock().unwrap_or_else(|e| e.into_inner());
+                return !self.full_in_window
+                    && r.fresh_loss.is_none_or(|(loss, _)| loss < crate::bitrate::HOLD_LOSS)
+                    && !self.live.as_ref().is_some_and(|live| live.economy);
+            }
             return true;
         }
         let r = reports.lock().unwrap_or_else(|e| e.into_inner());
@@ -803,6 +816,7 @@ impl PeerVideo {
             full_in_window: false,
 
             main_trial_until: None,
+            spare_trial: false,
             write_failed: Arc::default(),
             epoch: Arc::default(),
             pending_relay: false,
@@ -988,6 +1002,7 @@ impl PeerVideo {
         self.needs_keyframe = true;
         self.pending = None;
         self.main_trial_until = None;
+        self.spare_trial = false;
         self.awaiting_main_trial = false;
         self.full_in_window = false;
         self.evidence.clear_samples(self.profile);
@@ -2490,6 +2505,9 @@ impl Host {
                         Main => v.prefer_light,
                     });
             let trial = v.main_trial_until.is_some_and(|end| now < end);
+            if v.profile == Main && !trial {
+                v.spare_trial = false;
+            }
             signals.insert(
                 peer.generation,
                 (estimate, loss, backoff, hold, full, suspect || trial || prefer_light),
@@ -2531,6 +2549,12 @@ impl Host {
         // somente se não restar uma cópia saudável do mesmo grupo.
         for profile in [Main, Light] {
             let members = room.iter().filter(|c| c.active == Some(profile));
+            // A perda da tentativa continua valendo para o próprio espectador.
+            // Não cortar o encoder de quem já estava no principal.
+            let established =
+                |c: &rtc_priority::Candidate| !peers[&c.id].video.as_ref().unwrap().spare_trial;
+            let isolate = profile == Main && members.clone().any(established);
+            let members = members.filter(|c| !isolate || established(c));
             let direct = profile == Main && members.clone().any(|c| c.direct);
             let members = members.filter(|c| !direct || c.direct);
             let clean = members.clone().any(|c| {
@@ -2597,9 +2621,20 @@ impl Host {
             .common
             .min(UPLOAD_BUDGET_KBPS.saturating_sub(retiring))
             .saturating_sub(return_kbps);
-        let plan = probe.decide(now, &mut room, planning, retiring, pressure, |id, share| {
+        let mut plan = probe.decide(now, &mut room, planning, retiring, pressure, |id, share| {
             can_light && peers[id].video.as_ref().unwrap().evidence.qualified(now, share)
         });
+        let spare_trial = if can_light && !pressure && retiring == 0 && plan.ceilings[1] > 0 {
+            plan.retry_with_spare(&mut room, planning, self.charged_kbps(&peers), |id| {
+                let v = peers[id].video.as_ref().unwrap();
+                let ready = v.prefer_light
+                    && !v.live.as_ref().is_some_and(|live| live.economy)
+                    && v.evidence.can_retry_with_spare(now);
+                (v.charged_kbps(), ready)
+            })
+        } else {
+            None
+        };
         #[cfg(test)]
         let plan = if self.fhd_viewer.is_some() {
             self.check_fhd_plan(&mut peers, &room, plan)
@@ -2621,6 +2656,9 @@ impl Host {
             let v = peer.video.as_mut().unwrap();
             if v.lab.controls_rtp() {
                 continue;
+            }
+            if v.profile == Light {
+                v.spare_trial = spare_trial == Some(c.generation);
             }
             // O planejador pode retirar a promoção antes da fila ou enquanto
             // o IDR aguarda o escritor. Não reutilizar a prova dessa tentativa.
