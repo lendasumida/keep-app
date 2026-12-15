@@ -1,0 +1,567 @@
+//! Sondagem opcional por espectador. Os degraus curtos só exploram.
+//! A decisão exige duas janelas receptoras completas, com o RTP ainda ativo.
+use super::*;
+use capacity::{Decision, ProbePlan, Window};
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{sleep, timeout};
+
+const PROBE_HEADER: usize = 16;
+const MAX_WIRE: usize = 4 * 1024 * 1024;
+const WATCHDOG: Duration = Duration::from_millis(500);
+const RETRY: Duration = Duration::from_secs(5);
+const DEADLINE: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Copy)]
+struct Key {
+    id: u32,
+    round: u64,
+    duration: u16,
+}
+
+fn packet(key: Key, seq: u16, len: usize) -> Bytes {
+    let mut bytes = vec![0u8; len + PROBE_HEADER];
+    bytes[..4].copy_from_slice(&key.id.to_be_bytes());
+    bytes[4..12].copy_from_slice(&key.round.to_be_bytes());
+    bytes[12..14].copy_from_slice(&seq.to_be_bytes());
+    bytes[14..16].copy_from_slice(&key.duration.to_be_bytes());
+    Bytes::from(bytes)
+}
+
+#[derive(Default)]
+struct Cost(usize);
+
+impl Cost {
+    fn spend(&mut self, payload: usize) -> bool {
+        if payload > MAX_WIRE.saturating_sub(self.0 + PROBE_HEADER) {
+            return false;
+        }
+        self.0 += payload + PROBE_HEADER;
+        true
+    }
+}
+
+// Reserva independente de Peer. A retirada do peer não quita o que já está no SCTP.
+struct Reservation(Arc<AtomicU32>);
+
+impl Reservation {
+    fn take(room: &Arc<AtomicU32>, kbps: u32, available: u32, loan: bool) -> Option<Self> {
+        if loan || kbps == 0 || kbps > available {
+            return None;
+        }
+        room.compare_exchange(0, kbps, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self(room.clone()))
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Outcome {
+    Confirmed,
+    Limited,
+    Unknown,
+    Revoked,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Wait,
+    Probe,
+    Protected,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct Reading {
+    id: u32,
+    round: u64,
+    ms: u32,
+    bytes: u32,
+    video: Option<u32>,
+    loss: Option<u32>,
+    audio_loss: Option<u32>,
+    concealed: Option<u32>,
+    rtt: Option<u32>,
+    late: Option<u32>,
+}
+
+#[derive(Default)]
+struct Samples {
+    video: u32,
+    bytes: u32,
+    rtt: Option<u32>,
+    queue: Option<usize>,
+    rtt_grew: bool,
+    queue_grew: bool,
+    windows: Vec<Window>,
+}
+
+impl Samples {
+    fn add(
+        &mut self,
+        reading: &Reading,
+        sent: u32,
+        queued: usize,
+    ) -> std::result::Result<(), Outcome> {
+        let r = reading;
+        if [r.loss, r.audio_loss, r.concealed].into_iter().flatten().any(|v| v > 0) {
+            return Err(Outcome::Limited);
+        }
+        let Some(video) = r.video else {
+            return Err(Outcome::Unknown);
+        };
+        if r.late.unwrap_or_default() > 10
+            || r.bytes > sent
+            || r.bytes < self.bytes
+            || video < self.video
+        {
+            return Err(Outcome::Unknown);
+        }
+        // Um relógio ou contador incompleto não comprova margem.
+        if r.loss.is_none()
+            || r.audio_loss.is_none()
+            || r.concealed.is_none()
+            || r.rtt.is_none()
+            || u64::from(video) * 8 > u64::from(r.ms) * u64::from(UPLOAD_BUDGET_KBPS)
+        {
+            return Err(Outcome::Unknown);
+        }
+        let rtt_up = self.rtt.zip(r.rtt).is_some_and(|(a, b)| b > a);
+        let queue_up = self.queue.is_some_and(|prev| queued > prev);
+        if self.rtt_grew && rtt_up || self.queue_grew && queue_up {
+            return Err(Outcome::Limited);
+        }
+        self.rtt = r.rtt;
+        self.queue = Some(queued);
+        self.rtt_grew = rtt_up;
+        self.queue_grew = queue_up;
+        if r.ms == 1000 || r.ms == 2000 {
+            let prev = self.windows.first();
+            self.windows.push(Window {
+                ms: 1000,
+                video: video - prev.map_or(0, |w| w.video),
+                probe: r.bytes - prev.map_or(0, |w| w.probe),
+                queue_grew: false,
+            });
+        }
+        self.video = video;
+        self.bytes = r.bytes;
+        Ok(())
+    }
+
+    fn verdict(&self, plan: &ProbePlan) -> Outcome {
+        // Pequena variação no trânsito pode deslocar um pacote entre as janelas.
+        // Não creditar mais do que o programado em nenhuma delas.
+        let mut windows = self.windows.clone();
+        for w in &mut windows {
+            w.probe = w.probe.min(plan.extra_kbps * 125);
+        }
+        match plan.confirm(&windows) {
+            Decision::TryMain => Outcome::Confirmed,
+            Decision::Hold | Decision::ReturnLight => Outcome::Limited,
+            Decision::Measure => Outcome::Unknown,
+        }
+    }
+}
+
+struct Active {
+    expected: Option<(Key, u32)>,
+    tx: mpsc::Sender<Reading>,
+    cancel: Arc<Notify>,
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.cancel.notify_one();
+    }
+}
+
+impl Active {
+    fn expect(&mut self, key: Key) {
+        self.expected = Some((key, if key.duration == 100 { 100 } else { 250 }));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    active: Option<Active>,
+    retry: Option<(Instant, u64)>,
+    unknowns: u8,
+    confirmed: Option<Instant>,
+}
+
+impl State {
+    fn activate(&mut self) -> (mpsc::Receiver<Reading>, Arc<Notify>) {
+        let cancel = Arc::new(Notify::new());
+        let (tx, rx) = mpsc::channel(8);
+        self.active = Some(Active { expected: None, tx, cancel: cancel.clone() });
+        (rx, cancel)
+    }
+
+    fn receive(&mut self, msg: &Value) {
+        let Some(active) = &mut self.active else { return };
+        let Some((key, ms)) = active.expected else { return };
+        let Ok(r) = <Reading as serde::Deserialize>::deserialize(msg) else { return };
+        if r.id != key.id || r.round != key.round || r.ms != ms {
+            return;
+        }
+        if active.tx.try_send(r).is_ok() {
+            active.expected = (ms < u32::from(key.duration)).then_some((key, ms + 250));
+        }
+    }
+
+    pub(super) fn revoke(&mut self) {
+        *self = Self::default();
+    }
+
+    fn action(&self, now: Instant, round: u64, healthy: bool) -> Action {
+        if self.active.is_some()
+            || self.retry.is_some_and(|(until, prior)| now < until || round <= prior)
+        {
+            return Action::Wait;
+        }
+        if self.unknowns >= 2 {
+            return if healthy { Action::Protected } else { Action::Wait };
+        }
+        if self.confirmed.is_some_and(|expiry| now < expiry) {
+            Action::Protected
+        } else {
+            Action::Probe
+        }
+    }
+
+    fn finish(&mut self, now: Instant, round: u64, outcome: Outcome) {
+        self.active = None;
+        self.confirmed =
+            (outcome == Outcome::Confirmed).then_some(now + Duration::from_millis(1500));
+        self.unknowns =
+            if outcome == Outcome::Unknown { self.unknowns.saturating_add(1) } else { 0 };
+        self.retry =
+            matches!(outcome, Outcome::Unknown | Outcome::Limited).then_some((now + RETRY, round));
+    }
+}
+
+// Todas as entradas, inclusive a concessão e o descarte do saldo, sob Host::peers.
+// As esperas de rede usam somente referências fracas e nunca retêm essa trava.
+impl Host {
+    pub(super) fn on_probe_result(
+        &self,
+        id: &str,
+        generation: u64,
+        channels: &Arc<Channels>,
+        msg: &Value,
+    ) {
+        let mut peers = self.lock();
+        let Some(peer) = peers.get_mut(id).filter(|p| p.generation == generation) else { return };
+        if !peer.transport_connected(&channels.pc) {
+            return;
+        }
+        let Some(v) = peer
+            .video
+            .as_mut()
+            .filter(|v| v.fhd.as_ref().is_some_and(|c| Arc::ptr_eq(c, channels)))
+        else {
+            return;
+        };
+        let Some(live) = v.live.as_mut() else { return };
+        if live.probe_round(Instant::now()).is_some() && v.lab.probe_rate().is_some() {
+            live.probing.receive(msg);
+        }
+    }
+
+    // Retornar true somente quando a transição protegida já pode iniciar.
+    pub(super) fn probe_or_admit(
+        self: &Arc<Self>,
+        id: &str,
+        generation: u64,
+        v: &mut PeerVideo,
+        channels: &Arc<Channels>,
+        pair: &RTCIceCandidatePair,
+        spare: u32,
+    ) -> bool {
+        if self.probe_kbps.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let light = v.charged_kbps().max(v.grant[1]);
+        let Some(main) = v.lab.probe_rate() else { return false };
+        let Some(live) = &mut v.live else { return true };
+        if !live.negotiated.probe {
+            return true;
+        }
+        let now = Instant::now();
+        let Some(round) = live.probe_round(now) else { return false };
+        let (resume, healthy) = live.probe_inputs(now);
+        let state = &mut live.probing;
+        if resume {
+            return true;
+        }
+        match state.action(now, round, healthy) {
+            Action::Protected => return true,
+            Action::Wait => return false,
+            Action::Probe => {}
+        }
+        let spare = spare.saturating_sub(light);
+        let Some(plan) = ProbePlan::new(main, light, spare) else {
+            state.finish(now, round, Outcome::Unknown);
+            route_trace(generation, None, Some(round), "probe-skip", None, "cost");
+            return false;
+        };
+        let loan = self.probe.lock().unwrap_or_else(|e| e.into_inner()).owner().is_some();
+        let Some(reservation) = Reservation::take(&self.probe_kbps, plan.extra_kbps, spare, loan)
+        else {
+            return false;
+        };
+        let (results, cancel) = state.activate();
+        let attempt = Attempt {
+            host: Arc::downgrade(self),
+            id: id.to_owned(),
+            generation,
+            channels: channels.clone(),
+            pair: pair.clone(),
+            main,
+            light,
+            cancel,
+            results,
+            cost: Cost::default(),
+        };
+        tokio::spawn(attempt.run(reservation, plan));
+        false
+    }
+}
+
+struct Attempt {
+    host: std::sync::Weak<Host>,
+    id: String,
+    generation: u64,
+    channels: Arc<Channels>,
+    pair: RTCIceCandidatePair,
+    main: u32,
+    light: u32,
+    cancel: Arc<Notify>,
+    results: mpsc::Receiver<Reading>,
+    cost: Cost,
+}
+
+type Check<T> = std::result::Result<T, Outcome>;
+
+impl Attempt {
+    fn same(&self, live: &Live) -> bool {
+        live.probing.active.as_ref().is_some_and(|a| Arc::ptr_eq(&a.cancel, &self.cancel))
+    }
+
+    // Uma mudança de par, de perfil ou de titular invalida todo o ensaio.
+    async fn validate(&self, key: Option<(u32, u16)>) -> Check<u64> {
+        if self.channels.selected().await.as_ref() != Some(&self.pair) {
+            return Err(Outcome::Revoked);
+        }
+        let host = self.host.upgrade().ok_or(Outcome::Revoked)?;
+        let mut peers = host.lock();
+        let limit = host.rtp_budget(&peers, host.common_kbps.load(Ordering::Relaxed));
+        if host.spare_after_grants(&peers, &self.id, limit) < self.light
+            || host.probe.lock().unwrap_or_else(|e| e.into_inner()).owner().is_some()
+        {
+            return Err(Outcome::Revoked);
+        }
+        let peer = peers
+            .get_mut(&self.id)
+            .filter(|p| p.generation == self.generation && p.permits_data(&self.pair))
+            .ok_or(Outcome::Revoked)?;
+        let v = peer.video.as_mut().ok_or(Outcome::Revoked)?;
+        if v.lab.probe_rate() != Some(self.main)
+            || !v.fhd.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.channels))
+        {
+            return Err(Outcome::Revoked);
+        }
+        if !v.can_leave_light(&host) {
+            return Err(Outcome::Limited);
+        }
+        let live = v.live.as_mut().filter(|l| self.same(l)).ok_or(Outcome::Revoked)?;
+        let now = Instant::now();
+        let round = live.probe_round(now).ok_or(Outcome::Revoked)?;
+        if !live.admit_preparation(now) {
+            return Err(Outcome::Limited);
+        }
+        if let Some((id, duration)) = key {
+            live.probing.active.as_mut().unwrap().expect(Key { id, round, duration });
+        }
+        Ok(round)
+    }
+
+    async fn open(&self) -> Check<Arc<RTCDataChannel>> {
+        self.validate(None).await?;
+        let channel = self
+            .channels
+            .probe
+            .get_or_try_init(|| async {
+                let pc = self.channels.pc.upgrade().ok_or(Outcome::Revoked)?;
+                pc.create_data_channel(
+                    "keep-fhd-probe-v1",
+                    Some(RTCDataChannelInit {
+                        ordered: Some(false),
+                        max_retransmits: Some(0),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(|_| Outcome::Unknown)
+            })
+            .await?;
+        while channel.ready_state() == RTCDataChannelState::Connecting {
+            sleep(Duration::from_millis(5)).await;
+        }
+        if channel.ready_state() != RTCDataChannelState::Open {
+            return Err(Outcome::Unknown);
+        }
+        Ok(channel.clone())
+    }
+
+    async fn run(mut self, reservation: Reservation, plan: ProbePlan) {
+        let cancel = self.cancel.clone();
+        let start = Instant::now();
+        let result = tokio::select! {
+            biased;
+            _ = cancel.notified()=>Outcome::Revoked,
+            measured=timeout(DEADLINE,self.measure(&plan))=>match measured {
+                Ok(Ok(value))|Ok(Err(value))=>value,
+                Err(_)=>Outcome::Unknown
+            },
+        };
+        route_trace(
+            self.generation,
+            None,
+            None,
+            "probe-finish",
+            Some(self.cost.0),
+            &format!("{result:?} elapsed={}", start.elapsed().as_millis()),
+        );
+        // Nunca liberar enquanto os dados continuam enfileirados. Só a
+        // desconexão do transporte torna desnecessário esperar pelos ACKs.
+        if let Some(dc) = self.channels.probe.get() {
+            while dc.ready_state() == RTCDataChannelState::Open
+                && self.channels.pc.upgrade().is_some()
+                && dc.buffered_amount().await > 0
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let Some(host) = self.host.upgrade() else { return };
+        let mut peers = host.lock();
+        drop(reservation);
+        let Some(live) = peers
+            .get_mut(&self.id)
+            .filter(|p| p.generation == self.generation)
+            .and_then(|p| p.video.as_mut())
+            .and_then(|v| v.live.as_mut())
+            .filter(|l| self.same(l))
+        else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(round) = live.probe_round(now) {
+            let result = if start.elapsed() > DEADLINE && result == Outcome::Confirmed {
+                Outcome::Unknown
+            } else {
+                result
+            };
+            live.probing.finish(now, round, result);
+        } else {
+            live.probing.revoke();
+        }
+    }
+
+    async fn measure(&mut self, plan: &ProbePlan) -> Check<Outcome> {
+        let dc = timeout(WATCHDOG, self.open()).await.map_err(|_| Outcome::Unknown)??;
+        let limit = self.channels.message_limit().await.map_err(|_| Outcome::Unknown)?.min(MESSAGE);
+        // 5 ms por parcela. O consumo máximo inclui cabeçalhos e cauda.
+        let payload = (plan.extra_kbps as usize * 5).div_ceil(8);
+        let headers = (plan.steps.len() * 20 + 400) * PROBE_HEADER;
+        if payload + PROBE_HEADER > limit || plan.total_bytes as usize + headers > MAX_WIRE {
+            return Err(Outcome::Unknown);
+        }
+        for &rate in &plan.steps {
+            let start = Instant::now();
+            let progress = self.burst(&dc, rate, 100).await?;
+            if u64::from(progress.bytes) * 8 * 100 < u64::from(rate) * 100 * 90 {
+                return Ok(Outcome::Limited);
+            }
+            tokio::time::sleep_until((start + WATCHDOG).into()).await;
+            if dc.buffered_amount().await > 0 {
+                return Ok(Outcome::Limited);
+            }
+        }
+        let progress = self.burst(&dc, plan.extra_kbps, 2000).await?;
+        self.validate(None).await?;
+        Ok(progress.verdict(plan))
+    }
+
+    async fn burst(&mut self, dc: &RTCDataChannel, kbps: u32, duration: u16) -> Check<Samples> {
+        let id = self
+            .channels
+            .probe_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| Outcome::Unknown)?
+            + 1;
+        let round = self.validate(Some((id, duration))).await?;
+        let key = Key { id, round, duration };
+        let total = kbps * u32::from(duration) / 8;
+        let slots = duration / 5;
+        let mut sent = 0;
+        let mut samples = Samples::default();
+        let start = Instant::now();
+        let mut last = start;
+        let mut received = 0;
+        let mut slot = 0;
+        while slot < slots || received < u32::from(duration) {
+            let due = start + Duration::from_millis(5 * u64::from(slot));
+            let expires = last + WATCHDOG;
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(expires.into())=>return Err(Outcome::Unknown),
+                next=self.results.recv()=>{
+                    let r=next.ok_or(Outcome::Revoked)?;
+                    last=Instant::now();
+                    if r.id!=id || r.round!=round || last.saturating_duration_since(start)+Duration::from_millis(1)<Duration::from_millis(u64::from(r.ms)){
+                        return Err(Outcome::Unknown);
+                    }
+                    let queue=dc.buffered_amount().await;
+                    route_trace(self.generation,None,Some(round),"probe-report",Some(queue),
+                      &format!("kbps={kbps} sent={sent} {r:?}"));
+                    samples.add(&r,sent,queue)?;
+                    received=r.ms;
+                }
+                _ = tokio::time::sleep_until(due.into()), if slot<slots=>{
+                    let now=Instant::now();
+                    if now>=expires {return Err(Outcome::Unknown);}
+                    if now.saturating_duration_since(due)>=Duration::from_millis(5) {
+                        // Não transformar um agendamento tardio em rajada.
+                        slot+=1;
+                        continue;
+                    }
+                    let part=|n:u16| (u64::from(total)*u64::from(n)/u64::from(slots)) as u32;
+                    let len=part(slot+1)-part(slot);
+                    if !self.cost.spend(len as usize) {return Err(Outcome::Unknown);}
+                    if dc.buffered_amount().await>256*1024 {return Err(Outcome::Limited);}
+                    self.validate(None).await?;
+                    let bytes=packet(key,slot,len as usize);
+                    if timeout(Duration::from_millis(50),dc.send(&bytes)).await
+                        .map_err(|_|Outcome::Unknown)?.map_err(|_|Outcome::Unknown)?!=bytes.len(){
+                        return Err(Outcome::Unknown);
+                    }
+                    sent+=len;
+                    slot+=1;
+                }
+            }
+        }
+        if u64::from(sent) * 100 < u64::from(total) * 95 {
+            return Err(Outcome::Unknown);
+        }
+        Ok(samples)
+    }
+}
+
+#[path = "rtc_fhd_probe_test.rs"]
+mod tests;

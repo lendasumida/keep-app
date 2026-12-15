@@ -1262,6 +1262,8 @@ pub struct Host {
     #[cfg(test)]
     fhd_viewer: Option<String>,
     probe: Mutex<RoomProbe>,
+    #[cfg(test)]
+    probe_kbps: Arc<AtomicU32>,
     light_rate: AtomicU32,
     light_offer: Mutex<LightOffer>,
     pub(crate) source_pressure: Mutex<[f32; 2]>,
@@ -1496,6 +1498,8 @@ impl Host {
             light_generation: Arc::default(),
             idle_generation: Arc::default(),
             probe: Default::default(),
+            #[cfg(test)]
+            probe_kbps: Default::default(),
             light_rate: AtomicU32::new(0),
             light_offer: Mutex::default(),
             source_pressure: Mutex::default(),
@@ -1533,6 +1537,8 @@ impl Host {
         // A escrita de cada geração viva já está no total da sala.
         let writing = self.writing_kbps.load(Ordering::Relaxed);
         let writing = writing + self.data_kbps.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let writing = writing + self.probe_kbps.load(Ordering::Acquire);
         writing
             + peers
                 .values()
@@ -2503,6 +2509,12 @@ impl Host {
         // codificação Main e continua reservado enquanto o escritor sai.
         let return_kbps: u32 =
             peers.values().filter_map(|p| p.video.as_ref()).map(|v| v.lab.return_kbps).sum();
+        #[cfg(test)]
+        let reserved_probe = self.probe_kbps.load(Ordering::Acquire);
+        #[cfg(test)]
+        let pressure = pressure || reserved_probe > 0;
+        #[cfg(test)]
+        let return_kbps = return_kbps + reserved_probe;
         let mut planning = limits;
         planning.common = planning
             .common

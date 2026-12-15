@@ -189,6 +189,11 @@ impl Switch {
         (self.main_rate, active, queued)
     }
 
+    #[cfg(test)]
+    pub(super) fn probe_rate(&self) -> Option<u32> {
+        (self.mode == LabMode::Rtp && !self.residual && !self.cut).then_some(self.main_rate)
+    }
+
     fn required_rate(&self) -> u32 {
         self.main_rate.max(self.configured)
     }
@@ -451,7 +456,7 @@ impl PeerVideo {
     }
 
     // A mesma condição na reserva inicial, no hello e na retirada de RTP.
-    fn can_leave_light(&self, host: &Host) -> bool {
+    pub(super) fn can_leave_light(&self, host: &Host) -> bool {
         self.profile == Light
             && self.active(&host.light_generation)
             && self.lab.light_epoch == Some(self.epoch.load(Ordering::Acquire))
@@ -629,10 +634,11 @@ impl Host {
                 && session.phase != Phase::Closed
                 && len <= session.limit;
             session.message(msg, len, self.video_now());
-            if current && !hidden && v.lab.overlap {
+            let may_pause = current && live.can_pause(None, now);
+            if current && (!hidden || !may_pause) && v.lab.overlap {
                 v.lab.cancel("stopped");
             }
-            current && live.can_pause(None, now)
+            may_pause
         };
         if paused && hidden {
             let failure = v.lab.pause_failure(&session, self.video_now());
@@ -709,6 +715,10 @@ impl Host {
             if let Some(_reason) = blocked {
                 #[cfg(test)]
                 route_trace(generation, Some(v.lab.epoch), None, "blocked", None, _reason);
+                return false;
+            }
+            #[cfg(test)]
+            if !self.probe_or_admit(id, generation, v, &channels, &pair, spare.aggregate) {
                 return false;
             }
             let Some(epoch) = v.lab.epoch.checked_add(1) else { return false };

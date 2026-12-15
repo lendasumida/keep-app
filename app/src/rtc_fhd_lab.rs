@@ -37,6 +37,9 @@ mod capacity;
 #[path = "rtc_fhd_live.rs"]
 mod live;
 #[cfg(test)]
+#[path = "rtc_fhd_probe.rs"]
+mod probe;
+#[cfg(test)]
 #[path = "rtc_fhd_route.rs"]
 mod route;
 #[path = "rtc_fhd_switch.rs"]
@@ -97,6 +100,10 @@ pub(super) struct Channels {
     pc: std::sync::Weak<RTCPeerConnection>,
     control: Arc<RTCDataChannel>,
     video: Arc<RTCDataChannel>,
+    #[cfg(test)]
+    probe: tokio::sync::OnceCell<Arc<RTCDataChannel>>,
+    #[cfg(test)]
+    probe_id: AtomicU32,
     session: Mutex<Session>,
     negotiated_limit: std::sync::OnceLock<usize>,
 }
@@ -262,6 +269,10 @@ impl Channels {
             pc: Arc::downgrade(pc),
             control,
             video,
+            #[cfg(test)]
+            probe: Default::default(),
+            #[cfg(test)]
+            probe_id: Default::default(),
             session: Mutex::default(),
             negotiated_limit: std::sync::OnceLock::new(),
         });
@@ -277,6 +288,11 @@ impl Channels {
                 // A prova é da conexão, inclusive antes do hello e após stop.
                 // Não adquirir peers enquanto se detém o mutex da sessão.
                 if msg.data.len() > pair.control_limit() {
+                    return Box::pin(async {});
+                }
+                #[cfg(test)]
+                if reply["type"] == "probe_result" {
+                    host.on_probe_result(&id, generation, &pair, &reply);
                     return Box::pin(async {});
                 }
                 if reply["type"] == "route_status" {

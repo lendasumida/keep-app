@@ -164,6 +164,15 @@ impl Capacity {
         self.decision(now)
     }
 
+    #[cfg(test)]
+    pub(super) fn healthy_light(&self, now: Instant) -> bool {
+        self.signal == Signal::Light
+            && self.sent.is_some_and(|at| fresh(at, now))
+            && self.last.as_ref().is_some_and(|d| {
+                d.loss == Some(0) && d.audio_loss == Some(0) && d.concealed == Some(0)
+            })
+    }
+
     pub(super) fn decision(&self, now: Instant) -> Decision {
         if self.sent.is_none_or(|sent| !fresh(sent, now)) {
             return Decision::Measure;

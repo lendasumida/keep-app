@@ -26,6 +26,8 @@ pub(super) struct Extensions {
     pub(super) pause: bool,
     pub(super) capacity: bool,
     pub(super) prepare: bool,
+    #[cfg(test)]
+    pub(super) probe: bool,
 }
 
 impl Extensions {
@@ -41,7 +43,13 @@ impl Extensions {
         let prepare = enabled && std::env::var("KEEP_TEST_PREPARE").as_deref() != Ok("0");
         #[cfg(not(test))]
         let prepare = enabled;
-        Self { pause: enabled, capacity: measure, prepare }
+        Self {
+            pause: enabled,
+            capacity: measure,
+            prepare,
+            #[cfg(test)]
+            probe: prepare && measure && std::env::var("KEEP_TEST_PROBE").as_deref() == Ok("1"),
+        }
     }
 
     fn echo(self, ext: &Value) -> Self {
@@ -49,6 +57,13 @@ impl Extensions {
             pause: self.pause && ext["pause"].as_u64() == Some(1),
             capacity: self.capacity && ext["capacity"].as_u64() == Some(1),
             prepare: self.prepare && ext["prepare"].as_u64() == Some(1),
+            #[cfg(test)]
+            probe: self.probe
+                && self.prepare
+                && self.capacity
+                && ["probe", "prepare", "capacity"]
+                    .iter()
+                    .all(|name| ext[*name].as_u64() == Some(1)),
         }
     }
 
@@ -61,6 +76,10 @@ impl Extensions {
         }
         if self.prepare {
             text["ext"]["prepare"] = json!(1);
+        }
+        #[cfg(test)]
+        if self.probe {
+            text["ext"]["probe"] = json!(1);
         }
     }
 }
@@ -80,6 +99,8 @@ pub(in crate::rtc) struct Live {
     resume_until: Option<Instant>,
     resumed: bool,
     capacity: capacity::Capacity,
+    #[cfg(test)]
+    pub(super) probing: probe::State,
 }
 
 fn direct(pair: &RTCIceCandidatePair) -> bool {
@@ -128,6 +149,8 @@ impl Live {
             resume_until: None,
             resumed: false,
             capacity: capacity::Capacity::default(),
+            #[cfg(test)]
+            probing: Default::default(),
         }
     }
 
@@ -144,6 +167,8 @@ impl Live {
     }
 
     pub(super) fn revoke(&mut self) {
+        #[cfg(test)]
+        self.probing.revoke();
         self.pending.clear();
         self.verified = None;
         self.verified_round = None;
@@ -231,6 +256,11 @@ impl Live {
             && msg["direct"] == true
             && msg["full"] == true
             && self.pair.as_ref().is_some_and(direct);
+        #[cfg(test)]
+        if !self.negotiated.probe || !authorized || self.verified.is_none_or(|at| now - at >= LEASE)
+        {
+            self.probing.revoke();
+        }
         if !authorized || self.verified.is_none_or(|at| now - at >= LEASE) {
             self.stable_since = authorized.then_some(now);
             // A hipótese é consumida uma única vez na prova de retorno. A
@@ -294,6 +324,20 @@ impl Live {
             && self.verified.is_some_and(|at| now - at < LEASE)
             && self.pair.as_ref() == Some(pair)
             && direct(pair)
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_round(&self, now: Instant) -> Option<u64> {
+        self.verified_round.filter(|_| {
+            self.negotiated.probe
+                && !self.economy
+                && self.verified.is_some_and(|at| now.saturating_duration_since(at) < LEASE)
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_inputs(&self, now: Instant) -> (bool, bool) {
+        (self.resumed, self.capacity.healthy_light(now))
     }
 
     pub(super) fn admit_preparation(&self, now: Instant) -> bool {
@@ -403,6 +447,11 @@ impl Host {
             return;
         }
         let mut used = self.charged_kbps(peers) - self.retiring_data(peers);
+        #[cfg(test)]
+        {
+            // Primeiro interromper a medição. Não revogar a mídia de outro espectador por ela.
+            used -= self.probe_kbps.load(Ordering::Acquire);
+        }
         let common = self.common_kbps.load(Ordering::Relaxed);
         if used > common {
             let mut active: Vec<_> = peers
