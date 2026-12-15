@@ -10,6 +10,7 @@ pub(super) struct Evidence {
     last_rate: Option<Instant>,
     last_loss: Option<Instant>,
     full_cycles: u8,
+    healthy_with_spare: u8,
 }
 
 impl Evidence {
@@ -21,6 +22,7 @@ impl Evidence {
             last_rate: None,
             last_loss: None,
             full_cycles: 0,
+            healthy_with_spare: 0,
         }
     }
 
@@ -67,7 +69,19 @@ impl Evidence {
             now - at <= FEEDBACK_TTL && self.last_loss.is_none_or(|last| at > last)
         });
         let window_loss = loss.map(|(value, _)| value);
+        let light_sample = loss
+            .filter(|_| self.profile == VideoProfile::Light)
+            .map(|(value, at)| value < crate::bitrate::HOLD_LOSS && offer(at) > 0);
+        if self.last_loss.is_none_or(|at| now - at > FEEDBACK_TTL) {
+            self.healthy_with_spare = 0;
+        }
         let mut latest = None;
+        let mut shortfall = reports.lowest_estimate.take().is_some_and(|(rate, at)| {
+            self.profile == VideoProfile::Light
+                && now - at <= FEEDBACK_TTL
+                && self.last_rate.is_none_or(|last| at > last)
+                && u64::from(rate) * 10 < u64::from(offer(at).min(LIGHT_START_KBPS)) * 7
+        });
         let transitions = [reports.light_drop.take(), reports.light_recovery.take()];
         let estimates = std::mem::take(&mut reports.estimates);
         if reports.fresh_estimate.take().is_some() {
@@ -81,13 +95,23 @@ impl Evidence {
                     self.sample(time, None, Some(value), offer(time));
                 }
                 self.sample(at, Some(rate), None, offer(at));
+                shortfall |= self.health.degraded();
                 latest = Some(rate);
             }
         }
         if let Some((value, at)) = loss {
             self.sample(at, None, Some(value), offer(at));
         }
-        self.observe(now, None, None, full, offer(now));
+        let offered = offer(now);
+        self.observe(now, None, None, full, offered);
+        // Uma imagem quase estática pode manter o REMB abaixo de 1,5 Mbps.
+        // Contar uma vez por janela com vídeo e perda medida, após processar
+        // as estimativas. Essa contagem nunca serve como prova para dividir banda.
+        if self.suspect() || shortfall || offered == 0 || light_sample == Some(false) {
+            self.healthy_with_spare = 0;
+        } else if light_sample == Some(true) {
+            self.healthy_with_spare = self.healthy_with_spare.saturating_add(1);
+        }
         (latest, window_loss)
     }
 
@@ -100,6 +124,12 @@ impl Evidence {
 
     pub(super) fn can_promote(&self, now: Instant) -> bool {
         self.stable(now) && self.health.can_try_main(now)
+    }
+
+    pub(super) fn can_retry_with_spare(&self, now: Instant) -> bool {
+        self.healthy_with_spare >= 15
+            && self.health.retry_due(now)
+            && self.last_loss.is_some_and(|at| now - at <= FEEDBACK_TTL)
     }
 
     pub(super) fn stable(&self, now: Instant) -> bool {
@@ -133,7 +163,7 @@ impl Evidence {
     }
 
     pub(super) fn failed(&self) -> bool {
-        self.full_cycles >= 2 || self.health.failed(self.profile)
+        self.full_cycles >= 2 || self.health.failed(self.profile, self.full_cycles > 0)
     }
 }
 
@@ -390,6 +420,70 @@ pub(super) struct Plan {
     pub loan: Option<(u64, Instant)>,
 }
 
+impl Plan {
+    /// Só substituir a própria vaga Light depois de atender a sala inteira.
+    pub(super) fn retry_with_spare(
+        &mut self,
+        room: &mut [Candidate],
+        limits: super::PolicyLimits,
+        charged: u32,
+        viewer: impl Fn(&str) -> (u32, bool),
+    ) -> Option<u64> {
+        use VideoProfile::{Light, Main};
+        if self.discovery || self.loan.is_some() || self.ceilings[1] == 0 {
+            return None;
+        }
+        // Já estão cobradas as escritas em voo, inclusive de quem saiu.
+        // Completar só a diferença entre cada cobrança e o novo teto reservado.
+        let mut reserved = charged;
+        let mut main_route = None;
+        for c in room.iter() {
+            let target = c.target?;
+            if c.fixed_main_kbps > 0 || c.proof > 0 {
+                return None;
+            }
+            if target == Main {
+                main_route = Some(main_route.unwrap_or(false) || c.direct);
+            }
+            reserved += self.ceilings[target.index()].saturating_sub(viewer(&c.id).0);
+        }
+        let budget = limits.common.min(UPLOAD_BUDGET_KBPS);
+        for c in room {
+            if c.active != Some(Light)
+                || c.target != Some(Light)
+                || !c.main
+                || !c.known_main
+                || !c.prefer_light
+                || c.negative
+            {
+                continue;
+            }
+            let (cost, ready) = viewer(&c.id);
+            if !ready {
+                continue;
+            }
+            // Manter a taxa integral dos demais, inclusive de quem usa TURN.
+            let rate = if c.direct {
+                limits.configured
+            } else {
+                limits.configured.min(crate::bitrate::RELAY_CEILING_KBPS)
+            };
+            // Um IDR pendente já pode ter reservado a taxa principal.
+            let extra = rate.saturating_sub(cost.max(self.ceilings[1]));
+            if reserved + extra > budget
+                || main_route.is_some_and(|direct| rate != self.ceilings[0] || c.direct && !direct)
+            {
+                continue;
+            }
+            self.ceilings[0] = rate;
+            c.target = Some(Main);
+            c.main_block = None;
+            return Some(c.generation);
+        }
+        None
+    }
+}
+
 impl RoomProbe {
     pub(super) fn decide(
         &mut self,
@@ -420,7 +514,8 @@ impl RoomProbe {
         // Um SPS desconhecido pode iniciar a sala, mas não tomar o lugar
         // de um fluxo ativo. O Host solicita IDR mesmo sem conceder vaga.
         let fallback_active = room.iter().any(|c| c.active == Some(Main) && !c.direct);
-        let light_active = room.iter().any(|c| c.active == Some(Light));
+        let active_lights = room.iter().filter(|c| c.active == Some(Light)).count() as u32;
+        let light_active = active_lights != 0;
         // Até o último escritor drenar, preservar a taxa atual dos leves.
         // Uma promoção substitui apenas o leve do próprio candidato.
         let data_reserved = has_data || retiring_kbps > 0;
@@ -439,7 +534,11 @@ impl RoomProbe {
         };
         let mut held: u32 = room.iter().map(keep_light).sum();
         let protect = fallback_active || light_active;
-        let admit_main = |c: &Candidate| c.main && !c.prefer_light && (!protect || c.known_main);
+        let wants_main = |c: &Candidate| c.main && !c.prefer_light;
+        let new_direct = |c: &Candidate| c.direct && c.active.is_none() && !data_reserved;
+        let admit_main = |c: &Candidate| {
+            wants_main(c) && (!protect || c.known_main || !fallback_active && new_direct(c))
+        };
         for c in room.iter_mut() {
             c.probe_block = None;
             if c.main {
@@ -455,7 +554,10 @@ impl RoomProbe {
         // Somente participantes já confirmados ou a primeira tentativa.
         for c in room.iter_mut().filter(|c| c.direct && admit_main(c)) {
             let others = held - keep_light(c);
-            let post = cap.min(common.saturating_sub(others) / (group.main + 1));
+            // Enquanto o primeiro IDR não confirma o formato, só usar a sobra
+            // depois de preservar a taxa dos leves que já estão na sala.
+            let reserved = if c.known_main { others } else { active_lights * light_rate };
+            let post = cap.min(common.saturating_sub(reserved) / (group.main + 1));
             if post < FLOOR_KBPS {
                 continue;
             }
@@ -548,6 +650,11 @@ impl RoomProbe {
         for c in room.iter_mut().filter(|c| c.target.is_none() && c.light != Some(false)) {
             if spare < light_slot {
                 break;
+            }
+            // Com um principal via relay, aguardar o SPS pedido pelo Host.
+            // Entrar no leve agora imporia a espera de recuperação ao novo direto.
+            if fallback_active && new_direct(c) && wants_main(c) && !c.known_main && spare >= cap {
+                continue;
             }
             if light_active && c.light.is_none() {
                 discovery = true;
@@ -777,6 +884,171 @@ mod tests {
             RoomProbe::default().decide(Instant::now(), room, limits, 34000, true, |_, _| false);
         assert!(plan.loan.is_none());
         plan.ceilings
+    }
+
+    #[test]
+    fn spare_retry_needs_fifteen_loaded_windows_and_the_full_cooldown() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut e = Evidence::new(Light);
+        e.promotion_failed(start);
+        let sample = |e: &mut Evidence, s, offer, rate, loss, full| {
+            let mut reports = Reports::default();
+            reports.estimate_at(rate, at(s));
+            reports.record_loss(loss, at(s));
+            e.consume(&mut reports, at(s), full, |_| offer);
+            assert!(!e.stable(at(s)) && !e.qualified(at(s), 8_000));
+            e.can_retry_with_spare(at(s))
+        };
+        for s in 1..=30 {
+            assert_eq!(sample(&mut e, s, 100, 125, 0., false), s == 30);
+        }
+        let mut second = 31;
+        for (offer, rate, loss, full) in [
+            (0, 125, 0., false),
+            (100, 69, 0., false),
+            (100, 125, 0.02, false),
+            (100, 125, 0., true),
+        ] {
+            assert!(!sample(&mut e, second, offer, rate, loss, full));
+            for n in 1..=15 {
+                assert_eq!(sample(&mut e, second + n, 100, 125, 0., false), n == 15);
+            }
+            second += 16;
+        }
+        assert!(!sample(&mut e, second + 6, 100, 125, 0., false));
+        // A estimativa baixa vale na hora em que chegou, mesmo se a oferta
+        // cair depois ou se mais de três estimativas chegarem no mesmo ciclo.
+        for s in second + 7..second + 40 {
+            let mut r = Reports::default();
+            r.estimate_at(69, at(s) - Duration::from_millis(50));
+            if s > second + 22 {
+                for ms in [30, 20, 10] {
+                    r.estimate_at(125, at(s) - Duration::from_millis(ms));
+                }
+            }
+            r.estimate_at(125, at(s));
+            r.record_loss(0., at(s));
+            e.consume(&mut r, at(s), false, |time| if time < at(s) { 100 } else { 80 });
+            assert!(!e.can_retry_with_spare(at(s)));
+        }
+    }
+
+    #[test]
+    fn spare_retry_preserves_other_slots_rates_and_turn() {
+        let limits = super::super::PolicyLimits {
+            configured: 11_000,
+            common: 50_000,
+            light_rate: 2_000,
+            min_main_for_fps: 2_000,
+        };
+        for (mains, lights, direct, other_direct, expected) in [
+            (0, 1, false, false, 8_000),
+            (0, 1, true, true, 11_000),
+            (1, 1, true, false, 0),
+            (1, 1, false, true, 0),
+            (3, 4, true, true, 11_000),
+            (3, 5, true, true, 0),
+            (3, 6, true, true, 0),
+        ] {
+            let mut room: Vec<_> = (0..mains + lights)
+                .map(|g| {
+                    let profile = if g < mains { Main } else { Light };
+                    Candidate {
+                        direct: if g == mains { direct } else { other_direct },
+                        main: true,
+                        prefer_light: profile == Light,
+                        stable: false,
+                        ..indirect(g, profile)
+                    }
+                })
+                .collect();
+            let mut plan =
+                RoomProbe::default()
+                    .decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+            let original = plan.ceilings;
+            let eligible = mains.to_string();
+            if (mains, lights) == (3, 4) {
+                // A tentativa já reservou 11 Mbps. Os outros seis usam 39 Mbps.
+                let reserved = |id: &str| {
+                    if id == eligible {
+                        (11_000, true)
+                    } else if id.parse::<u64>().unwrap() < mains {
+                        (11_000, false)
+                    } else {
+                        (2_000, false)
+                    }
+                };
+                assert_eq!(plan.retry_with_spare(&mut room, limits, 50_001, reserved), None);
+                assert_eq!(plan.retry_with_spare(&mut room, limits, 50_000, reserved), Some(mains));
+                continue;
+            }
+            plan.retry_with_spare(&mut room, limits, 0, |id| (0, id == eligible));
+            for c in room {
+                let trial = c.generation == mains && expected != 0;
+                assert_eq!(c.target, if trial { Some(Main) } else { c.active });
+            }
+            assert_eq!(plan.ceilings[0], original[0].max(expected));
+            assert_eq!(plan.ceilings[1], 2_000);
+        }
+    }
+
+    #[test]
+    fn new_direct_main_respects_the_active_light_budget_before_its_first_idr() {
+        for (common, expected) in [(12_999, Light), (13_000, Main)] {
+            let limits = super::super::PolicyLimits {
+                configured: 11_000,
+                common,
+                light_rate: 2_000,
+                min_main_for_fps: 2_000,
+            };
+            let newcomer = Candidate {
+                direct: true,
+                known_main: false,
+                light: Some(true),
+                active: None,
+                stable: false,
+                ..indirect(1, Main)
+            };
+            let mut room = [indirect(0, Light), newcomer];
+            RoomProbe::default().decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+            for c in room {
+                assert_eq!(c.target, Some(if c.generation == 0 { Light } else { expected }));
+            }
+        }
+    }
+
+    #[test]
+    fn new_direct_viewer_waits_for_main_sps_without_displacing_a_relay() {
+        let limits = super::super::PolicyLimits {
+            configured: 11_000,
+            common: UPLOAD_BUDGET_KBPS,
+            light_rate: 2_000,
+            min_main_for_fps: 2_000,
+        };
+        for known_main in [false, true] {
+            let relay = Candidate { light: Some(true), ..indirect(0, Main) };
+            let direct = Candidate {
+                direct: true,
+                known_main,
+                light: Some(true),
+                active: None,
+                stable: false,
+                ..indirect(1, Main)
+            };
+            let mut room = [relay, direct];
+            let plan =
+                RoomProbe::default()
+                    .decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+            assert_eq!(plan.ceilings[0], if known_main { 11_000 } else { 8_000 });
+            for c in room {
+                if c.direct {
+                    assert_eq!(c.target, known_main.then_some(Main));
+                } else {
+                    assert_eq!(c.target, Some(if known_main { Light } else { Main }));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1238,6 +1510,27 @@ mod tests {
         assert!(e.suspect() && !e.failed());
         assert_eq!(e.consume(&mut reports, now, false, |_| 10000), (None, None));
         assert!(!e.failed());
+    }
+
+    #[test]
+    fn main_low_remb_needs_recent_loss_or_a_sender_drop() {
+        let start = Instant::now();
+        for (age, loss, full, failed) in [
+            (1, 0.019, false, false),
+            (1, 0.02, false, true),
+            (6, 0.05, false, false),
+            (1, 0.0, true, true),
+        ] {
+            let mut e = Evidence::new(Main);
+            e.observe(start, None, Some(loss), false, 11_000);
+            let now = start + Duration::from_secs(age);
+            let mut reports = Reports::default();
+            for ms in [300, 200, 100] {
+                reports.estimate_at(1_500, now - Duration::from_millis(ms));
+            }
+            e.consume(&mut reports, now, full, |_| 11_000);
+            assert_eq!(e.failed(), failed, "idade={age}, perda={loss}, fila={full}");
+        }
     }
 
     #[test]

@@ -215,7 +215,7 @@ impl Default for Config {
             fps: 60,
             monitor_capture: MonitorCapture::default(),
             legacy_capture: None,
-            max_bitrate_kbps: 8_000,
+            max_bitrate_kbps: 11_000,
             audio: AudioSelection::default(),
             discord_status: true,
             discord_watch_button: false,

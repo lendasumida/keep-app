@@ -139,6 +139,10 @@ test('somente o botão encerra manualmente; falhas e timeout usam códigos fixos
     trigger()
     await new Promise(resolve => setImmediate(resolve))
     button.onclick()
+    const summary = sent.shift()
+    assert.equal(summary.type, 'report')
+    assert.equal(summary.report.phase, reason === 'manual' ? 'manual' : 'failed')
+    assert.doesNotMatch(JSON.stringify(summary), /private/)
     assert.deepEqual(sent.splice(0), [{ type: 'stop', reason }])
     assert.ok(pc.closed && socket.closed && video.srcObject === null)
     assert.doesNotMatch(output.textContent, /private/)
@@ -155,7 +159,7 @@ async function collectMain(t, firstTimestamp) {
   const doc = Object.assign(new EventTarget(), {hidden:false, querySelector:k=>({pre,output,button})[k]})
   for (const [key,value] of Object.entries({
     document:doc, location:{host:'localhost'}, addEventListener(){}, MediaStream:class {},
-    WebSocket:class { constructor(){socket=this} close(){} },
+    WebSocket:class { static OPEN=1; readyState=1; constructor(){socket=this} send(){} close(){} },
     RTCPeerConnection:class {
       close(){}
       async getStats(){

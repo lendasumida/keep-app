@@ -71,7 +71,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 |---|---|
 | Sistema | Windows 10 1903 ou mais novo, 64 bits |
 | Som por programa | Windows 10 2004 ou Windows 11; antes disso, só o som do computador inteiro |
-| Internet | Até 8 Mbps de envio por pessoa (ajustável de 1,5 a 20), no máximo 32 Mbps no total. Com alguém assistindo pela retransmissão, o vídeo fica em até 8 Mbps |
+| Internet | Até 11 Mbps de envio por pessoa (ajustável de 1,5 a 20), no máximo 32 Mbps no total. Com alguém assistindo pela retransmissão, o vídeo fica em até 8 Mbps |
 | Espectadores | Até 10 por sala |
 | Edições "N" do Windows | Precisam do Media Feature Pack |
 

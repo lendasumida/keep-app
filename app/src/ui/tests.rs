@@ -1066,7 +1066,7 @@ mod controls {
         let mut app = ready();
         let server = position(&mut app, "Servidor A").y;
         let screen = position(&mut app, "TELA, MONITOR").y;
-        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps").y;
+        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps").y;
         let audio = position(&mut app, "ÁUDIO, WASAPI").y;
         assert!(server < screen && screen < quality && quality < audio);
         assert!(!shows(&mut app, "MESA DE ÁUDIO, WASAPI"));
@@ -1158,7 +1158,7 @@ mod controls {
     fn live_quality_waits_for_apply_and_persists_only_the_accepted_format() {
         let mut app = ready();
         app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
-        click(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps");
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps");
         click(&mut app, "720p");
         click(&mut app, "30 fps");
         let quality = |app: &KeepApp| match &app.stream {
@@ -2263,7 +2263,7 @@ mod controls {
             assert!(groups.contains(&expected), "{expected:?} em {groups:?}");
         }
         click(&mut app, "Original");
-        assert!(shows(&mut app, "Qualidade: Original · 60 fps · até 8 Mbps"));
+        assert!(shows(&mut app, "Qualidade: Original · 60 fps · até 11 Mbps"));
 
         click(&mut app, "Configurações");
         let groups = radio_groups(&mut app);

@@ -36,7 +36,7 @@ async fn pulse(host: &Host, rx: &mut VideoPackets) -> u32 {
 }
 
 #[tokio::test]
-async fn fhd_mixed_late_31_low_demand_and_departure_keep_main() {
+async fn fhd_mixed_late_limited_viewer_and_departure_keep_main() {
     tokio::time::timeout(TIMEOUT, async {
         let (mut host, mut signals) = local_room(false).await;
         Arc::get_mut(&mut host).unwrap().metrics = Some(Default::default());
@@ -54,6 +54,7 @@ async fn fhd_mixed_late_31_low_demand_and_departure_keep_main() {
         for s in 0..7 {
             if s == 1 {
                 let peer = connect_before_feedback(&host, &mut signals, "b", false, false).await;
+                reject_main_sps(&host, "b");
                 limited = Some(peer);
             } else if s == 6 {
                 host.remove("b");
@@ -318,6 +319,7 @@ async fn fhd_dual_feedback_before_first_idr_does_not_evict_data() {
         assert_eq!(r.charge(), 20000);
         let (pc, mut rx) =
             connect_before_feedback(&r.host, &mut r.signals, "b", false, false).await;
+        reject_main_sps(&r.host, "b");
         let q = r.host.quality_feedback(20000, 20000, true, limits_for(20000)).await;
         assert_eq!(r.status()["reason"], Value::Null);
         assert_eq!(q.ceilings[0], 0);
@@ -350,6 +352,7 @@ async fn fhd_mixed_data_with_late_light_then_route_unknown() {
             if seq == 1 {
                 low =
                     Some(connect_before_feedback(&r.host, &mut r.signals, "b", false, false).await);
+                reject_main_sps(&r.host, "b");
             }
             if seq < 2 {
                 r.host.send_video(Main, main_idr(ms, 12000));

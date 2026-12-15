@@ -772,7 +772,12 @@ async fn serve_at(mut stream: TcpStream, lab: Lab, domain: Option<&str>) -> Resu
 pub(super) fn local_settings() -> webrtc::api::setting_engine::SettingEngine {
     let mut settings = webrtc::api::setting_engine::SettingEngine::default();
     settings.set_include_loopback_candidate(true);
-    settings.set_ip_filter(Box::new(|ip| ip.is_loopback() && ip.is_ipv4()));
+    settings.set_ip_filter(Box::new(|ip| {
+        ip.is_ipv4()
+            && (ip.is_loopback()
+                || (std::env::var_os("KEEP_EXPERIMENTO_LAN").is_some()
+                    && matches!(ip, std::net::IpAddr::V4(v) if v.is_private())))
+    }));
     settings.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
     settings
 }
@@ -1035,13 +1040,12 @@ fn browser_feedback_uses_previous_target() {
 }
 
 #[test]
-fn browser_rejects_high_sps_even_at_30() {
+fn browser_accepts_higher_sps_and_rejects_unknown_level() {
     use VideoProfile::{Light, Main};
     let section = |fmtp: &str| {
         format!("m=video 9 RTP/AVP 102\na=mid:v\na=rtpmap:102 H264/90000\na=fmtp:102 {fmtp}\n")
     };
     let offer = section(OfferCase::Level42.fmtp());
-    // 4.0 comporta o tamanho e a cadência, mas não um SPS 4.2.
     let answer = section(&H264_FMTP.replace("42e01f", "42e028"));
     let caps = ReceiverCaps::new(&offer, &answer, 102).unwrap();
     assert!(caps.accepts([66, 192, 40], 1920, 1080, 30));
@@ -1050,6 +1054,9 @@ fn browser_rejects_high_sps_even_at_30() {
         Some(Stream { format: (1920, 1080, 30), sps: [66, 192, 42], generation: None });
     router.streams[Light.index()] =
         Some(Stream { format: (960, 540, 30), sps: [66, 192, 31], generation: Some(1) });
+    assert!(router.compatible(Main, &caps));
+    assert_eq!(router.eligible_profile(&caps, false, 8000, true), Some(Main));
+    router.streams[Main.index()].as_mut().unwrap().sps[2] = 43;
     assert!(!router.compatible(Main, &caps));
     assert_eq!(router.eligible_profile(&caps, false, 8000, false), None);
     assert_eq!(router.eligible_profile(&caps, false, 8000, true), Some(Light));
@@ -1384,6 +1391,7 @@ impl Bench {
                     let msg:Value=serde_json::from_str(&text)?;
                     match msg["type"].as_str(){
                         Some("stop")=>return Ok(stop_reason(&msg["reason"])),
+                        Some("report")=>{ eprintln!("RELATORIO {}", msg); }
                         Some("answer") if offered && answered.is_none() && msg["sdp"]["type"]=="answer"=>{
                             let Some(sdp)=msg["sdp"]["sdp"].as_str() else {return Ok("resposta inválida")};
                             if sdp.lines().any(|l|l.trim().to_ascii_lowercase().starts_with("a=candidate:")){
@@ -1395,7 +1403,7 @@ impl Bench {
                         }
                         Some("candidate")=>{
                             let line=msg["candidate"]["candidate"].as_str().unwrap_or_default();
-                            if line.split_ascii_whitespace().nth(4)==Some("127.0.0.1") && is_udp(line) {
+                            if line.split_ascii_whitespace().nth(4).is_some_and(|a| a=="127.0.0.1" || (std::env::var_os("KEEP_EXPERIMENTO_LAN").is_some() && a.parse::<std::net::Ipv4Addr>().is_ok_and(|v| v.is_private()))) && is_udp(line) {
                                 self.host.handle_signal(VIEWER,json!({"candidate":msg["candidate"]})).await;
                             }
                         }
