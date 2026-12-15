@@ -2099,8 +2099,9 @@ async fn priority_review_single_signal() {
             let q = host.feedback_for_routes(16000, 16000, true, &routes, limits_for(20000), at);
             assert_eq!(q.profiles[0].loss, 0.0);
             assert_eq!(q.profiles[0].sender_drops, 0.0);
-            assert_eq!(q.ceilings[0], if i < threshold { 16000 } else { 20000 });
-            if i < threshold {
+            let stays_main = i < threshold || kind == 1;
+            assert_eq!(q.ceilings[0], if stays_main { 16000 } else { 20000 });
+            if stays_main {
                 let peers = host.lock();
                 let v = peers["b"].video.as_ref().unwrap();
                 assert_eq!((v.reserved, v.pending, v.paused), (16000, None, false));
@@ -4055,7 +4056,12 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
                 browser_test::feedback_inputs(target, applied, sent, Duration::from_secs(1));
             assert_eq!(offer, applied * 96 / 100);
             for (id, kbps) in [("a", estimate), ("b", if all { estimate } else { 4000 })] {
-                host.lock()[id].reports.lock().unwrap().estimate(kbps);
+                let peers = host.lock();
+                let mut reports = peers[id].reports.lock().unwrap();
+                reports.estimate(kbps);
+                if !gradual && window == 3 && kbps == 1200 {
+                    reports.record_loss(0.05, Instant::now());
+                }
             }
             let q = host.quality_feedback(requested, offer, true, limits_for(4000)).await;
             let feedback = q.profiles[0];
@@ -4079,7 +4085,8 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
         if gradual {
             assert_eq!(targets, [4000, 3200, 2560, 2048, 1640, 1400, 1200, 1296, 1399]);
         } else {
-            assert_eq!(targets, if all { [4000, 2800, 3024, 3265] } else { [4000; 4] });
+            // Quando todos perdem pacotes, o controlador suspende o aumento.
+            assert_eq!(targets, if all { [4000, 2800, 3024, 3024] } else { [4000; 4] });
             let mut frame = idr(4000, 85);
             frame.light_generation = Some(0);
             frame.bitrate_kbps = 1500;

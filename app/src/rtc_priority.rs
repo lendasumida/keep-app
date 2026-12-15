@@ -133,7 +133,7 @@ impl Evidence {
     }
 
     pub(super) fn failed(&self) -> bool {
-        self.full_cycles >= 2 || self.health.failed(self.profile)
+        self.full_cycles >= 2 || self.health.failed(self.profile, self.full_cycles > 0)
     }
 }
 
@@ -1238,6 +1238,27 @@ mod tests {
         assert!(e.suspect() && !e.failed());
         assert_eq!(e.consume(&mut reports, now, false, |_| 10000), (None, None));
         assert!(!e.failed());
+    }
+
+    #[test]
+    fn main_low_remb_needs_recent_loss_or_a_sender_drop() {
+        let start = Instant::now();
+        for (age, loss, full, failed) in [
+            (1, 0.019, false, false),
+            (1, 0.02, false, true),
+            (6, 0.05, false, false),
+            (1, 0.0, true, true),
+        ] {
+            let mut e = Evidence::new(Main);
+            e.observe(start, None, Some(loss), false, 11_000);
+            let now = start + Duration::from_secs(age);
+            let mut reports = Reports::default();
+            for ms in [300, 200, 100] {
+                reports.estimate_at(1_500, now - Duration::from_millis(ms));
+            }
+            e.consume(&mut reports, now, full, |_| 11_000);
+            assert_eq!(e.failed(), failed, "idade={age}, perda={loss}, fila={full}");
+        }
     }
 
     #[test]

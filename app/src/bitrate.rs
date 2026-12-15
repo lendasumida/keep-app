@@ -42,7 +42,7 @@ pub(crate) struct ProfileHealth {
     healthy: u8,
     next_trial: Option<std::time::Instant>,
     last_estimate: Option<std::time::Instant>,
-    last_loss: Option<std::time::Instant>,
+    last_loss: Option<(std::time::Instant, f32)>,
     light_estimate: Option<u32>,
 }
 
@@ -60,7 +60,8 @@ impl ProfileHealth {
             self.low_rate = 0;
             self.light_estimate = None;
         }
-        if self.last_loss.is_some_and(expired) {
+        if self.last_loss.is_some_and(|(at, _)| expired(at)) {
+            self.last_loss = None;
             self.high_loss = 0;
             self.healthy = 0;
         }
@@ -75,8 +76,8 @@ impl ProfileHealth {
         if estimate.is_some() {
             self.last_estimate = Some(now);
         }
-        if loss.is_some() {
-            self.last_loss = Some(now);
+        if let Some(value) = loss {
+            self.last_loss = Some((now, value));
         }
         let reference = match profile {
             VideoProfile::Main => offer_kbps,
@@ -101,7 +102,7 @@ impl ProfileHealth {
             self.healthy = if loss < 0.02 { self.healthy.saturating_add(1) } else { 0 };
         }
         match profile {
-            VideoProfile::Main => self.failed(profile).then_some(VideoProfile::Light),
+            VideoProfile::Main => self.failed(profile, false).then_some(VideoProfile::Light),
             VideoProfile::Light => self.can_try_main(now).then_some(VideoProfile::Main),
         }
     }
@@ -110,18 +111,21 @@ impl ProfileHealth {
         self.low_rate != 0 || self.high_loss != 0
     }
 
-    pub(crate) fn failed(&self, profile: VideoProfile) -> bool {
-        // No leve, pausar só pelo REMB corta a carga que permitiria à
-        // estimativa subir. A taxa baixa ainda impede a promoção.
+    pub(crate) fn failed(&self, profile: VideoProfile, sender_drop: bool) -> bool {
         match profile {
-            VideoProfile::Main => self.high_loss >= 2 || self.low_rate >= 3,
+            VideoProfile::Main => {
+                // REMB e perda podem chegar separados na mesma janela de RTCP.
+                let loss = self.last_loss.is_some_and(|(_, value)| value >= HOLD_LOSS);
+                self.high_loss >= 2 || self.low_rate >= 3 && (loss || sender_drop)
+            }
+            // No leve, a taxa baixa impede a promoção, mas não pausa o envio.
             VideoProfile::Light => self.high_loss >= 3,
         }
     }
 
     pub(crate) fn stable(&self, now: std::time::Instant) -> bool {
         self.healthy >= 15
-            && self.last_loss.is_some_and(|at| now - at <= std::time::Duration::from_secs(5))
+            && self.last_loss.is_some_and(|(at, _)| now - at <= std::time::Duration::from_secs(5))
     }
 
     pub(crate) fn can_try_main(&self, now: std::time::Instant) -> bool {
@@ -304,13 +308,48 @@ mod tests {
     }
 
     #[test]
+    fn main_low_remb_without_loss_keeps_main() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let start = Instant::now();
+        for second in 1..=10 {
+            let at = start + Duration::from_secs(second);
+            assert_eq!(health.report(VideoProfile::Main, Some(1_500), Some(0.0), 11_000, at), None);
+        }
+    }
+
+    #[test]
+    fn main_low_remb_with_five_percent_loss_switches_on_third_report() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let start = Instant::now();
+        for second in 1..=3 {
+            let at = start + Duration::from_secs(second);
+            let target = health.report(VideoProfile::Main, Some(1_500), Some(0.05), 11_000, at);
+            assert_eq!(target, (second == 3).then_some(VideoProfile::Light));
+        }
+    }
+
+    #[test]
+    fn main_high_loss_alone_switches_on_second_report_above_ten_percent() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let start = Instant::now();
+        for (second, loss) in [0.10, 0.11, 0.11].into_iter().enumerate() {
+            let at = start + Duration::from_secs(second as u64);
+            let target = health.report(VideoProfile::Main, None, Some(loss), 11_000, at);
+            assert_eq!(target, (second == 2).then_some(VideoProfile::Light));
+        }
+    }
+
+    #[test]
     fn a_poor_viewer_needs_fresh_reports_to_leave_the_main_profile() {
         use std::time::{Duration, Instant};
         let mut health = ProfileHealth::default();
         let now = Instant::now();
         let at = |second| now + Duration::from_secs(second);
         assert_eq!(health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(0)), None);
-        assert_eq!(health.report(VideoProfile::Main, None, None, 8_000, at(1)), None);
+        assert_eq!(health.report(VideoProfile::Main, None, Some(HOLD_LOSS), 8_000, at(1)), None);
         assert_eq!(health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(2)), None);
         assert_eq!(
             health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(3)),
