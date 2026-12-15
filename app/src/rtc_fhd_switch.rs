@@ -549,6 +549,27 @@ impl Switch {
         true
     }
 
+    // O primeiro ACK do desenho ainda está em voo. Uma espera curta
+    // do SCTP não deve quebrar a cadeia logo após exibir o primeiro IDR.
+    // A folga fica antes do transporte e não renova o prazo de progresso.
+    fn startup_room(&self, next: &OutboundVideo, now: Instant) -> bool {
+        let Some(rtt) = self.retry_rtt else { return false };
+        self.overlap
+            && self.key_sent
+            && !next.keyframe
+            && self.delays == 0
+            && rtt >= Duration::from_millis(45)
+            && self.first_presented.is_none_or(|first| {
+                now.saturating_duration_since(first) < rtt.min(Duration::from_millis(150))
+            })
+            && self.queue.len() < 4
+            && self.queue.front().is_some_and(|oldest| {
+                now.saturating_duration_since(oldest.at) < Duration::from_millis(55)
+            })
+            && self.queue.iter().map(|p| p.frame.data.len()).sum::<usize>() + next.data.len()
+                <= 192 * 1024
+    }
+
     pub(in crate::rtc) fn capture(
         &mut self,
         host: &Host,
@@ -585,7 +606,7 @@ impl Switch {
         if !self.track_progress() || !self.key || frame.keyframe {
             self.waiting_since.get_or_insert(now);
         }
-        if self.queue.len() == 2 {
+        if self.queue.len() >= 2 && !self.startup_room(frame, now) {
             self.discard_queue(host);
         }
         if self.key && !frame.keyframe {
@@ -2479,5 +2500,76 @@ mod probe_stop {
             assert_eq!(v.lab.mode, mode);
             assert!(v.live.as_ref().unwrap().proof_deadline().is_some());
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn fhd_switch_preserves_a_short_startup_burst_only_while_round_trip_is_in_flight() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let host = Host::new(
+        Server::new("http://localhost:1").unwrap(),
+        "room01".into(),
+        String::new(),
+        tx,
+        Arc::default(),
+    )
+    .unwrap();
+    let now = Instant::now();
+    let make = || Switch {
+        mode: LabMode::Data,
+        overlap: true,
+        key_sent: true,
+        rate: 20_000,
+        retry_rtt: Some(Duration::from_millis(110)),
+        remote_timing: true,
+        ..Default::default()
+    };
+    let enqueue = |s: &mut Switch, ms: u64, bytes: usize| {
+        let mut data = vec![0u8; bytes];
+        data[..5].copy_from_slice(&[0, 0, 0, 1, 0x41]);
+        let time = Duration::from_millis(ms);
+        let frame = OutboundVideo {
+            data: data.into(),
+            time,
+            keyframe: false,
+            epoch: 1,
+            starts_main_trial: false,
+            light_generation: None,
+            bitrate_kbps: 20_000,
+        };
+        s.capture(&host, &frame, Some((1920, 1080, 60)), None, false, now + time);
+    };
+    let mut s = make();
+    for ms in [0, 17, 33] {
+        enqueue(&mut s, ms, 41666);
+    }
+    assert_eq!(s.queue.len(), 3);
+    s.cut = true;
+    s.first_presented = Some(now + Duration::from_millis(40));
+    enqueue(&mut s, 50, 41666);
+    assert_eq!(s.queue.len(), 4);
+    assert_eq!(s.drops, 0);
+    assert_eq!(s.waiting_since, Some(now));
+    enqueue(&mut s, 66, 41666);
+    assert!(s.queue.is_empty() && s.key);
+    assert_eq!(s.drops, 5);
+    assert_eq!(s.waiting_since, Some(now));
+    for case in 0..6 {
+        let mut s = make();
+        match case {
+            0 => s.overlap = false,
+            1 => s.retry_rtt = Some(Duration::from_millis(30)),
+            2 => {
+                s.cut = true;
+                s.first_presented = Some(now - Duration::from_secs(1));
+            }
+            3 => s.delays = 1,
+            _ => {}
+        }
+        for ms in [0, 17, if case == 4 { 75 } else { 33 }] {
+            enqueue(&mut s, ms, if case == 5 { 70_000 } else { 41666 });
+        }
+        assert!(s.queue.is_empty() && s.key, "case {case}");
     }
 }
