@@ -1094,3 +1094,47 @@ fn fhd_probe_repeated_short_low_delivery_then_drained_write_allows_exploration()
         assert_eq!(s.tail_due(&p, Duration::from_millis(3910), 300000, false), expected);
     }
 }
+
+#[test]
+fn fhd_probe_a_passive_hold_breaks_the_sequence_of_unknowns_without_erasing_backoff() {
+    let t = Instant::now();
+    for decision in [Decision::Hold, Decision::Measure] {
+        let mut live = Live::new(1);
+        live.probing.finish(t, 127, Outcome::Unknown);
+        live.observe_capacity(decision);
+        assert_eq!(
+            live.probing.action(t + RETRY - Duration::from_millis(1), 128, true),
+            Action::Wait
+        );
+        assert_eq!(live.probing.action(t + RETRY, 127, true), Action::Wait);
+        assert_eq!(live.probing.action(t + RETRY, 137, true), Action::Probe);
+        live.probing.finish(t + RETRY, 137, Outcome::Unknown);
+        let next = t + RETRY * 2;
+        if decision == Decision::Hold {
+            assert_eq!(live.probing.action(next, 147, true), Action::Probe);
+            live.probing.finish(next, 147, Outcome::Unknown);
+            assert_eq!(live.probing.action(next + RETRY, 157, true), Action::Protected);
+        } else {
+            assert_eq!(live.probing.action(next, 147, true), Action::Protected);
+        }
+    }
+}
+
+#[test]
+fn fhd_probe_passive_damage_revokes_pending_and_completed_permission() {
+    let mut live = Live::new(1);
+    let now = Instant::now();
+    live.probing.finish(now, 2, Outcome::Confirmed);
+    assert_eq!(live.probing.action(now, 3, true), Action::Protected);
+    live.observe_capacity(Decision::Hold);
+    assert_eq!(live.probing.action(now, 3, true), Action::Probe);
+    let (mut receiver, _notify) = live.probing.activate(3);
+    live.observe_capacity(Decision::Measure);
+    assert!(live.probing.busy());
+    live.observe_capacity(Decision::Hold);
+    assert!(!live.probing.busy());
+    assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)));
+    assert_eq!(live.probing.action(now, 4, true), Action::Wait);
+    assert_eq!(live.probing.action(now + RETRY * 2, 3, true), Action::Wait);
+    assert_eq!(live.probing.action(now + RETRY * 2, 4, true), Action::Probe);
+}

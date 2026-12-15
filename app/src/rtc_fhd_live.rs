@@ -303,7 +303,7 @@ impl Live {
         }
         let Some(sent) = self.verified else { return };
         let (main_kbps, main_since, queue_bytes) = lab.delivery_sample(now);
-        self.capacity.observe(
+        let decision = self.capacity.observe(
             capacity::Sample {
                 remote: &msg["sample"],
                 sent,
@@ -313,6 +313,7 @@ impl Live {
             },
             now,
         );
+        self.observe_capacity(decision);
         #[cfg(test)]
         if std::env::var("KEEP_TEST_TRACE").as_deref() == Ok("1") {
             route_trace(
@@ -323,6 +324,16 @@ impl Live {
                 Some(queue_bytes),
                 &self.capacity.snapshot(now).to_string(),
             );
+        }
+    }
+
+    pub(super) fn observe_capacity(&mut self, decision: capacity::Decision) {
+        if decision == capacity::Decision::Hold {
+            // Uma medição negativa do leve rompe a sequência de dúvidas e
+            // a hipótese de retorno rápido. Preservar rota, recuo e drenagem.
+            self.resumed_until = None;
+            #[cfg(any(test, feature = "capacity-probe"))]
+            self.probing.revoke();
         }
     }
 
@@ -792,6 +803,49 @@ mod proof_tests {
             assert!(!live.retry.ready(shown + PERIOD + Duration::from_secs(9)));
             assert!(live.retry.ready(shown + PERIOD + Duration::from_secs(10)));
         }
+    }
+
+    #[test]
+    fn fhd_live_hidden_new_light_damage_ends_only_the_fast_resume_assumption() {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.58".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let mut live = Live::new(1);
+        live.offer = Extensions { pause: true, capacity: true, prepare: true, probe: true };
+        let status = |n: u64| {
+            json!({"type":"route_status","round":n,"direct":true,
+            "preference":"auto","full":true,"ext":{"pause":1,"capacity":1,"prepare":1,"probe":1}})
+        };
+        let t = Instant::now();
+        let start = live.check(Some(&pair), t).unwrap();
+        live.reply(1, &status(start), t);
+        live.pause(t, true);
+        let resume = t + Duration::from_secs(1);
+        let next = live.check(Some(&pair), resume).unwrap();
+        let switch = Switch::default();
+        live.measure(1, &status(next), resume, &switch);
+        assert!(live.probe_inputs(resume).0);
+        let later = resume + PERIOD;
+        let latest = live.check(Some(&pair), later).unwrap();
+        let mut damaged = status(latest);
+        damaged["sample"] = json!({"ms":500,"video":125000,"data":0,
+            "loss":1,"audioLoss":0,"concealed":0,"rtt":60});
+        live.measure(2, &damaged, later, &switch);
+        assert!(live.probe_inputs(later).0);
+        live.measure(1, &damaged, later, &switch);
+        assert_eq!(live.capacity.decision(later), capacity::Decision::Hold);
+        assert!(live.allowed(1, &pair, later));
+        assert!(!live.probe_inputs(later).0);
+        let last = later + PERIOD;
+        let round = live.check(Some(&pair), last).unwrap();
+        live.measure(1, &status(round), last, &switch);
+        assert!(!live.probe_inputs(last).0);
     }
 
     #[test]
