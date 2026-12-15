@@ -7,6 +7,10 @@
 //! KEEP_TEST_GOP=1 intercala deltas reais e recalcula a política de qualidade a cada segundo.
 //! Com KEEP_TEST_LOAD=1, KEEP_TEST_MAIN_KBPS=4320..20000 e KEEP_TEST_LIGHT_KBPS=1500 ou 2000
 //! definem a carga. KEEP_TEST_MAIN_RAMP=1 sobe de 4320 até a taxa principal a cada segundo.
+//! KEEP_TEST_AUDIO_PILOT=1 substitui o silêncio por Opus sintético no teste local, com ambos os receptores mudos.
+#[path = "rtc_fhd_edge_audio.rs"]
+mod edge_audio;
+
 use super::*;
 use VideoProfile::{Light, Main};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -223,6 +227,10 @@ async fn edge_adaptive_two_viewers() {
     } else {
         &phases[..]
     };
+    let stun = std::env::var("KEEP_TEST_STUN").as_deref() == Ok("1");
+    let requested = std::env::var_os("KEEP_TEST_AUDIO_PILOT")
+        .map(|value| value.into_string().expect("KEEP_TEST_AUDIO_PILOT inválida"));
+    let mut pilot = edge_audio::Pilot::source(requested.as_deref(), stun).unwrap();
     let mut node = Command::new("node")
         .arg(bench_scripts().join("keep-edge-route.cjs"))
         .env("KEEP_TEST_MAIN_KBPS", rates.main.to_string())
@@ -245,6 +253,9 @@ async fn edge_adaptive_two_viewers() {
     });
     let boot = timeout(Duration::from_secs(30), replies.recv()).await.unwrap().unwrap();
     assert_eq!(boot["boot"], true, "falha no Edge {:?}", boot["failure"]);
+    if pilot.is_some() {
+        assert_eq!(boot["audioPilot"], "internal-opus", "observador de áudio ausente");
+    }
     let fixed = load && !rates.custom;
     let mut big = Pictures::new(&boot, "big", "mainDeltas", if fixed { 25000 } else { 0 });
     let mut light_gate = crate::video::pipeline::KeyframeGate::default();
@@ -278,7 +289,6 @@ async fn edge_adaptive_two_viewers() {
     assert!(h264::active_sps(&big.units[0], 1920, 1080).is_some());
     assert!(h264::active_sps(&small.units[0], 960, 540).is_some());
 
-    let stun = std::env::var("KEEP_TEST_STUN").as_deref() == Ok("1");
     let (host, mut signals) = local_host(stun).await.unwrap();
     host.offer_to("A".into());
     host.offer_to("B".into());
@@ -345,8 +355,11 @@ async fn edge_adaptive_two_viewers() {
                 }
             }
             _ = audio.tick(), if frames > 0 => {
-                // Silêncio Opus de 20 ms.
-                host.send_audio(vec![0xf8, 0xff, 0xfe], FRAME_DURATION).await;
+                let packet = match &mut pilot {
+                    Some(source) => source.packet().unwrap(),
+                    None => vec![0xf8, 0xff, 0xfe], // Silêncio Opus de 20 ms.
+                };
+                host.send_audio(packet, FRAME_DURATION).await;
             }
             _ = tick.tick() => {
                 if frames == 0 {

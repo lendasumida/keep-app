@@ -366,3 +366,70 @@ test('o perfil errado reprova a retomada mesmo com fps alto e uma rede contradit
     assert.equal(B.resumeMs[wrong ? 'failed' : 'inconclusive'], 1)
   }
 })
+
+function pilotTrial(id, modify = () => {}) {
+  const t = trial(id, (cold, release, meta) => {
+    cold.limitedJoin[1].concealedSamples = 640
+    meta.params.push({ Name: 'KEEP_TEST_AUDIO_PILOT', Value: '1' })
+  })
+  const row = role => ({ internalOnly: true, continuityPilot: 'internal-opus', physicalOutputVerified: false,
+    role, verdict: 'aprovado', complete: true, uncertainAudio: false, sampleRate: 48000, observedMs: 120000,
+    audioPackets: 6000, packetsLost: -1, concealedSamples: 8, gaps: 0, gapSamples: 0, playedSamples: 5760000,
+    maxGapSamples: 0, maxGapMs: 0, unknown: secret })
+  const blocks = [[row('A'), row('B')]]
+  modify(blocks)
+  t.log = [edge({ boot: true, audioPilot: 'internal-opus' }), ...blocks.map(audioPilot => edge({ audioPilot })), t.log].join('\n')
+  return t
+}
+
+test('internal pilot is recorded once per trial, preserving gaps even in reference mode', () => {
+  const t = pilotTrial(1, ([[, b]]) => Object.assign(b, { gaps: 1, gapSamples: 4800, playedSamples: 5755200,
+    maxGapSamples: 4800, maxGapMs: 100, verdict: 'reprovado' }))
+  const { runs: [r], groups } = edgeReport([t])
+  assert.equal(r.test, 'ok')
+  assert.deepEqual(r.failures, ['audio-pilot'])
+  assert.equal(r.audioPilot.A.packetsLost, -1)
+  assert.equal(r.audioPilot.A.verdict, 'aprovado')
+  assert.equal(r.audioPilot.B.verdict, 'reprovado')
+  assert.equal(r.audioPilot.B.maxGapSamples, 4800)
+  assert.equal(r.phases[0].B.window.concealedSamples, 640)
+  assert.equal(JSON.stringify(r).includes(secret), false)
+  assert.equal(groups[0].B.requirements.audio, 'inconclusivo')
+})
+
+test('missing, repeated, incomplete and inconsistent internal audio cannot pass', () => {
+  const invalid = [blocks => blocks.pop(), blocks => blocks.push(blocks[0]),
+    ([[, b]]) => { b.role = 'A' }, ([[, b]]) => { b.complete = false },
+    ([[, b]]) => { b.physicalOutputVerified = true }, ([[, b]]) => { b.playedSamples = 4 },
+    ([[, b]]) => { b.concealedSamples = null }, ([[, b]]) => { b.observedMs = 1 }]
+  const { runs } = edgeReport(invalid.map((fn, i) => pilotTrial(i, fn)))
+  for (const r of runs) {
+    assert.ok(r.failures.includes('inconclusive-audio-pilot'))
+    assert.equal(r.audioPilot.B.verdict, 'inconclusivo')
+  }
+  const normal = edgeReport([trial(90)]).runs[0]
+  assert.equal(normal.audioPilot, undefined)
+  assert.deepEqual(normal.failures, [])
+})
+
+test('startup estimates retain signed uncertainty without substituting for a measured gap', () => {
+  const t = pilotTrial(4, ([[a, b]]) => {
+    Object.assign(a, { preRollMs: 5400, firstSignalMs: 105, firstVisibleMs: 130,
+      audioStartMinMs: -55, audioStartMaxMs: 15, audioStartDelayMs: -25, startupVerdict: 'aprovado' })
+    Object.assign(b, { audioStartMinMs: 55, audioStartMaxMs: 145, startupVerdict: 'aprovado' })
+  })
+  const { runs: [{ audioPilot }] } = edgeReport([t])
+  assert.equal(audioPilot.A.audioStartDelayMs, -25)
+  assert.equal(audioPilot.A.startupVerdict, 'aprovado')
+  assert.equal(audioPilot.B.startupVerdict, 'inconclusivo')
+  assert.equal(audioPilot.B.verdict, 'aprovado')
+})
+
+test('canceled probe slots are accounted separately from accepted bytes', () => {
+  const t = trial(6)
+  const line = (event, queueBytes) => 'EDGE-ROUTE ' + JSON.stringify({ side: 'host', generation: 2, event, queueBytes })
+  t.log += '\n' + line('probe-finish', 34000) + '\n' + line('probe-unsent', 8141)
+  const r = edgeReport([t]).runs[0]
+  assert.equal(r.probeUnsentBytes[2], 8141)
+  assert.equal(r.probeBytes[2], 34000)
+})

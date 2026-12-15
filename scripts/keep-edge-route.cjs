@@ -3,6 +3,7 @@
 // KEEP_TEST_NET=1 uses a test-only local NAT and limits B to 3.5 Mbps in Auto.
 // KEEP_TEST_COLD=1 also limits B from its very first packet through the initial trial.
 // KEEP_TEST_GOP=1 sends moving H.264 sequences and enables periodic feedback.
+// KEEP_TEST_AUDIO_PILOT=1 measures internal Opus playout on two muted, local receivers.
 // KEEP_TEST_PATTERN=text with GOP=1 adds KEEP and a proportionally matched moving bar.
 // KEEP_TEST_RTT_MS sets the second peer's round-trip propagation delay with KEEP_TEST_NET=1.
 // KEEP_TEST_TRACE=1 records startup and observes retries for up to 30s after an unexpected fallback.
@@ -88,7 +89,7 @@ async function sequence({ width, height, framerate, bitrate, codec, moving, patt
   return pictures;
 }
 
-async function client({ late, stun, mapped, trace, av, margin, minJitter }) {
+async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJitter }) {
   const routeEvents = [], media = [];
   const mark = (kind, extra = {}) => media.push({ kind, at: performance.now(), generation: window.keepGeneration, ...extra });
   window.keepMedia = (kind, { seq, ptsUs, epoch }, slots, completedMs) => {
@@ -101,7 +102,7 @@ async function client({ late, stun, mapped, trace, av, margin, minJitter }) {
   const { noteRelayCandidate } = await import("/route");
   const { CandidateQueue, DEFAULT_ICE_SERVERS } = await import("/rtc");
   const video = document.querySelector("video");
-  if (av) video.muted = true;
+  if (av || audioPilot) video.muted = true;
   const canvas = document.querySelector("canvas");
   const iceServers = mapped ? [{ urls: mapped }] : stun ? DEFAULT_ICE_SERVERS : [];
   const pc = new RTCPeerConnection({ iceServers });
@@ -247,7 +248,7 @@ async function client({ late, stun, mapped, trace, av, margin, minJitter }) {
       mark(event.receiver.jitterBufferTarget === 0 ? "obs-jitter-zero" : "obs-jitter-unsupported");
     }
     if (event.streams[0]) video.srcObject = event.streams[0];
-    if (av && event.track.kind === "audio") avAudio = window.keepEdgeAv.attach(pc, event.streams[0]);
+    if ((av || audioPilot) && event.track.kind === "audio") avAudio = window.keepEdgeAv.attach(pc, event.streams[0]);
   };
   pc.onicecandidate = ({ candidate }) => {
     if (!candidate) return;
@@ -290,7 +291,7 @@ async function client({ late, stun, mapped, trace, av, margin, minJitter }) {
     return {
       ...(trace && { nativeTiming: { delay: inbound?.jitterBufferDelay, target: inbound?.jitterBufferTargetDelay,
         minimum: inbound?.jitterBufferMinimumDelay, emitted: inbound?.jitterBufferEmittedCount } }),
-      ...(av && { attached: await avAudio, av: window.keepEdgeAv.snapshot(), muted: video.muted,
+      ...((av || audioPilot) && { attached: await avAudio, av: window.keepEdgeAv.snapshot(), muted: video.muted,
         packetsLost: rtp("audio")?.packetsLost, concealedSamples: rtp("audio")?.concealedSamples }),
       media: media.splice(0), routeTrace: trace ? routeEvents.splice(0) : undefined,
       trial: lastReady, rttMs: Math.round((pair?.currentRoundTripTime ?? 0) * 1000),
@@ -308,7 +309,8 @@ async function client({ late, stun, mapped, trace, av, margin, minJitter }) {
   window.cleanup = () => { queue.detach(); view.close(); pc.close(); };
 }
 
-async function viewer(browser, name, late, network, installAv) {
+async function viewer(browser, name, late, network, installAv, pilot) {
+  if (pilot && installAv) throw Error("invalid-test-audio-pilot");
   const ctx = await browser.newContext({ serviceWorkers: "block", acceptDownloads: false });
   const page = await ctx.newPage();
   await page.addInitScript({ content: "window.keepPlayableTime = " + playableTime.toString() });
@@ -327,12 +329,13 @@ async function viewer(browser, name, late, network, installAv) {
   });
   await page.goto("https://keep.test/");
   if (installAv) await installAv(page, name);
+  if (pilot) await pilot.install(page);
   const margin = process.env.KEEP_TEST_MARGIN;
   if (margin !== undefined && !["control", "fixed", "adaptive"].includes(margin)) throw Error("invalid-margin");
-  await page.evaluate(client, { late, margin,
+  await page.evaluate(client, { late, margin, audioPilot: !!pilot,
     minJitter: !installAv && name === "B" && process.env.KEEP_TEST_MIN_JITTER === "1",
     trace: process.env.KEEP_TEST_TRACE === "1",
-    stun: !installAv && process.env.KEEP_TEST_STUN === "1", mapped: network?.url, av: !!installAv });
+    stun: !installAv && !pilot && process.env.KEEP_TEST_STUN === "1", mapped: network?.url, av: !!installAv });
   return page;
 }
 
@@ -341,7 +344,7 @@ async function forwardSignal(pages, network, message) {
   if (data) await pages[message.to === "A" ? 0 : 1].evaluate(value => signal(value), data);
 }
 
-async function measure(pages, network, { phases, routeOnly, durationMs, faultDrainMs }) {
+async function measurePhases(pages, network, { phases, routeOnly, durationMs, faultDrainMs }, pilot) {
   const { networkReport, counterDelta } = require("./keep-edge-windows.cjs");
   const trace = process.env.KEEP_TEST_TRACE === "1";
   const timelines = pages.map(() => createTimeline());
@@ -402,6 +405,7 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
         const transition = t.summarize(start, row.at, { excludeStart: !i && previousA != null });
         return { ...transition, joinMs };
       });
+      if (cold) pilot?.coldJoin(marks, continuity);
       if (continuity[0].fallbackCount || continuity[0].hiddenMainCount) failures.add("peer-A-lost-FHD");
       if (limited && continuity[1].flashFrames > 0) failures.add("flashed-FHD-on-limited-link");
       if (continuity.some(s => s.maxGapMs >= 250)) failures.add("visible-gap");
@@ -421,6 +425,7 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
     while (true) {
       await pause();
       const rows = await snapshot();
+      pilot?.observe(rows);
       const [a, b] = rows;
       // B discards fragments only in "loss". Include its transition to RTP
       // even if no further fragments arrive during the stable window.
@@ -449,6 +454,7 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
         if (phase === "start" && rows.some(row => !row.mdns || !row.proofs)) throw Error("missing-mDNS-or-proof");
         if (b.earlyHello || b.heldChecks !== 3) throw Error("unconfirmed-late-path");
         baseline = rows;
+        pilot?.start(rows);
         transitionMs = Date.now() - requested;
         before = networkSnapshot();
         started = true;
@@ -463,7 +469,9 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
           const end = Date.now() + faultDrainMs;
           while (Date.now() < end) {
             await pause();
-            write({ phase, status: await snapshot(), network: networkSnapshot() });
+            const status = await snapshot();
+            pilot?.observe(status);
+            write({ phase, status, network: networkSnapshot() });
           }
         }
         interruptedReport(rows, (interrupted ? "interrupted-FHD-" : "unexpected-B-state-") + phase);
@@ -495,6 +503,7 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
           gaps: row.gaps.slice(prev.gaps.length).filter(gap => gap.at - gap.ms >= prev.at),
           audio: row.audio - prev.audio, pair: row.pair, proofs: row.proofs - prev.proofs, dropped: row.dropped - prev.dropped,
           nack: row.nack - prev.nack, pli: row.pli - prev.pli, keys: row.keys - prev.keys, missing: row.missing - prev.missing,
+          ...(pilot && { concealedSamples: counterDelta(prev.concealedSamples, row.concealedSamples) }),
           lostAudio: row.lostAudio - prev.lostAudio };
       });
       if (networkFailure) failures.add(networkFailure);
@@ -523,6 +532,21 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
     }
   }
   if (allFailures.size && !reference) throw Error([...allFailures][0]);
+}
+
+async function measure(pages, network, plan, pilot) {
+  let complete = false, audioPilot;
+  try {
+    await measurePhases(pages, network, plan, pilot);
+    complete = true;
+  } finally {
+    if (pilot) {
+      audioPilot = await pilot.finish(pages, complete);
+      write({ audioPilot });
+    }
+  }
+  if (audioPilot && process.env.KEEP_TEST_REFERENCE !== "1" &&
+      audioPilot.some(row => row.verdict !== "aprovado")) throw Error("audio-pilot");
   write({ done: true });
 }
 
@@ -533,22 +557,27 @@ async function run() {
   const lightKbps = Number(process.env.KEEP_TEST_LIGHT_KBPS ?? 2000);
   if (!Number.isInteger(mainKbps) || mainKbps < 4320 || mainKbps > 20000) throw Error("invalid-test-main-kbps");
   if (![1500, 2000].includes(lightKbps)) throw Error("invalid-test-light-kbps");
+  const enabled = process.env.KEEP_TEST_AUDIO_PILOT;
+  const pilot = enabled === undefined || enabled === "0" ? null
+    : require("./keep-edge-audio.cjs").createPilot(process.env);
   const profiles = clipProfiles(mainKbps, lightKbps);
   const padLight = frame => lightPayload(frame, Math.floor(lightKbps * 125 / 30));
   const browser = await chromium.launch({ channel: "msedge", headless: true, timeout: 15000,
-    args: ["--mute-audio", "--disable-background-networking", "--disable-sync", "--disable-breakpad",
+    args: ["--mute-audio", ...(pilot ? ["--autoplay-policy=no-user-gesture-required"] : []),
+      "--disable-background-networking", "--disable-sync", "--disable-breakpad",
       "--disable-crash-reporter"] });
   let network;
   try {
     if (process.env.KEEP_TEST_NET === "1") network = await require("./keep-edge-net.cjs")();
-    const pages = await Promise.all([viewer(browser, "A", false), viewer(browser, "B", true, network)]);
+    const pages = await Promise.all([viewer(browser, "A", false, undefined, undefined, pilot),
+      viewer(browser, "B", true, network, undefined, pilot)]);
     const [[big, ...mainDeltas], [small, ...lightDeltas]] = await Promise.all(
       pages.map((page, i) => page.evaluate(sequence, profiles[i]))
     );
     const base64 = bytes => Buffer.from(bytes).toString("base64");
-    write({ boot: true, big: base64(big), small: base64(padLight(small)),
+    write({ boot: true, ...(pilot && { audioPilot: "internal-opus" }), big: base64(big), small: base64(padLight(small)),
       mainDeltas: mainDeltas.map(base64), lightDeltas: lightDeltas.map(padLight).map(base64) });
-    const measurement = measure(pages, network, plan).catch(error => {
+    const measurement = measure(pages, network, plan, pilot).catch(error => {
       const reason = /^[a-zA-Z0-9-]+$/.test(error.message) ? error.message : error.name;
       write({ failure: reason });
     });

@@ -9,7 +9,8 @@
 // Cada fase exige três inícios distintos, com os mesmos parâmetros e SHAs.
 // version.manifest é o SHA-256 dos pares nome/hash ordenados por nome.
 // probeDecisions conta apenas decisões finais, separadas do custo da sonda.
-// Áudio, sincronismo e captura ficam inconclusivos. B.resumeMs separa falhas
+// O piloto interno de áudio tem veredito agregado por execução. Não comprova
+// captura ou sincronismo. B.resumeMs separa falhas
 // e observações incompletas da mediana, p95 por posto superior e pior sucesso.
 // joinMs mede a entrada. returnMs mede a volta ao leve em B durante light/loss.
 // Grupos pilot preservam esses dois tempos como diagnóstico. Somente resumeMs
@@ -27,7 +28,7 @@ const reasons = new Set(['lag', 'stall', 'stop', 'reject', 'fallback', 'other', 
 const flags = new Set(['peer-A-lost-FHD', 'visible-gap', 'incomplete-coverage', 'cadence',
   'wrong-profile', 'flashed-FHD-on-limited-link', 'missing-player-drops', 'missing-mDNS-or-proof',
   'unconfirmed-late-path', 'test-net-udp-failure', 'inconclusive-network-window',
-  'invalid-loss-count', 'invalid-network-rate', 'invalid-test-pattern',
+  'invalid-loss-count', 'invalid-network-rate', 'invalid-test-pattern', 'audio-pilot',
   ...phases.flatMap(p => ['late-resume-', 'timeout-', 'interrupted-FHD-', 'unexpected-B-state-',
     'no-media-or-proof-'].map(prefix => prefix + p))])
 const flag = value => flags.has(value) ? value : 'unknown-failure'
@@ -48,7 +49,7 @@ function json(text) {
 const numbers = ['KEEP_SAMPLE_MS', 'KEEP_ROUTE_ONLY', ...[
   'COLD', 'NET', 'LOAD', 'GOP', 'STUN', 'PROBE', 'FLIGHT', 'PREPARE', 'WARM_RTP', 'CAPACITY', 'V1',
   'TRACE', 'REFERENCE', 'MIN_JITTER', 'RECOVERY_MS', 'FAULT_DRAIN_MS', 'MAIN_RAMP', 'MAIN_KBPS', 'CONFIGURED_KBPS',
-  'LIGHT_KBPS', 'KBPS', 'OPEN_KBPS', 'RTT_MS', 'JITTER_MS', 'LOSS_EVERY', 'REORDER_EVERY',
+  'LIGHT_KBPS', 'AUDIO_PILOT', 'KBPS', 'OPEN_KBPS', 'RTT_MS', 'JITTER_MS', 'LOSS_EVERY', 'REORDER_EVERY',
   'REORDER_MS', 'UPLOAD_KBPS', 'UPLOAD_MS', 'UPLOAD_PERIOD_MS'
 ].map(name => 'KEEP_TEST_' + name)]
 function digest(files) {
@@ -100,7 +101,7 @@ function viewer(row, i, profile, cold) {
     presented: pick(c?.presented, ['main', 'light']),
     fallbackReason: c?.fallbackReason == null ? null : reasons.has(c.fallbackReason) ? c.fallbackReason : 'other',
     incomplete: c?.incomplete !== false || c?.nativeMissed !== 0 || numeric(c?.maxGapMs) === null }
-  const window = { ...pick(result, ['height', 'frames', 'presentedFps', 'elapsed', 'proofs', 'dropped', 'lostAudio']),
+  const window = { ...pick(result, ['height', 'frames', 'presentedFps', 'elapsed', 'proofs', 'dropped', 'lostAudio', 'concealedSamples']),
     ...pick(stable, ['maxGapMs', 'nativeMissed', 'gapsOver150', 'gapsAtLeast250']),
     durationMs: numeric(stable?.visibleMs), decodedFps: numeric(result?.fps),
     incomplete: stable?.incomplete !== false || stable?.nativeMissed !== 0 ||
@@ -141,10 +142,48 @@ function summarize(row, { plan, network }) {
     losses: pick(row.losses, ['audio', 'video', 'data', 'other']), networkWindow, A, B }
 }
 
+// The in-memory pilot covers the run, including transitions. Keep it
+// separate from the three-window capture and marker measurements.
+function pilotFor(blocks, role) {
+  const pair = blocks[0]
+  const unknown = { internalOnly: true, physicalOutputVerified: false, verdict: 'inconclusivo' }
+  if (blocks.length !== 1 || !Array.isArray(pair) || pair.length !== 2 ||
+      ['A', 'B'].some(key => pair.filter(r => r?.role === key).length !== 1)) return unknown
+  const p = pair.find(r => r.role === role)
+  if (p.internalOnly !== true || p.physicalOutputVerified !== false ||
+      p.continuityPilot !== 'internal-opus') return unknown
+  const count = n => Number.isSafeInteger(n) && n >= 0
+  const { playedSamples: played, gapSamples: gaps, maxGapSamples: peak } = p
+  const valid = p.sampleRate === 48000 && [played, gaps, peak, p.gaps].every(count) &&
+    Number.isSafeInteger(played + gaps) && p.observedMs === (played + gaps) / 48 &&
+    p.maxGapMs === 1000 * peak / 48000 && (p.gaps === 0 ? !peak && !gaps :
+      peak > 0 && peak + p.gaps - 1 <= gaps && gaps <= p.gaps * peak)
+  const complete = valid && p.complete === true && p.uncertainAudio === false &&
+    p.audioPackets > 0 && count(p.audioPackets) && Number.isSafeInteger(p.packetsLost) &&
+    count(p.concealedSamples) && played > 0
+  const verdict = p.verdict === 'reprovado' || (valid && peak >= 4800) ? 'reprovado'
+    : complete && p.verdict === 'aprovado' ? 'aprovado' : 'inconclusivo'
+  const timing = Object.fromEntries(['firstSignalMs', 'firstVisibleMs', 'audioStartDelayMs',
+    'audioStartMinMs', 'audioStartMaxMs'].map(k => [k, Number.isFinite(p[k]) ? p[k] : null]))
+  const { audioStartMinMs: lo, audioStartMaxMs: hi, audioStartDelayMs: when } = timing
+  const bounded = [lo, hi, when, timing.firstVisibleMs, timing.firstSignalMs].every(Number.isFinite) &&
+    lo <= when && when <= hi
+  const startupVerdict = p.startupVerdict === null ? null
+    : bounded && p.startupVerdict === 'aprovado' && hi <= 100 ? 'aprovado'
+    : bounded && lo > 100 ? 'reprovado' : 'inconclusivo'
+  const reason = ['audio', 'track', 'sink', 'processor', 'render', 'clock', 'flush', 'coverage',
+    'receiver', 'gap', 'interrupted', 'counters', 'uncertain'].includes(p.reason) ? p.reason : null
+  return { ...unknown, ...timing, startupVerdict, ...pick(p, ['playedSamples', 'maxGapSamples', 'gapSamples', 'gaps',
+    'maxGapMs', 'observedMs', 'sampleRate', 'concealedSamples', 'audioPackets',
+    'counterWindowMs', 'preRollMs', 'firstSignalFrameMs']),
+    packetsLost: Number.isSafeInteger(p.packetsLost) ? p.packetsLost : null, complete, verdict, reason }
+}
+
 function parse({ log, metadata }, index) {
   const config = settings(metadata)
   const { version, params, network, invalid, plan, start } = config
   const failures = new Set(), reports = [], probeBytes = {}, probeDecisions = {}
+  const pilotBlocks = [], probeUnsentBytes = {}
   let peakReservedKbps = null, test = 'unknown'
   if (invalid) failures.add('invalid-metadata')
   if (!version.manifest) failures.add('missing-manifest')
@@ -165,9 +204,10 @@ function parse({ log, metadata }, index) {
           const counts = probeDecisions[generation] ??= {}
           counts[match[1]] = (counts[match[1]] ?? 0) + 1
         }
-      } else if (row.event === 'probe-finish') {
+      } else if (['probe-finish', 'probe-unsent'].includes(row.event)) {
+        const totals = row.event === 'probe-unsent' ? probeUnsentBytes : probeBytes
         if ([generation, queueBytes].every(n => Number.isSafeInteger(n) && n >= 0))
-          probeBytes[generation] = (probeBytes[generation] ?? 0) + queueBytes
+          totals[generation] = (totals[generation] ?? 0) + queueBytes
         else failures.add('invalid-probe')
       }
       continue
@@ -177,6 +217,7 @@ function parse({ log, metadata }, index) {
       failures.add('bench-error')
       failures.add(flag(row.failure))
     }
+    if ('audioPilot' in row && !row.boot) pilotBlocks.push(row.audioPilot)
     if ('status' in row || !('phase' in row)) continue
     if (!phases.includes(row.phase)) { failures.add('invalid-phase'); continue }
     const report = summarize(row, config)
@@ -191,9 +232,17 @@ function parse({ log, metadata }, index) {
   const broken = invalid || !version.manifest || missing || test !== 'ok' ||
     ['invalid-phase', 'malformed-record', 'bench-error', 'invalid-probe'].some(k => failures.has(k))
   if (broken) for (const report of reports) report.inconclusive = true
-  const incomplete = broken || reports.some(r => r.incomplete)
+  let audioPilot
+  if (params.KEEP_TEST_AUDIO_PILOT === '1') {
+    audioPilot = { A: pilotFor(pilotBlocks, 'A'), B: pilotFor(pilotBlocks, 'B') }
+    for (const pilot of Object.values(audioPilot)) {
+      if (pilot.verdict === 'reprovado') failures.add('audio-pilot')
+      if (pilot.verdict === 'inconclusivo') failures.add('inconclusive-audio-pilot')
+    }
+  }
+  const incomplete = broken || reports.some(r => r.incomplete) || failures.has('inconclusive-audio-pilot')
   return { start, run: { index, version, params, network, test, incomplete, failures: [...failures],
-    peakReservedKbps, probeBytes, probeDecisions, phases: reports } }
+    peakReservedKbps, probeBytes, probeUnsentBytes, probeDecisions, ...(audioPilot && { audioPilot }), phases: reports } }
 }
 
 const worst = states => states.includes('reprovado') ? 'reprovado' :
