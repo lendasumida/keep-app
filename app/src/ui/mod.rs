@@ -99,6 +99,9 @@ const TASK_FAILED: &str = "O Windows não conseguiu iniciar a tarefa. Tente de n
 const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 /// Quanto a janela fica parada num tamanho antes de ele ser lembrado.
 const WINDOW_SETTLE: Duration = Duration::from_secs(1);
+/// Por que não iniciar com a troca de áudio em edição: o que vai ao ar precisa estar decidido.
+const EXCLUSION_PENDING: &str =
+    "Aplique ou cancele a escolha do app que fica de fora antes de transmitir.";
 
 /// O estado do Keep, para o texto e a cor que o mostram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +137,13 @@ enum Photo {
     Loading,
     Ready(egui::TextureHandle),
     RetryAt(Instant),
+}
+
+/// Uma troca para "Tudo, menos um app" ainda não aplicada. Só Aplicar a grava.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExclusionDraft {
+    /// O executável escolhido, como em `AudioSelection::except`; nunca a posição na lista.
+    target: Option<String>,
 }
 
 enum Stream {
@@ -273,6 +283,8 @@ pub struct KeepApp {
     pinned: Option<SourceId>,
     /// Ajustes ainda não enviados ao vídeo da live.
     quality_draft: Option<VideoQuality>,
+    /// A escolha do app que fica de fora, enquanto não é aplicada nem cancelada.
+    audio_draft: Option<ExclusionDraft>,
     /// Escolhas feitas durante a live, ainda por confirmar pela captura.
     source_choices: Vec<(Source, keep::config::SavedSource)>,
     /// Quantas trocas que falharam a tela já acompanhou.
@@ -379,6 +391,10 @@ impl KeepApp {
             return;
         }
         let from = std::mem::replace(&mut self.screen, screen);
+        // A troca de áudio em edição não sobrevive à saída da tela.
+        if from == Screen::Stream {
+            self.cancel_exclusion();
+        }
         if self.animations {
             // O que a tela do servidor mostrava já foi apagado: começa pela metade, com
             // os blocos cobrindo tudo, para não aparecer vazia.
@@ -515,6 +531,7 @@ impl KeepApp {
             shown_source: None,
             pinned: None,
             quality_draft: None,
+            audio_draft: None,
             source_choices: Vec::new(),
             rejected_seen: 0,
             apps: Vec::new(),
@@ -1011,9 +1028,12 @@ impl KeepApp {
         context.request_repaint_after(Duration::from_secs(8));
     }
 
-    /// Por que o áudio salvo não pode ir ao ar: "tudo, menos um app" sem o app. A única
-    /// fonte dessa regra para o botão, a bandeja e o atalho.
+    /// Por que o áudio não pode ir ao ar: uma troca ainda em edição, ou "tudo, menos um
+    /// app" salvo sem o app. A única fonte dessa regra para o botão, a bandeja e o atalho.
     fn audio_start_error(&self) -> Option<&'static str> {
+        if self.audio_draft.is_some() {
+            return Some(EXCLUSION_PENDING);
+        }
         let audio = &self.config.audio;
         (audio.mode == config::AudioMode::SystemExcept && audio.valid_exception().is_none())
             .then_some(config::EXCEPT_REQUIRED)
@@ -1384,6 +1404,7 @@ impl KeepApp {
                     match finish_login(&mut self.login, &attempt, result, save) {
                         Some(Ok(account)) => {
                             self.relogin_notice = false;
+                            self.cancel_exclusion();
                             self.account = Some(account);
                             self.fetch_avatar();
                             self.refresh_sources();
@@ -1731,6 +1752,7 @@ impl eframe::App for KeepApp {
         self.cancel_login();
         self.cancel_usage();
         self.forget_guilds();
+        self.cancel_exclusion();
         self.presence = None;
         self.live_list = sidebar::LiveList::default();
         self.tray = None;

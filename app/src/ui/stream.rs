@@ -20,8 +20,8 @@ use keep::{
 };
 
 use super::{
-    KeepApp, Screen, StartWarning, Stream,
-    assets::PixelIcon,
+    ExclusionDraft, KeepApp, Screen, StartWarning, Stream,
+    assets::{PixelAssets, PixelIcon},
     screen_notice,
     sidebar::PHOTO,
     status_color,
@@ -444,7 +444,12 @@ impl KeepApp {
         let per_app = self.per_app;
         let apps = &self.apps;
         let audio = &mut self.config.audio;
-        let mode_icon = match audio.mode {
+        let draft = &mut self.audio_draft;
+        // Com a troca em edição, a lista mostra a escolha pendente; a gravada fica igual.
+        let shown_mode = if draft.is_some() { AudioMode::SystemExcept } else { audio.mode };
+        let mut chosen_mode = None;
+        let (mut apply, mut cancel) = (false, false);
+        let mode_icon = match shown_mode {
             AudioMode::Apps => PixelIcon::AudioApps,
             AudioMode::SystemExcept => PixelIcon::AudioExcept,
             AudioMode::System => PixelIcon::AudioSystem,
@@ -460,7 +465,7 @@ impl KeepApp {
                     ComboBox::from_id_salt("audio-mode")
                         .width(width)
                         .truncate()
-                        .selected_text(mode_label(audio.mode))
+                        .selected_text(mode_label(shown_mode))
                         .show_ui(ui, |ui| {
                             for mode in [
                                 AudioMode::Apps,
@@ -471,13 +476,29 @@ impl KeepApp {
                                 let separate =
                                     matches!(mode, AudioMode::Apps | AudioMode::SystemExcept);
                                 ui.add_enabled_ui(per_app || !separate, |ui| {
-                                    ui.selectable_value(&mut audio.mode, mode, mode_label(mode));
+                                    let item =
+                                        ui.selectable_label(shown_mode == mode, mode_label(mode));
+                                    if item.clicked() {
+                                        chosen_mode = Some(mode);
+                                    }
                                 });
                             }
                         });
                 });
-                help(ui, mode_help(audio.mode));
+                help(ui, mode_help(shown_mode));
             });
+            match chosen_mode {
+                // Abrir sempre começa um rascunho; o alvo gravado é só a sugestão.
+                Some(AudioMode::SystemExcept) if draft.is_none() => {
+                    let target = audio.valid_exception().map(str::to_owned);
+                    *draft = Some(ExclusionDraft { target });
+                }
+                Some(AudioMode::SystemExcept) | None => {}
+                Some(mode) => {
+                    *draft = None;
+                    audio.mode = mode;
+                }
+            }
             if !per_app {
                 ui.colored_label(
                     YELLOW,
@@ -488,6 +509,12 @@ impl KeepApp {
 
             if audio.programs_muted && audio.mode != AudioMode::Off {
                 ui.colored_label(YELLOW, "O som dos programas está desligado na barra lateral.");
+            }
+
+            if let Some(draft) = draft {
+                let problem = exclusion_problem(audio, apps, per_app, draft.target.as_deref());
+                (apply, cancel) = exclusion_editor(ui, &self.assets, apps, audio, draft, problem);
+                return;
             }
 
             match audio.mode {
@@ -505,27 +532,13 @@ impl KeepApp {
                     let size = vec2(ui.available_width(), 26.0);
                     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                         ui.label(body_text("Deixar de fora", 13.0, TEXT_SECONDARY));
-                        let selected = audio
-                            .except
-                            .as_deref()
-                            .map_or_else(|| "Escolha o app".to_owned(), AudioApp::display_name);
-                        ui.scope(|ui| {
-                            ui.set_max_width(ui.available_width());
-                            ComboBox::from_id_salt("except")
-                                .truncate()
-                                .selected_text(&selected)
-                                .show_ui(ui, |ui| {
-                                    for app in apps {
-                                        ui.selectable_value(
-                                            &mut audio.except,
-                                            Some(app.exe.clone()),
-                                            AudioApp::display_name(&app.exe),
-                                        );
-                                    }
-                                })
-                                .response
-                                .on_hover_text(selected);
-                        });
+                        // Escolher outro app abre o rascunho; a exceção gravada só muda em
+                        // Aplicar.
+                        let mut target = audio.except.clone();
+                        except_picker(ui, "except", apps, &mut target);
+                        if target != audio.except {
+                            *draft = Some(ExclusionDraft { target });
+                        }
                     });
                 }
                 AudioMode::System => {
@@ -544,6 +557,37 @@ impl KeepApp {
                 );
             }
         });
+        if cancel {
+            self.cancel_exclusion();
+        } else if apply && let Err(problem) = self.apply_exclusion() {
+            // O rascunho fica aberto e o mesmo motivo aparece no próximo quadro.
+            log::info!("troca de áudio não aplicada: {problem}");
+        }
+    }
+
+    /// Grava "tudo, menos um app" e o alvo juntos, conferindo de novo o app no clique.
+    /// Ganhos, mudo e microfone ficam como estão.
+    pub(super) fn apply_exclusion(&mut self) -> Result<(), String> {
+        let Some(draft) = &self.audio_draft else {
+            return Err(EXCLUSION_TARGET.to_owned());
+        };
+        let target = draft.target.clone();
+        if let Some(problem) =
+            exclusion_problem(&self.config.audio, &self.apps, self.per_app, target.as_deref())
+        {
+            return Err(problem);
+        }
+        let audio = &mut self.config.audio;
+        audio.mode = AudioMode::SystemExcept;
+        audio.except = target;
+        self.audio_draft = None;
+        Ok(())
+    }
+
+    /// Descarta só a escolha pendente: o que está gravado e o que mudou nos volumes,
+    /// no mudo e no microfone continua.
+    pub(super) fn cancel_exclusion(&mut self) {
+        self.audio_draft = None;
     }
 
     pub(super) fn controls(&mut self, ui: &mut Ui) {
@@ -1099,6 +1143,128 @@ fn preview_live_status() -> Status {
     status.video.hardware = true;
     status.video.encoder = "NVIDIA H.264 Encoder MFT".into();
     status
+}
+
+/// Sem alvo, Aplicar fica desativado e a seção diz o que falta.
+const EXCLUSION_TARGET: &str = "Escolha qual app fica de fora para aplicar.";
+
+/// A lista dos apps que podem ficar de fora. Guarda o executável, nunca a posição.
+fn except_picker(ui: &mut Ui, id: &str, apps: &[AudioApp], target: &mut Option<String>) {
+    let selected =
+        target.as_deref().map_or_else(|| "Escolha o app".to_owned(), AudioApp::display_name);
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width());
+        ComboBox::from_id_salt(id)
+            .truncate()
+            .selected_text(&selected)
+            .show_ui(ui, |ui| {
+                for app in apps {
+                    ui.selectable_value(
+                        target,
+                        Some(app.exe.clone()),
+                        AudioApp::display_name(&app.exe),
+                    );
+                }
+            })
+            .response
+            .on_hover_text(selected);
+    });
+}
+
+/// A troca pendente: o que vale agora, o app escolhido, o efeito de aplicar e os
+/// botões. Devolve se Aplicar e se Cancelar foram clicados.
+fn exclusion_editor(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    apps: &[AudioApp],
+    audio: &AudioSelection,
+    draft: &mut ExclusionDraft,
+    problem: Option<String>,
+) -> (bool, bool) {
+    ui.add(egui::Label::new(body_text(in_use(audio), 13.0, GREEN)).truncate());
+    ui.label(body_text("Qual app fica de fora?", 13.0, TEXT_SECONDARY));
+    ui.scope(|ui| {
+        // A escolha ainda não aplicada aparece destacada, como na prévia aprovada.
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.bg_stroke.color = YELLOW;
+        }
+        ui.set_width(ui.available_width());
+        except_picker(ui, "except-draft", apps, &mut draft.target);
+    });
+    let text = match (&problem, draft.target.as_deref()) {
+        (Some(problem), _) => problem.clone(),
+        (None, Some(target)) => exclusion_effect(audio, target),
+        (None, None) => EXCLUSION_TARGET.to_owned(),
+    };
+    ui.label(body_text(&text, 12.5, YELLOW));
+    ui.add_space(2.0);
+    let size = vec2(88.0, 28.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let apply = ui
+            .add_enabled_ui(problem.is_none(), |ui| {
+                pixel_button(ui, assets, None, "Aplicar", ACCENT, ACCENT_DARK, size).clicked()
+            })
+            .inner;
+        let cancel = cancel_button(ui, assets, size).clicked();
+        (apply, cancel)
+    })
+    .inner
+}
+
+/// Por que a escolha pendente ainda não pode ser aplicada: sem separação por app, sem
+/// alvo, o mesmo app já gravado ou um app que saiu da lista.
+fn exclusion_problem(
+    audio: &AudioSelection,
+    apps: &[AudioApp],
+    per_app: bool,
+    target: Option<&str>,
+) -> Option<String> {
+    if !per_app {
+        return Some("Este Windows não separa o som por app. Escolha outro modo.".to_owned());
+    }
+    let Some(target) = target.filter(|target| !target.trim().is_empty()) else {
+        return Some(EXCLUSION_TARGET.to_owned());
+    };
+    let name = AudioApp::display_name(target);
+    let saved = audio.valid_exception().filter(|_| audio.mode == AudioMode::SystemExcept);
+    if saved.is_some_and(|saved| saved.eq_ignore_ascii_case(target)) {
+        return Some(format!("{name} já fica de fora. Escolha outro app ou cancele."));
+    }
+    if !apps.iter().any(|app| app.exe.eq_ignore_ascii_case(target)) {
+        return Some(format!("{name} não está mais na lista. Escolha outro app."));
+    }
+    None
+}
+
+/// O que muda ao aplicar. Trocando o app de fora, o anterior volta à transmissão.
+fn exclusion_effect(audio: &AudioSelection, target: &str) -> String {
+    let name = AudioApp::display_name(target);
+    match audio.valid_exception() {
+        Some(saved) if audio.mode == AudioMode::SystemExcept => format!(
+            "Ao aplicar, {} volta à transmissão e {name} fica de fora.",
+            AudioApp::display_name(saved)
+        ),
+        _ => format!("Ao aplicar, entra o som do PC, exceto {name}."),
+    }
+}
+
+/// O áudio que vale agora, gravado e publicado.
+fn in_use(audio: &AudioSelection) -> String {
+    let what = match audio.mode {
+        AudioMode::Apps if audio.apps.is_empty() => "nenhum app marcado".to_owned(),
+        AudioMode::Apps => {
+            let names: Vec<_> = audio.apps.iter().map(|exe| AudioApp::display_name(exe)).collect();
+            names.join(", ")
+        }
+        AudioMode::SystemExcept => audio.valid_exception().map_or_else(
+            || "falta escolher o app de fora".to_owned(),
+            |exe| format!("tudo, menos {}", AudioApp::display_name(exe)),
+        ),
+        AudioMode::System => "todo o som do computador".to_owned(),
+        AudioMode::Off => "nenhum som de apps".to_owned(),
+    };
+    format!("Em uso · {what}")
 }
 
 fn mode_label(mode: AudioMode) -> &'static str {

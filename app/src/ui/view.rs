@@ -32,11 +32,16 @@ impl KeepApp {
         let area = ui.available_rect_before_wrap();
         // Antes de tudo: as teclas apertadas agora são do novo atalho.
         self.capture_hotkey(ui);
-        if self.screen != Screen::Stream && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            // Com uma lista aberta ou um campo em edição, o Esc é deles.
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Com uma lista aberta ou um campo em edição, o Esc é deles. Depois, fecha a
+            // tela ou a troca de áudio em edição.
             let busy = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().egui_wants_keyboard_input();
             if !busy {
-                self.go_to(Screen::Stream, now);
+                if self.screen == Screen::Stream {
+                    self.cancel_exclusion();
+                } else {
+                    self.go_to(Screen::Stream, now);
+                }
             }
         }
         let header_frame =

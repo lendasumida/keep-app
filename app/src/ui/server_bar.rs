@@ -220,6 +220,10 @@ impl KeepApp {
             }
         });
         if let Some(id) = chosen {
+            // Outro servidor descarta a troca de áudio em edição.
+            if self.config.guild_id.as_ref() != Some(&id) {
+                self.cancel_exclusion();
+            }
             self.config.guild_id = Some(id);
             self.guild_notice = None;
         }

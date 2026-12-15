@@ -53,6 +53,7 @@ impl KeepApp {
         }
         self.cancel_usage();
         self.forget_guilds();
+        self.cancel_exclusion();
         self.avatar = None;
         self.usage = None;
         self.report = None;
@@ -123,6 +124,7 @@ impl KeepApp {
         self.live_list = sidebar::LiveList::default();
         self.cancel_usage();
         self.forget_guilds();
+        self.cancel_exclusion();
         let forgotten = (self.system.forget_account)();
         self.usage = None;
         self.report = None;

@@ -871,6 +871,12 @@ mod controls {
         let mut except = ready();
         except.config.audio.mode = AudioMode::SystemExcept;
 
+        let mut draft = ready();
+        let exe = format!("{}.exe", "aplicativo".repeat(8));
+        draft.apps = vec![app_entry(&exe, true)];
+        draft.config.audio.apps.insert(exe.clone());
+        draft.audio_draft = Some(crate::ui::ExclusionDraft { target: Some(exe) });
+
         let mut live = ready();
         on_air(&mut live);
 
@@ -888,6 +894,7 @@ mod controls {
         vec![
             ("transmiss\u{e3}o", stream),
             ("tudo menos um", except),
+            ("troca de áudio", draft),
             ("ao vivo", live),
             ("entrada", app_with_recorded_tasks()),
             ("dono", owner),
@@ -1870,6 +1877,293 @@ mod controls {
         from_the_tray(&mut app);
         assert_eq!(started(), ["stop"]);
         assert!(matches!(app.stream, Stream::Stopping));
+    }
+
+    /// A seleção que o motor lê, copiada com a trava já solta.
+    fn shared_selection(app: &KeepApp) -> keep::config::AudioSelection {
+        app.selection.lock().unwrap().clone()
+    }
+
+    /// Escolhe uma opção numa lista suspensa: abre pelo valor à vista e clica no item.
+    fn pick(app: &mut KeepApp, shown: &str, option: &str) {
+        click(app, shown);
+        let at = button_position(app, option);
+        click_at(app, at);
+    }
+
+    /// Abre a escolha provisória pela lista de modos.
+    fn open_exclusion(app: &mut KeepApp, shown: &str) {
+        pick(app, shown, "Tudo, menos um app");
+    }
+
+    /// Desliga o som dos programas e liga o microfone pela barra lateral, fechando o
+    /// balão com Esc: o primeiro Esc é da lista aberta, não do rascunho.
+    fn mute_and_turn_on_the_microphone(app: &mut KeepApp) {
+        let audio = &app.config.audio;
+        let speaker = format!("Som dos programas: ligado, {}%", audio.volume);
+        let microphone = format!("Microfone: desligado, {}%", audio.microphone_volume);
+        click(app, &speaker);
+        click(app, "Enviar som dos programas");
+        click(app, &microphone);
+        click(app, "Incluir meu microfone");
+        press(app, Key::Escape, Modifiers::NONE);
+    }
+
+    fn with_apps(app: &mut KeepApp) {
+        app.apps = ["farol.exe", "discord.exe", "spotify.exe"]
+            .into_iter()
+            .map(|exe| app_entry(exe, true))
+            .collect();
+    }
+
+    #[test]
+    fn ux_exclusion_draft_preserves_current_selection() {
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::Apps;
+        app.config.audio.apps.insert("farol.exe".to_owned());
+        app.persist(false);
+
+        open_exclusion(&mut app, "Só os apps marcados");
+        app.persist(false);
+        assert_eq!(app.config.audio.mode, AudioMode::Apps, "abrir não troca o modo");
+        assert_eq!(shared_selection(&app).mode, AudioMode::Apps);
+        assert!(shows(&mut app, "Em uso · Farol"));
+
+        pick(&mut app, "Escolha o app", "Discord");
+        app.persist(false);
+        assert_eq!(app.config.audio.mode, AudioMode::Apps, "escolher não aplica");
+        assert_eq!(app.config.audio.except, None);
+        assert!(shows(&mut app, "Ao aplicar, entra o som do PC, exceto Discord."));
+
+        mute_and_turn_on_the_microphone(&mut app);
+        app.persist(false);
+        assert!(has_button(&mut app, "Aplicar"), "o Esc fechou o balão, não o rascunho");
+        let shared = shared_selection(&app);
+        assert_eq!(shared.mode, AudioMode::Apps);
+        assert!(shared.programs_muted && shared.microphone, "mudo e mic valem na hora");
+
+        click(&mut app, "Cancelar");
+        app.persist(false);
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+        assert_eq!(app.config.audio.except, None);
+        assert!(app.config.audio.programs_muted);
+        assert!(app.config.audio.microphone);
+        assert!(!has_button(&mut app, "Aplicar"));
+        let shared = shared_selection(&app);
+        assert_eq!(shared, app.config.audio);
+    }
+
+    #[test]
+    fn ux_exclusion_only_apply_publishes_the_new_mode_and_target() {
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::Apps;
+        app.config.audio.apps.insert("farol.exe".to_owned());
+        app.config.audio.except = Some("discord.exe".to_owned());
+        app.config.audio.volume = 140;
+        app.persist(false);
+
+        // O alvo lembrado é só uma sugestão.
+        open_exclusion(&mut app, "Só os apps marcados");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+
+        pick(&mut app, "Discord", "Spotify");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+
+        mute_and_turn_on_the_microphone(&mut app);
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+        assert!(shared.programs_muted && shared.microphone);
+
+        click(&mut app, "Cancelar");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+        assert!(shared.apps.contains("farol.exe"));
+        assert!(shared.programs_muted && shared.microphone);
+
+        // Reabrir parte de novo do que está gravado, não do rascunho descartado.
+        open_exclusion(&mut app, "Só os apps marcados");
+        app.persist(false);
+        pick(&mut app, "Discord", "Spotify");
+        app.persist(false);
+        assert_eq!(shared_selection(&app).mode, AudioMode::Apps);
+        click(&mut app, "Aplicar");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!(shared.mode, AudioMode::SystemExcept);
+        assert_eq!(shared.except.as_deref(), Some("spotify.exe"));
+        assert!(shared.apps.contains("farol.exe"));
+        assert!(shared.programs_muted && shared.microphone);
+        assert_eq!(shared.volume, 140);
+        assert_eq!(shared, app.config.audio);
+        assert!(!has_button(&mut app, "Aplicar"));
+
+        // Trocar o app de fora avisa quem volta à transmissão, e só aplica no clique.
+        pick(&mut app, "Spotify", "Discord");
+        app.persist(false);
+        assert!(shows(&mut app, "Ao aplicar, Spotify volta à transmissão e Discord fica de fora."));
+        assert_eq!(shared_selection(&app).except.as_deref(), Some("spotify.exe"));
+        click(&mut app, "Aplicar");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!(
+            (shared.mode, shared.except.as_deref()),
+            (AudioMode::SystemExcept, Some("discord.exe"))
+        );
+    }
+
+    #[test]
+    fn ux_exclusion_pending_draft_blocks_start_until_cancel() {
+        let pending = "Aplique ou cancele a escolha do app que fica de fora antes de transmitir.";
+        // Antes válido: a edição bloqueia; Cancelar devolve o início.
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        assert!(!is_enabled(&mut app, START));
+        assert!(shows(&mut app, pending));
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(pending));
+        assert!(matches!(app.stream, Stream::Idle));
+        assert!(started().is_empty());
+        click(&mut app, "Cancelar");
+        app.error = None;
+        assert!(is_enabled(&mut app, START));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+
+        // Antes inválido: Cancelar volta ao bloqueio de antes, até uma escolha válida.
+        let required = keep::config::EXCEPT_REQUIRED;
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::SystemExcept;
+        open_exclusion(&mut app, "Tudo, menos um app");
+        assert!(!is_enabled(&mut app, "Aplicar"), "sem alvo");
+        assert!(shows(&mut app, "Escolha qual app fica de fora para aplicar."));
+        assert_eq!(
+            app.apply_exclusion(),
+            Err("Escolha qual app fica de fora para aplicar.".into())
+        );
+        click(&mut app, "Cancelar");
+        assert!(!is_enabled(&mut app, START));
+        assert!(shows(&mut app, required));
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(required));
+        pick(&mut app, "Escolha o app", "Discord");
+        assert_eq!(app.config.audio.except, None, "a lista só abre o rascunho");
+        click(&mut app, "Aplicar");
+        assert_eq!(app.config.audio.except.as_deref(), Some("discord.exe"));
+        app.error = None;
+        assert!(is_enabled(&mut app, START));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn ux_exclusion_target_is_checked_again_when_applying() {
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = Some("discord.exe".to_owned());
+        app.persist(false);
+
+        // O mesmo app já gravado não tem o que aplicar.
+        open_exclusion(&mut app, "Tudo, menos um app");
+        assert!(shows(&mut app, "Discord já fica de fora. Escolha outro app ou cancele."));
+        assert!(!is_enabled(&mut app, "Aplicar"));
+
+        // O app escolhido fechou antes do clique: nada é gravado e pede outra escolha.
+        pick(&mut app, "Discord", "Spotify");
+        assert!(is_enabled(&mut app, "Aplicar"));
+        app.apps.retain(|entry| entry.exe != "spotify.exe");
+        assert_eq!(
+            app.apply_exclusion(),
+            Err("Spotify não está mais na lista. Escolha outro app.".into())
+        );
+        assert!(shows(&mut app, "Spotify não está mais na lista. Escolha outro app."));
+        assert!(!is_enabled(&mut app, "Aplicar"));
+        app.persist(false);
+        assert_eq!(shared_selection(&app).except.as_deref(), Some("discord.exe"));
+
+        // Sem separação por app neste Windows, também não aplica.
+        with_apps(&mut app);
+        app.per_app = false;
+        assert!(app.apply_exclusion().is_err());
+        assert_eq!(app.config.audio.except.as_deref(), Some("discord.exe"));
+    }
+
+    #[test]
+    fn ux_exclusion_escape_closes_the_list_then_the_draft() {
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        pick(&mut app, "Escolha o app", "Discord");
+        click(&mut app, "Discord");
+        assert!(has_button(&mut app, "Spotify"), "a lista abriu");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!has_button(&mut app, "Spotify"), "o primeiro Esc fecha a lista");
+        assert!(has_button(&mut app, "Aplicar"), "o rascunho continua");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!has_button(&mut app, "Aplicar"));
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+        assert_eq!(app.screen, Screen::Stream);
+    }
+
+    #[test]
+    fn ux_exclusion_draft_is_dropped_on_server_account_screen_and_exit() {
+        // Troca de servidor.
+        let mut app = two_servers();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        click(&mut app, "Servidor A");
+        assert!(app.audio_draft.is_some(), "abrir a lista não troca o servidor");
+        click(&mut app, "Servidor B");
+        assert!(app.audio_draft.is_none());
+        assert!(is_enabled(&mut app, START));
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+
+        // Saída da tela.
+        open_exclusion(&mut app, "Só os apps marcados");
+        click(&mut app, "Configurações");
+        assert!(app.audio_draft.is_none());
+
+        // Troca de conta: sair e a sessão restaurada.
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        assert!(app.log_out());
+        assert!(app.audio_draft.is_none());
+        app.audio_draft = Some(crate::ui::ExclusionDraft::default());
+        app.restore_account();
+        assert!(app.audio_draft.is_none());
+
+        // Encerramento.
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        eframe::App::on_exit(&mut app, None);
+        assert!(app.audio_draft.is_none());
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+    }
+
+    #[test]
+    fn ux_exclusion_stop_works_during_the_edit() {
+        let mut app = ready();
+        with_apps(&mut app);
+        on_air(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        assert!(has_button(&mut app, "Aplicar"));
+        assert!(is_enabled(&mut app, STOP));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["stop"]);
+        assert!(matches!(app.stream, Stream::Stopping));
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
     }
 
     #[test]
