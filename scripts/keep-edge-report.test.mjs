@@ -520,6 +520,27 @@ test('device evidence is sanitized and both phases must be independently confirm
   assert.equal(JSON.stringify(runs).includes(secret), false)
 })
 
+test('device recovery needs an isolated link and proof of a light window on B', () => {
+  for (const edit of [
+    cold => { delete cold.networkWindow },
+    cold => { cold.networkWindow.config.kbps = 3500 },
+    cold => { cold.limitedJoin[1].height = 1080; cold.failures = ['wrong-profile'] },
+    cold => { cold.limitedJoin[1].height = 1080 },
+  ]) {
+    const report = edgeReport([1, 2, 3].map(i => deviceTrial(i, edit)))
+    const { A, B } = group(report, 'start')
+    assert.equal(B.requirements.recovery, 'inconclusivo')
+    assert.equal(B.resumeMs.inconclusive, 3)
+    assert.equal(B.resumeMs.count, 0)
+    assert.equal(A.requirements.cadence, 'aprovado')
+  }
+  const other = edgeReport([1, 2, 3].map(i => deviceTrial(i, cold => {
+    cold.limitedJoin[0].height = 540
+    cold.failures = ['wrong-profile']
+  })))
+  assert.equal(group(other, 'start').B.resumeMs.count, 3)
+})
+
 test('three restored viewers without proof of exposure cannot establish recovery', () => {
   const report = edgeReport([1, 2, 3].map(i => deviceTrial(i, cold => { delete cold.deviceWindow })))
   const { A, B } = group(report, 'start')

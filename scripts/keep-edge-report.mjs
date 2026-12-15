@@ -159,6 +159,7 @@ function summarize(row, { plan, network }, previous) {
     // requires the preceding exposure on B's clock in this same trial.
     const initial = previous?.deviceWindow, stable = previous?.B.window
     B.recovery.exposureConfirmed = previous?.phase === 'limitedJoin' && initial.complete &&
+      !previous.inconclusive && !stable.incomplete && !previous.B.continuity.incomplete &&
       deviceWindow.complete && stable.durationMs >= plan.durationMs('limitedJoin') &&
       deviceWindow.atMs - initial.atMs >= Math.max(stable.durationMs, stable.elapsed ?? 0)
   }
