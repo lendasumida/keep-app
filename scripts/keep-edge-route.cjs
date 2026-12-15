@@ -20,7 +20,9 @@ const sample = Number(process.env.KEEP_SAMPLE_MS ?? 4000);
 
 // The RTP payloader drops standalone H.264 filler NALs. A filler payload
 // in an SEI before the slice survives packetization, so the limited link
-// carries the selected fallback rate. The image stays unchanged.
+// carries the selected fallback rate. Keep each SEI inside a single RTP
+// packet. A fragmented SEI before a tiny slice can strand a reordered
+// packet until the next IDR. The production encoder does not add this load.
 function lightPayload(frame, bytes = 8333) {
   const raw = Buffer.from(frame);
   if (process.env.KEEP_TEST_LOAD !== "1") return raw;
@@ -28,11 +30,22 @@ function lightPayload(frame, bytes = 8333) {
     [1, 5].includes(value & 31) && raw[i - 1] === 1 && raw[i - 2] === 0 && raw[i - 3] === 0);
   const pos = slice - (raw[slice - 4] === 0 ? 4 : 3);
   if (pos < 0 || raw.length > Math.min(8250, bytes - 8)) return raw;
-  let size = bytes - raw.length - 8;
-  while (size + Math.floor(size / 255) + 8 + raw.length > bytes) size--;
-  const sei = Buffer.concat([Buffer.from([0, 0, 0, 1, 6, 3]), Buffer.alloc(Math.floor(size / 255), 255),
-    Buffer.from([size % 255]), Buffer.alloc(size, 255), Buffer.from([128])]);
-  return Buffer.concat([raw.subarray(0, pos), sei, raw.subarray(pos)]);
+  const parts = [raw.subarray(0, pos)];
+  // 1200 B MTU - 12 B RTP + 4 B Annex B start code. The old FU-A
+  // packetization carried 1186 bytes after stripping the prefix and NAL
+  // header. Preserve its packet count and the existing one-byte tolerance.
+  let remaining = bytes - raw.length;
+  const count = remaining <= 1192 ? 1 : Math.ceil((remaining - 5) / 1186);
+  for (let i = count; i > 0; i--) {
+    const budget = Math.floor(remaining / i);
+    let size = budget - 8;
+    while (size + Math.floor(size / 255) + 8 > budget) size--;
+    const extended = Math.floor(size / 255);
+    parts.push(Buffer.from([0, 0, 0, 1, 6, 3]), Buffer.alloc(extended, 255),
+      Buffer.from([size % 255]), Buffer.alloc(size, 255), Buffer.from([128]));
+    remaining -= 8 + extended + size;
+  }
+  return Buffer.concat([...parts, raw.subarray(pos)]);
 }
 
 function clipProfiles(mainKbps, lightKbps) {

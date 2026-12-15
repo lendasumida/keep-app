@@ -13,7 +13,7 @@ function controller(env) {
     ? { chromium: { launch() { throw Error("reached-launch"); } } }
     : local(name);
   imports.resolve = name => name;
-  const context = { module: { exports: {} }, require: imports, process: { env } };
+  const context = { module: { exports: {} }, require: imports, process: { env }, Buffer };
   runInNewContext(source, context);
   return context;
 }
@@ -94,4 +94,41 @@ test("omitted pattern preserves the static and moving controls", async () => {
     assert.equal(pictures[0].end, gop === "1" ? 48 : 0);
     assert.ok(pictures.every(f => f.word.every(line => !line.includes("#"))));
   }
+});
+
+test("the light load survives H.264 packetization without fragmented SEI prefixes", () => {
+  const { lightPayload } = controller({ KEEP_TEST_LOAD: "1" });
+  const prefix = Buffer.from([0, 0, 0, 1, 0x67, 3, 0, 0, 1, 0x68, 5]);
+  const delta = Buffer.from([0, 0, 1, 0x41, 0x80, 0x80]);
+  const idr = Buffer.from([0, 0, 0, 1, 0x65, 0x80, 0x80]);
+  for (let extra = 8; extra <= 8333; extra++) {
+    const head = extra % 2 ? prefix : Buffer.alloc(0);
+    const slice = extra % 2 ? idr : delta;
+    const input = Buffer.concat([head, slice]);
+    const data = lightPayload(input, input.length + extra);
+    const added = data.length - input.length;
+    assert.ok(added <= extra && added >= extra - 1, "rate changed at " + extra);
+    assert.deepEqual(data.subarray(0, head.length), head);
+    assert.deepEqual(data.subarray(head.length + added), slice);
+    let count = 0;
+    let at = head.length;
+    while (at < head.length + added) {
+      const first = at;
+      assert.deepEqual(data.subarray(at, at + 6), Buffer.from([0, 0, 0, 1, 6, 3]));
+      at += 6;
+      let n = 0;
+      while (data[at] === 255) { n += 255; at++; }
+      n += data[at++];
+      assert.ok(data.subarray(at, at + n).equals(Buffer.alloc(n, 255)));
+      at += n;
+      assert.equal(data[at++], 128);
+      assert.ok(at - first <= 1192, "fragmented SEI at " + extra);
+      count++;
+    }
+    assert.equal(at, head.length + added);
+    assert.equal(count, extra <= 1192 ? 1 : Math.ceil((extra - 5) / 1186), "packet count at " + extra);
+  }
+  assert.deepEqual(controller({}).lightPayload(delta), delta);
+  assert.deepEqual(lightPayload(delta, delta.length + 7), delta);
+  assert.deepEqual(lightPayload(prefix), prefix);
 });
