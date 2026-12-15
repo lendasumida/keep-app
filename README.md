@@ -48,7 +48,8 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 **Durante o jogo**
 - Atalho para iniciar e parar, **Ctrl+Shift+F9** por padrão. Troque em **Configurações → Atalho e janela**.
 - Ícone na bandeja, com opção de minimizar para ela.
-- Sons curtos quando a transmissão abre, fecha ou falha, para saber sem olhar o Keep. Nos modos que capturam o som do computador, quem assiste também ouve o de abertura.
+- Sons curtos quando a transmissão abre, fecha ou falha. Em **Configurações → Janela e sons**, você pode silenciar a entrada de espectadores e escolher entre Pixel, Voz ou Sem som ao alternar o microfone. O aviso confirma só a chave do microfone: se o volume do mic estiver em zero, sua voz ainda não chega à live.
+- Quando o Keep captura o som do computador, os avisos podem chegar à live. Desligar **Sons da transmissão** silencia os efeitos do Keep. As notificações do Windows seguem as configurações do sistema.
 - O jogo tem prioridade quando o computador está no limite.
 - Aviso quando a imagem está preta ou a janela está minimizada.
 - Um Keep por vez: abrir de novo mostra a janela já aberta.

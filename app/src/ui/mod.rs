@@ -54,7 +54,7 @@ use eframe::egui;
 use keep::{
     account::{Account, Restored},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
-    config::{self, Config},
+    config::{self, Config, MicrophoneSound},
     hotkey::Hotkey,
     instance::Instance,
     lives,
@@ -800,7 +800,13 @@ impl KeepApp {
     fn set_microphone(&mut self, enabled: bool) {
         if self.config.audio.microphone != enabled {
             self.config.audio.microphone = enabled;
-            let sound = if enabled { Sound::MicrophoneUnmuted } else { Sound::MicrophoneMuted };
+            let sound = match (self.config.microphone_sound, enabled) {
+                (MicrophoneSound::Off, _) => return,
+                (MicrophoneSound::Voice, true) => Sound::VoiceUnmuted,
+                (MicrophoneSound::Voice, false) => Sound::VoiceMuted,
+                (MicrophoneSound::Pixel, true) => Sound::MicrophoneUnmuted,
+                (MicrophoneSound::Pixel, false) => Sound::MicrophoneMuted,
+            };
             self.play(sound);
         }
     }
@@ -873,7 +879,10 @@ impl KeepApp {
             }
         }
         let previous = std::mem::replace(&mut self.audience_growth, growth);
-        let eligible = count.is_some() && self.config.sounds && self.closing.is_none();
+        let eligible = count.is_some()
+            && self.config.sounds
+            && self.config.join_sound
+            && self.closing.is_none();
         let mut arrived = eligible && growth > previous;
         if opened {
             self.last_join_sound = None;

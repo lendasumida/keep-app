@@ -2269,8 +2269,9 @@ mod controls {
         let groups = radio_groups(&mut app);
         let sizes = keep::config::UI_SCALES.map(|scale| format!("{scale}%"));
         let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
-        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups.len(), 3, "{groups:?}");
         for expected in [
+            group("Som do microfone", &["Pixel", "Voz", "Sem som"]),
             group("Tamanho da interface", &sizes),
             group("Captura do monitor", &["Automático", "Padrão", "Compatibilidade"]),
         ] {
@@ -3723,6 +3724,27 @@ mod controls {
                 if sounds { &[Sound::Opened, Sound::Closed, Sound::Failed] } else { &[] };
             assert_eq!(played(), expected);
         }
+    }
+
+    #[test]
+    fn caramelo_social_switch_is_accessible_in_settings() {
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        let switch = switch_position(&mut app, "Som de entrada de espectadores");
+        click_at(&mut app, switch);
+        assert!(!app.config.join_sound);
+        assert!(app.config.sounds);
+    }
+
+    #[test]
+    fn caramelo_subordinate_controls_ignore_clicks_while_sounds_are_off() {
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        app.config.sounds = false;
+        let switch = switch_position(&mut app, "Som de entrada de espectadores");
+        click_at(&mut app, switch);
+        assert!(app.config.join_sound, "desabilitado não muda");
+        assert!(!app.config.sounds);
     }
 
     #[test]

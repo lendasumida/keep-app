@@ -116,6 +116,49 @@ fn the_window_can_return_if_its_tray_icon_does_not() {
 }
 
 #[test]
+fn caramelo_social_mute_keeps_the_counter_and_microphone() {
+    let mut app = app_without_tasks();
+    app.config = toml::from_str("join_sound = false").unwrap();
+    let now = Instant::now();
+    let session = Session::inert(SourceId::Monitor(1), Phase::Live);
+    session.set_inert_viewers(vec!["A".into()]);
+    app.stream = Stream::Live(Box::new(session));
+    app.sync_audience(false, now);
+    assert_eq!(app.viewer_count, Some(1));
+    assert!(played().is_empty());
+    app.set_microphone(true);
+    assert_eq!(played(), [Sound::MicrophoneUnmuted]);
+}
+
+#[test]
+fn caramelo_quiet_mic_preserves_its_action_and_stream_signals() {
+    let mut app = app_without_tasks();
+    app.config = toml::from_str("microphone_sound = \"off\"").unwrap();
+    app.set_microphone(true);
+    assert!(app.config.audio.microphone);
+    app.set_microphone(false);
+    assert!(!app.config.audio.microphone);
+    app.play(Sound::Failed);
+    assert_eq!(played(), [Sound::Failed]);
+}
+
+#[test]
+fn caramelo_keeps_voice_as_an_option_and_respects_master_mute() {
+    let mut app = app_without_tasks();
+    app.config = toml::from_str("microphone_sound = \"voice\"").unwrap();
+    let saved = toml::to_string(&app.config).unwrap();
+    app.config = toml::from_str(&saved).unwrap();
+    app.set_microphone(true);
+    app.set_microphone(true);
+    app.set_microphone(false);
+    let events = played();
+    assert_eq!(events, [Sound::VoiceUnmuted, Sound::VoiceMuted]);
+    app.config.sounds = false;
+    app.set_microphone(true);
+    assert!(played().is_empty());
+}
+
+#[test]
 fn audience_changes_reach_the_tray_and_only_joins_sound_with_a_cooldown() {
     let mut app = app_without_tasks();
     let tray = add_tray(&mut app);
