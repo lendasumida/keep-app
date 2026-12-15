@@ -47,7 +47,7 @@ function json(text) {
 // Do not copy paths, error strings, arbitrary environment variables or raw events.
 const numbers = ['KEEP_SAMPLE_MS', 'KEEP_ROUTE_ONLY', ...[
   'COLD', 'NET', 'LOAD', 'GOP', 'STUN', 'PROBE', 'FLIGHT', 'PREPARE', 'WARM_RTP', 'CAPACITY', 'V1',
-  'TRACE', 'REFERENCE', 'MIN_JITTER', 'RECOVERY_MS', 'FAULT_DRAIN_MS', 'MAIN_RAMP', 'MAIN_KBPS',
+  'TRACE', 'REFERENCE', 'MIN_JITTER', 'RECOVERY_MS', 'FAULT_DRAIN_MS', 'MAIN_RAMP', 'MAIN_KBPS', 'CONFIGURED_KBPS',
   'LIGHT_KBPS', 'KBPS', 'OPEN_KBPS', 'RTT_MS', 'JITTER_MS', 'LOSS_EVERY', 'REORDER_EVERY',
   'REORDER_MS', 'UPLOAD_KBPS', 'UPLOAD_MS', 'UPLOAD_PERIOD_MS'
 ].map(name => 'KEEP_TEST_' + name)]

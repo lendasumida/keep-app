@@ -19,6 +19,7 @@ use webrtc::stats::StatsReportType;
 
 struct BenchRates {
     main: u32,
+    configured: u32,
     light: u32,
     custom: bool,
     ramp: Option<crate::bitrate::Controller>,
@@ -30,6 +31,7 @@ impl BenchRates {
     fn parse(
         [main, light, ramp]: [Option<&str>; 3],
         load: bool,
+        configured: Option<&str>,
     ) -> std::result::Result<Self, &'static str> {
         if !matches!(ramp, None | Some("0" | "1")) {
             return Err("KEEP_TEST_MAIN_RAMP deve ser 0 ou 1");
@@ -44,6 +46,14 @@ impl BenchRates {
             .ok()
             .filter(|v| (4320..=20000).contains(v))
             .ok_or("KEEP_TEST_MAIN_KBPS deve estar entre 4320 e 20000")?;
+        // Separate the stream produced now from the peak reserved for a
+        // future rate increase. Preserve the original 20 Mbps control.
+        let configured = configured
+            .unwrap_or("20000")
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (ceiling..=20000).contains(v))
+            .ok_or("KEEP_TEST_CONFIGURED_KBPS abaixo da taxa gerada ou acima de 20000")?;
         let light = match light.unwrap_or("2000") {
             "1500" => 1500,
             "2000" => 2000,
@@ -51,6 +61,7 @@ impl BenchRates {
         };
         let mut rates = Self {
             main: ceiling,
+            configured,
             light,
             custom,
             ramp: (ramp == Some("1")).then(|| crate::bitrate::Controller::new(ceiling)),
@@ -184,7 +195,11 @@ async fn edge_adaptive_two_viewers() {
             std::env::var_os(name)
                 .map(|value| value.into_string().unwrap_or_else(|_| panic!("{name} inválida")))
         });
-    let mut rates = BenchRates::parse(params.each_ref().map(Option::as_deref), load).unwrap();
+    let configured = std::env::var_os("KEEP_TEST_CONFIGURED_KBPS")
+        .map(|value| value.into_string().expect("KEEP_TEST_CONFIGURED_KBPS inválida"));
+    let mut rates =
+        BenchRates::parse(params.each_ref().map(Option::as_deref), load, configured.as_deref())
+            .unwrap();
     let pair = std::env::var("KEEP_TEST_PHASES").as_deref() == Ok("pair");
     let route_only = !pair && std::env::var("KEEP_ROUTE_ONLY").as_deref() == Ok("1");
     let cold = !pair
@@ -341,7 +356,7 @@ async fn edge_adaptive_two_viewers() {
                 }
                 if frames == 0 || ((moving || rates.custom) && frames.is_multiple_of(60)) {
                     let limits = PolicyLimits {
-                        configured: 20000, common: 50000, light_rate: rates.light, min_main_for_fps: 2000
+                        configured: rates.configured, common: 50000, light_rate: rates.light, min_main_for_fps: 2000
                     };
                     let now = Instant::now();
                     let offer = rates.offer(now - last_feedback);
@@ -419,7 +434,7 @@ fn valid_sample(row: &Value, duration: u64) -> bool {
 
 #[test]
 fn edge_rates_preserve_the_original_load_and_reject_invalid_profiles() {
-    let legacy = BenchRates::parse([None; 3], false).unwrap();
+    let legacy = BenchRates::parse([None; 3], false, None).unwrap();
     assert_eq!((legacy.main, legacy.light, legacy.custom), (12000, 2000, false));
     for invalid in [
         [Some("4319"), None, None],
@@ -428,14 +443,14 @@ fn edge_rates_preserve_the_original_load_and_reject_invalid_profiles() {
         [None, Some("1750"), None],
         [None, None, Some("true")],
     ] {
-        assert!(BenchRates::parse(invalid, true).is_err());
+        assert!(BenchRates::parse(invalid, true, None).is_err());
     }
-    assert!(BenchRates::parse([Some("4320"), None, None], false).is_err());
+    assert!(BenchRates::parse([Some("4320"), None, None], false, None).is_err());
 }
 
 #[test]
 fn edge_rates_match_the_payload_and_offer_for_each_encoder_step() {
-    let mut rates = BenchRates::parse([Some("5000"), Some("1500"), Some("1")], true).unwrap();
+    let mut rates = BenchRates::parse([Some("5000"), Some("1500"), Some("1")], true, None).unwrap();
     assert_eq!(rates.light, 1500);
     for expected in [4320, 4665, 5000, 5000] {
         assert_eq!(rates.main, expected);
@@ -456,7 +471,7 @@ fn edge_rates_match_the_payload_and_offer_for_each_encoder_step() {
 
 #[test]
 fn edge_rates_high_fixed_profile_counts_bytes_over_real_elapsed_time() {
-    let mut rates = BenchRates::parse([Some("20000"), None, None], true).unwrap();
+    let mut rates = BenchRates::parse([Some("20000"), None, None], true, None).unwrap();
     for _ in 0..60 {
         let mut data = vec![0; 9000];
         rates.pad_main(&mut data);
@@ -486,4 +501,15 @@ fn edge_window_requires_both_viewers_to_complete_the_requested_duration() {
     assert!(valid_sample(&b, 3000));
     b["fps"] = Value::Null;
     assert!(!valid_sample(&b, 60000));
+}
+
+#[test]
+fn edge_rates_allow_an_explicit_reservation_without_undercharging_the_peak() {
+    let main = [Some("8000"), Some("1500"), Some("1")];
+    let rates = BenchRates::parse(main, true, Some("8000")).unwrap();
+    assert_eq!((rates.main, rates.configured), (4320, 8000));
+    assert_eq!(BenchRates::parse(main, true, None).unwrap().configured, 20000);
+    for value in ["7999", "20001", ""] {
+        assert!(BenchRates::parse(main, true, Some(value)).is_err());
+    }
 }
