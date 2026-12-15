@@ -96,20 +96,24 @@ impl PendingQueue {
     pub(crate) async fn append_message(
         &self,
         len: usize,
-        realtime_binary: bool,
+        realtime_shutdown: Option<&AtomicBool>,
         prepare: impl FnOnce() -> crate::error::Result<Vec<ChunkPayloadData>>,
     ) -> crate::error::Result<()> {
         if !cfg!(any(test, feature = "keep-control")) || len >= QUEUE_APPEND_LARGE {
             self.append(prepare()?).await;
             return Ok(());
         }
-        let limited = cfg!(feature = "keep-pending") && realtime_binary && len <= KEEP_PENDING_LIMIT;
+        let shutdown = realtime_shutdown.filter(|_| len <= KEEP_PENDING_LIMIT);
         let _lock = loop {
             let guard = self.semaphore_lock.lock().await;
             // Register before reading the counter. pop() does not take this
             // lock. A text message can enter while a video writer waits.
+            let Some(closed) = shutdown else { break guard };
             let space = self.pending_space.notified();
-            if !limited || self.get_num_bytes() <= KEEP_PENDING_LIMIT - len {
+            if closed.load(Ordering::SeqCst) {
+                return Err(crate::error::Error::ErrStreamClosed);
+            }
+            if self.get_num_bytes() <= KEEP_PENDING_LIMIT - len {
                 break guard;
             }
             drop(guard);
@@ -122,6 +126,12 @@ impl PendingQueue {
             permits.forget();
         }
         Ok(())
+    }
+
+    pub(crate) fn wake_media_waiters(&self) {
+        if cfg!(feature = "keep-pending") {
+            self.pending_space.notify_waiters();
+        }
     }
 
     /// Appends chunks to the back of the pending queue.
@@ -291,9 +301,7 @@ impl PendingQueue {
             self.n_bytes.fetch_sub(user_data_len, Ordering::SeqCst);
             self.queue_len.fetch_sub(1, Ordering::SeqCst);
             self.semaphore.add_permits(user_data_len);
-            if cfg!(feature = "keep-pending") {
-                self.pending_space.notify_waiters();
-            }
+            self.wake_media_waiters();
         }
 
         popped

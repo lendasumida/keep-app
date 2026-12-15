@@ -181,3 +181,26 @@ async fn keep_cancelled_video_wait_never_sends_a_stale_message_after_recovery() 
     assert_eq!(q.get_num_bytes(), 4);
     assert_eq!(q.peek().unwrap().user_data.as_ref(), b"next");
 }
+
+#[cfg(feature = "keep-pending")]
+#[tokio::test]
+async fn keep_closing_saturated_video_wakes_pending_sender_without_drain() {
+    use std::{future::Future, net::Shutdown, task::Poll, time::Duration};
+    let q = Arc::new(PendingQueue::new());
+    let v = stream(&q, true);
+    let body = Bytes::from(vec![1; 16384]);
+    v.write_sctp(&body, Binary).await.unwrap();
+    let mut wait = std::pin::pin!(v.write_sctp(&body, Binary));
+    std::future::poll_fn(|cx| {
+        assert!(wait.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    v.shutdown(Shutdown::Write).await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_millis(200), wait).await,
+        Ok(Err(crate::error::Error::ErrStreamClosed))
+    ));
+    assert_eq!(q.get_num_bytes(), 16384);
+    assert_eq!(v.buffered_amount(), 16384);
+}

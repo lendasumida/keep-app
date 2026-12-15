@@ -276,7 +276,7 @@ impl Stream {
             && self.reliability_type.load(Ordering::SeqCst) == ReliabilityType::Rexmit as u8
             && self.reliability_value.load(Ordering::SeqCst) == 0;
         self.pending_queue
-            .append_message(p.len(), realtime_binary, || {
+            .append_message(p.len(), realtime_binary.then_some(&self.write_shutdown), || {
                 self.validate_write(p)?;
                 Ok(self.packetize(p, ppi))
             })
@@ -373,6 +373,11 @@ impl Stream {
         self.shutdown(Shutdown::Both).await
     }
 
+    pub(crate) fn stop_writing(&self) {
+        self.write_shutdown.store(true, Ordering::SeqCst);
+        self.pending_queue.wake_media_waiters();
+    }
+
     /// Shuts down the read, write, or both halves of this stream.
     ///
     /// This function will cause all pending and future I/O on the specified portions to return
@@ -385,7 +390,7 @@ impl Stream {
         }
 
         if how == Shutdown::Write || how == Shutdown::Both {
-            self.write_shutdown.store(true, Ordering::SeqCst);
+            self.stop_writing();
         }
 
         if (how == Shutdown::Read || how == Shutdown::Both)

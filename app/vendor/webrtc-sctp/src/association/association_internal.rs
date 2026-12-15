@@ -336,7 +336,7 @@ impl AssociationInternal {
             if !s.read_shutdown.swap(true, Ordering::SeqCst) {
                 s.read_notifier.notify_waiters();
             }
-            s.write_shutdown.store(true, Ordering::SeqCst);
+            s.stop_writing();
         }
     }
 
