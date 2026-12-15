@@ -77,6 +77,8 @@ test('liberação exige evidência de recuperação para B mesmo quando o relat�
   const result=change=>metrics.continuityVerdict({...runEvidence('main'),...change}).requirements.recovery
   for (const scenario of ['release','auto','recovered']) {
     assert.equal(result({scenario,role:'A'}),undefined)
+    assert.equal(result({scenario,role:'A',released:true,
+      recovery:{resumeMs:null,sustainedMs:0,complete:true}}),undefined)
     assert.equal(result({scenario,role:'B'}),'inconclusivo')
     assert.equal(result({scenario}),'inconclusivo')
   }

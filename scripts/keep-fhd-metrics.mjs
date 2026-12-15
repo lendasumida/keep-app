@@ -210,7 +210,7 @@ export function continuityVerdict(evidence={}) {
   if ('flashFrames' in evidence || (scenario==='limitedJoin' && profile==='light'))
     requirements.flash=verdict(count(evidence.flashFrames) && evidence.flashFrames>0,count(evidence.flashFrames))
   const release=evidence.released===true || ['release','auto','recovered'].includes(scenario)
-  if ('recovery' in evidence || (release && evidence.role!=='A')) {
+  if (evidence.role!=='A' && ('recovery' in evidence || release)) {
     const {resumeMs,sustainedMs,complete}=evidence.recovery??{}
     const measured=complete===true && (resumeMs===null || (time(resumeMs) && time(sustainedMs)))
     requirements.recovery=verdict(measured && (resumeMs===null || resumeMs>30000 || sustainedMs<60000),measured)
