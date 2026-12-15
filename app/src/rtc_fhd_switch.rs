@@ -891,8 +891,25 @@ impl Host {
         let mut session = channels.session.lock().unwrap();
         let hidden = msg["reason"] == "hidden";
         let paused = if msg["type"] == "pause" {
-            matches!(v.lab.mode, LabMode::Rtp | LabMode::Preparing)
-                && msg["round"].as_u64().is_some_and(|n| live.can_pause(Some(n), now))
+            let current = matches!(v.lab.mode, LabMode::Rtp | LabMode::Preparing)
+                && msg["round"].as_u64().is_some_and(|n| live.can_pause(Some(n), now));
+            #[cfg(any(test, feature = "capacity-probe"))]
+            if current && live.negotiated.probe && !hidden {
+                // Antes de hello, a rodada identifica a sonda. Revogar sem
+                // preservar retomada rápida nem liberar dados ainda em voo.
+                let reason = match msg["reason"].as_str() {
+                    Some("economy") => {
+                        live.economy = true;
+                        "economy"
+                    }
+                    Some("route") => "route",
+                    _ => return,
+                };
+                live.invalidate();
+                v.lab.cancel(reason);
+                return;
+            }
+            current
         } else {
             let current = session.epoch == Some(v.lab.epoch)
                 && msg["epoch"] == v.lab.epoch
@@ -2235,5 +2252,173 @@ fn fhd_switch_requests_a_normal_light_key_only_once_per_standby_pressure_episode
             ..Default::default()
         };
         assert!(!inactive.warn_standby(at(48), true));
+    }
+}
+
+#[cfg(test)]
+mod probe_stop {
+    use super::*;
+    use webrtc::ice_transport::{ice_candidate::RTCIceCandidate, ice_protocol::RTCIceProtocol};
+
+    fn channels() -> Arc<Channels> {
+        Arc::new(Channels {
+            pc: Default::default(),
+            control: Default::default(),
+            video: Default::default(),
+            probe: Default::default(),
+            probe_id: Default::default(),
+            session: Default::default(),
+            negotiated_limit: Default::default(),
+        })
+    }
+
+    fn status(round: u64) -> Value {
+        json!({"type":"route_status", "round":round, "preference":"auto", "direct":true, "full":true,
+            "ext":{"pause":1, "probe":1, "prepare":1, "capacity":1}})
+    }
+
+    fn setup(mode: LabMode, now: Instant) -> (Arc<Host>, Arc<Channels>, RTCIceCandidatePair) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let host = Host::new(
+            Server::new("http://localhost:1").unwrap(),
+            "room01".into(),
+            String::new(),
+            tx,
+            Arc::default(),
+        )
+        .unwrap();
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.12".into(),
+            port: 2000,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            component: 1,
+            ..Default::default()
+        };
+        let pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let mut live = Live::new(7);
+        for n in 1..=2 {
+            assert_eq!(live.check(Some(&pair), now), Some(n));
+            live.reply(7, &status(n), now);
+        }
+        // A negociação nesta prova independe das opções da bancada externa.
+        live.negotiated.pause = true;
+        live.negotiated.probe = true;
+        assert_eq!(live.check(Some(&pair), now), Some(3));
+        let wire = channels();
+        let (tx, _rx) = mpsc::channel(1);
+        let mut video = PeerVideo::new(tx);
+        video.lab.mode = mode;
+        video.live = Some(live);
+        video.fhd = Some(wire.clone());
+        host.lock().insert(
+            "B".into(),
+            Peer {
+                generation: 7,
+                video: Some(video),
+                pc: None,
+                audio: None,
+                audio_track: None,
+                feedback: vec![],
+                pending: vec![],
+                ice_before_offer: None,
+                viewer_ufrag: None,
+                answered: false,
+                reports: Arc::default(),
+                relays: HashSet::new(),
+            },
+        );
+        (host, wire, pair)
+    }
+
+    fn pause(host: &Host, wire: &Arc<Channels>, generation: u64, round: u64, reason: &str) {
+        let msg = json!({"type":"pause", "round":round, "reason":reason});
+        let len = msg.to_string().len();
+        host.on_fhd_pause("B", generation, wire, msg, len);
+    }
+
+    #[tokio::test]
+    async fn fhd_probe_stop_revokes_live_and_pending_proof_but_keeps_drain_and_cooldown() {
+        for (reason, round) in [("economy", 2), ("route", 3)] {
+            let (host, wire, pair) = setup(LabMode::Rtp, Instant::now());
+            let (reservation, cancelled) = host.hold_probe_for_test("B", 13000);
+            assert_eq!(host.retiring_probe(&host.lock()), 0);
+            pause(&host, &wire, 7, round, reason);
+            assert_eq!(host.retiring_probe(&host.lock()), 13000);
+            timeout(Duration::from_millis(20), cancelled.notified()).await.unwrap();
+            host.route_status("B", 7, &status(3));
+            {
+                let mut peers = host.lock();
+                let live =
+                    peers.get_mut("B").unwrap().video.as_mut().unwrap().live.as_mut().unwrap();
+                let now = Instant::now();
+                assert_eq!(live.economy, reason == "economy");
+                assert!(!live.allowed(7, &pair, now));
+                let next = live.check(Some(&pair), now).unwrap();
+                live.reply(7, &status(next), now);
+                assert!(live.allowed(7, &pair, now));
+                assert!(!live.ready(now + Duration::from_secs(4)));
+                assert!(live.ready(now + Duration::from_secs(5)));
+            }
+            drop(reservation);
+            assert_eq!(host.retiring_probe(&host.lock()), 0);
+        }
+    }
+
+    #[test]
+    fn fhd_probe_stop_cancels_preparation_without_granting_fast_resume() {
+        for reason in ["economy", "route"] {
+            let (host, wire, pair) = setup(LabMode::Preparing, Instant::now());
+            pause(&host, &wire, 7, 2, reason);
+            let mut peers = host.lock();
+            let v = peers.get_mut("B").unwrap().video.as_mut().unwrap();
+            assert_eq!(v.lab.mode, LabMode::Returning);
+            assert_eq!(v.lab.reason, Some(reason));
+            let live = v.live.as_mut().unwrap();
+            let now = Instant::now();
+            let next = live.check(Some(&pair), now).unwrap();
+            live.reply(7, &status(next), now);
+            assert!(live.allowed(7, &pair, now));
+            assert!(!live.ready(now));
+        }
+    }
+
+    #[test]
+    fn fhd_probe_stop_ignores_foreign_stale_or_unnegotiated_requests() {
+        for (mode, age) in [(LabMode::Preparing, 0), (LabMode::Data, 0), (LabMode::Preparing, 1500)]
+        {
+            let (host, wire, _) = setup(mode, Instant::now() - Duration::from_millis(age));
+            if mode == LabMode::Preparing && age == 0 {
+                pause(&host, &wire, 6, 2, "economy");
+                pause(&host, &channels(), 7, 2, "route");
+                pause(&host, &wire, 7, 1, "economy");
+                pause(&host, &wire, 7, 4, "route");
+                pause(&host, &wire, 7, 2, "other");
+                for (allow_pause, probe) in [(true, false), (false, true)] {
+                    {
+                        let mut peers = host.lock();
+                        let live = peers
+                            .get_mut("B")
+                            .unwrap()
+                            .video
+                            .as_mut()
+                            .unwrap()
+                            .live
+                            .as_mut()
+                            .unwrap();
+                        assert!(live.proof_deadline().is_some());
+                        live.negotiated.pause = allow_pause;
+                        live.negotiated.probe = probe;
+                    }
+                    pause(&host, &wire, 7, 2, "route");
+                }
+            } else {
+                pause(&host, &wire, 7, 2, "economy");
+            }
+            let peers = host.lock();
+            let v = peers["B"].video.as_ref().unwrap();
+            assert_eq!(v.lab.mode, mode);
+            assert!(v.live.as_ref().unwrap().proof_deadline().is_some());
+        }
     }
 }
