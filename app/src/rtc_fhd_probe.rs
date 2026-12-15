@@ -939,10 +939,13 @@ fn paced_ticks(start: Instant, count: u16) -> mpsc::Receiver<u16> {
 }
 
 fn exposed(total: u32, duration: u16, sent: [u32; 2]) -> bool {
-    let count = if duration == 2000 { 2 } else { 1 };
-    sent[..count]
-        .iter()
-        .all(|&actual| u64::from(actual) * 100 * count as u64 >= u64::from(total) * 95)
+    // Os tamanhos das parcelas podem diferir em um byte. Com dezenove
+    // parcelas inteiras, esperar o relatório e só permitir uma repetição.
+    match duration {
+        100 => u64::from(sent[0]) >= u64::from(total) * 19 / 20,
+        2000 => sent.iter().all(|&actual| u64::from(actual) * 200 >= u64::from(total) * 95),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -602,6 +602,14 @@ fn fhd_probe_ramp_compares_the_eighteen_complete_slots_on_the_wire() {
 fn fhd_probe_dropped_timer_slots_never_advance_the_ramp() {
     let mut s = Samples::default();
     assert_eq!(s.finish_slots(50_000, 100, [44_999, 0]), Err(Outcome::Unknown));
+    for bytes in [154980, 154981] {
+        s.next_step();
+        s.finish_slots(163137, 100, [bytes, 0]).unwrap();
+        s.bytes = bytes;
+        assert_eq!(s.admit_step(13051, 0), Err(Outcome::Unknown));
+    }
+    s.next_step();
+    assert_eq!(s.finish_slots(163137, 100, [154979, 0]), Err(Outcome::Unknown));
     s.finish_slots(50_000, 100, [47_500, 0]).unwrap();
     s.bytes = 47_500;
     assert_eq!(s.admit_step(4000, 0), Err(Outcome::Unknown));
