@@ -14,8 +14,11 @@ function deviceWindow(mode, phase, raw) {
   const count = n => Number.isSafeInteger(n) ? number(n) : null;
   const checks = count(raw?.checks), conflicts = count(raw?.conflicts);
   const delayed = count(raw?.delayed), pending = count(raw?.pending);
+  // A slow decoder must have held a finished frame for at least four 60 Hz
+  // periods. The player may close it on its 200 ms deadline before our timer.
+  const held = pending !== null && delayed > pending && maxHeldMs >= 4 * 1000 / 60;
   const complete = raw?.mode === mode && active === cold && api === expected && atMs != null &&
-    checks > 0 && conflicts === 0 && (slow ? delayed > 0 && maxHeldMs > 0 && pending != null && pending <= delayed
+    checks > 0 && conflicts === 0 && (slow ? held
       : delayed === 0 && pending === 0 && maxHeldMs === 0);
   return { mode, active, atMs, api, checks, conflicts, delayed, pending, maxHeldMs, complete };
 }

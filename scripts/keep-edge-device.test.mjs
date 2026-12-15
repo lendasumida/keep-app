@@ -97,3 +97,14 @@ test("slow decoder needs a real held frame, delays output and frees pending fram
   assert.equal(evidence("start").pending, 0);
   assert.equal(evidence("start").delayed, 0);
 });
+
+test("slow evidence requires a completed hold of at least four 60 Hz frame periods", () => {
+  const held = { mode: "slow-decoder", active: true, api: "delayed", checks: 1, conflicts: 0,
+    atMs: 15, delayed: 1, pending: 0, maxHeldMs: 135 };
+  const valid = fields => devices.deviceWindow("slow-decoder", "limitedJoin", { ...held, ...fields }).complete;
+  assert.equal(valid({ maxHeldMs: 0.01 }), false);
+  assert.equal(valid({ maxHeldMs: 66.6 }), false);
+  assert.equal(valid({ pending: 1 }), false);
+  assert.equal(valid({ maxHeldMs: 66.7 }), true);
+  assert.equal(valid({ delayed: 2, pending: 1 }), true);
+});

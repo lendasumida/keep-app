@@ -519,3 +519,67 @@ test('device evidence is sanitized and both phases must be independently confirm
   assert.equal(runs[2].phases[1].inconclusive, true)
   assert.equal(JSON.stringify(runs).includes(secret), false)
 })
+
+test('three restored viewers without proof of exposure cannot establish recovery', () => {
+  const report = edgeReport([1, 2, 3].map(i => deviceTrial(i, cold => { delete cold.deviceWindow })))
+  const { A, B } = group(report, 'start')
+  assert.equal(B.requirements.recovery, 'inconclusivo')
+  assert.deepEqual(B.resumeMs, { count: 0, failed: 0, inconclusive: 3, median: null, p95: null, max: null })
+  assert.equal(A.requirements.cadence, 'aprovado')
+  assert.ok(report.runs.every(run => run.phases[1].deviceWindow.complete))
+})
+
+test('device release must follow installation by at least the measured stable window on B', () => {
+  const report = edgeReport([deviceTrial(1, (_, release) => { release.deviceWindow.atMs = 1 }),
+    deviceTrial(2, (_, release) => { release.deviceWindow.atMs = 60014 }),
+    deviceTrial(3, (cold, release) => {
+      cold.limitedJoin[1].stable.visibleMs = cold.limitedJoin[1].elapsed = 60250
+      release.deviceWindow.atMs = 60264
+    })])
+  assert.ok(report.runs.every(run => run.incomplete))
+  const { B } = group(report, 'start')
+  assert.equal(B.requirements.recovery, 'inconclusivo')
+  assert.equal(B.resumeMs.inconclusive, 3)
+  assert.equal(B.resumeMs.p95, null)
+  const valid = edgeReport([1, 2, 3].map(i => deviceTrial(i, (_, release) => {
+    release.deviceWindow.atMs = 60015
+  })))
+  assert.equal(group(valid, 'start').B.requirements.recovery, 'aprovado')
+})
+
+test('missing exposure removes only that success from p95 and preserves an observed late return', () => {
+  const report = edgeReport([deviceTrial(1), deviceTrial(2, (cold, release) => {
+    cold.deviceWindow.complete = false
+    release.recovery.resumeMs = 28000
+  }), deviceTrial(3, (cold, release) => {
+    delete cold.deviceWindow
+    release.recovery.resumeMs = 31000
+  })])
+  const { B } = group(report, 'start')
+  assert.equal(B.requirements.recovery, 'reprovado')
+  assert.deepEqual(B.resumeMs, { count: 1, failed: 1, inconclusive: 1, median: 9000, p95: 9000, max: 9000 })
+})
+
+test('orphan device observations never join the ordinary network group', () => {
+  const trials = [1, 2, 3].map(i => deviceTrial(i, (_, release, meta) => {
+    meta.params = meta.params.filter(p => p.Name !== 'KEEP_TEST_DEVICE')
+  }))
+  const report = edgeReport([...trials, trial(4)])
+  for (const run of report.runs.slice(0, 3)) {
+    assert.equal(run.incomplete, true)
+    assert.ok(run.failures.includes('invalid-metadata'))
+  }
+  assert.deepEqual(group(report, 'start').runs, [4])
+})
+
+test('explicitly unproven exposure and inconsistent decoder holds override a positive raw flag', () => {
+  const report = edgeReport([1, 2, 3].map(i => deviceTrial(i, (cold, release, meta) => {
+    meta.params.find(p => p.Name === 'KEEP_TEST_DEVICE').Value = 'slow-decoder'
+    cold.deviceWindow.mode = release.deviceWindow.mode = 'slow-decoder'
+    Object.assign(cold.deviceWindow, { api: 'delayed', delayed: 1, pending: i === 2 ? 1 : 0,
+      maxHeldMs: i === 1 ? 0.01 : 145 })
+    if (i === 3) cold.failures.push('inconclusive-device-window')
+  })))
+  assert.ok(report.runs.every(run => !run.phases[0].deviceWindow.complete))
+  assert.equal(group(report, 'start').B.resumeMs.inconclusive, 3)
+})

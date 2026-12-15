@@ -134,7 +134,7 @@ function networkStats(w) {
   }
 }
 
-function summarize(row, { plan, network }) {
+function summarize(row, { plan, network }, previous) {
   const phase = row.phase, cold = phase === 'limitedJoin'
   const light = cold || phase === 'light' || phase === 'loss'
   const released = row.released === true || ['auto', 'recovered'].includes(phase) ||
@@ -149,13 +149,22 @@ function summarize(row, { plan, network }) {
   const duration = plan?.durationMs(phase), pilot = !(duration >= 60000)
   const failures = array(row.failures).map(flag)
   const deviceWindow = plan?.device && devices.deviceWindow(plan.device, phase, row.deviceWindow)
-  if (deviceWindow && (row.deviceWindow?.complete !== true || !deviceWindow.complete)) {
-    deviceWindow.complete = false
-    if (!failures.includes('inconclusive-device-window')) failures.push('inconclusive-device-window')
+  if (deviceWindow) {
+    const unproven = failures.includes('inconclusive-device-window')
+    deviceWindow.complete &&= row.deviceWindow?.complete === true && !unproven
+    if (!deviceWindow.complete && !unproven) failures.push('inconclusive-device-window')
+  }
+  if (deviceWindow && phase === 'start') {
+    // A restored API is independently observable. Qualifying a return also
+    // requires the preceding exposure on B's clock in this same trial.
+    const initial = previous?.deviceWindow, stable = previous?.B.window
+    B.recovery.exposureConfirmed = previous?.phase === 'limitedJoin' && initial.complete &&
+      deviceWindow.complete && stable.durationMs >= plan.durationMs('limitedJoin') &&
+      deviceWindow.atMs - initial.atMs >= Math.max(stable.durationMs, stable.elapsed ?? 0)
   }
   for (const v of [A, B]) if (!(v.window.durationMs >= duration)) v.window.incomplete = true
   const partial = [A, B].some(v => v.continuity.incomplete || v.window.incomplete) ||
-    (released && !pilot && !B.recovery.complete)
+    B.recovery?.exposureConfirmed === false || (released && !pilot && !B.recovery.complete)
   // Older pilots had no network window. Their measured entry/fallback
   // times remain diagnostic even though the run cannot qualify.
   const legacyPilot = Boolean(pilot && network && !w)
@@ -245,7 +254,8 @@ function parse({ log, metadata }, index) {
     if ('audioPilot' in row && !row.boot) pilotBlocks.push(row.audioPilot)
     if ('status' in row || !('phase' in row)) continue
     if (!phases.includes(row.phase)) { failures.add('invalid-phase'); continue }
-    const report = summarize(row, config)
+    if ('deviceWindow' in row && !plan?.device) failures.add('invalid-metadata')
+    const report = summarize(row, config, reports.at(-1))
     reports.push(report)
     for (const reason of report.failures) failures.add(reason)
   }
@@ -254,7 +264,7 @@ function parse({ log, metadata }, index) {
   for (const phase of plan?.phases ?? []) {
     if (!reports.some(r => r.phase === phase)) reports.push(summarize({ phase, incomplete: true }, config))
   }
-  const broken = invalid || !version.manifest || missing || test !== 'ok' ||
+  const broken = failures.has('invalid-metadata') || !version.manifest || missing || test !== 'ok' ||
     ['invalid-phase', 'malformed-record', 'bench-error', 'invalid-probe'].some(k => failures.has(k))
   if (broken) for (const report of reports) report.inconclusive = true
   let audioPilot
@@ -308,7 +318,8 @@ function assess(entries, role) {
       if (report.failures.includes('wrong-profile') || report.failures.includes('late-resume-' + phase) ||
           slow || w.maxGapMs >= 250) {
         requirements.recovery = 'reprovado'
-      } else if (requirements.recovery === 'aprovado' && (w.incomplete || c.incomplete || !(w.durationMs >= 60000))) {
+      } else if (requirements.recovery === 'aprovado' &&
+          (recovery.exposureConfirmed === false || w.incomplete || c.incomplete || !(w.durationMs >= 60000))) {
         requirements.recovery = 'inconclusivo'
       }
     }
