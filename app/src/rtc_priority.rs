@@ -440,9 +440,10 @@ impl RoomProbe {
         };
         let mut held: u32 = room.iter().map(keep_light).sum();
         let protect = fallback_active || light_active;
+        let wants_main = |c: &Candidate| c.main && !c.prefer_light;
+        let new_direct = |c: &Candidate| c.direct && c.active.is_none() && !data_reserved;
         let admit_main = |c: &Candidate| {
-            let new_direct = c.direct && c.active.is_none() && !fallback_active && !data_reserved;
-            c.main && !c.prefer_light && (!protect || c.known_main || new_direct)
+            wants_main(c) && (!protect || c.known_main || !fallback_active && new_direct(c))
         };
         for c in room.iter_mut() {
             c.probe_block = None;
@@ -555,6 +556,11 @@ impl RoomProbe {
         for c in room.iter_mut().filter(|c| c.target.is_none() && c.light != Some(false)) {
             if spare < light_slot {
                 break;
+            }
+            // Com um principal via relay, aguardar o SPS pedido pelo Host.
+            // Entrar no leve agora imporia a espera de recuperação ao novo direto.
+            if fallback_active && new_direct(c) && wants_main(c) && !c.known_main && spare >= cap {
+                continue;
             }
             if light_active && c.light.is_none() {
                 discovery = true;
@@ -807,6 +813,39 @@ mod tests {
             RoomProbe::default().decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
             for c in room {
                 assert_eq!(c.target, Some(if c.generation == 0 { Light } else { expected }));
+            }
+        }
+    }
+
+    #[test]
+    fn new_direct_viewer_waits_for_main_sps_without_displacing_a_relay() {
+        let limits = super::super::PolicyLimits {
+            configured: 11_000,
+            common: UPLOAD_BUDGET_KBPS,
+            light_rate: 2_000,
+            min_main_for_fps: 2_000,
+        };
+        for known_main in [false, true] {
+            let relay = Candidate { light: Some(true), ..indirect(0, Main) };
+            let direct = Candidate {
+                direct: true,
+                known_main,
+                light: Some(true),
+                active: None,
+                stable: false,
+                ..indirect(1, Main)
+            };
+            let mut room = [relay, direct];
+            let plan =
+                RoomProbe::default()
+                    .decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+            assert_eq!(plan.ceilings[0], if known_main { 11_000 } else { 8_000 });
+            for c in room {
+                if c.direct {
+                    assert_eq!(c.target, known_main.then_some(Main));
+                } else {
+                    assert_eq!(c.target, Some(if known_main { Light } else { Main }));
+                }
             }
         }
     }
