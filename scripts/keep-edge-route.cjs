@@ -453,7 +453,7 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
       const results = rows.map((row, i) => {
         const prev = baseline[i];
         const elapsed = row.at - prev.at;
-        const stable = timelines[i].summarize(prev.at, row.at);
+        const stable = timelines[i].summarize(prev.at, row.at, { excludeStart: true });
         const light = i === 1 && !full;
         const frames = light ? row.decoded - prev.decoded : stable.decodedMain;
         const presented = light ? stable.presented.light : stable.presented.main;

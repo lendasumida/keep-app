@@ -149,7 +149,7 @@ test("player drops include the transition while loss accounting stays per proxy 
 
 // Exercise the actual reporting loop with two virtual page clocks. No browser,
 // media capture, UDP sockets, operator environment or wall-clock timers.
-async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, lightFps } = {}) {
+async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, lightFps, onEdge = false } = {}) {
   let now = 0, page, phase, begin = 0, drops = 0;
   const rows = [], entry = { exports: {} }, seq = [0, 0];
   const require = createRequire(import.meta.url);
@@ -171,7 +171,7 @@ async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, l
     const recovery = page && phase === "recovered";
     const lost = !page && loseA && now >= 500;
     const epoch = recovery ? 4 : 2;
-    const start = recovery ? begin + 125 + releaseDelay : 50;
+    const start = recovery ? begin + 125 + releaseDelay : onEdge ? 0 : 50;
     if (lost) push("hide", now - 50);
     if (!light && !lost && now >= start && now - 250 < start) push("show", start, epoch);
     const previousFrame = Math.floor((now - 250 - start) * 60 / 1000);
@@ -263,4 +263,13 @@ test("an incomplete native callback series cannot hide a proven low decode rate"
   assert.equal(loss.results[1].fps, 28);
   assert.ok(loss.failures.includes("incomplete-coverage"));
   assert.ok(loss.failures.includes("cadence"));
+});
+
+
+test("a frame at the reference instant is not part of the next stable cadence window", async () => {
+  const { rows } = await reportedTrial({ onEdge: true });
+  const start = rows.find(row => row.phase === "start" && row.results);
+  const first = start.results[0];
+  assert.equal(first.frames, Math.round(first.elapsed * 60 / 1000));
+  assert.equal(first.stable.presented.main, first.frames);
 });

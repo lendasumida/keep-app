@@ -401,7 +401,8 @@ async fn edge_adaptive_two_viewers() {
             let reference = sample["reference"] == true;
             assert!(
                 valid_sample(row, measured)
-                    || (reference && row["elapsed"].as_f64().unwrap() >= measured as f64),
+                    || (reference
+                        && row["elapsed"].as_f64().is_some_and(|ms| ms >= measured as f64)),
                 "amostra insuficiente {row}"
             );
         }
@@ -410,9 +411,9 @@ async fn edge_adaptive_two_viewers() {
 
 fn valid_sample(row: &Value, duration: u64) -> bool {
     let minimum = if row["height"] == 1080 { 57.0 } else { 28.5 };
-    row["elapsed"].as_f64().unwrap() >= duration as f64
+    row["elapsed"].as_f64().is_some_and(|ms| ms >= duration as f64)
         && (duration < 60000
-            || (row["fps"].as_f64().unwrap() >= minimum
+            || (row["fps"].as_f64().is_some_and(|rate| rate >= minimum)
                 && row["presentedFps"].as_f64().is_some_and(|rate| rate >= minimum)))
 }
 
@@ -483,4 +484,6 @@ fn edge_window_requires_both_viewers_to_complete_the_requested_duration() {
     b["fps"] = json!(28);
     assert!(!valid_sample(&b, 60000));
     assert!(valid_sample(&b, 3000));
+    b["fps"] = Value::Null;
+    assert!(!valid_sample(&b, 60000));
 }
