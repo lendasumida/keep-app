@@ -11,6 +11,202 @@ const fullMinute = (a,b) => b-a >= 60_000
 const continuous = (a,b) => b > a && b-a <= 2000
 const audioFields=['statsMs','packetsLost','totalSamplesReceived','concealedSamples']
 
+// Uma entrada por tentativa, inclusive null quando não houve retorno.
+export function trialSummary(values) {
+  const sorted=values.filter(time).sort((a,b)=>a-b)
+  const n=sorted.length,mid=Math.floor(n/2)
+  return {count:n,failed:values.length-n,
+    median:n ? n%2 ? sorted[mid] : (sorted[mid-1]+sorted[mid])/2 : null,
+    p95:sorted[Math.ceil(.95*n)-1]??null,max:sorted.at(-1)??null}
+}
+
+const verdict=(failed,complete)=>failed?'reprovado':complete?'aprovado':'inconclusivo'
+
+export function withinSyncLimits(summary,checkAmplitude=true) {
+  return summary.p95Ms<=100 && summary.maxMs<=200 && summary.driftMs<=50 &&
+    (!checkAmplitude || summary.amplitudeMs<=50)
+}
+
+// Intervalos [início,fim) de amostras por canal na linha do tempo de saída.
+// Não converter pacotes, amplitude ou silêncio intencional em lacunas. O
+// observador precisa ter acompanhado a reprodução inclusive durante as pausas.
+export function audioPlayout({sampleRate,boundaries,spans,weak=[],complete,packetsLost,concealedSamples,
+  continuityPilot:pilot}={}) {
+  // Um piloto introduzido após a captura encobre interrupções anteriores
+  // à mistura. Atestar a origem separadamente da medição das amostras.
+  const continuityPilot=pilot==='source'?'source':null
+  const unknown={verdict:'inconclusivo',continuityPilot,maxGapMs:null,gaps:null,windows:[]}
+  if (complete!==true || !count(sampleRate) || !sampleRate ||
+      !Array.isArray(boundaries) || boundaries.length!==4 || ![...boundaries].every(count) ||
+      boundaries.some((n,i)=>i && n<=boundaries[i-1]) || !Array.isArray(spans) || !Array.isArray(weak)) return unknown
+  let weakEnd=0
+  for (const range of weak) {
+    if (!Array.isArray(range) || range.length!==3 || ![...range].every(count) ||
+        range[0]<weakEnd || range[1]<=range[0] || !range[2]) return unknown
+    weakEnd=range[1]
+  }
+  const start=boundaries[0],end=boundaries[3]
+  const windows=boundaries.slice(1).map((until,i)=>({
+    durationMs:1000*(until-boundaries[i])/sampleRate,gapSamples:0,uncertainAudio:false
+  }))
+  let previous=0,last=start,gaps=0,gapSamples=0,maxGapSamples=0,weakIndex=0,failed=false
+  function gap(until) {
+    if (until<=last) return
+    gaps++
+    gapSamples+=until-last
+    maxGapSamples=Math.max(maxGapSamples,until-last)
+    // Resíduo medido por RMS pode deslocar cada borda em até um bloco
+    // menos uma amostra. Silêncio digital contínuo tem bordas exatas.
+    let margin=0,zeroStart=last,zeros=0
+    while (weakIndex<weak.length && weak[weakIndex][1]<=last) weakIndex++
+    for (let i=weakIndex;i<weak.length && weak[i][0]<until;i++) {
+      const [from,to,size]=weak[i]
+      margin=Math.max(margin,2*(size-1))
+      zeros=Math.max(zeros,from-zeroStart)
+      zeroStart=to
+    }
+    const proven=10*Math.max(zeros,until-zeroStart,until-last-margin)>=sampleRate
+    const uncertain=!proven && 10*(until-last+margin)>=sampleRate
+    if (proven) failed=true
+    for (const [i,w] of windows.entries()) {
+      const overlap=Math.max(0,Math.min(until,boundaries[i+1])-Math.max(last,boundaries[i]))
+      w.gapSamples+=overlap
+      if (overlap && uncertain) w.uncertainAudio=true
+    }
+  }
+  for (const span of spans) {
+    if (!Array.isArray(span) || span.length!==2 || !count(span[0]) || !count(span[1]) ||
+        span[0]<previous || span[1]<=span[0]) return unknown
+    previous=span[1]
+    if (span[1]<=start || span[0]>=end) continue
+    gap(span[0])
+    last=Math.min(end,span[1])
+  }
+  gap(end)
+  const covered=continuityPilot==='source' && windows.every(w=>w.durationMs>=60000) &&
+    Number.isSafeInteger(packetsLost) && count(concealedSamples)
+  const uncertainAudio=windows.some(w=>w.uncertainAudio)
+  return {verdict:verdict(failed,covered && !uncertainAudio),uncertainAudio,continuityPilot,windows,sampleRate,
+    gaps,gapSamples,playedSamples:end-start-gapSamples,maxGapSamples,maxGapMs:1000*maxGapSamples/sampleRate,
+    packetsLost,concealedSamples}
+}
+
+const minutes=windows=>Array.isArray(windows) && windows.length===3 &&
+  [...windows].every(w=>time(w?.durationMs) && w.durationMs>=60000)
+
+function validPlayback(audio) {
+  const {sampleRate,windows,gaps,gapSamples,playedSamples,maxGapSamples,maxGapMs}=audio??{}
+  if (!minutes(windows) || audio.uncertainAudio!==false || !Number.isSafeInteger(audio.packetsLost) ||
+      ![sampleRate,gaps,gapSamples,playedSamples,maxGapSamples,audio.concealedSamples].every(count) ||
+      !sampleRate || !playedSamples || maxGapMs!==1000*maxGapSamples/sampleRate) return false
+  let total=0,missing=0
+  for (const w of windows) {
+    const samples=Math.round(w.durationMs*sampleRate/1000)
+    if (w.uncertainAudio!==false || !count(samples) || w.durationMs!==1000*samples/sampleRate ||
+        !count(w.gapSamples) || w.gapSamples>samples) return false
+    total+=samples
+    missing+=w.gapSamples
+  }
+  if (!count(total) || missing!==gapSamples || total!==playedSamples+gapSamples) return false
+  if (!gaps) return !maxGapSamples && !gapSamples
+  return maxGapSamples>0 && maxGapSamples+gaps-1<=gapSamples && gapSamples<=gaps*maxGapSamples
+}
+
+function validDeviation(d) {
+  const {minOffsetMs:low,maxOffsetMs:high,firstMs,lastMs}=d
+  return [low,high,firstMs,lastMs].every(Number.isFinite) && low<=firstMs && firstMs<=high &&
+    low<=lastMs && lastMs<=high && time(d.p95Ms) && d.p95Ms<=d.maxMs &&
+    d.maxMs===Math.max(Math.abs(low),Math.abs(high)) && d.amplitudeMs===high-low &&
+    d.driftMs===Math.abs(lastMs-firstMs)
+}
+
+// Ao reler um relatório JSON, um rótulo de aprovação desacompanhado das
+// medições necessárias não constitui evidência.
+function mediaVerdicts(audio,sync,diagnostics) {
+  const edge=diagnostics!==undefined
+  const receiver=!edge || (diagnostics?.continuityPilot==='source' && diagnostics.output==='none' &&
+    diagnostics.failure===null && diagnostics.physicalOutputVerified===false)
+  const steady=receiver && (!edge || (diagnostics.clockFailure===null &&
+    time(diagnostics.maxClockSkewMs) && diagnostics.maxClockSkewMs<100))
+  const sourcePilot=steady && audio?.continuityPilot==='source' && (!edge ||
+    (count(diagnostics.inputFrames) && diagnostics.inputFrames>=audio.playedSamples))
+  const timed=steady && (!edge || (diagnostics.outputClock==='estimated' && diagnostics.stampFailure===null &&
+    time(diagnostics.maxStampSkewMs) && diagnostics.maxStampSkewMs<100))
+  const common=receiver && (!edge || (diagnostics.captureClockValid===true && diagnostics.clocksBracketed===true &&
+    time(diagnostics.clockUncertaintyMs) && count(diagnostics.maxCaptureGapUs) && diagnostics.maxCaptureGapUs<250000))
+  const interruption=time(audio?.maxGapMs) && audio.maxGapMs>=100 ||
+    count(audio?.sampleRate) && audio.sampleRate>0 && count(audio.maxGapSamples) &&
+    audio.maxGapSamples*10>=audio.sampleRate
+  const planned=minutes(sync?.windows) && count(sync.expected) && sync.expected>=180 &&
+    sync.windows.every(w=>count(w.expected) && w.expected>0) &&
+    sync.windows.reduce((n,w)=>n+w.expected,0)===sync.expected
+  const visual=planned && [sync.missingVideo,sync.unseen,sync.outside,sync.irregular].every(n=>n===0)
+  const paired=visual && sync.status==='aprovada' && sync.pairs===sync.expected &&
+    [sync.missingAudio,sync.absent,sync.duplicates,sync.untimed,sync.audioOutside,sync.unmatched].every(n=>n===0) &&
+    validDeviation(sync) && sync.windows.every(w=>w.pairs===w.expected && validDeviation(w)) &&
+    sync.firstMs===sync.windows[0].firstMs && sync.lastMs===sync.windows[2].lastMs &&
+    sync.minOffsetMs===Math.min(...sync.windows.map(w=>w.minOffsetMs)) &&
+    sync.maxOffsetMs===Math.max(...sync.windows.map(w=>w.maxOffsetMs))
+  const exceeded=sync?.verdict==='aprovado' && [sync.p95Ms,sync.maxMs,sync.driftMs,sync.amplitudeMs].every(time) &&
+    !withinSyncLimits(sync)
+  const capture=sync?.capture
+  const captured=visual && sync.captureGaps===0 && capture?.count===sync.expected && capture.failed===0 &&
+    [capture.median,capture.p95,capture.max].every(time) && capture.median<=capture.p95 && capture.p95<=capture.max
+  return {
+    audio:verdict(audio?.verdict==='reprovado' || (interruption && audio?.uncertainAudio!==true),
+      sourcePilot && validPlayback(audio) && audio.verdict==='aprovado'),
+    sync:verdict(sync?.verdict==='reprovado' || exceeded,timed && paired && sync.verdict==='aprovado'),
+    capture:verdict(false,common && captured && capture.verdict==='aprovado')
+  }
+}
+
+function imageCoverage(w) {
+  return count(w.distinctFrames) && count(w.repeats) && w.regressions===0 && w.unreadable===0 &&
+    w.distinctFps===1000*w.distinctFrames/w.durationMs &&
+    w.transportFps===1000*(w.distinctFrames+w.repeats)/w.durationMs && w.presentedFps===w.distinctFps &&
+    time(w.transportMaxGapMs) && time(w.distinctMaxGapMs) &&
+    w.maxGapMs===Math.max(w.transportMaxGapMs,w.distinctMaxGapMs)
+}
+
+// Uma chamada por versão, cenário, receptor e perfil. maxGapMs no topo inclui
+// transições e cauda fora das janelas estáveis. Usar taxas sem arredondar.
+// Os picos de reserva são de vídeo em kbps. Registrar zero para uma via
+// comprovadamente inativa, nunca para um contador que não foi observado.
+export function continuityVerdict(evidence={}) {
+  const {version,scenario,profile,maxGapMs,incomplete,reservedKbps,relayKbps,vpsKbps}=evidence
+  const windows=Array.isArray(evidence.windows)?Array.from(evidence.windows):[]
+  const optical=evidence.diagnostics!==undefined || windows.some(w=>w?.distinctFps!==undefined)
+  const covered=minutes(windows) && windows.every(w=>w.incomplete===false && (!optical || imageCoverage(w)))
+  const floor=profile==='light'?28.5:profile==='main'?57:null
+  const rates=windows.flatMap(w=>optical?[w?.decodedFps,w?.presentedFps,w?.distinctFps,w?.transportFps]:
+    [w?.decodedFps,w?.presentedFps])
+  const gaps=[maxGapMs,...windows.map(w=>w?.maxGapMs)]
+  if (optical) {
+    gaps.push(evidence.transportMaxGapMs,evidence.distinctMaxGapMs)
+    for (const w of windows) gaps.push(w?.transportMaxGapMs,w?.distinctMaxGapMs)
+  }
+  const limits=[[reservedKbps,50000],[relayKbps,8000],[vpsKbps,15000]]
+  const requirements={
+    cadence:verdict(floor!==null && rates.some(n=>time(n) && n<floor),
+      covered && floor!==null && rates.every(time)),
+    continuity:verdict(gaps.some(n=>time(n) && n>=250),
+      covered && incomplete===false && gaps.every(time)),
+    budget:verdict(limits.some(([n,max])=>time(n) && n>max),limits.every(([n])=>time(n))),
+    ...mediaVerdicts(evidence.audio,evidence.sync,evidence.diagnostics)
+  }
+  if ('flashFrames' in evidence || (scenario==='limitedJoin' && profile==='light'))
+    requirements.flash=verdict(count(evidence.flashFrames) && evidence.flashFrames>0,count(evidence.flashFrames))
+  const release=evidence.released===true || scenario==='release' || scenario==='auto'
+  if ('recovery' in evidence || (release && evidence.role!=='A')) {
+    const {resumeMs,sustainedMs,complete}=evidence.recovery??{}
+    const measured=complete===true && (resumeMs===null || (time(resumeMs) && time(sustainedMs)))
+    requirements.recovery=verdict(measured && (resumeMs===null || resumeMs>30000 || sustainedMs<60000),measured)
+  }
+  const states=Object.values(requirements)
+  return {version,scenario,profile,requirements,
+    verdict:verdict(states.includes('reprovado'),version && scenario && states.every(s=>s==='aprovado'))}
+}
+
 // Opus sem DTX: cada pacote cobre 20 ms. Conferir também amostras úteis
 // (excluir PLC) e perdas nas duas vias de vídeo.
 // O relógio RTP de áudio só é comparado com ele próprio.

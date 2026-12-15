@@ -350,6 +350,17 @@ struct AudioCapture {
 
 impl AudioCapture {
     fn start(selection: SharedSelection) -> Result<Self> {
+        Self::start_from(
+            selection,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn start_from(
+        selection: SharedSelection,
+        #[cfg(test)] fixed: Option<(u32, &crate::audio::capture::Capture)>,
+    ) -> Result<Self> {
         let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE);
         let mut opus = OpusEncoder::new()?;
         let audio_probe = Diagnostics::requested().then(|| Arc::new(AudioProbe::new()));
@@ -357,7 +368,7 @@ impl AudioCapture {
         let faults = audio_faults.clone();
         let producer = audio_probe.clone();
         let mut next_audio = Duration::ZERO;
-        let audio = AudioEngine::start_monitored(selection, audio_probe.clone(), move |samples| {
+        let encode = move |samples: &[f32]| {
             // O tempo de mídia avança mesmo quando o encode ou a fila falham.
             let captured_at = next_audio;
             next_audio += FRAME_DURATION;
@@ -378,9 +389,31 @@ impl AudioCapture {
                     p.observe(stage, Duration::ZERO, result.is_err());
                 }
             }
-        })?;
+        };
+        let audio = AudioEngine::start_monitored(
+            selection,
+            audio_probe.clone(),
+            #[cfg(test)]
+            fixed,
+            encode,
+        )?;
         Ok(Self { audio, audio_rx, audio_probe, audio_faults })
     }
+}
+
+#[cfg(test)]
+type TestAudioRx = mpsc::Receiver<(Vec<u8>, Duration, Instant)>;
+
+#[cfg(test)]
+pub(crate) fn dispatch_test_process(
+    host: &mut crate::rtc::Host,
+    pid: u32,
+    capture: &crate::audio::capture::Capture,
+) -> Result<(AudioEngine, TestAudioRx)> {
+    let AudioCapture { audio, audio_rx, audio_probe, audio_faults } =
+        AudioCapture::start_from(SharedSelection::default(), Some((pid, capture)))?;
+    host.set_audio_monitor(audio_probe, audio_faults);
+    Ok((audio, audio_rx))
 }
 
 impl Session {

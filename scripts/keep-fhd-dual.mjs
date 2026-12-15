@@ -363,8 +363,9 @@ export function lightMeter(progress) {
     return windows.length
   }
   function sync(markers,pulses,invalid,references) {
-    return syncResult({markers,pulses,remote:!!progress,references,drawings:visual.drawings(markers),invalid:invalid || windows.length!==3,
-      start:windows[0]?.[0].observedMs,end:windows.at(-1)?.at(-1).observedMs})
+    const boundaries=[...windows.map(w=>w[0].observedMs),windows.at(-1)?.at(-1).observedMs]
+    return syncResult({markers,pulses,references,drawings:visual.drawings(markers),invalid:invalid || windows.length!==3,
+      start:boundaries[0],end:boundaries.at(-1),boundaries})
   }
   function result() {
     return {fhd:qualifyLightRun(windows,!!progress),diagnostics:progress?{...counts}:{callbacks:counts.callbacks}}

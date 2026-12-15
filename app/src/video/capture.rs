@@ -41,6 +41,13 @@ use super::{
 };
 use crate::config::MonitorCapture;
 
+/// A validação da bancada consulta exclusivamente o filho já criado.
+#[cfg(test)]
+pub(crate) trait ReservedWindow: Send + Sync {
+    fn permits(&self, source: SourceId) -> bool;
+    fn picture(&self, gpu: &Gpu, picture: &Picture, ticks_100ns: i64) -> Result<()>;
+}
+
 fn verified_item<T>(
     expected: Option<&Source>,
     is_current: impl Fn(&Source) -> bool,
@@ -69,6 +76,11 @@ pub struct Picture {
 }
 
 impl Picture {
+    #[cfg(test)]
+    pub(super) fn capture_ticks(&self) -> Result<i64> {
+        Ok(self._frame.as_ref().context("quadro sem origem WGC")?.0.SystemRelativeTime()?.Duration)
+    }
+
     pub(super) fn desktop(texture: ID3D11Texture2D, (width, height): (u32, u32)) -> Self {
         Self { texture, width, height, _frame: None }
     }
@@ -167,6 +179,17 @@ pub(super) fn rebuild_method(configured: MonitorCapture, was_desktop: bool) -> M
 }
 
 impl Grabber {
+    #[cfg(test)]
+    pub(super) fn open_reserved(
+        gpu: &Gpu,
+        source: SourceId,
+        guard: Arc<dyn ReservedWindow>,
+    ) -> Result<Self> {
+        ensure!(matches!(source, SourceId::Window(_)) && guard.permits(source));
+        // Sem Source::is_current, que listaria títulos de outras janelas.
+        Ok(Self::Screen(Box::new(ScreenCapture::new(gpu, source, None, Some(guard))?)))
+    }
+
     pub fn open(gpu: &Gpu, source: SourceId) -> Result<Self> {
         Self::open_verified(gpu, source, None, MonitorCapture::Standard)
     }
@@ -188,7 +211,13 @@ impl Grabber {
                     SourceId::TestPattern => Self::Test(TestPattern::new(gpu)?),
                     #[cfg(test)]
                     SourceId::FhdPattern => Self::Fhd(FhdPattern::new(gpu)?),
-                    other => Self::Screen(Box::new(ScreenCapture::new(gpu, other, expected)?)),
+                    other => Self::Screen(Box::new(ScreenCapture::new(
+                        gpu,
+                        other,
+                        expected,
+                        #[cfg(test)]
+                        None,
+                    )?)),
                 })
             },
         )
@@ -331,6 +360,8 @@ struct CaptureTarget {
     item: GraphicsCaptureItem,
     closed: Arc<AtomicBool>,
     subscription: i64,
+    #[cfg(test)]
+    reserved: Option<(SourceId, Arc<dyn ReservedWindow>)>,
 }
 
 impl Drop for CaptureTarget {
@@ -340,7 +371,12 @@ impl Drop for CaptureTarget {
 }
 
 impl ScreenCapture {
-    fn new(gpu: &Gpu, source: SourceId, expected: Option<&Source>) -> Result<Self> {
+    fn new(
+        gpu: &Gpu,
+        source: SourceId,
+        expected: Option<&Source>,
+        #[cfg(test)] reserved: Option<Arc<dyn ReservedWindow>>,
+    ) -> Result<Self> {
         ensure!(
             expected.is_none_or(|expected| expected.id == source),
             "fonte de captura incorreta"
@@ -366,7 +402,13 @@ impl ScreenCapture {
                 signal.store(true, Ordering::Release);
                 Ok(())
             }))?;
-            Ok(Rc::new(CaptureTarget { item, closed, subscription }))
+            Ok(Rc::new(CaptureTarget {
+                item,
+                closed,
+                subscription,
+                #[cfg(test)]
+                reserved: reserved.map(|guard| (source, guard)),
+            }))
         })?;
         Self::from_target(gpu, target)
     }
@@ -385,11 +427,23 @@ impl ScreenCapture {
         )?;
         let session = pool.CreateCaptureSession(&target.item)?;
         // Opcionais: versões antigas do Windows não têm essas opções.
-        if let Err(error) = session.SetIsCursorCaptureEnabled(true) {
+        let cursor = true;
+        #[cfg(test)]
+        let cursor = cursor && target.reserved.is_none();
+        if let Err(error) = session.SetIsCursorCaptureEnabled(cursor) {
+            #[cfg(test)]
+            if !cursor {
+                return Err(error.into());
+            }
             log::debug!("a captura padrão não aceitou a opção de cursor: {error}");
         }
         if let Err(error) = session.SetIsBorderRequired(false) {
             log::debug!("a captura padrão não aceitou a opção de borda: {error}");
+        }
+        #[cfg(test)]
+        if let Some((source, guard)) = &target.reserved {
+            ensure!(guard.permits(*source) && !session.IsCursorCaptureEnabled()?);
+            ensure!(size.Width == 1920 && size.Height == 1080);
         }
         session.StartCapture()?;
         Ok(Self { target, device, pool, session, size, resized: false })

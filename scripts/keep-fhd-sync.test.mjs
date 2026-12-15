@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as lab from './keep-fhd-sync.mjs'
+import {audioPlayout,continuityVerdict} from './keep-fhd-metrics.mjs'
 
 const hostIce={candidate:'candidate:1 1 UDP 1 127.0.0.1 56321 typ host'}
 const answer={type:'answer',sdp:'v=0'}
@@ -510,6 +511,26 @@ test('relógio: sem base inicial ou leitura final não relata duração desatual
   }
 })
 
+test('relógio da bancada detecta saltos de 100 ms entre leituras mesmo com desvios de sinais opostos',()=>{
+  for (const delay of [99,100,150]) {
+    const clock=lab.probeClock({gapLimitMs:100})
+    const sample=(ms,currentTime)=>clock.sample(ms,{currentTime,state:'running'})
+    assert.equal(sample(1000,0),true)
+    assert.equal(sample(1200,.25),true)
+    assert.equal(sample(1450+delay,.5),delay<100)
+    assert.equal(clock.report.maxSkewMs,delay)
+    assert.equal(sample(1750,.75),delay<100)
+    assert.equal(clock.report.failure,delay<100?null:'skew')
+  }
+})
+
+test('carimbo de saída precisa ser recente nos dois relógios com o limite da bancada',()=>{
+  const stamp={contextTime:3,performanceTime:6000}
+  assert.equal(lab.sampleTime(3.099,stamp,6099,100),6099)
+  assert.equal(lab.sampleTime(3.1,stamp,6099,100),null)
+  assert.equal(lab.sampleTime(3,stamp,6100,100),null)
+})
+
 function syncFixture() {
   const markers=[], drawings=new Map(), pulses=[]
   for (let i=0;i<180;i++) {
@@ -521,10 +542,194 @@ function syncFixture() {
   return {markers,drawings,pulses,start:0,end:181000,references:[1,180]}
 }
 
+function acceptance() {
+  return {...syncFixture(),references:[[1,60],[61,120],[121,180]],boundaries:[0,60500,120500,181000],
+    captureGaps:0}
+}
+
+test('origem fixa três intervalos de IDs consecutivos antes da recepção',()=>{
+  const references=lab.sourceReferences?.(31,[60,61,60])
+  assert.deepEqual(references,[[31,90],[91,151],[152,211]])
+  assert.throws(()=>{references[0][1]=88})
+  assert.throws(()=>lab.sourceReferences(1,[60,60,59]))
+  assert.throws(()=>lab.sourceReferences(333,[60,60,60]))
+  assert.throws(()=>lab.sourceReferences(1,[60,120]))
+})
+
+test('sincronismo local exige origem e três minutos completos, rejeitando cobertura de 179/180 e 180/181',()=>{
+  const f=acceptance()
+  const ok=lab.syncResult(f)
+  assert.deepEqual([ok.status,ok.verdict,ok.pairs,ok.expected],['aprovada','aprovado',180,180])
+  for (const references of [null,undefined,[],[[1,60],[60,120],[121,180]],[[1,60],[62,120],[121,180]]])
+    assert.equal(lab.syncResult({...f,references}).status,'inconclusiva')
+  for (const boundaries of [null,undefined,[0,59999,120500,181000],[0,61000,120500,181000],[0,61000,121000]])
+    assert.equal(lab.syncResult({...f,boundaries}).verdict,'inconclusivo')
+  const missing=lab.syncResult({...f,markers:f.markers.slice(1),pulses:f.pulses.slice(1)})
+  assert.deepEqual([missing.pairs,missing.expected,missing.verdict],[179,180,'inconclusivo'])
+  assert.deepEqual([missing.firstMs,missing.lastMs,missing.driftMs,missing.windows[0].driftMs],
+    [null,40,null,null])
+  const extra=lab.syncResult({...f,references:[[1,60],[61,120],[121,181]]})
+  assert.deepEqual([extra.pairs,extra.expected,extra.verdict],[180,181,'inconclusivo'])
+  assert.deepEqual([extra.firstMs,extra.lastMs,extra.driftMs],[40,null,null])
+})
+
+test('duração insuficiente aparece por janela sem fabricar cobertura',()=>{
+  const result=lab.syncResult({...acceptance(),boundaries:[0,60500,120499,181000]})
+  assert.equal(result.verdict,'inconclusivo')
+  assert.deepEqual(result.windows.map(w=>w.durationMs),[60500,59999,60501])
+})
+
+test('marcador extra no meio da medição não pode ser descartado como aquecimento',()=>{
+  const f=acceptance()
+  f.markers.push({id:350,ptsUs:500000000,at:80500})
+  f.pulses.push({id:350,ms:80520})
+  f.drawings.set(500000000,80505)
+  const result=lab.syncResult(f)
+  assert.equal(result.verdict,'inconclusivo')
+  assert.equal(result.expected,180)
+})
+
+test('IDs fora do plano local não legitimam pulsos nas bordas ou dentro do intervalo',()=>{
+  for (const at of [0,100,180990,-200]) {
+    const f=acceptance()
+    f.markers.push({id:201,at,ptsUs:3000000000})
+    f.pulses.push({id:201,ms:90000})
+    const r=lab.syncResult(f)
+    assert.deepEqual([r.verdict,r.unmatched,r.irregular],['inconclusivo',1,at<0?0:1])
+  }
+})
+
+test('um ID local inequívoco apresentado 400 ms tarde é medido e reprova',()=>{
+  const f=acceptance(),m=f.markers[59]
+  f.drawings.set(m.ptsUs,m.at+400)
+  const r=lab.syncResult(f)
+  assert.deepEqual([r.pairs,r.outside,r.maxMs,r.verdict],[180,0,345,'reprovado'])
+  f.drawings.set(m.ptsUs,m.at+600)
+  const later=lab.syncResult(f)
+  assert.deepEqual([later.pairs,later.windows[0].maxMs,later.verdict],[180,545,'reprovado'])
+})
+
+test('ID, PTS ou pulso duplicado, inválido ou fora do período não viram par válido',()=>{
+  for (const mutate of [
+    f=>f.markers.push({...f.markers[2]}),
+    f=>{f.markers[2].id=f.markers[1].id},
+    f=>{f.markers[2].ptsUs=f.markers[1].ptsUs},
+    f=>{f.markers[2].at=null},
+    f=>{f.markers[2].ptsUs=-1},
+    f=>{f.markers[2]=null},
+    f=>f.pulses.push({...f.pulses[2]}),
+    f=>{f.pulses[2].ms=NaN},
+    f=>{f.pulses[2].ms=-1},
+    f=>{f.pulses[2].id=null}
+  ]) {
+    const f=acceptance()
+    mutate(f)
+    const result=lab.syncResult(f)
+    assert.equal(result.verdict,'inconclusivo')
+    assert.ok(result.pairs<180)
+  }
+})
+
+test('desvios em ordem temporal, inversão entre pontas e amplitude por janela',()=>{
+  const f=acceptance()
+  f.pulses[0].ms+=10
+  f.pulses[75].ms-=80
+  f.pulses.reverse()
+  f.markers.reverse()
+  const result=lab.syncResult(f)
+  assert.deepEqual([result.firstMs,result.lastMs,result.driftMs,result.amplitudeMs],[50,40,10,90])
+  assert.deepEqual(result.windows.map(w=>[w.pairs,w.minOffsetMs,w.maxOffsetMs,w.amplitudeMs]),
+    [[60,40,50,10],[60,-40,40,80],[60,40,40,0]])
+  assert.equal(result.verdict,'reprovado')
+  assert.doesNotMatch(JSON.stringify(result),/ptsUs|captureMs|observedMs|markers|pulses/)
+})
+
+test('IDs consecutivos não podem ocupar o mesmo instante nem inverter a ordem temporal',()=>{
+  for (const delay of [1000,1100]) for (const channel of ['audio','video','both']) {
+    const f=acceptance(),m=f.markers[20]
+    if (channel!=='video') f.pulses[20].ms+=delay
+    if (channel!=='audio') f.drawings.set(m.ptsUs,m.at+15+delay)
+    const r=lab.syncResult(f)
+    assert.equal(r.verdict,'inconclusivo',channel)
+    assert.ok(r.pairs<180)
+  }
+})
+
+test('p95 de erros absolutos usa o posto superior e os limites inclusivos',()=>{
+  const f=acceptance()
+  for (const [i,p] of f.pulses.entries()) p.ms=f.drawings.get(f.markers[i].ptsUs)-(i>=171?150:100)
+  const ok=lab.syncResult(f)
+  assert.deepEqual([ok.p95Ms,ok.maxMs,ok.driftMs,ok.amplitudeMs,ok.verdict],[100,150,50,50,'aprovado'])
+  f.pulses[170].ms-=1
+  const slow=lab.syncResult(f)
+  assert.deepEqual([slow.p95Ms,slow.verdict],[101,'reprovado'])
+})
+
+test('captura até desenho exige relógio comum e todas as amostras, sem usar ACK ou aviso',()=>{
+  const f=acceptance()
+  for (const marker of f.markers) marker.captureMs=marker.at-100
+  f.markers[45].captureMs-=30
+  for (const captureClock of ['shared','external']) {
+    const {capture}=lab.syncResult({...f,captureClock})
+    assert.deepEqual(capture,{verdict:'aprovado',count:180,failed:0,median:115,p95:115,max:145})
+  }
+  for (const captureClock of [null,'ack','arrival'])
+    assert.equal(lab.syncResult({...f,captureClock}).capture.verdict,'inconclusivo')
+  for (const captureGaps of [undefined,null,1,-1])
+    assert.equal(lab.syncResult({...f,captureClock:'shared',captureGaps}).capture.verdict,'inconclusivo')
+  f.markers[4].captureMs=f.markers[4].at+16
+  assert.equal(lab.syncResult({...f,captureClock:'shared'}).capture.verdict,'inconclusivo')
+  delete f.markers[4].captureMs
+  const missing=lab.syncResult({...f,captureClock:'shared'}).capture
+  assert.deepEqual([missing.count,missing.failed,missing.verdict],[179,1,'inconclusivo'])
+})
+
+test('veredito integra três janelas, reprodução e sincronismo sem promover diagnóstico parcial',()=>{
+  const f=acceptance()
+  const windows=[60500,60000,60500].map(durationMs=>({durationMs,
+    decodedFps:57,presentedFps:57,maxGapMs:200,incomplete:false}))
+  const audio=audioPlayout({continuityPilot:'source',sampleRate:48000,boundaries:[0,2904000,5784000,8688000],
+    spans:[[0,8688000]],complete:true,packetsLost:0,concealedSamples:0})
+  const evidence={version:'local',scenario:'start',profile:'main',windows,maxGapMs:212,incomplete:false,
+    reservedKbps:44000,relayKbps:0,vpsKbps:0,audio}
+  const qualify=()=>continuityVerdict({...evidence,sync:lab.syncResult(f)})
+  assert.equal(qualify().requirements.sync,'aprovado')
+  assert.equal(qualify().verdict,'inconclusivo')
+  f.captureClock='shared'
+  for (const m of f.markers) m.captureMs=m.at-15
+  assert.equal(qualify().verdict,'aprovado')
+  const complete={...evidence,sync:lab.syncResult(f)}
+  for (const field of ['missingVideo','missingAudio','absent','duplicates','untimed','unseen',
+    'outside','audioOutside','irregular','unmatched']) {
+    for (const value of [undefined,field==='irregular'?6:5])
+      assert.equal(continuityVerdict({...complete,sync:{...complete.sync,[field]:value}}).requirements.sync,
+        'inconclusivo',field)
+  }
+  for (const captureGaps of [undefined,1])
+    assert.equal(continuityVerdict({...complete,sync:{...complete.sync,captureGaps}}).requirements.capture,
+      'inconclusivo')
+  const broken=structuredClone(complete)
+  broken.sync.windows[0].maxMs=300
+  assert.notEqual(continuityVerdict(broken).verdict,'aprovado')
+  const labels={verdict:'aprovado'}
+  for (const change of [
+    {audio:{...audio,continuityPilot:'post-capture'}},{diagnostics:{continuityPilot:'post-capture'}},
+    {audio:labels},{sync:{...labels,capture:labels}},{sync:{...complete.sync,capture:labels}},
+    {sync:{...complete.sync,pairs:179}},{sync:{...complete.sync,windows:[]}},
+    {version:null},{scenario:''},{scenario:'limitedJoin',profile:'light'}
+  ]) assert.equal(continuityVerdict({...complete,...change}).verdict,'inconclusivo')
+  assert.equal(continuityVerdict({...complete,audio:{...audio,maxGapMs:100}}).verdict,'reprovado')
+  assert.equal(continuityVerdict({...complete,sync:{...complete.sync,maxMs:201}}).verdict,'reprovado')
+  f.pulses[40].ms+=210
+  assert.equal(qualify().verdict,'reprovado')
+  f.pulses.splice(40,1)
+  assert.equal(qualify().verdict,'inconclusivo')
+})
+
 test('T9 sincronismo: 179 pares íntegros são insuficientes; perder um de 181 não aprova',()=>{
   const f=syncFixture()
   const short={...f,end:180000,references:[1,179]}
-  assert.equal(lab.syncResult(short).status,'aprovada')
+  assert.equal(lab.syncResult(short).status,'inconclusiva')
   assert.equal(lab.syncResult({...short,remote:true}).status,'inconclusiva')
   assert.equal(lab.syncResult({...f,remote:true}).status,'aprovada')
   f.markers.push({id:181,at:181000,ptsUs:181000000})
@@ -656,7 +861,6 @@ test('um ciclo inteiro de atraso vindo do aquecimento não vale como sincronismo
 
 test('só a identidade sonora associa o pulso: ordem livre, ciclo de atraso, duplicata e troca',()=>{
   const f=syncFixture()
-  f.start=30000
   f.pulses.reverse()
   assert.equal(lab.syncResult(f).status,'aprovada')
   const late=lab.syncResult({...f,pulses:f.pulses.map(p=>({...p,ms:p.ms+1000}))})
@@ -758,6 +962,20 @@ test('PTS WebCodecs e instante do desenho efetivo, mesmo com rAF retroativo e RT
   assert.deepEqual(fhd.windows.map(w=>w.decoded),[3600,3600,3600])
   assert.equal(diagnostics.received,12660)
   assert.equal(diagnostics.presented,12660)
+})
+
+test('coletor usa as janelas observadas e não deixa o segundo desenho substituir o primeiro',()=>{
+  const m=measure(),markers=[],pulses=[]
+  for (let i=0;i<180;i++) {
+    const at=31000+i*1000
+    markers.push({at,ptsUs:at*1000,id:i+1})
+    pulses.push({ms:at+50,id:i+1})
+  }
+  const result=()=>m.sync(markers,pulses,false,lab.sourceReferences(1))
+  assert.equal(result().verdict,'aprovado')
+  m.event({type:'presented',ptsUs:31000000,epoch:2,width:1920,height:1080},31002)
+  assert.equal(result().verdict,'inconclusivo')
+  assert.equal(result().pairs,179)
 })
 
 test('fonte a 60 não substitui saída lenta, apresentação, dimensão real, áudio ou visibilidade',()=>{

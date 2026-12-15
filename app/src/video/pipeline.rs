@@ -105,6 +105,8 @@ pub struct VideoFrame {
 #[derive(Default)]
 pub(crate) struct LightControl {
     #[cfg(test)]
+    pub(crate) reserved: Option<Arc<dyn super::capture::ReservedWindow>>,
+    #[cfg(test)]
     pub(crate) pattern_paced: bool,
     #[cfg(test)]
     pub(crate) published: AtomicU64,
@@ -1077,12 +1079,15 @@ fn run(
     let mut on_air = lock(&control.choice).clone();
     let mut recovery = Recovery::default();
     let mut device_recovery = DeviceRecovery::default();
-    let grabber = Grabber::open_verified(
-        &gpu,
-        on_air.source,
-        on_air.expected.as_ref(),
-        settings.monitor_capture,
-    )?;
+    let open = Grabber::open_verified;
+    #[cfg(test)]
+    let reserved = light.as_ref().and_then(|(light, _)| light.reserved.clone());
+    #[cfg(test)]
+    let open = |gpu: &Gpu, source, expected: Option<&Source>, method| match &reserved {
+        Some(guard) => Grabber::open_reserved(gpu, source, guard.clone()),
+        None => open(gpu, source, expected, method),
+    };
+    let grabber = open(&gpu, on_air.source, on_air.expected.as_ref(), settings.monitor_capture)?;
     let stage = Stage::new(&gpu, on_air.source, grabber, settings, recovery.software, bitrate)?;
     lock(&control.active).closed_signal = stage.grabber.closed_signal();
     stage.report_format(control);
@@ -1106,6 +1111,10 @@ fn run(
     let mut lost_desktop = false;
 
     while !stop.load(Ordering::Acquire) {
+        #[cfg(test)]
+        if let Some(guard) = &reserved {
+            anyhow::ensure!(slot.is_some() && guard.permits(on_air.source));
+        }
         if slot.is_none() {
             // A primeira tentativa é imediata; as seguintes esperam o driver reiniciar.
             if device_recovery.attempted() {
@@ -1118,7 +1127,7 @@ fn run(
             let rebuilt = device_recovery.rebuild(anyhow!("{lost}"), || {
                 let fresh = Gpu::new_hardware()?;
                 fresh.yield_to_games();
-                let grabber = Grabber::open_verified(
+                let grabber = open(
                     &fresh,
                     on_air.source,
                     on_air.expected.as_ref(),
@@ -1195,7 +1204,7 @@ fn run(
                     {
                         grabber
                     } else {
-                        Grabber::open_verified(
+                        open(
                             &gpu,
                             wanted.source,
                             wanted.expected.as_ref(),
@@ -1331,6 +1340,10 @@ fn run(
                 Ok(proof.packets)
             }
             None => stage.update_picture(refresh_desktop).and_then(|picture| {
+                #[cfg(test)]
+                if let (Some(guard), Some(input)) = (&reserved, &picture) {
+                    guard.picture(&gpu, input, input.capture_ticks()?)?;
+                }
                 if let Some(light) = &mut light {
                     light.publish(&gpu, stage, picture.is_some());
                 }

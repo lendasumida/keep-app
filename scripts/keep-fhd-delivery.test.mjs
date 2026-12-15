@@ -428,7 +428,7 @@ test('origem diferente de loopback não inicializa áudio nem sinalização',asy
   assert.equal(JSON.parse(dom['#report'].textContent).phase,'failed')
 })
 
-async function connect(pc,ws,events,prepare=()=>{},remote=false) {
+async function connect(pc,ws,events,prepare=()=>{},remote=false,references) {
   const message=m=>ws.onmessage({data:JSON.stringify(m)})
   const stats=new Map([
     ['t',{type:'transport',id:'t',dtlsState:'connected',selectedCandidatePairId:'p'}],
@@ -446,7 +446,7 @@ async function connect(pc,ws,events,prepare=()=>{},remote=false) {
     Object.assign(stats.get('r'),{candidateType:'srflx',address:'8.8.8.8'})
     await message({type:'candidate',candidate:{candidate:'candidate:1 1 udp 500 8.8.8.8 56321 typ srflx'}})
   } else await message({type:'candidate',candidate:{candidate:'candidate:1 1 UDP 1 127.0.0.1 56321 typ host'}})
-  await message({type:'offer',sdp:{type:'offer',sdp:'v=0'}})
+  await message({type:'offer',sdp:{type:'offer',sdp:'v=0'},references})
   if (remote) {
     await pc.onicecandidate({candidate:{candidate:'candidate:1 1 udp 500 1.1.1.1 55432 typ srflx'}})
     await message({type:'applied'})
@@ -709,6 +709,7 @@ for (const beforeReady of [false,true]) test(`T7: getStats recusado durante ${be
 })
 
 async function playback(t,{remote=false,invalidAt,loss=false,lossAt=75000,pulses=false,unproved=false,beforeReady=false,offset,slowAt=Infinity,
+    references=[[30,89],[90,149],[150,209]],
     changeAt=Infinity,receiver={jitterBufferTarget:null},missing=[],noInitialClock=false,startAtGap=false,deferVideo=false}={}) {
   t.mock.timers.enable({apis:['setTimeout']})
   let now=1000,hooks,paint
@@ -745,7 +746,7 @@ async function playback(t,{remote=false,invalidAt,loss=false,lossAt=75000,pulses
     if(m.type==='proof') proofs.push(m)
   }
   pc.ontrack({track:{kind:'audio'},receiver})
-  const {stats,message}=unproved?{}:await connect(pc,ws,events,undefined,remote)
+  const {stats,message}=unproved?{}:await connect(pc,ws,events,undefined,remote,remote?undefined:references)
   pc.getStats=async()=>{
     if (beforeReady) throw Error('private.local')
     const lost=loss && now>=lossAt ? 20 : 0
@@ -1350,12 +1351,30 @@ for(const code of ['video.timestamp','video.size','video.decoder','video.draw','
     assert.deepEqual(s.replies.filter(m=>m.type==='presented').map(m=>m.seq),[0])
   })
 
+test('diagnóstico local sem plano da origem não aprova A/V nem inventa a cobertura',async t=>{
+  const {advance,dom}=await playback(t,{pulses:true,references:null})
+  await advance()
+  const r=JSON.parse(dom['#report'].textContent)
+  assert.equal(r.fhd.status,'aprovada')
+  assert.deepEqual([r.sync.status,r.sync.verdict,r.sync.expected],['inconclusiva','inconclusivo',null])
+  assert.ok(r.sync.pairs>0)
+})
+
+test('diagnóstico local mede os 180 IDs previstos e mantém o primeiro pulso obrigatório',async t=>{
+  const {advance,dom}=await playback(t,{pulses:true,missing:[30]})
+  await advance()
+  const {sync}=JSON.parse(dom['#report'].textContent)
+  assert.deepEqual([sync.status,sync.expected,sync.pairs],['inconclusiva',180,179])
+  assert.deepEqual(sync.windows.map(w=>w.pairs),[59,60,60])
+})
+
 for(const slowAt of [26000,45000]) test(`relógio lento a partir de ${slowAt} ms invalida só A/V mesmo com pares completos`,async t=>{
   const {advance,dom}=await playback(t,{pulses:true,offset:()=>130,slowAt})
   await advance()
   const r=JSON.parse(dom['#report'].textContent)
   assert.equal(r.fhd.status,'aprovada')
-  assert.ok(r.sync.pairs===r.sync.expected && r.sync.pairs>=179)
+  assert.equal(r.sync.expected,180)
+  assert.equal(r.sync.pairs,180)
   assert.equal(r.sync.status,'inconclusiva')
   assert.equal(r.playback.clock.failure,'skew')
   assert.equal(r.playback.clock.firstFailureMs,slowAt+500)
@@ -1465,7 +1484,8 @@ for(const shift of [false,true]) test(`três janelas medem a espera real sem rec
   assert.ok(r.diagnostics.maxToDrawMs>=100 && r.diagnostics.maxToDrawMs<150)
   assert.equal(r.fhd.status,'aprovada',r.fhd.reason)
   assert.equal(r.fhd.windows.length,3)
-  assert.ok(r.sync.pairs>=179)
+  assert.equal(r.sync.pairs,180)
+  assert.deepEqual(r.sync.windows.map(w=>w.durationMs),[60000,60000,60000])
   assert.equal(r.sync.status,shift?'reprovada':'aprovada')
   assert.ok(shift?r.sync.p95Ms>100:r.sync.p95Ms<=50)
 })

@@ -4,6 +4,188 @@ import { qualifyFhdRun, splitFhdWindows } from './keep-fhd-metrics.mjs'
 import * as metrics from './keep-fhd-metrics.mjs'
 import { observeReceiver } from './keep-receiver.mjs'
 
+function runEvidence(profile='light') {
+  const fps=profile==='light'?28.5:57
+  return {version:'local',scenario:'limitedJoin',profile,maxGapMs:249.99,incomplete:false,
+    reservedKbps:50000,relayKbps:8000,vpsKbps:15000,flashFrames:0,
+    windows:Array.from({length:3},()=>({durationMs:60000,decodedFps:fps,
+      presentedFps:fps,maxGapMs:249.99,incomplete:false}))}
+}
+
+test('veredito_recusa_media_enganosa',()=>{
+  const light=runEvidence()
+  Object.assign(light.windows[1],{decodedFps:29.56,presentedFps:29.56,maxGapMs:263})
+  const stopped=metrics.continuityVerdict?.(light)
+  assert.equal(stopped?.verdict,'reprovado')
+  assert.equal(stopped.requirements.continuity,'reprovado')
+  assert.equal(stopped.requirements.cadence,'aprovado')
+  const silence=metrics.continuityVerdict({...runEvidence(),audio:{packetsReceived:9000}})
+  assert.equal(silence.verdict,'inconclusivo')
+  assert.equal(silence.requirements.sync,'inconclusivo')
+  assert.equal(silence.requirements.audio,'inconclusivo')
+  for (const profile of ['light','main']) {
+    const over=metrics.continuityVerdict({...runEvidence(profile),reservedKbps:51000})
+    assert.equal(over.verdict,'reprovado')
+    assert.equal(over.requirements.budget,'reprovado')
+  }
+})
+
+test('veredito por requisito distingue falha observada de janela incompleta',()=>{
+  for (const profile of ['light','main']) {
+    const evidence=runEvidence(profile)
+    const result=()=>metrics.continuityVerdict?.(evidence)
+    assert.equal(result()?.requirements.cadence,'aprovado')
+    for (const key of ['decodedFps','presentedFps']) {
+      const w=evidence.windows[2],fps=w[key]
+      w[key]=fps-.001
+      assert.equal(result().requirements.cadence,'reprovado')
+      w[key]=null
+      assert.equal(result().requirements.cadence,'inconclusivo')
+      w[key]=fps
+    }
+    evidence.windows[2].durationMs=59999
+    assert.equal(result().requirements.cadence,'inconclusivo')
+    evidence.windows.pop()
+    assert.equal(result().requirements.continuity,'inconclusivo')
+    evidence.maxGapMs=250
+    evidence.incomplete=true
+    assert.equal(result().requirements.continuity,'reprovado')
+    assert.equal(result().verdict,'reprovado')
+  }
+})
+
+test('veredito inclui flash, reservas de rota e retorno contínuo em até 30 segundos',()=>{
+  const result=change=>metrics.continuityVerdict?.({...runEvidence(),...change})
+  assert.equal(result({})?.requirements.budget,'aprovado')
+  for (const key of ['reservedKbps','relayKbps','vpsKbps']) {
+    assert.equal(result({[key]:runEvidence()[key]+1}).requirements.budget,'reprovado')
+    assert.equal(result({[key]:null}).requirements.budget,'inconclusivo')
+  }
+  assert.equal(result({flashFrames:1}).requirements.flash,'reprovado')
+  assert.equal(result({flashFrames:null}).requirements.flash,'inconclusivo')
+  const recovery=(resumeMs,sustainedMs,complete)=>
+    result({recovery:{resumeMs,sustainedMs,complete}}).requirements.recovery
+  assert.equal(recovery(30000,60000,true),'aprovado')
+  assert.equal(recovery(30001,60000,true),'reprovado')
+  assert.equal(recovery(172,1150,true),'reprovado')
+  assert.equal(recovery(null,0,true),'reprovado')
+  assert.equal(recovery(null,0,false),'inconclusivo')
+  assert.equal(recovery(172,1150,false),'inconclusivo')
+})
+
+test('liberação exige evidência de recuperação para B mesmo quando o relatório a omite',()=>{
+  const result=change=>metrics.continuityVerdict({...runEvidence('main'),...change}).requirements.recovery
+  for (const scenario of ['release','auto']) {
+    assert.equal(result({scenario,role:'A'}),undefined)
+    assert.equal(result({scenario,role:'B'}),'inconclusivo')
+    assert.equal(result({scenario}),'inconclusivo')
+  }
+  for (const scenario of ['limitedJoin','start']) {
+    assert.equal(result({scenario,role:'B'}),undefined)
+    assert.equal(result({scenario,role:'B',released:true}),'inconclusivo')
+    assert.equal(result({scenario,role:'B',released:true,
+      recovery:{complete:true,resumeMs:30000,sustainedMs:60000}}),'aprovado')
+  }
+})
+
+test('retornos guardam falhas à parte e calculam p95 por posto superior',()=>{
+  assert.deepEqual(metrics.trialSummary?.([3,null,5,1,7,2,6,9,4,80,8]),{
+    count:10,failed:1,median:5.5,p95:80,max:80})
+  assert.deepEqual(metrics.trialSummary([null,null]),{
+    count:0,failed:2,median:null,p95:null,max:null})
+  assert.deepEqual(metrics.trialSummary([2,3,1]),{count:3,failed:0,median:2,p95:3,max:3})
+  assert.equal(metrics.trialSummary(Array.from({length:20},(_,i)=>20-i)).p95,19)
+})
+
+function playbackEvidence() {
+  return {continuityPilot:'source',sampleRate:48000,boundaries:[0,2880000,5760000,8640000],
+    spans:[[0,8640000]],complete:true,packetsLost:5,concealedSamples:4800}
+}
+
+test('somente a portadora gerada na origem comprova continuidade desde a captura',()=>{
+  const confirmed=metrics.audioPlayout(playbackEvidence())
+  assert.equal(confirmed.continuityPilot,'source')
+  const result=(audio,diagnostics)=>metrics.continuityVerdict({...runEvidence(),audio,diagnostics}).requirements.audio
+  const healthy={continuityPilot:'source',failure:null,output:'none',physicalOutputVerified:false,
+    clockFailure:null,maxClockSkewMs:1,inputFrames:8640000}
+  assert.equal(result(confirmed,healthy),'aprovado')
+  for (const continuityPilot of [undefined,null,'post-capture','private-device',true]) {
+    const measured=metrics.audioPlayout({...playbackEvidence(),continuityPilot})
+    assert.equal(measured.verdict,'inconclusivo')
+    assert.equal(measured.continuityPilot,null)
+    assert.equal(result({...confirmed,continuityPilot}),'inconclusivo')
+    assert.equal(result(confirmed,{...healthy,continuityPilot}),'inconclusivo')
+  }
+})
+
+test('veredito de áudio confere amostras, duração, lacunas e limite inclusive ao reler JSON',()=>{
+  const audio=metrics.audioPlayout(playbackEvidence())
+  const result=change=>metrics.continuityVerdict({...runEvidence(),audio:{...audio,...change}}).requirements.audio
+  for (const change of [
+    {playedSamples:0},{playedSamples:8639999},{gapSamples:1},{gaps:2},{maxGapSamples:1},
+    {sampleRate:undefined},{sampleRate:44100},{maxGapMs:.01},
+    {windows:audio.windows.map(w=>({...w,gapSamples:1}))}
+  ]) assert.equal(result(change),'inconclusivo',JSON.stringify(change))
+  assert.equal(result({maxGapSamples:4800}),'reprovado')
+  assert.equal(result({maxGapMs:100}),'reprovado')
+})
+
+test('áudio reproduzido separa perda, PLC e lacuna real atravessando a fronteira',()=>{
+  const evidence=playbackEvidence()
+  const continuous=metrics.audioPlayout?.(evidence)
+  assert.equal(continuous?.verdict,'aprovado')
+  assert.deepEqual([continuous.packetsLost,continuous.concealedSamples,continuous.gaps,
+    continuous.maxGapMs],[5,4800,0,0])
+  for (const [gap,expected] of [[4799,'aprovado'],[4800,'reprovado']]) {
+    const spans=[[0,2876160],[2876160+gap,8640000]]
+    const audio=metrics.audioPlayout({...evidence,spans})
+    assert.equal(audio.verdict,expected)
+    assert.equal(audio.playedSamples,8640000-gap)
+    assert.equal(audio.maxGapSamples,gap)
+    assert.equal(audio.gaps,1)
+    assert.deepEqual(audio.windows.map(w=>w.gapSamples),[3840,gap-3840,0])
+    assert.equal(metrics.continuityVerdict({...runEvidence(),audio}).requirements.audio,expected)
+  }
+})
+
+test('áudio reproduzido inclui início e cauda, exclui aquecimento e não soma pausas separadas',()=>{
+  const input={...playbackEvidence(),sampleRate:44100,boundaries:[10000,2656000,5302000,7948000],
+    spans:[[0,500],[13300,1300000],[1300000,5300000],[5304409,7943590]]}
+  const output=metrics.audioPlayout?.(input)
+  assert.equal(output?.verdict,'reprovado')
+  assert.deepEqual([output.gaps,output.gapSamples,output.maxGapSamples,output.maxGapMs],[3,12119,4410,100])
+  input.spans.at(-1)[1]++
+  assert.equal(metrics.audioPlayout(input).verdict,'aprovado')
+})
+
+test('o limite RMS incerto não enfraquece silêncio digital ou uma pausa inequívoca',()=>{
+  for (const [gap,expected] of [[4352,'aprovado'],[4608,'inconclusivo'],[4736,'inconclusivo'],
+    [4864,'inconclusivo'],[5120,'reprovado']]) {
+    const start=2878720,end=start+gap
+    const input={...playbackEvidence(),spans:[[0,start],[end,8640000]],weak:[[start,end,128]]}
+    const measured=metrics.audioPlayout(input)
+    assert.equal(measured.verdict,expected,String(gap))
+    assert.equal(metrics.continuityVerdict({...runEvidence(),audio:measured}).requirements.audio,expected)
+    const known=metrics.audioPlayout({...input,spans:[[0,start],[end,3100000],[3104800,8640000]]})
+    assert.equal(known.verdict,'reprovado')
+    assert.equal(metrics.continuityVerdict({...runEvidence(),audio:known}).requirements.audio,'reprovado')
+  }
+  for (const weak of [null,[[0,4000,0]],[[0,400,128],[10,100,128]]])
+    assert.equal(metrics.audioPlayout({...playbackEvidence(),weak}).verdict,'inconclusivo')
+})
+
+test('sem prova das amostras reproduzidas, contadores de RTP não aprovam áudio',()=>{
+  for (const change of [{sampleRate:null},{spans:null},{spans:[[0,1],[0,2]]},{spans:[[0,NaN]]},
+    {complete:false},{boundaries:[0,2879999,5760000,8640000]},
+    {packetsLost:null},{concealedSamples:null}]) {
+    const audio=metrics.audioPlayout?.({...playbackEvidence(),...change})
+    assert.equal(audio?.verdict,'inconclusivo')
+  }
+  const silent=metrics.audioPlayout({...playbackEvidence(),spans:[]})
+  assert.equal(silent.verdict,'reprovado')
+  assert.equal(silent.maxGapMs,180000)
+})
+
 // (anterior, atual]: uma leitura por segundo; a fronteira só conta uma vez.
 function readings(via, counts = [3420,3420,3420]) {
   let decoded = 4000

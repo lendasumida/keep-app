@@ -1,4 +1,4 @@
-import {qualifyFhdRun,splitFhdWindows,segments} from './keep-fhd-metrics.mjs'
+import {qualifyFhdRun,splitFhdWindows,segments,trialSummary,withinSyncLimits} from './keep-fhd-metrics.mjs'
 
 const port=n=>Number.isInteger(n) && n>0 && n<=65535
 const publicV4=ip=>{
@@ -400,16 +400,16 @@ export function trickle(send,apply,fail=()=>{},dual=false,remote=false) {
 
 // Um carimbo recente não garante que o contexto avançou em tempo real.
 // Comparar durações desde a primeira leitura, sem corrigir os pulsos.
-export function probeClock() {
+export function probeClock({gapLimitMs}={}) {
   const report={wallMs:null,contextMs:null,maxSkewMs:null,failure:null,firstFailureMs:null}
-  let start,base,previous
+  let start,base,previous,low=0,high=0
   function sample(ms,ctx) {
     start??=ms
     report.wallMs=ms-start
     report.contextMs=null
     const time=ctx?.currentTime
     let failure
-    if (!Number.isFinite(time) || time<0) failure='unavailable'
+    if (!Number.isFinite(ms) || !Number.isFinite(time) || time<0) failure='unavailable'
     else if (ctx.state!=='running') failure='inactive'
     else if (time<previous) failure='regressed'
     else if (base===undefined) {
@@ -417,10 +417,15 @@ export function probeClock() {
       if (!report.failure) base=previous=time
     } else {
       previous=time
-      report.contextMs=1000*(time-base)
-      const skew=Math.abs(report.contextMs-report.wallMs)
+      report.contextMs=1000*time-1000*base
+      // Na medição de lacunas, comparar também leituras em lados opostos
+      // da origem. Só o diagnóstico histórico admite desvio de até 250 ms.
+      const delta=report.contextMs-report.wallMs
+      low=Math.min(low,delta)
+      high=Math.max(high,delta)
+      const skew=gapLimitMs===undefined?Math.abs(delta):high-low
       report.maxSkewMs=Math.max(report.maxSkewMs??0,skew)
-      if (skew>250) failure='skew'
+      if (gapLimitMs===undefined?skew>250:skew>=gapLimitMs) failure='skew'
     }
     if (failure && !report.failure) {
       report.failure=failure
@@ -432,9 +437,10 @@ export function probeClock() {
 }
 
 // O relógio do worklet é o do contexto, não o instante de chegada do postMessage.
-export function sampleTime(t,stamp,now) {
-  if (![t,stamp?.contextTime,stamp?.performanceTime,now].every(x=>Number.isFinite(x)&&x>0) ||
-      Math.abs(now-stamp.performanceTime)>250 || Math.abs(t-stamp.contextTime)>.25) return null
+export function sampleTime(t,stamp,now,gapLimitMs) {
+  if (![t,stamp?.contextTime,stamp?.performanceTime,now].every(x=>Number.isFinite(x)&&x>0)) return null
+  const age=Math.max(Math.abs(now-stamp.performanceTime),Math.abs(1000*t-1000*stamp.contextTime))
+  if (gapLimitMs===undefined?age>250:age>=gapLimitMs) return null
   return stamp.performanceTime+1000*(t-stamp.contextTime)
 }
 
@@ -479,43 +485,111 @@ export function warmupOffsets({markers,drawings,pulses,start,end},diagnostics={}
   return result.reverse()
 }
 
-export function syncResult({markers,drawings,pulses,start,end,invalid=false,remote=false,references}) {
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end<=start) {
-    return {status:'inconclusiva',reason:'sem intervalo medido',expected:null,pairs:null,
-      missingAudio:null,missingVideo:null,p95Ms:null,maxMs:null,firstMs:null,lastMs:null,driftMs:null}
+const validId=id=>Number.isInteger(id) && id>0 && id<=511
+const validRange=r=>Array.isArray(r) && r.length===2 && validId(r[0]) && validId(r[1]) && r[0]<=r[1]
+const threeRanges=rs=>Array.isArray(rs) && rs.length===3 && [...rs].every((r,i)=>
+  validRange(r) && (!i || r[0]===rs[i-1][1]+1))
+
+// A origem fixa os IDs inclusivos de cada janela antes de emitir o sinal.
+// A perda de um aviso não pode diminuir a lista esperada no receptor.
+export function sourceReferences(firstId,counts=[60,60,60]) {
+  if (!Array.isArray(counts) || counts.length!==3 ||
+      ![...counts].every(validId) || !validId(firstId)) throw RangeError('referências inválidas')
+  let next=firstId
+  const ranges=counts.map(n=>{
+    const first=next
+    next+=n
+    return Object.freeze([first,next-1])
+  })
+  if (next-firstId<180 || !validId(next-1)) throw RangeError('cobertura inválida')
+  return Object.freeze(ranges)
+}
+
+function deviations(series) {
+  // As pontas têm IDs próprios. Um par ausente não desloca a origem da deriva.
+  const firstMs=series[0]??null,lastMs=series.at(-1)??null
+  const offsets=series.filter(Number.isFinite)
+  const {p95,max}=trialSummary(offsets.map(Math.abs))
+  const minOffsetMs=offsets.length?Math.min(...offsets):null
+  const maxOffsetMs=offsets.length?Math.max(...offsets):null
+  const driftMs=series.length>1 && firstMs!==null && lastMs!==null?Math.abs(lastMs-firstMs):null
+  return {pairs:offsets.length,p95Ms:p95,maxMs:max,firstMs,lastMs,
+    driftMs,minOffsetMs,maxOffsetMs,
+    amplitudeMs:offsets.length?maxOffsetMs-minOffsetMs:null}
+}
+
+// Só aceitar durações no relógio local de apresentação. captureMs precisa
+// estar convertido para essa mesma base ou vir de uma medição externa comum.
+// O instante de chegada do aviso ("at") nunca mede a latência de captura.
+export function syncResult({markers,drawings,pulses,start,end,invalid=false,
+  references,boundaries,captureClock,captureGaps}) {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end<=start ||
+      !Array.isArray(markers) || !Array.isArray(pulses) || !(drawings instanceof Map)) {
+    return {status:'inconclusiva',verdict:'inconclusivo',reason:'sem intervalo medido',expected:null,
+      ...deviations([]),pairs:null,windows:[],capture:{verdict:'inconclusivo'},
+      missingAudio:null,missingVideo:null}
   }
-  const valid=id=>Number.isInteger(id) && id>0 && id<=511
-  // Na T9 as margens são fixadas pela origem antes da última barreira.
-  // Nenhuma das pontas escolhe pares pela chegada dos avisos de sinalização.
-  const range=Array.isArray(references) && references.length===2 && valid(references[0]) &&
-    valid(references[1]) && references[0]<=references[1]
-  const measured=markers.filter(m=>remote
-    ? range && m.id>=references[0] && m.id<=references[1]
-    : m.at>=start+400 && m.at<=end-400)
-  const expected=remote && range?references[1]-references[0]+1:measured.length
-  const offsets=[], ids=new Set(markers.map(m=>m.id))
-  const byId=new Map(),repeated=new Set()
+  const grouped=threeRanges(references)
+  // No plano local o fim é exclusivo para eventos de outras séries.
+  // Preservar a convenção histórica do diagnóstico T9.
+  const inPeriod=at=>!Number.isFinite(at) || (at>=start && (grouped?at<end:at<=end))
+  const range=grouped?[references[0][0],references[2][1]]:validRange(references)?references:null
+  const expected=range?range[1]-range[0]+1:null
+  const timed=Array.isArray(boundaries) && boundaries.length===4 &&
+    boundaries[0]===start && boundaries[3]===end &&
+    [...boundaries].every((t,i)=>Number.isFinite(t) && (!i || t>boundaries[i-1]))
+  const offsets=Array(expected??0).fill(null),latencies=Array(expected??0).fill(null)
+  const ids=new Set(),byId=new Map(),repeated=new Set(),byMarker=new Map(),pts=new Set()
+  const duplicateMarkers=new Set(),duplicatePts=new Set()
   let unmatched=0,irregular=0,audioOutside=0
-  if (remote && (!range || measured.length!==expected)) irregular++
+  for (const m of markers) {
+    if (!validId(m?.id)) {
+      if (inPeriod(m?.at)) irregular++
+      continue
+    }
+    ids.add(m.id)
+    if (range && (m.id<range[0] || m.id>range[1])) {
+      if (grouped && inPeriod(m.at)) irregular++
+      continue
+    }
+    if (!range && !(m.at>=start+400 && m.at<=end-400)) continue
+    if (byMarker.has(m.id)) duplicateMarkers.add(m.id)
+    if (pts.has(m.ptsUs)) duplicatePts.add(m.ptsUs)
+    pts.add(m.ptsUs)
+    byMarker.set(m.id,m)
+  }
+  if (!range || byMarker.size!==expected) irregular++
   for (const p of pulses) {
-    if (!valid(p?.id) || !ids.has(p.id)) {
+    if (!validId(p?.id) || !(grouped?byMarker:ids).has(p.id)) {
       const at=p?.ms??p?.observedMs
-      if (!Number.isFinite(at) || (at>=start && at<=end)) unmatched++
+      if (inPeriod(at)) unmatched++
       continue
     }
     if (byId.has(p.id)) repeated.add(p.id)
     byId.set(p.id,repeated.has(p.id)?null:p.ms)
   }
   let missingAudio=0,unseen=0,outside=0,absent=0,duplicates=0,untimed=0,previous
-  for (const {at,ptsUs,id} of measured) {
-    const audio=byId.get(id)
-    const video=drawings.get(ptsUs)
-    if (!valid(id) || markers.filter(m=>m.id===id).length!==1 ||
-        (remote && (!Number.isFinite(at) || !Number.isSafeInteger(ptsUs) || ptsUs<0)) ||
-        (previous && (at-previous.at<800 || at-previous.at>1500 ||
-          ptsUs<=previous.ptsUs || id!==previous.id+1))) irregular++
-    previous={at,ptsUs,id}
-    const beyond=remote && Number.isFinite(audio) && (audio<start || audio>end)
+  const measured=[...byMarker.values()].sort((a,b)=>a.id-b.id)
+  let lastAudio=-Infinity,lastVideo=-Infinity,lastCapture=-Infinity
+  for (const m of measured) {
+    const {at,ptsUs,id}=m
+    if (duplicateMarkers.has(id) || duplicatePts.has(ptsUs) ||
+        !Number.isFinite(at) || !Number.isSafeInteger(ptsUs) || ptsUs<0) {
+      irregular++
+      continue
+    }
+    if (previous && (at-previous.at<800 || at-previous.at>1500 ||
+        ptsUs<=previous.ptsUs || id!==previous.id+1)) irregular++
+    previous=m
+    const audio=byId.get(id),video=drawings.get(ptsUs)
+    if (grouped && ((Number.isFinite(audio) && audio<=lastAudio) ||
+        (Number.isFinite(video) && video<=lastVideo))) {
+      irregular++
+      continue
+    }
+    if (Number.isFinite(audio)) lastAudio=audio
+    if (Number.isFinite(video)) lastVideo=video
+    const beyond=Number.isFinite(audio) && (audio<start || audio>end)
     if (!Number.isFinite(audio) || beyond) {
       missingAudio++
       if (beyond) audioOutside++
@@ -523,22 +597,44 @@ export function syncResult({markers,drawings,pulses,start,end,invalid=false,remo
       else if (repeated.has(id)) duplicates++
       else untimed++
     }
+    // O ID define a janela da origem. Atraso que transborda para a janela
+    // seguinte ainda é mensurável. A tolerância do aviso pertence só ao T9.
     if (!Number.isFinite(video)) unseen++
-    else if (Math.abs(video-at)>=400 || (remote && (video<start || video>end))) outside++
-    else if (Number.isFinite(audio) && !beyond) offsets.push(audio-video)
+    else if ((!grouped && Math.abs(video-at)>=400) || video<start || video>end) outside++
+    else {
+      if (range && (captureClock==='shared' || captureClock==='external') &&
+          Number.isFinite(m.captureMs) && m.captureMs>=0 && m.captureMs>lastCapture) {
+        latencies[id-range[0]]=video-m.captureMs
+        lastCapture=m.captureMs
+      }
+      if (Number.isFinite(audio) && !beyond) {
+        if (range) offsets[id-range[0]]=audio-video
+        else offsets.push(audio-video)
+      }
+    }
   }
+  const windows=grouped?references.map(([first,last],i)=>({
+    expected:last-first+1,durationMs:timed?boundaries[i+1]-boundaries[i]:null,
+    ...deviations(offsets.slice(first-range[0],last-range[0]+1))
+  })):[]
+  const fullWindows=grouped && timed && windows.every(w=>w.durationMs>=60000)
+  const summary=deviations(offsets)
   const missingVideo=unseen+outside
-  const abs=offsets.map(Math.abs).sort((a,b)=>a-b)
-  const p95Ms=abs[Math.ceil(.95*abs.length)-1]??null, maxMs=abs.at(-1)??null
-  const driftMs=offsets.length>1 ? Math.abs(offsets.at(-1)-offsets[0]) : null
-  const partial=invalid || unmatched || irregular || missingAudio || missingVideo || measured.length<(remote?180:1) ||
-    measured[0].at-start>1900 || end-measured.at(-1).at>1900
-  const ok=p95Ms<=100 && maxMs<=200 && driftMs<=50
+  const videoComplete=!invalid && !irregular && !missingVideo && expected>=180 &&
+    measured[0].at-start<=1900 && end-measured.at(-1).at<=1900
+  const partial=!videoComplete || unmatched || missingAudio || summary.pairs!==expected || (grouped && !fullWindows)
+  const capture=trialSummary(latencies)
+  capture.verdict=fullWindows && videoComplete && capture.count===expected && captureGaps===0?
+    'aprovado':'inconclusivo'
+  const ok=withinSyncLimits(summary,grouped)
+  // T9 ainda fornece uma faixa global para seu diagnóstico histórico. Só a
+  // prova por janela pode participar do veredito de aceitação da etapa 6.
   return {status:partial?'inconclusiva':ok?'aprovada':'reprovada',
+    verdict:partial || !grouped?'inconclusivo':ok?'aprovado':'reprovado',
     reason:partial?'referência incompleta ou ambígua':ok?'dentro dos limites':'desvio A/V',
-    expected,pairs:offsets.length,missingAudio,missingVideo,absent,duplicates,untimed,
-    ...(remote?{unseen,outside,audioOutside,unmatched,irregular}:{}),p95Ms,maxMs,
-    firstMs:offsets[0]??null,lastMs:offsets.at(-1)??null,driftMs}
+    expected,missingAudio,missingVideo,absent,duplicates,untimed,
+    unseen,outside,audioOutside,unmatched,irregular,...summary,windows,capture,
+    captureGaps:Number.isSafeInteger(captureGaps) && captureGaps>=0?captureGaps:null}
 }
 
 const peak=(a,b)=>Number.isFinite(b)?Math.max(a??0,b):a
@@ -601,7 +697,8 @@ export function collector(dual=false,remote=false) {
       videoWidth=e.width
       videoHeight=e.height
       if (videoWidth!==1920 || videoHeight!==1080) d.errors++
-      drawings.set(e.ptsUs,now)
+      // Um PTS apresentado duas vezes não identifica um único desenho.
+      drawings.set(e.ptsUs,drawings.has(e.ptsUs)?null:now)
       presented.push({ms:now,ptsUs:e.ptsUs})
       // Diferença entre durações, sem sincronizar os relógios das duas pontas.
       if (measuring) {
@@ -664,8 +761,9 @@ export function collector(dual=false,remote=false) {
     return {fhd,diagnostics}
   }
   function sync(markers,pulses,invalid,references) {
-    return syncResult({markers,pulses,drawings,remote,references,invalid:invalid || windows.length!==3,
-      start:windows[0]?.[0].ms,end:windows.at(-1)?.at(-1).ms})
+    const boundaries=[...windows.map(w=>w[0].ms),windows.at(-1)?.at(-1).ms]
+    return syncResult({markers,pulses,drawings,references,invalid:invalid || windows.length!==3,
+      start:boundaries[0],end:boundaries.at(-1),boundaries})
   }
   function offsets(markers,pulses,from,to,diagnostics) {
     return warmupOffsets({markers,pulses,drawings,start:firstImage+from,end:firstImage+to},diagnostics)

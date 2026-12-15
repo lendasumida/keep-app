@@ -443,6 +443,17 @@ test('fronteiras comandadas preservam a mesma leitura entre janelas e exigem ord
   assert.throws(()=>metrics.segments().add(rows[0],1))
 })
 
+test('leve informa as durações realmente observadas mesmo se faltarem os pares A/V',async t=>{
+  const {meter,show}=mobile(t)
+  for (const [index,ms] of [1000,61001,121020,181030].entries()) {
+    show(ms,20+index*2)
+    await meter.sample({index,state:{},stateMs:ms,visible:true})
+  }
+  const sync=meter.sync([],[],false,[[1,60],[61,120],[121,180]])
+  assert.deepEqual(sync.windows.map(w=>w.durationMs),[60001,60019,60010])
+  assert.equal(sync.verdict,'inconclusivo')
+})
+
 test('sequência regressiva durante o flash invalida a associação já observada',()=>{
   const f=dual.flashes()
   f.observe(header(59,false),100)

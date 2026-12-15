@@ -157,12 +157,19 @@ impl AudioEngine {
         selection: SharedSelection,
         sink: impl FnMut(&[f32]) + Send + 'static,
     ) -> Result<Self> {
-        Self::start_monitored(selection, None, sink)
+        Self::start_monitored(
+            selection,
+            None,
+            #[cfg(test)]
+            None,
+            sink,
+        )
     }
 
     pub(crate) fn start_monitored(
         selection: SharedSelection,
         probe: Option<Arc<crate::diagnostics::AudioProbe>>,
+        #[cfg(test)] fixed: Option<(u32, &Capture)>,
         mut sink: impl FnMut(&[f32]) + Send + 'static,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -170,13 +177,30 @@ impl AudioEngine {
         let problem = Arc::new(Mutex::new(None));
         let sources = Arc::<Sources>::default();
 
-        let manager = {
+        let start_manager = || {
             let (stop, sources, problem) = (stop.clone(), sources.clone(), problem.clone());
             let selection = selection.clone();
             let probe = probe.clone();
             std::thread::Builder::new()
                 .name("audio-manager".into())
-                .spawn(move || manage(&selection, &sources, &problem, &stop, probe))?
+                .spawn(move || manage(&selection, &sources, &problem, &stop, probe))
+        };
+        #[cfg(not(test))]
+        let manager = Some(start_manager()?);
+        // Em bancada não iniciar o gerenciador: ele resolveria um nome para
+        // todos os processos do mesmo executável e voltaria a enumerá-los.
+        #[cfg(test)]
+        let manager = if let Some((pid, capture)) = fixed {
+            let current = selection.lock().unwrap();
+            anyhow::ensure!(current.mode == AudioMode::Apps && !current.microphone);
+            let buffers = vec![(CaptureKind::Process(pid), capture.buffer.clone())];
+            *sources.lock().unwrap() = PublishedSources::new(&current, buffers);
+            if let Some(p) = &probe {
+                let _ = capture.buffer.probe.set(p.clone());
+            }
+            None
+        } else {
+            Some(start_manager()?)
         };
         let mixer = {
             let (stop, level) = (stop.clone(), level.clone());
@@ -203,7 +227,7 @@ impl AudioEngine {
             })?
         };
 
-        Ok(Self { stop, level, problem, threads: vec![manager, mixer] })
+        Ok(Self { stop, level, problem, threads: manager.into_iter().chain([mixer]).collect() })
     }
 
     /// Pico do último bloco, de 0 a 1.

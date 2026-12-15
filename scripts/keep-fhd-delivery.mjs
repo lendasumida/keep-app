@@ -591,6 +591,9 @@ export async function start(api=window,invite=null) {
         }
         if (msg.type==='offer' && !offered) {
           if (msg.sdp?.type!=='offer' || /^\s*a=candidate:/im.test(msg.sdp.sdp)) return fail()
+          // Sinalização da bancada local, antes do primeiro marcador. O
+          // emissor antigo sem plano continua fornecendo só o diagnóstico.
+          if (!remote && !markers.length && !pulses.length) references=msg.references
           offered=true
           if (remote) expectImage()
           stage='negociação'
