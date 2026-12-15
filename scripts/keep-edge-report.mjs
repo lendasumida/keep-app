@@ -16,6 +16,7 @@
 // Grupos pilot preservam esses dois tempos como diagnóstico. Somente resumeMs
 // exige 60 s contínuos com decodificação e apresentação em ao menos 57 fps.
 // Um índice duplicateOf indica nova leitura do mesmo início, fora dos grupos.
+import { hostTraffic } from './keep-edge-wire.mjs'
 import { continuityVerdict, trialSummary } from './keep-fhd-metrics.mjs'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -176,6 +177,15 @@ function confirmedLight(previous, phase, plan, deviceWindow) {
     deviceWindow.atMs - initial.atMs >= Math.max(B.window.durationMs, B.window.elapsed ?? 0))
 }
 
+// A janela visível inclui a transição e a medição estável. A espera até
+// o primeiro desenho sustentado só é medida nas fases de retomada.
+function checkCoverage(viewer, recoveryMs) {
+  const { continuity, window } = viewer
+  const required = Math.max(window.durationMs ?? 0, recoveryMs ?? 0)
+  if (!(continuity.visibleMs > 0) || !Number.isFinite(required) ||
+      required - continuity.visibleMs > required * Number.EPSILON) continuity.incomplete = true
+}
+
 function summarize(row, { plan, network }, previous) {
   const phase = row.phase, cold = phase === 'limitedJoin'
   const light = cold || phase === 'light' || phase === 'loss'
@@ -186,6 +196,12 @@ function summarize(row, { plan, network }, previous) {
   if (released) B.recovery = { ...pick(row.recovery, ['resumeMs', 'sustainedMs']),
     complete: row.recovery?.complete === true &&
       (row.recovery.resumeMs === null || numeric(row.recovery.resumeMs) !== null) }
+  const { resumeMs, sustainedMs } = B.recovery ?? {}
+  const recoveryMs = Number.isFinite(resumeMs) && Number.isFinite(sustainedMs) ? resumeMs + sustainedMs : null
+  // A e B são consultados em paralelo. A precisa cobrir a retomada,
+  // sem exigir o tempo extra até a coleta de B.
+  checkCoverage(A, released ? recoveryMs ?? B.continuity.visibleMs : null)
+  checkCoverage(B, recoveryMs)
   const w = row.networkWindow
   const networkWindow = networkStats(w)
   if (network) checkNetworkWindow(networkWindow, w, network, phase, B.window.durationMs)
@@ -214,6 +230,7 @@ function summarize(row, { plan, network }, previous) {
     Boolean(network && !legacyPilot && !networkWindow?.complete)
   return { phase, pilot, released, reference: row.reference === true, incomplete: legacyPilot || partial || inconclusive, inconclusive,
     failures, ...pick(row, ['transitionMs', 'peakReservedKbps', 'lost', 'playerDrops']),
+    hostWire: hostTraffic(row.hostWire), phaseWire: hostTraffic(row.phaseWire),
     losses: pick(row.losses, packetKinds), networkWindow, ...(deviceWindow && { deviceWindow }), A, B }
 }
 
@@ -234,6 +251,7 @@ function pilotFor(blocks, role) {
     p.maxGapMs === 1000 * peak / 48000 && (p.gaps === 0 ? !peak && !gaps :
       peak > 0 && peak + p.gaps - 1 <= gaps && gaps <= p.gaps * peak)
   const complete = valid && p.complete === true && p.uncertainAudio === false &&
+    Number.isFinite(p.counterWindowMs) && p.counterWindowMs > 0 && p.observedMs >= p.counterWindowMs &&
     p.audioPackets > 0 && count(p.audioPackets) && Number.isSafeInteger(p.packetsLost) &&
     count(p.concealedSamples) && played > 0
   const verdict = p.verdict === 'reprovado' || (valid && peak >= 4800) ? 'reprovado'
@@ -350,6 +368,7 @@ function assess(entries, role) {
     })
     if (role !== 'B' || !['limitedJoin', 'light'].includes(phase)) delete requirements.flash
     if (role === 'A' && report.failures.includes('peer-A-lost-FHD')) requirements.continuity = 'reprovado'
+    if (requirements.flash === 'aprovado' && c.incomplete) requirements.flash = 'inconclusivo'
     if (role === 'B' && report.failures.includes('flashed-FHD-on-limited-link')) requirements.flash = 'reprovado'
     if (role === 'B' && report.failures.includes('wrong-profile')) requirements.cadence = 'reprovado'
     if (role === 'B' && released) {

@@ -2349,6 +2349,7 @@ dependencies = [
  "toml",
  "ureq",
  "webrtc",
+ "webrtc-ice",
  "webrtc-sctp",
  "windows",
  "windows-core",

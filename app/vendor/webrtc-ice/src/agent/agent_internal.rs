@@ -1212,6 +1212,8 @@ impl AgentInternal {
                 );
             }
             Err(_) => {
+                #[cfg(feature = "keep-wire-test")]
+                crate::keep_wire::METER.failed_send();
                 log::debug!(
                     "[{}]: STUN send from {} to {} not done within {:?}, dropped",
                     self.get_name(),
@@ -1336,6 +1338,8 @@ impl AgentInternal {
                result = conn.recv_from(&mut buffer) => {
                    match result {
                        Ok((num, src)) => {
+                            #[cfg(feature = "keep-wire-test")]
+                            crate::keep_wire::METER.received(candidate.as_ref(), num);
                             n = num;
                             src_addr = src;
                        }

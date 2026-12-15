@@ -13,6 +13,8 @@ capacity-probe = ["continuity"]
 standby = ["capacity-probe", "webrtc-sctp/keep-pending"]
 
 [dev-dependencies]
+# Contagem UDP da bancada local em processo de teste isolado.
+webrtc-ice = { version = "0.17.3", features = ["keep-wire-test"] }
 # Preservar valores calculados no Edge quando o relatório atravessa o libtest.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

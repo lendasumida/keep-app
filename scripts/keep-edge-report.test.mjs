@@ -20,14 +20,16 @@ function phase(cold, duration = 60000) {
     hiddenMainCount: 0, visibleMs: duration, switches: 1, switchesPerMinute: 1, flashFrames: 0 }
   const viewer = light => ({ height: light ? 540 : 1080, pair: 'host/host', fps: light ? 29.6 : 59.7,
     presentedFps: light ? 29.5 : 59.5, stable: { ...stats }, elapsed: duration })
+  const resumeMs = cold ? 0 : 9000
+  const visible = { ...stats, visibleMs: duration + resumeMs }
   return { phase: cold ? 'limitedJoin' : 'start', reference: true, peakReservedKbps: 44000,
     networkWindow: { complete: true, elapsedMs: duration, sentPackets: 10000, sentBytes: duration * 275,
       cappedMs: cold ? duration : 0, limitedMs: cold ? duration : 0, cappedPackets: cold ? 10000 : 0,
       config: { rtt: 100, kbps: 3500, openKbps: null, jitterMs: 0, lossEvery: 0,
       reorderEvery: 0, reorderMs: 15, uploadKbps: 0, uploadPeriodMs: 1000, uploadMs: 150 }, sentKbps: 2200 },
-    failures: [], inconclusive: false, continuity: [{ ...stats }, { ...stats, joinMs: cold ? 1300 : null }],
+    failures: [], inconclusive: false, continuity: [{ ...visible }, { ...visible, joinMs: cold ? 1300 : null }],
     ...(cold ? { limitedJoin: [viewer(false), viewer(true)] } : { results: [viewer(false), viewer(false)],
-      released: true, recovery: { complete: true, resumeMs: 9000, sustainedMs: 60000 } }) }
+      released: true, recovery: { complete: duration >= 60000, resumeMs, sustainedMs: duration } }) }
 }
 
 function trial(id, edit = () => {}, duration = 60000) {
@@ -63,6 +65,28 @@ test('UTF-16LE e UTF-8 preservam as falhas em referência e separam a transiçã
     assert.equal(B.window.decodedFps, 29.6)
     assert.equal(B.window.presentedFps, 29.5)
   }
+})
+
+test('separa tráfego agregado da fase e da janela estável, sem copiar campos livres', () => {
+  const before = {
+    sentPackets: 10, sentBytes: 1000, sentWireBytes: 1280, unsupported: 0, sendErrors: 0,
+    receivedPackets: 4, receivedBytes: 800, receivedWireBytes: 912,
+  }
+  const after = { ...before, sentPackets: 1010, sentBytes: 501000, sentWireBytes: 529280,
+    receivedPackets: 104, receivedBytes: 10800, receivedWireBytes: 13712, arbitrary: secret }
+  const t = trial(1, (cold, release) => {
+    cold.hostWire = { before, after, elapsedUs: 60000000 }
+    cold.phaseWire = { before, after, elapsedUs: 62000000 }
+    release.phaseWire = { before, after, elapsedUs: 69000000 }
+  })
+  const { phases } = edgeReport([t]).runs[0]
+  assert.equal(phases[0].hostWire?.elapsedMs, 60000)
+  assert.equal(phases[0].phaseWire?.elapsedMs, 62000)
+  assert.equal(phases[0].hostWire?.sentWireBytes, 528000)
+  assert.equal(phases[0].hostWire?.receivedWireBytes, 12800)
+  assert.equal(phases[1].hostWire, null)
+  assert.equal(phases[1].phaseWire?.elapsedMs, 69000)
+  assert.ok(!JSON.stringify(phases).includes(secret))
 })
 
 test('preserva em cada janela a carga nos dois sentidos com cabeçalhos IPv4 e UDP', () => {
@@ -191,6 +215,7 @@ test('distingue falta de cobertura e atrasos dos retornos completos, inclusive d
   const trials = [17000, 10000, 21000, 12000, 31000, null, 5000].map((resumeMs, i) =>
     trial(i, (cold, release) => {
       release.recovery.resumeMs = resumeMs
+      for (const point of release.continuity) point.visibleMs = release.recovery.sustainedMs + (resumeMs ?? 0)
       if (i === 6) Object.assign(release.recovery, { complete: false, sustainedMs: 1000 })
       if (i === 5) release.results[1].fps = 56
     }))
@@ -435,6 +460,7 @@ function pilotTrial(id, modify = () => {}) {
   })
   const row = role => ({ internalOnly: true, continuityPilot: 'internal-opus', physicalOutputVerified: false,
     role, verdict: 'aprovado', complete: true, uncertainAudio: false, sampleRate: 48000, observedMs: 120000,
+    counterWindowMs: 120000,
     audioPackets: 6000, packetsLost: -1, concealedSamples: 8, gaps: 0, gapSamples: 0, playedSamples: 5760000,
     maxGapSamples: 0, maxGapMs: 0, unknown: secret })
   const blocks = [[row('A'), row('B')]]
@@ -471,6 +497,22 @@ test('missing, repeated, incomplete and inconsistent internal audio cannot pass'
   const normal = edgeReport([trial(90)]).runs[0]
   assert.equal(normal.audioPilot, undefined)
   assert.deepEqual(normal.failures, [])
+})
+
+test('o piloto cobre todo o intervalo positivo de contadores de cada receptor', () => {
+  for (const counterWindowMs of [undefined, null, 0, -1, '1000', 1000.001, 142309.6, 1000, 999]) {
+    const report = edgeReport([pilotTrial(1, ([[, b]]) => {
+      Object.assign(b, { playedSamples: 48000, observedMs: 1000, counterWindowMs })
+    })])
+    const { A, B } = report.runs[0].audioPilot
+    const valid = counterWindowMs === 1000 || counterWindowMs === 999
+    assert.equal(B.complete, valid, String(counterWindowMs))
+    assert.equal(B.verdict, valid ? 'aprovado' : 'inconclusivo')
+    assert.equal(A.verdict, 'aprovado')
+  }
+  const failed = edgeReport([pilotTrial(1, ([[, b]]) => Object.assign(b, { counterWindowMs: null,
+    gaps: 1, gapSamples: 4800, playedSamples: 5755200, maxGapSamples: 4800, maxGapMs: 100 }))])
+  assert.equal(failed.runs[0].audioPilot.B.verdict, 'reprovado')
 })
 
 test('startup estimates retain signed uncertainty without substituting for a measured gap', () => {
@@ -699,6 +741,69 @@ function hotTrial(id, edit = () => {}) {
   edit(rows, meta)
   return { log: [...rows.map(edge), passed].join('\n'), metadata: meta }
 }
+
+test('A cobre a espera e o minuto de B sem exigir a mesma hora de coleta', () => {
+  for (const visibleMs of [60164.3, 82234.99, 82235, 82285.4]) {
+    const report = edgeReport([1, 2, 3].map(id => trial(id, (_, release) => {
+      release.recovery = { complete: true, resumeMs: 21891.5, sustainedMs: 60343.5 }
+      release.results[0].stable.visibleMs = 60164.3
+      release.results[1].stable.visibleMs = 60164.1
+      release.continuity[0].visibleMs = visibleMs
+      release.continuity[1].visibleMs = 82258.7
+    })))
+    const { A, B } = group(report, 'start')
+    assert.equal(A.requirements.continuity, visibleMs < 82235 ? 'inconclusivo' : 'aprovado')
+    assert.equal(A.requirements.cadence, 'aprovado')
+    assert.equal(B.requirements.recovery, 'aprovado')
+    assert.equal(B.resumeMs.count, 3)
+    assert.equal(report.runs[0].incomplete, visibleMs < 82235)
+  }
+})
+
+test('B cobre espera e duração sustentada em retomadas frias e de dispositivo', () => {
+  for (const make of [trial, deviceTrial]) {
+    const report = edgeReport([60001, 68999.999, 68999.99999999999, 69000].map((visibleMs, id) =>
+      make(id, (_, release) => { release.continuity[1].visibleMs = visibleMs })))
+    const { A, B } = group(report, 'start')
+    assert.equal(A.requirements.continuity, 'aprovado')
+    assert.equal(B.requirements.continuity, 'inconclusivo')
+    assert.equal(B.requirements.recovery, 'inconclusivo')
+    assert.deepEqual(B.resumeMs, { count: 2, failed: 0, inconclusive: 2, median: 9000, p95: 9000, max: 9000 })
+  }
+})
+
+test('queda e retomada têm coberturas próprias, inclusive após perda de fragmentos', () => {
+  const report = edgeReport([1, 2, 3].map(id => hotTrial(id, ([start, light, auto, loss, recovered]) => {
+    for (const row of [start, light, loss]) {
+      for (const c of row.continuity) c.visibleMs = 60000
+    }
+    // A volta ao RTP pode terminar dentro da janela estável.
+    light.continuity[1].returnMs = 170
+    if (id === 1) delete light.continuity[1].visibleMs
+    if (id === 2) loss.continuity[1].visibleMs = 59999
+    if (id === 3) {
+      auto.continuity[1].visibleMs = 60000
+      recovered.continuity[0].visibleMs = 60000
+    }
+  })))
+  assert.equal(group(report, 'start').B.requirements.continuity, 'aprovado')
+  assert.equal(group(report, 'light').B.requirements.flash, 'inconclusivo')
+  assert.equal(group(report, 'light').B.returnMs.count, 2)
+  assert.equal(group(report, 'auto').B.resumeMs.inconclusive, 2)
+  assert.equal(group(report, 'recovered').B.resumeMs.inconclusive, 1)
+  assert.equal(group(report, 'recovered').A.requirements.continuity, 'inconclusivo')
+})
+
+test('cobertura incompleta não apaga lacuna, flash ou retomada tardia medidos', () => {
+  const report = edgeReport([1, 2, 3].map(id => trial(id, (cold, release) => {
+    Object.assign(cold.continuity[1], { visibleMs: 59999, flashFrames: 1, maxGapMs: 250 })
+    release.recovery.resumeMs = 31000
+  })))
+  const { B } = group(report, 'limitedJoin')
+  assert.equal(B.requirements.continuity, 'reprovado')
+  assert.equal(B.requirements.flash, 'reprovado')
+  assert.equal(group(report, 'start').B.resumeMs.failed, 3)
+})
 
 test('a queda de banda e a perda no player precisam de provas próprias para cada recuperação', () => {
   const report = edgeReport([hotTrial(1), hotTrial(2, rows => { rows[1].networkWindow.limitedMs = 0 }),

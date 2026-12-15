@@ -79,8 +79,9 @@ function trial(id, { gap = 54, fps = 60, arm = '1', resumeMs = 4200, duration = 
   const stats = { maxGapMs: 26, nativeMissed: 0, visibleMs: duration, incomplete: false, flashFrames: 0,
     fallbackCount: 0, hiddenMainCount: 0, switches: 1, switchesPerMinute: 1, peakPlayableMs: 0 }
   const a = { height: 1080, pair: 'host/host', fps: 60, presentedFps: 60, stable: stats }
+  const visible = { ...stats, visibleMs: duration + resumeMs }
   const row = { phase: 'start', released: true, peakReservedKbps: 44000, reference: true,
-    continuity: [stats, { ...stats, joinMs: 700, maxGapMs: gap, fallbackReason: secret }],
+    continuity: [visible, { ...visible, joinMs: 700, maxGapMs: gap, fallbackReason: secret }],
     results: [a, { ...a, fps, presentedFps: fps - 0.25 }], incomplete,
     failures: gap >= 250 ? ['visible-gap'] : [],
     recovery: { resumeMs, sustainedMs: duration, complete: !incomplete },

@@ -9,7 +9,7 @@
 use super::*;
 
 use super::fhd_av_capture::{TestCapture, qpc_us};
-use super::fhd_edge_test::{bench_scripts, local_host};
+use super::fhd_edge_test::{HostWindow, bench_scripts, local_host};
 use anyhow::{Context, bail, ensure};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -308,6 +308,8 @@ async fn measure(
     feedback.set_missed_tick_behavior(MissedTickBehavior::Skip);
     feedback.reset();
     let mut peak = 0;
+    let mut traffic: Option<HostWindow> = None;
+    let mut host_wire = None;
     let mut start = None;
     let mut last_contact = Instant::now();
     let mut calibrated = [false; 2];
@@ -346,6 +348,9 @@ async fn measure(
                     Some("av_source") if summary.is_none() => {
                         ensure!(calibrated == [true; 2]);
                         ensure!(start.is_some_and(|t| received >= t + DURATION_US));
+                        if let Some(window) = traffic.take() {
+                            host_wire = Some(window.finish());
+                        }
                         let source = capture.as_mut().context("origem indisponível")?.report()?;
                         summary = Some(source_summary(&boot, &source));
                         edge.send(Outgoing::Data(json!({"type":"av_source","source":source})))?;
@@ -357,6 +362,7 @@ async fn measure(
                         data["source"] = summary.take().unwrap();
                         data["scenario"] = if limited { json!("limitedJoin") } else { json!("start") };
                         data["sampledPeakReservedKbps"] = json!(peak);
+                        data["hostWire"] = host_wire.take().unwrap_or(Value::Null);
                         return Ok(data);
                     }
                     None if capture.is_some() && message["data"].is_object() => {
@@ -371,6 +377,16 @@ async fn measure(
                 let limit = if capture.is_some() { 8 } else { 18 };
                 ensure!(last_contact.elapsed() < Duration::from_secs(limit), "Edge sem resposta");
                 if let Some(media) = &mut capture {
+                    if let Some(at) = start
+                        && host_wire.is_none()
+                    {
+                        let now = qpc_us()?;
+                        if now >= at + DURATION_US {
+                            host_wire = traffic.take().map(HostWindow::finish);
+                        } else if now >= at && traffic.is_none() {
+                            traffic = Some(HostWindow::begin());
+                        }
+                    }
                     media.check()?;
                     ensure!(start.is_none() || host.connected() == 2, "receptor desconectado");
                     peak = peak.max(host.charged_kbps(&host.lock()));

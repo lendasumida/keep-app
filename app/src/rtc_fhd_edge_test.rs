@@ -21,6 +21,21 @@ use std::{
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use webrtc::stats::StatsReportType;
 
+// Contadores do processo de teste isolado, incluindo os dois receptores.
+// Nenhum endereço, identificador de candidato ou pacote é persistido.
+pub(super) struct HostWindow(Instant, webrtc::ice::keep_wire::Snapshot);
+
+impl HostWindow {
+    pub(super) fn begin() -> Self {
+        Self(Instant::now(), webrtc::ice::keep_wire::snapshot())
+    }
+
+    pub(super) fn finish(self) -> Value {
+        let after = webrtc::ice::keep_wire::snapshot();
+        json!({ "elapsedUs": self.0.elapsed().as_micros(), "before": self.1, "after": after })
+    }
+}
+
 struct BenchRates {
     main: u32,
     configured: u32,
@@ -305,6 +320,8 @@ async fn edge_adaptive_two_viewers() {
     let mut frames = 0u64;
     let mut last_feedback = Instant::now();
     let mut samples = vec![];
+    let mut traffic = None;
+    let mut phase_traffic = None;
     let mut limited_join = false;
     let mut peak_charge = 0;
     let mut diagnostics = tokio::task::JoinSet::new();
@@ -327,7 +344,24 @@ async fn edge_adaptive_two_viewers() {
                     host.handle_signal(name, message["data"].clone()).await;
                 } else if message["done"] == true {
                     break true;
+                } else if let Some(phase) = message["wirePhase"].as_str() {
+                    assert!(phase_traffic.is_none() && traffic.is_none());
+                    phase_traffic = Some((phase.to_owned(), HostWindow::begin()));
+                } else if let Some(phase) = message["wireStart"].as_str() {
+                    assert!(traffic.is_none());
+                    traffic = Some((phase.to_owned(), HostWindow::begin()));
                 } else {
+                    let completed = message.get("results").is_some() || message.get("limitedJoin").is_some();
+                    if completed || message["incomplete"] == true {
+                        let (phase, window) = phase_traffic.take().expect("sem início da fase de tráfego");
+                        assert_eq!(message["phase"], phase);
+                        message["phaseWire"] = window.finish();
+                        if completed {
+                            let (phase, window) = traffic.take().expect("sem início da janela de tráfego");
+                            assert_eq!(message["phase"], phase);
+                            message["hostWire"] = window.finish();
+                        }
+                    }
                     // Somente contadores, dimensões e tipos ICE. Nenhum endereço ou SDP.
                     message["peakReservedKbps"] = json!(peak_charge);
                     eprintln!("EDGE {message}");

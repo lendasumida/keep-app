@@ -398,6 +398,7 @@ async function measurePhases(pages, network, { phases, routeOnly, durationMs, fa
     const limited = network && (cold || phase === "light");
     const releasing = phase === "auto" || phase === "recovered" ||
       phase === "start" && phases.includes("limitedJoin");
+    write({ wirePhase: phase });
     // Bracket the simulator change with the viewer's own monotonic clock.
     const marks = await Promise.all(pages.map(page => page.evaluate(() => performance.now())));
     if (network) network.limit(limited);
@@ -481,6 +482,7 @@ async function measurePhases(pages, network, { phases, routeOnly, durationMs, fa
         pilot?.start(rows);
         transitionMs = Date.now() - requested;
         before = networkSnapshot();
+        write({ wireStart: phase });
         started = true;
         continue;
       }

@@ -46,3 +46,23 @@ O destino usado para enviar os pacotes permanece o par eleito pelo ICE.
 As verificações de regressão `keep_same_machine_` usam requisições STUN
 com integridade válida e inválida. Para exercitar a bancada com vídeo e
 mDNS reais, use o teste opcional `edge_adaptive_two_viewers` do Keep.
+
+## Tráfego da bancada local
+
+A dependência de desenvolvimento do Keep ativa `keep-wire-test` só no teste.
+Em cada processo isolado, `keep_wire::snapshot()` soma os datagramas de todos
+os candidatos UDP do emissor. Use um único ensaio por processo e subtraia
+duas leituras para medir a janela. Cada direção inclui áudio, vídeo, canais
+de dados, verificações ICE e demais pacotes desses sockets. A leitura de
+entrada ocorre antes da validação de cada pacote. A de saída conta somente
+escritas completas aceitas pelo socket, antes das perdas impostas em B.
+
+Os campos `sentBytes` e `receivedBytes` contam a carga UDP. `sentWireBytes` e
+`receivedWireBytes` acrescentam os cabeçalhos básicos de IP e UDP, 28 bytes em
+IPv4 e 48 em IPv6 por datagrama. Ficam fora do cálculo a fragmentação IP,
+opções e extensões, a camada de enlace e outros sockets, inclusive de coleta
+STUN ou mDNS. Os contadores não guardam endereços nem conteúdo. Descarte a
+janela se `unsupported` (relay, TCP ou família incerta) ou `sendErrors`
+(falha, escrita curta ou tempo esgotado no envio de verificação STUN)
+aumentarem. Os testes `keep_wire_` cobrem os totais, a concorrência e os
+casos sem medição válida.
