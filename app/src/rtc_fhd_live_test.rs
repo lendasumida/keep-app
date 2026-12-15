@@ -2040,3 +2040,41 @@ async fn fhd_live_proof_changes_per_round_and_keeps_endpoints_private() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn fhd_probe_reducing_budget_cancels_b_before_displacing_a() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut a = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let mut b = Viewer::connect(&host, &mut signals, SECOND, false).await;
+        overlap_ready(&host, &mut a).await;
+        assert_eq!(next_marker(&mut b.rtp).await, 84);
+        let (residual, cancelled) = host.hold_probe_for_test(SECOND, 13000);
+        assert_eq!(host.charged_kbps(&host.lock()), 37000);
+        let mut limits = limits_for(20000);
+        limits.common = 30000;
+        host.quality_feedback(12000, 12000, true, limits).await;
+        timeout(Duration::from_millis(100), cancelled.notified()).await.unwrap();
+        {
+            let peers = host.lock();
+            assert_eq!(host.retiring_probe(&peers), 13000);
+            assert_eq!(host.charged_kbps(&peers), 37000);
+            assert_eq!(host.rtp_budget(&peers, 30000), 43000);
+            assert_eq!(host.rtp_budget(&peers, 50000), 50000);
+            assert_eq!(host.data_kbps.load(Ordering::Acquire), 20000);
+            assert!(
+                peers[FIRST].video.as_ref().unwrap().lab.snapshot(Instant::now())["reason"]
+                    .is_null()
+            );
+        }
+        light_delta(&host, 233);
+        assert_eq!(next_marker(&mut b.rtp).await, 85);
+        drop(residual);
+        assert_eq!(host.charged_kbps(&host.lock()), 24000);
+        a.pc.close().await.unwrap();
+        b.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}

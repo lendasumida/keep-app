@@ -135,3 +135,106 @@ fn fhd_probe_stops_on_two_consecutive_growing_samples() {
         }
     }
 }
+
+#[test]
+fn fhd_probe_keeps_retry_on_hidden_and_never_reuses_a_smaller_target() {
+    let mut s = State::default();
+    let t = Instant::now();
+    s.finish(t, 1, Outcome::Limited);
+    s.revoke();
+    assert_eq!(s.action(t + Duration::from_millis(500), 2, true), Action::Wait);
+    let t = t + RETRY;
+    s.finish(t, 11, Outcome::Confirmed);
+    s.confirmed_rate = 12000;
+    assert!(!s.covers(13000));
+    assert!(s.covers(12000));
+    assert!(s.covers(9000));
+    s.revoke();
+    assert!(!s.covers(12000));
+}
+
+#[test]
+fn fhd_probe_cannot_confirm_with_only_fictitious_light_bytes() {
+    let mut s = Samples::default();
+    for ms in (250..=2000).step_by(250) {
+        let mut msg = report(5, 1, ms, 0);
+        msg["video"] = json!(ms * 1875);
+        s.add(&serde_json::from_value(msg).unwrap(), 0, 0).unwrap();
+    }
+    assert_eq!(s.verdict(&ProbePlan::new(12000, 2000, 13000).unwrap()), Outcome::Limited);
+}
+
+#[test]
+fn fhd_probe_retains_the_delay_trend_between_exploratory_steps() {
+    let mut s = Samples::default();
+    for i in 1..=3 {
+        let mut msg = report(i, i.into(), 100, 6250);
+        msg["rtt"] = json!(30 * i + 30);
+        s.next_step();
+        let value = s.add(&serde_json::from_value(msg).unwrap(), 6250, 0);
+        if i < 3 { value.unwrap() } else { assert_eq!(value, Err(Outcome::Limited)) }
+    }
+}
+
+#[test]
+fn fhd_probe_light_baseline_counts_useful_video_and_missing_audio_is_never_a_zero() {
+    let t = Instant::now();
+    for (order, short) in [(true, true), (false, false), (false, true)] {
+        for positive in [false, true] {
+            let mut cap = capacity::Capacity::default();
+            let complete = json!({"ms":if short {499}else{501},"data":0,"video":if short {62375}else{62625},"loss":0,"audioLoss":u8::from(positive),"concealed":0});
+            let missing = json!({"ms":if short {501}else{499},"data":0,"video":if short {62625}else{62375},"loss":0});
+            let inputs = if order { [&complete, &missing] } else { [&missing, &complete] };
+            for (i, remote) in inputs.into_iter().enumerate() {
+                let at = t + Duration::from_millis(i as u64 * 500);
+                cap.observe(
+                    capacity::Sample {
+                        remote,
+                        sent: at,
+                        main_kbps: 12000,
+                        main_active: false,
+                        queue_bytes: Some(0),
+                    },
+                    at,
+                );
+            }
+            let now = t + Duration::from_millis(510);
+            assert!(!cap.healthy_light(now));
+            if positive {
+                assert_eq!(cap.decision(now), Decision::Hold);
+            } else {
+                assert_eq!(cap.useful_light(now), Some(1000));
+            }
+        }
+    }
+}
+
+#[test]
+fn fhd_probe_offer_is_checked_in_each_second_even_if_the_average_passes() {
+    assert!(!exposed(3250000, 2000, [182 * 8125, 200 * 8125]));
+    assert!(exposed(3250000, 2000, [190 * 8125, 200 * 8125]));
+    assert!(!exposed(6250, 100, [5100, 0]));
+}
+
+impl Host {
+    // Reproduce an unacknowledged packet without involving the test network.
+    pub(in crate::rtc) fn hold_probe_for_test(
+        &self,
+        id: &str,
+        kbps: u32,
+    ) -> (impl Drop + use<>, Arc<Notify>) {
+        let mut peers = self.lock();
+        let v = peers.get_mut(id).unwrap().video.as_mut().unwrap();
+        let live = v.live.as_mut().unwrap();
+        let (_rx, notify) = live.probing.activate();
+        (Reservation::take(&self.probe_kbps, kbps, kbps, false).unwrap(), notify)
+    }
+}
+
+#[test]
+fn fhd_probe_slow_drain_holds_charge_until_the_transport_is_really_gone() {
+    assert_eq!(drain(10, Duration::from_millis(499), false), Drain::Wait);
+    assert_eq!(drain(10, Duration::from_millis(500), false), Drain::Retire);
+    assert_eq!(drain(10, Duration::from_millis(750), true), Drain::Release);
+    assert_eq!(drain(0, Duration::from_millis(250), false), Drain::Release);
+}

@@ -71,6 +71,7 @@ pub(in crate::rtc) struct Switch {
     #[cfg(test)]
     buffered: usize,
     slow: bool,
+    flight: Flight,
     // Idade do trabalho ainda sem saída, independente da cadeia de IDR.
     waiting_since: Option<Instant>,
     delayed: Option<Instant>,
@@ -97,6 +98,48 @@ pub(in crate::rtc) struct Switch {
     first_presented: Option<Instant>,
     retry_rtt: Option<Duration>,
     reason: Option<&'static str>,
+}
+
+// O buffer SCTP inclui o que viaja normalmente durante um RTT. Aprender
+// esse piso para cada época, antes da primeira parcela de cada quadro.
+// Um IDR grande ou uma pausa no decoder isoladamente não encerra o fluxo.
+#[derive(Default)]
+struct Flight {
+    baseline: usize,
+    frames: u32,
+    rising: Option<(Instant, usize)>,
+    last: Option<Instant>,
+}
+impl Flight {
+    fn stalled(&mut self, now: Instant, bytes: usize, kbps: u32, since_ack: Duration) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(10))
+        {
+            return false;
+        }
+        self.last = Some(now);
+        let extra = ((kbps as usize * 1000) / 320).max(2 * MESSAGE);
+        let rising = self.frames >= 30 && bytes > self.baseline.saturating_add(extra);
+        if rising {
+            if let Some((start, prior)) = self.rising.replace((now, bytes)) {
+                if bytes > prior.saturating_add(extra / 4)
+                    && now.saturating_duration_since(start) >= Duration::from_millis(12)
+                    && since_ack >= Duration::from_millis(35)
+                {
+                    return true;
+                }
+                if bytes <= prior && since_ack < Duration::from_millis(35) {
+                    self.baseline = (3 * self.baseline + bytes) / 4;
+                }
+            }
+            return false;
+        }
+        self.rising = None;
+        self.baseline = if self.frames == 0 { bytes } else { (15 * self.baseline + bytes) / 16 };
+        self.frames = self.frames.saturating_add(1);
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -481,6 +524,8 @@ impl Host {
     // total - retiradas <= concessão. Não aumentar a concessão dos peers.
     pub(in crate::rtc) fn retiring_data(&self, peers: &HashMap<String, Peer>) -> u32 {
         let total = self.data_kbps.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let total = total + self.retiring_probe(peers);
         if total == 0 {
             return 0;
         }
@@ -1044,6 +1089,35 @@ impl DataWriter {
                 {
                     lab.buffered = amount;
                 }
+                if lab.overlap
+                    && lab.cut
+                    && parts.is_none()
+                    && let Some(progress) = lab.progress
+                    && lab.first_presented.is_some()
+                {
+                    let since = now.saturating_duration_since(progress);
+                    let stop = lab.flight.stalled(now, amount, lab.main_rate, since);
+                    #[cfg(test)]
+                    if stop || std::env::var("KEEP_TEST_FLIGHT").as_deref() == Ok("1") {
+                        route_trace(
+                            self.generation,
+                            Some(self.epoch),
+                            None,
+                            "flight",
+                            Some(amount),
+                            &format!(
+                                "baseline={} idle={} stop={}",
+                                lab.flight.baseline,
+                                since.as_millis(),
+                                stop
+                            ),
+                        );
+                    }
+                    if stop {
+                        lab.cancel("lag");
+                        anyhow::bail!("janela de entrega esgotada");
+                    }
+                }
                 lab.slow = amount >= if lab.slow { BUFFER_LOW } else { BUFFER_HIGH };
                 // A janela inicial do SCTP ainda está crescendo. Antes do
                 // primeiro desenho, evitar que a próxima chave fique atrás
@@ -1207,6 +1281,36 @@ impl DataWriter {
         }
     }
 
+    // Em caso de perda do primeiro IDR ou de um dos seus deltas, um
+    // único ponto de recuperação evita esperar todo o GOP do perfil leve.
+    fn second_light_key(&self, rtp: u64, light: u64) {
+        let host = self.host.clone();
+        let id = self.id.clone();
+        let generation = self.generation;
+        let epoch = self.epoch;
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(80)).await;
+            let Some(host) = host.upgrade() else { return };
+            let peers = host.lock();
+            if peers
+                .get(&id)
+                .filter(|p| p.generation == generation && p.connected())
+                .and_then(|p| p.video.as_ref())
+                .is_some_and(|v| {
+                    v.lab.epoch == epoch
+                        && v.epoch.load(Ordering::Acquire) == rtp
+                        && host.light_generation.load(Ordering::Acquire) == light
+                        && v.can_request(Light)
+                        && v.lab.mode == LabMode::Rtp
+                        && !v.paused
+                        && v.profile == Light
+                })
+            {
+                host.request_keyframe(Light);
+            }
+        });
+    }
+
     fn restore_rtp(&mut self, drained: bool, deadline: bool) -> bool {
         if let Some(host) = self.host.upgrade() {
             let mut peers = host.lock();
@@ -1266,6 +1370,12 @@ impl DataWriter {
                         let v = peers.get_mut(&self.id).unwrap().video.as_mut().unwrap();
                         v.resume_video(Light);
                         host.request_keyframe(Light);
+                        if self.overlap && matches!(v.lab.reason, Some("lag" | "stall")) {
+                            self.second_light_key(
+                                v.epoch.load(Ordering::Acquire),
+                                host.light_generation.load(Ordering::Acquire),
+                            );
+                        }
                     } else {
                         peers.get_mut(&self.id).unwrap().video.as_mut().unwrap().pause_video();
                     }
@@ -1277,4 +1387,80 @@ impl DataWriter {
         }
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fhd_switch_only_aborts_when_the_connection_builds_up_a_debt_and_stops_reporting() {
+    for baseline in [0, 92000, 170000] {
+        let start = Instant::now();
+        let mut flow = Flight::default();
+        for i in 0..90 {
+            if i == 43 {
+                assert!(!flow.stalled(
+                    start + Duration::from_millis(17 * i),
+                    baseline + 85000,
+                    12000,
+                    Duration::from_millis(6)
+                ));
+            } else {
+                assert!(!flow.stalled(
+                    start + Duration::from_millis(17 * i),
+                    baseline + (i as usize % 3) * 8000,
+                    12000,
+                    Duration::from_millis(18)
+                ));
+            }
+        }
+        // A pressa de um ACK isolado não muda a decisão da sala.
+        assert!(!flow.stalled(
+            start + Duration::from_millis(1530),
+            baseline + 20000,
+            12000,
+            Duration::from_millis(45)
+        ));
+        assert!(!flow.stalled(
+            start + Duration::from_millis(1547),
+            baseline + 50000,
+            12000,
+            Duration::from_millis(22)
+        ));
+        assert!(flow.stalled(
+            start + Duration::from_millis(1564),
+            baseline + 75000,
+            12000,
+            Duration::from_millis(39)
+        ));
+    }
+}
+
+#[test]
+fn fhd_switch_large_idr_draining_or_a_new_stable_rtt_is_not_congestion() {
+    let mut flow = Flight::default();
+    let start = Instant::now();
+    for i in 0..90 {
+        assert!(!flow.stalled(
+            start + Duration::from_millis(17 * i),
+            92000,
+            12000,
+            Duration::from_millis(16)
+        ));
+    }
+    for (i, (bytes, age)) in [(177000, 8), (170000, 21), (160000, 38)].into_iter().enumerate() {
+        assert!(!flow.stalled(
+            start + Duration::from_millis(1530 + 17 * i as u64),
+            bytes,
+            12000,
+            Duration::from_millis(age)
+        ));
+    }
+    for i in 0..60 {
+        assert!(!flow.stalled(
+            start + Duration::from_millis(1581 + 17 * i),
+            170000,
+            12000,
+            Duration::from_millis(17)
+        ));
+    }
+    assert!(flow.baseline > 160000);
 }

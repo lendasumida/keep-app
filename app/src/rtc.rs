@@ -1264,6 +1264,8 @@ pub struct Host {
     probe: Mutex<RoomProbe>,
     #[cfg(test)]
     probe_kbps: Arc<AtomicU32>,
+    #[cfg(test)]
+    retired_probe: AtomicBool,
     light_rate: AtomicU32,
     light_offer: Mutex<LightOffer>,
     pub(crate) source_pressure: Mutex<[f32; 2]>,
@@ -1500,6 +1502,8 @@ impl Host {
             probe: Default::default(),
             #[cfg(test)]
             probe_kbps: Default::default(),
+            #[cfg(test)]
+            retired_probe: Default::default(),
             light_rate: AtomicU32::new(0),
             light_offer: Mutex::default(),
             source_pressure: Mutex::default(),
@@ -2514,7 +2518,7 @@ impl Host {
         #[cfg(test)]
         let pressure = pressure || reserved_probe > 0;
         #[cfg(test)]
-        let return_kbps = return_kbps + reserved_probe;
+        let return_kbps = return_kbps + (reserved_probe - self.retiring_probe(&peers));
         let mut planning = limits;
         planning.common = planning
             .common

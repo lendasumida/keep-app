@@ -336,8 +336,8 @@ impl Live {
     }
 
     #[cfg(test)]
-    pub(super) fn probe_inputs(&self, now: Instant) -> (bool, bool) {
-        (self.resumed, self.capacity.healthy_light(now))
+    pub(super) fn probe_inputs(&self, now: Instant) -> (bool, bool, Option<u32>) {
+        (self.resumed, self.capacity.healthy_light(now), self.capacity.useful_light(now))
     }
 
     pub(super) fn admit_preparation(&self, now: Instant) -> bool {
@@ -370,6 +370,10 @@ impl Live {
         }
         // A rota continua respondendo durante o recuo em 540p. Só a
         // apresentação sustentada do principal comprova a recuperação.
+        #[cfg(test)]
+        if playback >= Duration::from_secs(1) {
+            self.probing.delivered();
+        }
         if playback >= Duration::from_secs(30) {
             self.retry.recovered();
         }
@@ -443,16 +447,25 @@ impl Host {
     }
 
     pub(in crate::rtc) fn revoke_excess_data(&self, peers: &mut HashMap<String, Peer>) {
-        if !self.adaptive_delivery || self.data_kbps.load(Ordering::Relaxed) == 0 {
+        if !self.adaptive_delivery {
+            return;
+        }
+        let common = self.common_kbps.load(Ordering::Relaxed);
+        #[cfg(test)]
+        if self.probe_kbps.load(Ordering::Acquire) > 0
+            && self.charged_kbps(peers) > self.rtp_budget(peers, common)
+        {
+            // Sob a trava, cancelar a carga opcional antes de qualquer mídia.
+            for live in peers.values_mut().filter_map(|p| p.video.as_mut()?.live.as_mut()) {
+                if live.probing.busy() {
+                    live.probing.revoke();
+                }
+            }
+        }
+        if self.data_kbps.load(Ordering::Relaxed) == 0 {
             return;
         }
         let mut used = self.charged_kbps(peers) - self.retiring_data(peers);
-        #[cfg(test)]
-        {
-            // Primeiro interromper a medição. Não revogar a mídia de outro espectador por ela.
-            used -= self.probe_kbps.load(Ordering::Acquire);
-        }
-        let common = self.common_kbps.load(Ordering::Relaxed);
         if used > common {
             let mut active: Vec<_> = peers
                 .values_mut()

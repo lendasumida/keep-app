@@ -59,9 +59,11 @@ impl Delta {
                 (p.audio_loss, &mut d.audio_loss),
                 (p.concealed, &mut d.concealed),
             ] {
-                if let Some(n) = old {
-                    *new = Some(n.checked_add(new.unwrap_or(0))?);
-                }
+                *new = match (old, *new) {
+                    (Some(a), Some(b)) => Some(a.checked_add(b)?),
+                    (Some(n), None) | (None, Some(n)) if n > 0 => Some(n),
+                    _ => None,
+                };
             }
         }
         Some(d)
@@ -165,8 +167,18 @@ impl Capacity {
     }
 
     #[cfg(test)]
+    pub(super) fn useful_light(&self, now: Instant) -> Option<u32> {
+        self.sent.filter(|&at| fresh(at, now) && self.signal == Signal::Light)?;
+        let d = self.last.as_ref()?;
+        u32::try_from(u64::from(d.video) * 8 / u64::from(d.ms)).ok()
+    }
+
+    #[cfg(test)]
     pub(super) fn healthy_light(&self, now: Instant) -> bool {
         self.signal == Signal::Light
+            && self.partial.as_ref().is_none_or(|(_, d)| {
+                d.loss == Some(0) && d.audio_loss == Some(0) && d.concealed == Some(0)
+            })
             && self.sent.is_some_and(|at| fresh(at, now))
             && self.last.as_ref().is_some_and(|d| {
                 d.loss == Some(0) && d.audio_loss == Some(0) && d.concealed == Some(0)
@@ -174,6 +186,16 @@ impl Capacity {
     }
 
     pub(super) fn decision(&self, now: Instant) -> Decision {
+        // A taxa exige uma janela completa. Uma perda positiva no leve já
+        // basta para suspender a sondagem, inclusive num ciclo de 499 ms.
+        if !self.main_active
+            && self.partial.as_ref().is_some_and(|(at, d)| {
+                fresh(*at, now)
+                    && [d.loss, d.audio_loss, d.concealed].into_iter().flatten().any(|n| n > 0)
+            })
+        {
+            return Decision::Hold;
+        }
         if self.sent.is_none_or(|sent| !fresh(sent, now)) {
             return Decision::Measure;
         }

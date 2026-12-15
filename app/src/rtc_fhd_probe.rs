@@ -95,12 +95,23 @@ struct Samples {
     bytes: u32,
     rtt: Option<u32>,
     queue: Option<usize>,
+    bytes_per_ms: usize,
     rtt_grew: bool,
     queue_grew: bool,
     windows: Vec<Window>,
 }
 
 impl Samples {
+    fn queue_floor(&self) -> usize {
+        // Variação normal de uma parcela sobre o volume em trânsito não indica fila.
+        16 * 1024 + self.rtt.unwrap_or_default() as usize * self.bytes_per_ms
+    }
+
+    fn next_step(&mut self) {
+        self.video = 0;
+        self.bytes = 0;
+        self.windows.clear();
+    }
     fn add(
         &mut self,
         reading: &Reading,
@@ -145,7 +156,7 @@ impl Samples {
                 ms: 1000,
                 video: video - prev.map_or(0, |w| w.video),
                 probe: r.bytes - prev.map_or(0, |w| w.probe),
-                queue_grew: false,
+                queue_grew: self.queue_grew && queued > self.queue_floor(),
             });
         }
         self.video = video;
@@ -159,6 +170,7 @@ impl Samples {
         let mut windows = self.windows.clone();
         for w in &mut windows {
             w.probe = w.probe.min(plan.extra_kbps * 125);
+            w.video = w.video.min((plan.target_kbps - plan.extra_kbps) * 125);
         }
         match plan.confirm(&windows) {
             Decision::TryMain => Outcome::Confirmed,
@@ -192,6 +204,7 @@ pub(super) struct State {
     retry: Option<(Instant, u64)>,
     unknowns: u8,
     confirmed: Option<Instant>,
+    confirmed_rate: u32,
 }
 
 impl State {
@@ -215,7 +228,26 @@ impl State {
     }
 
     pub(super) fn revoke(&mut self) {
-        *self = Self::default();
+        self.confirmed = None;
+        if let Some(active) = self.active.take() {
+            self.retry =
+                Some((Instant::now() + RETRY, active.expected.map_or(0, |(key, _)| key.round)));
+        }
+    }
+
+    pub(super) fn delivered(&mut self) {
+        // O caminho de contingência após duas leituras inconclusivas vale
+        // para uma promoção. Uma queda posterior exige nova evidência.
+        self.unknowns = 0;
+        self.confirmed = None;
+    }
+
+    fn covers(&self, main: u32) -> bool {
+        self.confirmed.is_some() && self.confirmed_rate >= main
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.active.is_some()
     }
 
     fn action(&self, now: Instant, round: u64, healthy: bool) -> Action {
@@ -238,16 +270,31 @@ impl State {
         self.active = None;
         self.confirmed =
             (outcome == Outcome::Confirmed).then_some(now + Duration::from_millis(1500));
-        self.unknowns =
-            if outcome == Outcome::Unknown { self.unknowns.saturating_add(1) } else { 0 };
-        self.retry =
-            matches!(outcome, Outcome::Unknown | Outcome::Limited).then_some((now + RETRY, round));
+        self.unknowns = match outcome {
+            Outcome::Unknown => self.unknowns.saturating_add(1),
+            Outcome::Revoked => self.unknowns,
+            _ => 0,
+        };
+        self.retry = (outcome != Outcome::Confirmed).then_some((now + RETRY, round));
     }
 }
 
 // Todas as entradas, inclusive a concessão e o descarte do saldo, sob Host::peers.
 // As esperas de rede usam somente referências fracas e nunca retêm essa trava.
 impl Host {
+    pub(in crate::rtc) fn retiring_probe(&self, peers: &HashMap<String, Peer>) -> u32 {
+        let charged = self.probe_kbps.load(Ordering::Acquire);
+        if charged > 0
+            && peers.values().any(|p| {
+                p.video.as_ref().and_then(|v| v.live.as_ref()).is_some_and(|l| l.probing.busy())
+            })
+        {
+            0
+        } else {
+            charged
+        }
+    }
+
     pub(super) fn on_probe_result(
         &self,
         id: &str,
@@ -283,9 +330,6 @@ impl Host {
         pair: &RTCIceCandidatePair,
         spare: u32,
     ) -> bool {
-        if self.probe_kbps.load(Ordering::Acquire) != 0 {
-            return false;
-        }
         let light = v.charged_kbps().max(v.grant[1]);
         let Some(main) = v.lab.probe_rate() else { return false };
         let Some(live) = &mut v.live else { return true };
@@ -294,10 +338,13 @@ impl Host {
         }
         let now = Instant::now();
         let Some(round) = live.probe_round(now) else { return false };
-        let (resume, healthy) = live.probe_inputs(now);
+        let (resume, healthy, useful) = live.probe_inputs(now);
         let state = &mut live.probing;
         if resume {
             return true;
+        }
+        if !state.covers(main) {
+            state.confirmed = None;
         }
         match state.action(now, round, healthy) {
             Action::Protected => return true,
@@ -305,7 +352,15 @@ impl Host {
             Action::Probe => {}
         }
         let spare = spare.saturating_sub(light);
-        let Some(plan) = ProbePlan::new(main, light, spare) else {
+        if self.probe_kbps.load(Ordering::Acquire) != 0 {
+            // A sonda anterior já encerrou as escritas e ainda drena. Se o
+            // canal não volta, outra conexão pode avançar com o saldo restante.
+            if self.retired_probe.load(Ordering::Acquire) {
+                state.finish(now, round, Outcome::Unknown);
+            }
+            return false;
+        }
+        let Some(plan) = ProbePlan::new(main, useful.unwrap_or_default().min(light), spare) else {
             state.finish(now, round, Outcome::Unknown);
             route_trace(generation, None, Some(round), "probe-skip", None, "cost");
             return false;
@@ -347,6 +402,23 @@ struct Attempt {
 }
 
 type Check<T> = std::result::Result<T, Outcome>;
+
+#[derive(PartialEq, Debug)]
+enum Drain {
+    Wait,
+    Retire,
+    Release,
+}
+
+fn drain(bytes: usize, elapsed: Duration, transport_closed: bool) -> Drain {
+    if bytes == 0 || transport_closed {
+        Drain::Release
+    } else if elapsed >= WATCHDOG {
+        Drain::Retire
+    } else {
+        Drain::Wait
+    }
+}
 
 impl Attempt {
     fn same(&self, live: &Live) -> bool {
@@ -441,15 +513,48 @@ impl Attempt {
         // Nunca liberar enquanto os dados continuam enfileirados. Só a
         // desconexão do transporte torna desnecessário esperar pelos ACKs.
         if let Some(dc) = self.channels.probe.get() {
-            while dc.ready_state() == RTCDataChannelState::Open
-                && self.channels.pc.upgrade().is_some()
-                && dc.buffered_amount().await > 0
-            {
-                sleep(Duration::from_millis(10)).await;
+            let draining = Instant::now();
+            let mut retired = false;
+            while self.host.strong_count() > 0 {
+                let closed = self.channels.pc.upgrade().is_none_or(|pc| {
+                    matches!(
+                        pc.connection_state(),
+                        RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
+                    )
+                }) || dc.ready_state() == RTCDataChannelState::Closed;
+                if closed {
+                    break;
+                }
+                let amount = timeout(Duration::from_millis(50), dc.buffered_amount())
+                    .await
+                    .unwrap_or(usize::MAX);
+                match drain(amount, draining.elapsed(), closed) {
+                    Drain::Release => break,
+                    Drain::Retire if !retired => {
+                        retired = true;
+                        // Retirar apenas o canal opcional. Seu débito continua cobrado
+                        // no teto físico até o SCTP drenar ou o transporte fechar.
+                        if let Some(host) = self.host.upgrade() {
+                            let mut peers = host.lock();
+                            if let Some(live) = peers
+                                .get_mut(&self.id)
+                                .filter(|p| p.generation == self.generation)
+                                .and_then(|p| p.video.as_mut()?.live.as_mut())
+                                .filter(|l| self.same(l))
+                            {
+                                live.probing.revoke();
+                            }
+                            host.retired_probe.store(true, Ordering::Release);
+                        }
+                        let _ = timeout(WATCHDOG, dc.close()).await;
+                    }
+                    _ => sleep(Duration::from_millis(if retired { 100 } else { 10 })).await,
+                }
             }
         }
         let Some(host) = self.host.upgrade() else { return };
         let mut peers = host.lock();
+        host.retired_probe.store(false, Ordering::Release);
         drop(reservation);
         let Some(live) = peers
             .get_mut(&self.id)
@@ -468,12 +573,14 @@ impl Attempt {
                 result
             };
             live.probing.finish(now, round, result);
+            live.probing.confirmed_rate = self.main;
         } else {
             live.probing.revoke();
         }
     }
 
     async fn measure(&mut self, plan: &ProbePlan) -> Check<Outcome> {
+        let start_at = Instant::now() + Duration::from_millis(125);
         let dc = timeout(WATCHDOG, self.open()).await.map_err(|_| Outcome::Unknown)??;
         let limit = self.channels.message_limit().await.map_err(|_| Outcome::Unknown)?.min(MESSAGE);
         // 5 ms por parcela. O consumo máximo inclui cabeçalhos e cauda.
@@ -482,9 +589,12 @@ impl Attempt {
         if payload + PROBE_HEADER > limit || plan.total_bytes as usize + headers > MAX_WIRE {
             return Err(Outcome::Unknown);
         }
+        // Deslocar as coletas de estatísticas das verificações de rota a cada 500 ms.
+        tokio::time::sleep_until(start_at.into()).await;
+        let mut progress = Samples::default();
         for &rate in &plan.steps {
             let start = Instant::now();
-            let progress = self.burst(&dc, rate, 100).await?;
+            self.burst(&dc, rate, 100, &mut progress).await?;
             if u64::from(progress.bytes) * 8 * 100 < u64::from(rate) * 100 * 90 {
                 return Ok(Outcome::Limited);
             }
@@ -493,30 +603,37 @@ impl Attempt {
                 return Ok(Outcome::Limited);
             }
         }
-        let progress = self.burst(&dc, plan.extra_kbps, 2000).await?;
+        self.burst(&dc, plan.extra_kbps, 2000, &mut progress).await?;
         self.validate(None).await?;
         Ok(progress.verdict(plan))
     }
 
-    async fn burst(&mut self, dc: &RTCDataChannel, kbps: u32, duration: u16) -> Check<Samples> {
-        let id = self
-            .channels
+    async fn burst(
+        &mut self,
+        dc: &RTCDataChannel,
+        kbps: u32,
+        duration: u16,
+        samples: &mut Samples,
+    ) -> Check<()> {
+        let last_id = self.channels.probe_id.load(Ordering::Relaxed);
+        let id = last_id.checked_add(1).ok_or(Outcome::Unknown)?;
+        self.channels
             .probe_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| Outcome::Unknown)?
-            + 1;
+            .compare_exchange(last_id, id, Ordering::Relaxed, Ordering::Relaxed)
+            .map_err(|_| Outcome::Unknown)?;
         let round = self.validate(Some((id, duration))).await?;
         let key = Key { id, round, duration };
         let total = kbps * u32::from(duration) / 8;
         let slots = duration / 5;
-        let mut sent = 0;
-        let mut samples = Samples::default();
+        let mut sent = [0; 2];
+        samples.next_step();
+        samples.bytes_per_ms = (kbps as usize).div_ceil(8);
         let start = Instant::now();
+        let mut ticks = paced_ticks(start, slots);
         let mut last = start;
         let mut received = 0;
-        let mut slot = 0;
-        while slot < slots || received < u32::from(duration) {
-            let due = start + Duration::from_millis(5 * u64::from(slot));
+        let mut complete = false;
+        while !complete || received < u32::from(duration) {
             let expires = last + WATCHDOG;
             tokio::select! {
                 biased;
@@ -524,43 +641,71 @@ impl Attempt {
                 next=self.results.recv()=>{
                     let r=next.ok_or(Outcome::Revoked)?;
                     last=Instant::now();
-                    if r.id!=id || r.round!=round || last.saturating_duration_since(start)+Duration::from_millis(1)<Duration::from_millis(u64::from(r.ms)){
+                    if r.id!=id || r.round!=round || last>=expires ||
+                       last.saturating_duration_since(start)+Duration::from_millis(1)<Duration::from_millis(u64::from(r.ms)) {
                         return Err(Outcome::Unknown);
                     }
-                    let queue=dc.buffered_amount().await;
-                    route_trace(self.generation,None,Some(round),"probe-report",Some(queue),
-                      &format!("kbps={kbps} sent={sent} {r:?}"));
-                    samples.add(&r,sent,queue)?;
+                    let queued=dc.buffered_amount().await;
+                    let offered=sent[0]+sent[1];
+                    route_trace(self.generation,None,Some(round),"probe-report",Some(queued),
+                      &format!("kbps={kbps} sent={offered} {r:?}"));
+                    samples.add(&r,offered,queued)?;
                     received=r.ms;
                 }
-                _ = tokio::time::sleep_until(due.into()), if slot<slots=>{
-                    let now=Instant::now();
-                    if now>=expires {return Err(Outcome::Unknown);}
-                    if now.saturating_duration_since(due)>=Duration::from_millis(5) {
-                        // Não transformar um agendamento tardio em rajada.
-                        slot+=1;
+                tick=ticks.recv(), if !complete=>{
+                    let Some(slot)=tick else {
+                        if !exposed(total,duration,sent){return Err(Outcome::Unknown);}
+                        complete=true;
                         continue;
-                    }
+                    };
+                    let deadline=(start+Duration::from_millis(5*u64::from(slot+1))).min(expires);
                     let part=|n:u16| (u64::from(total)*u64::from(n)/u64::from(slots)) as u32;
                     let len=part(slot+1)-part(slot);
-                    if !self.cost.spend(len as usize) {return Err(Outcome::Unknown);}
+                    let bytes=packet(key,slot,len as usize);
                     if dc.buffered_amount().await>256*1024 {return Err(Outcome::Limited);}
                     self.validate(None).await?;
-                    let bytes=packet(key,slot,len as usize);
-                    if timeout(Duration::from_millis(50),dc.send(&bytes)).await
-                        .map_err(|_|Outcome::Unknown)?.map_err(|_|Outcome::Unknown)?!=bytes.len(){
-                        return Err(Outcome::Unknown);
+                    let now=Instant::now();
+                    if now>=deadline {
+                        if slot==0 || now>=expires {return Err(Outcome::Unknown);}
+                        continue;
                     }
-                    sent+=len;
-                    slot+=1;
+                    if !self.cost.spend(len as usize) {return Err(Outcome::Unknown);}
+                    let count=tokio::time::timeout_at(deadline.into(),dc.send(&bytes)).await
+                        .map_err(|_|Outcome::Unknown)?.map_err(|_|Outcome::Unknown)?;
+                    if count!=bytes.len(){return Err(Outcome::Unknown);}
+                    sent[usize::from(slot/200)]+=len;
                 }
             }
         }
-        if u64::from(sent) * 100 < u64::from(total) * 95 {
-            return Err(Outcome::Unknown);
-        }
-        Ok(samples)
+        Ok(())
     }
+}
+
+// A granularidade do timer do executor no Windows pode superar a parcela de 5 ms.
+// Uma única espera relativa nativa segue prazos absolutos. A fila tem uma vaga:
+// o temporizador jamais empilha parcelas atrasadas ou altera a resolução global.
+fn paced_ticks(start: Instant, count: u16) -> mpsc::Receiver<u16> {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::task::spawn_blocking(move || {
+        for n in 0..count {
+            let due = start + Duration::from_millis(5 * u64::from(n));
+            if tx.is_closed() {
+                break;
+            }
+            if let Some(remaining) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(remaining);
+            }
+            let _ = tx.try_send(n);
+        }
+    });
+    rx
+}
+
+fn exposed(total: u32, duration: u16, sent: [u32; 2]) -> bool {
+    let count = if duration == 2000 { 2 } else { 1 };
+    sent[..count]
+        .iter()
+        .all(|&actual| u64::from(actual) * 100 * count as u64 >= u64::from(total) * 95)
 }
 
 #[path = "rtc_fhd_probe_test.rs"]
