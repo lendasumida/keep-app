@@ -5,6 +5,29 @@ use webrtc::data_channel::{
     RTCDataChannel, data_channel_init::RTCDataChannelInit, data_channel_state::RTCDataChannelState,
 };
 
+// Only the local loopback bench enables this trace. No candidate IDs or payloads.
+#[cfg(test)]
+fn route_trace(
+    generation: u64,
+    epoch: Option<u32>,
+    round: Option<u64>,
+    event: &str,
+    queue_bytes: Option<usize>,
+    outcome: &str,
+) {
+    use std::sync::OnceLock;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    if std::env::var("KEEP_TEST_TRACE").as_deref() != Ok("1") {
+        return;
+    }
+    let ms = ORIGIN.get_or_init(Instant::now).elapsed().as_micros() as f64 / 1000.0;
+    eprintln!(
+        "EDGE-ROUTE {}",
+        json!({"side":"host","generation":generation,"epoch":epoch,"round":round,
+        "event":event,"localMs":ms,"queueBytes":queue_bytes,"outcome":outcome})
+    );
+}
+
 const HEADER: usize = 26;
 const FRAME: usize = 2 * 1024 * 1024;
 const MESSAGE: usize = 16 * 1024;
@@ -235,6 +258,15 @@ impl Channels {
                 // A prova é da conexão, inclusive antes do hello e após stop.
                 // Não adquirir peers enquanto se detém o mutex da sessão.
                 if reply["type"] == "route_status" {
+                    #[cfg(test)]
+                    route_trace(
+                        generation,
+                        None,
+                        reply["round"].as_u64(),
+                        "reply",
+                        None,
+                        "received",
+                    );
                     host.route_status(&id, generation, &reply);
                 } else {
                     let now = host.video_now();

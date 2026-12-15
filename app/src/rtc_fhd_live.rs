@@ -262,7 +262,25 @@ impl Host {
         let Some(peer) = peers.get_mut(id).filter(|p| p.generation == generation) else { return };
         let Some(v) = &mut peer.video else { return };
         let Some(live) = &mut v.live else { return };
-        live.reply(generation, reply, Instant::now());
+        #[cfg(test)]
+        let issued =
+            live.pending.iter().find(|(n, _)| Some(*n) == reply["round"].as_u64()).map(|p| p.1);
+        let now = Instant::now();
+        live.reply(generation, reply, now);
+        #[cfg(test)]
+        route_trace(
+            generation,
+            None,
+            reply["round"].as_u64(),
+            "proof",
+            None,
+            match issued {
+                None => "ignored",
+                Some(at) if now.saturating_duration_since(at) >= LEASE => "late",
+                Some(_) if live.verified.is_none() => "denied",
+                _ => "accepted",
+            },
+        );
         if live.verified.is_none() {
             v.lab.cancel("route");
         }
@@ -281,14 +299,20 @@ impl Host {
             let mut ticks = interval(PERIOD);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
-                ticks.tick().await;
+                let _due = ticks.tick().await;
                 match channels.control.ready_state() {
                     RTCDataChannelState::Open => {}
                     RTCDataChannelState::Closing | RTCDataChannelState::Closed => break,
                     _ => continue,
                 }
+                #[cfg(test)]
+                let tick = Instant::now();
                 let pair = channels.selected().await;
+                #[cfg(test)]
+                let selected = Instant::now();
                 let Some(host) = weak.upgrade() else { break };
+                #[cfg(test)]
+                let trace;
                 let (text, attempt) = {
                     let mut peers = host.lock();
                     let Some(peer) = peers.get_mut(&id).filter(|p| p.generation == generation)
@@ -300,17 +324,64 @@ impl Host {
                     let Some(live) = &mut v.live else { break };
                     let now = Instant::now();
                     let Some(round) = live.check(pair, now) else { break };
+                    #[cfg(test)]
+                    {
+                        trace = (round, now, live.verified);
+                    }
                     let attempt = !v.lab.cut
                         && v.incompatible
                         && live.ready(now)
                         && pair.is_some_and(|p| live.allowed(generation, p, now));
                     (live.challenge(round, peer.viewer_ufrag.as_deref()), attempt)
                 };
-                if matches!(timeout(PERIOD, channels.control.send_text(text)).await, Ok(Ok(_)))
-                    && attempt
-                    && host.is_current(&id, generation)
-                {
-                    host.start_fhd(&id).await;
+                #[cfg(test)]
+                let mark = |event: &str, size: Option<usize>, result: &str| {
+                    let epoch = if event == "start" {
+                        None
+                    } else {
+                        channels.session.lock().unwrap().epoch
+                    };
+                    route_trace(generation, epoch, Some(trace.0), event, size, result);
+                };
+                #[cfg(test)]
+                mark(
+                    "tick",
+                    None,
+                    &format!(
+                        "late={} pair={} lock={} age={}",
+                        tick.saturating_duration_since(_due.into_std()).as_millis(),
+                        selected.duration_since(tick).as_millis(),
+                        trace.1.duration_since(selected).as_millis(),
+                        trace
+                            .2
+                            .map(|v| trace.1.saturating_duration_since(v).as_millis() as i64)
+                            .unwrap_or(-1)
+                    ),
+                );
+                #[cfg(test)]
+                mark("send", None, "begin");
+                let sent =
+                    matches!(timeout(PERIOD, channels.control.send_text(text)).await, Ok(Ok(_)));
+                #[cfg(test)]
+                if std::env::var("KEEP_TEST_TRACE").as_deref() == Ok("1") {
+                    let sample = Duration::from_millis(1);
+                    mark(
+                        "sent",
+                        timeout(sample, channels.control.buffered_amount()).await.ok(),
+                        if sent { "ok" } else { "failed" },
+                    );
+                    mark(
+                        "video",
+                        timeout(sample, channels.video.buffered_amount()).await.ok(),
+                        "buffered",
+                    );
+                }
+                if sent && attempt && host.is_current(&id, generation) {
+                    #[cfg(test)]
+                    mark("start", None, "begin");
+                    let _started = host.start_fhd(&id).await;
+                    #[cfg(test)]
+                    mark("start", None, if _started { "writer" } else { "skipped" });
                 }
             }
         })

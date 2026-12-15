@@ -528,6 +528,8 @@ impl DataWriter {
     }
 
     async fn run(mut self) {
+        #[cfg(test)]
+        route_trace(self.generation, Some(self.epoch), None, "writer", None, "spawned");
         let [p, c, l] = self.stream.sps;
         let codec = format!("avc1.{p:02x}{c:02x}{l:02x}");
         if self.authorized().await
@@ -796,7 +798,19 @@ impl DataWriter {
                     delay_round: pending.delay_round,
                 });
             }
-            ensure!(timeout(LAG, self.channels.video.send(&packet)).await?? == packet.len());
+            let sent = timeout(LAG, self.channels.video.send(&packet)).await;
+            #[cfg(test)]
+            if sent.is_err() {
+                route_trace(
+                    self.generation,
+                    Some(self.epoch),
+                    None,
+                    "video-timeout",
+                    Some(self.channels.video.buffered_amount().await),
+                    &format!("fragment={}", packet.len()),
+                );
+            }
+            ensure!(sent?? == packet.len());
             #[cfg(test)]
             if host.gate.data_hold.swap(false, Ordering::AcqRel) {
                 host.gate.data_entered.notify_one();
@@ -834,7 +848,10 @@ impl DataWriter {
         }
         self.channels.session.lock().unwrap().phase = Phase::Closed;
         let _ = timeout(LAG, self.channels.control.send_text(stop.to_string())).await;
-        let drained = self.charged == 0 || self.buffered().await == 0;
+        let remaining = if self.charged == 0 { 0 } else { self.buffered().await };
+        #[cfg(test)]
+        route_trace(self.generation, Some(self.epoch), None, "drain", Some(remaining), "begin");
+        let drained = remaining == 0;
         if !self.restore_rtp(drained, false) {
             let drained = timeout(LAG, async {
                 while self.buffered().await > 0 {

@@ -7,7 +7,14 @@ license = "MIT"
 description = "Streamer leve para Keep: escolha a tela e quais apps saem no Ã¡udio."
 publish = false
 
+[features]
+continuity = ["dep:webrtc-sctp"]
+
+[dev-dependencies]
+webrtc-sctp = { version = "0.17.3", features = ["keep-control"] }
+
 [dependencies]
+webrtc-sctp = { version = "0.17.3", features = ["keep-control"], optional = true }
 anyhow = "1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 flate2 = "1"
@@ -81,6 +88,8 @@ features = [
 [patch.crates-io]
 webrtc-ice = { path = "vendor/webrtc-ice" }
 webrtc-mdns = { path = "vendor/webrtc-mdns" }
+# Controle da rota e cancelamento de mensagens curtas. Ver vendor/webrtc-sctp/KEEP.md.
+webrtc-sctp = { path = "vendor/webrtc-sctp" }
 
 [profile.release]
 codegen-units = 1

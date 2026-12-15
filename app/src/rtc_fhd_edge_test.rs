@@ -49,7 +49,11 @@ impl Pictures {
 }
 
 async fn route_details(host: &Host, name: &str) {
-    let Some(pc) = host.lock().get(name).and_then(|peer| peer.pc.clone()) else { return };
+    let Some((pc, generation)) =
+        host.lock().get(name).and_then(|peer| Some((peer.pc.clone()?, peer.generation)))
+    else {
+        return;
+    };
     let Some(pair) = pc.dtls_transport().ice_transport().get_selected_candidate_pair().await else {
         return;
     };
@@ -64,7 +68,7 @@ async fn route_details(host: &Host, name: &str) {
         }
     }
     eprintln!(
-        "EDGE-ICE {name} {:?}/{:?} mdns={mdns} same_port={same_port}",
+        "EDGE-ICE {name} {:?}/{:?} mdns={mdns} same_port={same_port} generation={generation}",
         pair.local.typ, pair.remote.typ
     );
     if let Some(video) = host.lock().get(name).and_then(|peer| peer.video.as_ref()) {

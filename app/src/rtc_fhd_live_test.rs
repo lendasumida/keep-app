@@ -191,6 +191,75 @@ async fn wait_for(mut observed: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
+async fn fhd_live_checks_continue_under_data_load() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let mut hello = offer_at(&host, &mut viewer, 15000).await;
+        // A preparação e a escrita bloqueada ultrapassam juntas uma autorização.
+        let waiting = timeout(Duration::from_millis(800), viewer.text()).await.unwrap();
+        assert_eq!(waiting["type"], "route_check");
+        viewer.send(status(&waiting["round"], true, "auto", true)).await;
+        let epoch = hello["epoch"].clone();
+        hello["type"] = json!("ready");
+        viewer.send(hello).await;
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 15000).await;
+        host.gate.data_hold.store(true, Ordering::Release);
+        let mut key = main_idr(200, 12000);
+        key.data.resize(20000, 0x55);
+        host.send_video(Main, key);
+        host.gate.data_entered.notified().await;
+        assert_eq!(viewer.packet().await.len(), 16384);
+        let mut previous = waiting["round"].as_u64();
+        for _ in 0..3 {
+            let check = timeout(Duration::from_millis(800), viewer.text()).await.unwrap();
+            assert_eq!(check["type"], "route_check");
+            let current = check["round"].as_u64().unwrap();
+            if let Some(n) = previous {
+                assert_eq!(current, n + 1);
+            }
+            viewer.send(status(&check["round"], true, "auto", true)).await;
+            previous = Some(current);
+        }
+        viewer.send(json!({"type":"reject","epoch":epoch})).await;
+        host.gate.data_release.notify_one();
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_live_stale_reply_never_authorizes() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let sender = host.lock()[FIRST].pc.clone().unwrap();
+        let pair =
+            sender.dtls_transport().ice_transport().get_selected_candidate_pair().await.unwrap();
+        let now = Instant::now();
+        let mut other = pair.clone();
+        other.remote.port = other.remote.port.saturating_sub(1);
+        for (generation, ms, switched) in [(2, 100, false), (1, 1500, false), (1, 100, true)] {
+            let mut live = fhd_lab::Live::new(1);
+            let round = live.check(Some(&pair), now).unwrap();
+            if switched {
+                live.observe(Some(&other));
+                live.observe(Some(&pair));
+            }
+            let at = now + Duration::from_millis(ms);
+            live.reply(generation, &status(&json!(round), true, "auto", true), at);
+            assert!(!live.allowed(1, &pair, at));
+        }
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn fhd_live_lease_binds_round_time_pair_generation_and_preference() {
     use webrtc::ice_transport::ice_protocol::RTCIceProtocol;
     timeout(TIMEOUT, async {

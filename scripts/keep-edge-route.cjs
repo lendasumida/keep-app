@@ -67,7 +67,8 @@ async function sequence({ width, height, framerate, bitrate, codec, moving }) {
   return pictures;
 }
 
-async function client({ late, stun, mapped }) {
+async function client({ late, stun, mapped, trace }) {
+  const routeEvents = [];
   const { bindFhdViewer } = await import("/fhdViewer");
   const { noteRelayCandidate } = await import("/route");
   const { CandidateQueue, DEFAULT_ICE_SERVERS } = await import("/rtc");
@@ -157,7 +158,8 @@ async function client({ late, stun, mapped }) {
       if (message.type === "ready") lastReady = { epoch: message.epoch, at: performance.now() };
       if (message.type === "presented") {
         if (lastReady?.epoch === message.epoch && lastReady.draw === undefined) {
-          lastReady.draw = Math.round(performance.now() - lastReady.at);
+          lastReady.drawAt = performance.now();
+          lastReady.draw = Math.round(lastReady.drawAt - lastReady.at);
         }
         info.acks++;
         lastFrame = null;
@@ -186,7 +188,8 @@ async function client({ late, stun, mapped }) {
     return send.call(this, data);
   };
   const view = bindFhdViewer(pc, { video, canvas, preference: "auto", remoteRelays,
-    isCurrent: () => true, onQuality: () => {} });
+    isCurrent: () => true, onQuality: () => {},
+    onRouteTrace: trace ? event => routeEvents.push(event) : undefined });
   pc.ontrack = event => { if (event.streams[0]) video.srcObject = event.streams[0]; };
   pc.onicecandidate = ({ candidate }) => {
     if (!candidate) return;
@@ -225,6 +228,7 @@ async function client({ late, stun, mapped }) {
     const rtp = kind => rows.find(row => row.type === "inbound-rtp" && row.kind === kind);
     const inbound = rtp("video");
     return {
+      routeTrace: trace ? routeEvents.splice(0) : undefined,
       trial: lastReady, rttMs: Math.round((pair?.currentRoundTripTime ?? 0) * 1000),
       pli: inbound?.pliCount ?? 0, nack: inbound?.nackCount ?? 0, keys: inbound?.keyFramesDecoded ?? 0,
       missing: inbound?.packetsLost ?? 0, lostAudio: rtp("audio")?.packetsLost ?? 0,
@@ -257,7 +261,7 @@ async function viewer(browser, name, late, network) {
     if (data) write({ name, data });
   });
   await page.goto("https://keep.test/");
-  await page.evaluate(client, { late, stun: process.env.KEEP_TEST_STUN === "1", mapped: network?.url });
+  await page.evaluate(client, { late, trace: process.env.KEEP_TEST_TRACE === "1", stun: process.env.KEEP_TEST_STUN === "1", mapped: network?.url });
   return page;
 }
 
@@ -274,12 +278,15 @@ async function measure(pages, network) {
   for (const phase of phases) {
     const cold = phase === "limitedJoin";
     const limited = network && (cold || phase === "light");
+    const releasing = phase === "auto" || phase === "start" && phases.includes("limitedJoin");
+    // Bracket the simulator change with the viewer's own monotonic clock.
+    const releaseAt = releasing ? await pages[1].evaluate(() => performance.now()) : null;
     if (network) network.limit(limited);
     await pages[1].evaluate(value => preference(value), limited ? "auto" : phase);
     const full = !cold && phase !== "light" && phase !== "loss";
     const duration = phase === "loss" || phase === "recovered" ? 3000 : sample;
     const requested = Date.now();
-    let transitionMs;
+    let transitionMs, resumeMs;
     let baseline;
     let before;
     let previous = 0;
@@ -301,13 +308,19 @@ async function measure(pages, network) {
         if (!valid(a, true) || !valid(b, full) || (phase === "loss" && !b.dropped)) continue;
         if (phase === "start" && rows.some(row => !row.mdns || !row.proofs)) throw Error("missing-mDNS-or-proof");
         if (b.earlyHello || b.heldChecks !== 3) throw Error("unconfirmed-late-path");
+        if (releaseAt !== null) {
+          resumeMs = b.trial?.drawAt - releaseAt;
+          if (!Number.isFinite(resumeMs) || resumeMs < 0 || resumeMs > 30000) throw Error("late-resume-" + phase);
+        }
         baseline = rows;
         transitionMs = Date.now() - requested;
         before = network?.snapshot();
         started = true;
         continue;
       }
-      if (!valid(b, full)) {
+      const interrupted = rows.some((row, i) => (i === 0 || full) &&
+        (row.hello !== baseline[i].hello || row.stops !== baseline[i].stops || row.reject !== baseline[i].reject));
+      if (interrupted || !valid(b, full)) {
         write({ phase, status: rows });
         if (trace) {
           // Preserve the failure even if a later attempt succeeds.
@@ -317,7 +330,7 @@ async function measure(pages, network) {
             write({ phase, status: await snapshot(), network: network?.snapshot() });
           }
         }
-        throw Error("unexpected-B-state-" + phase);
+        throw Error((interrupted ? "interrupted-FHD-" : "unexpected-B-state-") + phase);
       }
       if (limited && b.acks !== baseline[1].acks) throw Error("flashed-FHD-on-limited-link");
       if (rows.some((row, i) => row.at - baseline[i].at < duration)) continue;
@@ -343,7 +356,7 @@ async function measure(pages, network) {
         write({ phase, limitedJoin: results, kbps, lost, losses, transitionMs, initialFullFrames: baseline[1].acks });
         if (results[0].fps < 57 || results[1].fps < 28.5) throw Error("limited-join-cadence");
       } else {
-        write({ phase, results, kbps, lost, losses, transitionMs });
+        write({ phase, results, kbps, lost, losses, transitionMs, resumeMs });
       }
       if (network && (!kbps || (limited && kbps > 3600))) throw Error("invalid-network-rate");
       if (results.some(row => !row.audio || !row.frames || !row.proofs)) throw Error("no-media-or-proof-" + phase);
