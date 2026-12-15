@@ -1170,10 +1170,18 @@ fn paced_ticks(start: Instant, count: u16) -> mpsc::Receiver<u16> {
             if let Some(remaining) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(remaining);
             }
-            let _ = tx.try_send(n);
+            offer_tick(&tx, n, due, Instant::now());
         }
     });
     rx
+}
+
+fn offer_tick(tx: &mpsc::Sender<u16>, slot: u16, due: Instant, now: Instant) {
+    // Não ocupar a vaga com uma parcela vencida. O consumidor confere
+    // o prazo de novo e interrompe a tentativa se faltou a abertura.
+    if slot == 0 || now < due + Duration::from_millis(5) {
+        let _ = tx.try_send(slot);
+    }
 }
 
 fn can_still_confirm(total: u32, slot: u16, offered: u32) -> bool {

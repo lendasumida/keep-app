@@ -1194,3 +1194,25 @@ fn fhd_probe_clock_skips_do_not_prove_two_short_deliveries() {
     s.add(&r, 50000, 0).unwrap();
     assert!(s.stalled_low);
 }
+
+#[test]
+fn fhd_probe_expired_tick_cannot_displace_one_that_is_still_timely() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let due = Instant::now();
+    let slot = Duration::from_millis(5);
+    // Ao acordar 6 ms tarde, a segunda parcela já caducou e a terceira ainda cabe.
+    let late = due + Duration::from_millis(6);
+    offer_tick(&tx, 1, due, late);
+    offer_tick(&tx, 2, due + slot, late);
+    assert_eq!(rx.try_recv().unwrap(), 2);
+    // A fronteira é exclusiva, como no consumidor. Nunca compensar.
+    offer_tick(&tx, 3, due, due + slot);
+    assert!(rx.try_recv().is_err());
+    offer_tick(&tx, 4, due, due + slot - Duration::from_micros(1));
+    offer_tick(&tx, 5, due + slot, due + slot);
+    assert_eq!(rx.try_recv().unwrap(), 4);
+    assert!(rx.try_recv().is_err());
+    // Preservar a falha imediata do consumidor se a primeira parcela expirou.
+    offer_tick(&tx, 0, due, late);
+    assert_eq!(rx.try_recv().unwrap(), 0);
+}
