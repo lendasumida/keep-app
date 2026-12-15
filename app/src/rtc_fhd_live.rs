@@ -156,7 +156,16 @@ impl Live {
         }
     }
 
-    fn challenge(&self, round: u64, viewer_ufrag: Option<&str>) -> String {
+    fn challenge(&mut self, round: u64, viewer_ufrag: Option<&str>, limit: usize) -> String {
+        // O mínimo dos dois SDPs pode comportar o eco, mas não a amostra
+        // necessária para sair da sondagem. Preservar a troca protegida.
+        if limit < 512 {
+            self.offer.capacity = false;
+            #[cfg(any(test, feature = "capacity-probe"))]
+            {
+                self.offer.probe = false;
+            }
+        }
         let mut message = json!({"type":"route_check","round":round});
         if let Some(pair) = &self.pair
             && let Some(fragment) = viewer_ufrag
@@ -630,10 +639,10 @@ impl Host {
                         && v.incompatible
                         && live.ready(now)
                         && pair.is_some_and(|p| live.allowed(generation, p, now));
-                    let mut text = live.challenge(round, peer.viewer_ufrag.as_deref());
+                    let mut text = live.challenge(round, peer.viewer_ufrag.as_deref(), limit);
                     if text.len() > limit.min(512) {
                         live.offer = Extensions::default();
-                        text = live.challenge(round, peer.viewer_ufrag.as_deref());
+                        text = live.challenge(round, peer.viewer_ufrag.as_deref(), limit);
                     }
                     if text.len() > limit.min(512) {
                         live.invalidate();
@@ -971,6 +980,41 @@ mod proof_tests {
     }
 
     #[test]
+    fn fhd_live_small_sctp_limits_measurement_on_either_side() {
+        let sctp = |size| {
+            advertised(&format!(
+                "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=max-message-size:{size}\r\n"
+            ))
+            .unwrap()
+        };
+        for (local, remote, measure) in [
+            (192, 192, false),
+            (192, 16384, false),
+            (16384, 192, false),
+            (511, 512, false),
+            (512, 512, true),
+            (16384, 0, true),
+        ] {
+            let limit = sctp(local).min(sctp(remote));
+            let mut live = Live::new(1);
+            live.offer = Extensions { pause: true, capacity: true, prepare: true, probe: true };
+            let challenge = live.challenge(1, None, limit);
+            assert!(challenge.len() <= limit);
+            let message: Value = serde_json::from_str(&challenge).unwrap();
+            let offered = &message["ext"];
+            assert_eq!(offered["pause"], 1);
+            assert_eq!(offered["prepare"], 1);
+            assert_eq!(offered.get("capacity").is_some(), measure, "{local}/{remote}");
+            assert_eq!(offered.get("probe").is_some(), measure, "{local}/{remote}");
+            // Uma resposta mais permissiva não pode ativar medições que não oferecemos.
+            let echo = live.offer.echo(&json!({"pause":1, "capacity":1, "prepare":1, "probe":1}));
+            assert!(echo.pause && echo.prepare);
+            assert_eq!(echo.capacity, measure);
+            assert_eq!(echo.probe, measure);
+        }
+    }
+
+    #[test]
     fn fhd_live_proof_matches_the_player_only_for_known_direct_routes() {
         let endpoint = |address: &str, port| RTCIceCandidate {
             address: address.into(),
@@ -987,13 +1031,13 @@ mod proof_tests {
         let mut live = Live::new(1);
         let fragment = answer_ufrag("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA1\r\n");
         live.observe(Some(&pair));
-        let message: Value = serde_json::from_str(&live.challenge(1, fragment)).unwrap();
+        let message: Value = serde_json::from_str(&live.challenge(1, fragment, 512)).unwrap();
         assert_eq!(
             message["proof"],
             "e08af60f312913a41f4b5eaedc71688c2546612c680503d86a796d3dce965f5b"
         );
         let ambiguous = answer_ufrag("a=ice-ufrag:viewerA1\r\na=ice-ufrag:viewerA2\r\n");
-        assert!(!live.challenge(1, ambiguous).contains("proof"));
+        assert!(!live.challenge(1, ambiguous, 512).contains("proof"));
         pair.remote.address = "203.0.113.15".into();
         pair.remote.typ = RTCIceCandidateType::Srflx;
         assert_eq!(
