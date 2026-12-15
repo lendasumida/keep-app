@@ -5,9 +5,11 @@ Cópia do pacote de crates.io, SHA-256
 Licenças MIT e Apache-2.0 incluídas. O manifesto omite os exemplos e a
 dependência de desenvolvimento clap que eles usavam.
 
-A feature `keep-control` ativa as duas correções no app. A bancada e os
-testes da própria biblioteca as exercitam por padrão. Nas compilações
-normais do app, a feature é habilitada por `--features continuity`.
+O app habilita `keep-control` como dependência normal em todas as
+compilações. As duas correções também protegem clientes v1 sem extensões.
+Verifique a configuração de produção, sem unificar as dependências dos
+testes, com `cargo tree --locked -e normal,build,features -i webrtc-sctp`.
+A feature opcional `standby` do app também habilita `keep-pending`.
 
 ## Intervalo entre mensagens
 
