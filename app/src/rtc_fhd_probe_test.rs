@@ -1138,3 +1138,59 @@ fn fhd_probe_passive_damage_revokes_pending_and_completed_permission() {
     assert_eq!(live.probing.action(now + RETRY * 2, 3, true), Action::Wait);
     assert_eq!(live.probing.action(now + RETRY * 2, 4, true), Action::Probe);
 }
+
+#[test]
+fn fhd_probe_two_missed_low_ticks_wait_for_health_but_cannot_raise_rate() {
+    for kbps in [500u32, 1000, 2000, 2551, 4000] {
+        let total = kbps * 100 / 8;
+        let offered = total * 18 / 20;
+        let mut sample =
+            Samples { bytes_per_ms: (kbps as usize).div_ceil(8), ..Default::default() };
+        assert!(!exposed(total, 100, [offered, 0]));
+        assert_eq!(Pulse::Step.finish(&mut sample, total, [offered, 0]), Ok(()));
+        assert!(sample.partial_step);
+        assert!(!sample.write_timeout);
+        let read = serde_json::from_value(report(2, 3, 100, offered)).unwrap();
+        Pulse::Step.record(&mut sample, &read, offered, 0).unwrap();
+        assert_eq!(sample.admit_step(kbps, 0), Err(Outcome::Unknown));
+        assert_eq!(sample.admit_step(kbps, 1), Err(Outcome::Limited));
+        assert!(!sample.tail_ready);
+        assert!(!sample.stalled_low);
+        sample.next_step();
+        Pulse::Step.finish(&mut sample, total, [offered, 0]).unwrap();
+        let mut lost = report(3, 4, 100, offered);
+        lost["audioLoss"] = json!(1);
+        let read = serde_json::from_value(lost).unwrap();
+        assert_eq!(Pulse::Step.record(&mut sample, &read, offered, 0), Err(Outcome::Limited));
+        sample.next_step();
+        assert_eq!(Pulse::Step.finish(&mut sample, total, [offered - 1, 0]), Err(Outcome::Unknown));
+        Pulse::Step.finish(&mut sample, total, [total, 0]).unwrap();
+        assert!(!sample.partial_step);
+    }
+    let mut high = Samples { bytes_per_ms: 1000, ..Default::default() };
+    assert_eq!(Pulse::Step.finish(&mut high, 100000, [90000, 0]), Err(Outcome::Unknown));
+    assert_eq!(
+        Pulse::Proof.finish(&mut high, 2_000_000, [900000, 1_000_000]),
+        Err(Outcome::Unknown)
+    );
+}
+
+#[test]
+fn fhd_probe_clock_skips_do_not_prove_two_short_deliveries() {
+    let mut s = Samples { bytes_per_ms: 500, ..Default::default() };
+    let mut r: Reading = serde_json::from_value(report(1, 40, 100, 40_000)).unwrap();
+    r.health_ms = Some(180);
+    r.assembly_us = Some(700);
+    r.assembled = Some(5);
+    r.quiet_us = Some(115);
+    for sent in [47500, 47500, 50000] {
+        s.next_step();
+        s.finish_slots(50_000, 100, [sent, 0]).unwrap();
+        s.add(&r, sent, 0).unwrap();
+        assert!(!s.stalled_low);
+    }
+    s.next_step();
+    s.finish_slots(50_000, 100, [50000, 0]).unwrap();
+    s.add(&r, 50000, 0).unwrap();
+    assert!(s.stalled_low);
+}

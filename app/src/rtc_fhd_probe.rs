@@ -245,14 +245,18 @@ impl Samples {
     }
 
     fn finish_slots(&mut self, total: u32, duration: u16, sent: [u32; 2]) -> Check<()> {
+        // Na triagem até 4 Mbps, duas parcelas perdidas no relógio
+        // ainda deixam as 18 de que o receptor precisa. Aguardar a saúde
+        // desse pulso. Só uma nova rampa completa pode aumentar a taxa.
+        let low_retest = (1..=500).contains(&self.bytes_per_ms)
+            && sent[1] == 0
+            && u64::from(sent[0]) >= u64::from(total) * 18 / 20;
         if duration == 100
-            && self.partial_step
-            && self.drained_repeat
             && sent[0] > 0
             && sent[0] < total
+            && (low_retest || self.partial_step && self.drained_repeat)
         {
-            // Mesmo destino de uma escrita curta na primeira tentativa:
-            // aguardar o relatório e, no máximo, repetir a mesma taxa.
+            self.partial_step = true;
             return Ok(());
         }
         if !exposed(total, duration, sent) {
@@ -432,6 +436,7 @@ impl Samples {
         // pequena. Exigir duas leituras abaixo do piso de 4 Mbps,
         // sem pressão no RTP, antes de aceitar esse outro indício.
         if self.bytes_per_ms == 500
+            && !self.partial_step
             && r.ms == 100
             && r.health_ms == Some(180)
             && quiet_rtp
