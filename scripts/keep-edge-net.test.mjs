@@ -581,3 +581,22 @@ test("a configured delay without a real inversion leaves reorder exposure inconc
   assert.deepEqual(window.missing, ["reorder"]);
   assert.equal(window.complete, false);
 });
+
+
+test("trace only counts the first eight video frame markers relative to each limit", async t => {
+  const { net, offer, tick } = await bench(t, { KEEP_TEST_RTT_MS: "100", KEEP_TEST_TRACE: "1" });
+  net.limit(true);
+  const end = packet("video", 80);
+  end[1] |= 128;
+  offer(packet("video", 80));
+  offer(packet("audio", 80));
+  tick(7);
+  for (let i = 0; i < 11; i++) offer(end);
+  const timings = () => net.snapshot().simulation.videoMarkers;
+  assert.deepEqual(timings().inMs, Array(8).fill(7));
+  assert.deepEqual(timings().outMs, []);
+  tick(50);
+  assert.deepEqual(timings().outMs, Array(8).fill(57));
+  net.limit(false);
+  assert.deepEqual(timings(), { inMs: [], outMs: [] });
+});

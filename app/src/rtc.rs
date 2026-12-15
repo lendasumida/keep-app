@@ -3000,6 +3000,10 @@ async fn write_video(
         let accepted = !needs_keyframe && unpaused.is_some_and(|paused| !paused());
         let record_light = host.adaptive_delivery && frame.keyframe && accepted;
         #[cfg(test)]
+        if record_light && frame.light_generation.is_some() {
+            fhd_lab::route_trace(peer_id.2, None, None, "light-key", Some(size), "written");
+        }
+        #[cfg(test)]
         let record_light = record_light || host.fhd_viewer.is_some();
         if record_light
             && !needs_keyframe

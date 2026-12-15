@@ -7,7 +7,7 @@ use webrtc::data_channel::{
 
 // Only the local loopback bench enables this trace. No candidate IDs or payloads.
 #[cfg(test)]
-fn route_trace(
+pub(super) fn route_trace(
     generation: u64,
     epoch: Option<u32>,
     round: Option<u64>,

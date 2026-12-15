@@ -39,6 +39,8 @@ enum Delay {
 pub(in crate::rtc) struct Switch {
     #[cfg(test)]
     pub(in crate::rtc) remote_timing: bool,
+    #[cfg(test)]
+    warm_rtp: bool,
     pub(in crate::rtc) cut: bool,
     overlap: bool,
     // Reserva única do RTP ativo ou do seu retorno, inclusive no cancelamento.
@@ -134,7 +136,7 @@ impl Flight {
         // crescimento por dois quadros e atraso na confirmação de desenho.
         let typical = kbps as usize * 1000 / 480;
         if self.frames >= 30
-            && since_ack >= Duration::from_millis(20)
+            && since_ack >= Duration::from_millis(35)
             && spacing.is_some_and(|d| {
                 (Duration::from_millis(12)..=Duration::from_millis(27)).contains(&d)
             })
@@ -201,6 +203,8 @@ impl Switch {
     }
 
     fn allows_write(&self, paused: bool) -> bool {
+        #[cfg(test)]
+        let paused = paused || (self.warm_rtp && self.cut);
         self.mode == LabMode::Data
             && ((self.cut && paused)
                 || (self.overlap && self.return_kbps > 0 && !self.cut && !paused))
@@ -995,7 +999,17 @@ impl DataWriter {
         ensure!(v.lab.mode == LabMode::Data);
         if v.lab.overlap && !v.lab.cut {
             if v.lab.first_presented.is_some() {
-                v.pause_video();
+                #[cfg(test)]
+                let warm = {
+                    v.lab.warm_rtp = self.generation == 2
+                        && std::env::var("KEEP_TEST_WARM_RTP").as_deref() == Ok("1");
+                    v.lab.warm_rtp
+                };
+                #[cfg(not(test))]
+                let warm = false;
+                if !warm {
+                    v.pause_video();
+                }
                 v.lab.cut = true;
             } else {
                 ensure!(v.active(&host.light_generation));
@@ -1312,6 +1326,8 @@ impl DataWriter {
             }
         }
         self.channels.session.lock().unwrap().phase = Phase::Closed;
+        #[cfg(test)]
+        route_trace(self.generation, Some(self.epoch), None, "restore", None, "requested");
         if self.overlap {
             // O crédito de retorno é desta época. Pedir a chave RTP antes de
             // esperar pelo canal de controle ou por dados antigos em voo.
@@ -1599,6 +1615,7 @@ fn fhd_switch_detects_a_partial_drain_only_after_a_normal_confirmed_write() {
     for (sent, dt, idle, queue, stop) in [
         (25_052, 16, 62, 225_995, true),
         (25_052, 16, 19, 225_995, false),
+        (25_052, 16, 26, 225_995, false),
         (25_052, 16, 62, 232_973, false),
         (25_052, 16, 62, 213_000, false),
         (25_052, 33, 62, 225_995, false),
@@ -1619,4 +1636,18 @@ fn fhd_switch_detects_a_partial_drain_only_after_a_normal_confirmed_write() {
             "sent {sent}, dt {dt}, idle {idle}, queue {queue}"
         );
     }
+}
+
+#[test]
+fn fhd_switch_partial_drain_with_fresh_presentation_must_not_cut_a_healthy_ramp() {
+    let now = Instant::now();
+    let mut flow = Flight { baseline: 271178, frames: 309, ..Default::default() };
+    assert!(!flow.stalled(now, 300000, 20000, Duration::from_millis(10)));
+    flow.committed(41744);
+    assert!(!flow.stalled(
+        now + Duration::from_millis(16),
+        329306,
+        20000,
+        Duration::from_millis(26)
+    ));
 }

@@ -68,7 +68,7 @@ async function sequence({ width, height, framerate, bitrate, codec, moving }) {
   return pictures;
 }
 
-async function client({ late, stun, mapped, trace, av, margin }) {
+async function client({ late, stun, mapped, trace, av, margin, minJitter }) {
   const routeEvents = [], media = [];
   const mark = (kind, extra = {}) => media.push({ kind, at: performance.now(), generation: window.keepGeneration, ...extra });
   window.keepMedia = (kind, { seq, ptsUs, epoch }, slots, completedMs) => {
@@ -115,7 +115,9 @@ async function client({ late, stun, mapped, trace, av, margin }) {
   function nativeFrame(now, meta) {
     // The callback may run after the canvas has changed visibility. Sort the
     // actual presentation timestamp against show/hide before counting it.
-    mark("native", { at: meta.presentationTime, seq: meta.presentedFrames });
+    mark("native", { at: meta.presentationTime, seq: meta.presentedFrames,
+      ...(trace && { receiveMs: meta.receiveTime,
+        processMs: meta.processingDuration == null ? undefined : meta.processingDuration * 1000 }) });
     if (canvas.hidden && !document.hidden) {
       if (av) window.keepEdgeAv.native(video, meta);
       nativeFrames++;
@@ -220,6 +222,10 @@ async function client({ late, stun, mapped, trace, av, margin }) {
     } });
   let avAudio;
   pc.ontrack = event => {
+    if (minJitter && event.track.kind === "video") {
+      if ("jitterBufferTarget" in event.receiver) event.receiver.jitterBufferTarget = 0;
+      mark(event.receiver.jitterBufferTarget === 0 ? "obs-jitter-zero" : "obs-jitter-unsupported");
+    }
     if (event.streams[0]) video.srcObject = event.streams[0];
     if (av && event.track.kind === "audio") avAudio = window.keepEdgeAv.attach(pc, event.streams[0]);
   };
@@ -262,6 +268,8 @@ async function client({ late, stun, mapped, trace, av, margin }) {
     const rtp = kind => rows.find(row => row.type === "inbound-rtp" && row.kind === kind);
     const inbound = rtp("video");
     return {
+      ...(trace && { nativeTiming: { delay: inbound?.jitterBufferDelay, target: inbound?.jitterBufferTargetDelay,
+        minimum: inbound?.jitterBufferMinimumDelay, emitted: inbound?.jitterBufferEmittedCount } }),
       ...(av && { attached: await avAudio, av: window.keepEdgeAv.snapshot(), muted: video.muted,
         packetsLost: rtp("audio")?.packetsLost, concealedSamples: rtp("audio")?.concealedSamples }),
       media: media.splice(0), routeTrace: trace ? routeEvents.splice(0) : undefined,
@@ -301,7 +309,9 @@ async function viewer(browser, name, late, network, installAv) {
   if (installAv) await installAv(page, name);
   const margin = process.env.KEEP_TEST_MARGIN;
   if (margin !== undefined && !["control", "fixed", "adaptive"].includes(margin)) throw Error("invalid-margin");
-  await page.evaluate(client, { late, margin, trace: process.env.KEEP_TEST_TRACE === "1",
+  await page.evaluate(client, { late, margin,
+    minJitter: !installAv && name === "B" && process.env.KEEP_TEST_MIN_JITTER === "1",
+    trace: process.env.KEEP_TEST_TRACE === "1",
     stun: !installAv && process.env.KEEP_TEST_STUN === "1", mapped: network?.url, av: !!installAv });
   return page;
 }

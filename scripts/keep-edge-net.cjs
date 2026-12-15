@@ -179,6 +179,16 @@ module.exports = async function network(env = process.env) {
   const { address } = entry;
   const sockets = [];
   const stats = counters();
+  function resetMarkers() {
+    if (env.KEEP_TEST_TRACE === "1") stats.videoMarkers = { inMs: [], outMs: [] };
+  }
+  resetMarkers();
+  function traceMarker(field, packet, kind) {
+    const list = stats.videoMarkers?.[field];
+    if (list && list.length < 8 && kind === "video" && (packet[1] & 128)) {
+      list.push(performance.now() - phaseStart);
+    }
+  }
   let ready = false, closed = false, closedAt;
   function fail(reason) {
     if (closed) return;
@@ -232,6 +242,7 @@ module.exports = async function network(env = process.env) {
     const now = performance.now();
     // Compare dispatches directly because OS callbacks can complete out of order.
     if (path === stats) {
+      traceMarker("outMs", packet, kind);
       if (id < highestSent) stats.reordered[kind]++;
       else highestSent = id;
     }
@@ -328,6 +339,7 @@ module.exports = async function network(env = process.env) {
     offeredBytes += packet.length;
     packets++;
     const kind = category(packet);
+    traceMarker("inMs", packet, kind);
     stats.offered[kind]++;
     if (lossEvery && kind !== "other" && ++eligible % lossEvery === 0) return recordLoss(packet, kind, stats.forcedLosses);
     if (!kbps) return send(packet);
@@ -401,6 +413,7 @@ module.exports = async function network(env = process.env) {
         refill(now);
         Object.assign(stats, exposure(now));
         phaseStart = now;
+        resetMarkers();
         limited = value;
         kbps = limited ? config.kbps : config.openKbps;
       }
