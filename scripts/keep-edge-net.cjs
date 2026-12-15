@@ -206,6 +206,13 @@ module.exports = async function network(env = process.env) {
     stun = await socket();
     hostSide = await socket();
     viewerSide = await socket();
+    // A burst of three 20 Mbps frames can overrun a 64 KiB OS receive
+    // socket before the simulated link even sees it. Only size these
+    // sockets. Keep the measured bottleneck, token and queue limits intact.
+    stats.receiveSocketBytes = [hostSide, viewerSide].map(udp => {
+      udp.setRecvBufferSize(512 * 1024);
+      return udp.getRecvBufferSize();
+    });
   } catch {
     closeSockets();
     throw Error("test-net-bind-failure");

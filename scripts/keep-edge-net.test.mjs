@@ -115,6 +115,8 @@ function mockNetwork(t, failBind = -1, clock) {
     udp.address = () => ({ address, port: 40000 + index });
     udp.bind = () => queueMicrotask(() => index === failBind ?
       udp.emit("error", Error("bind-failed")) : udp.emit("listening"));
+    udp.setRecvBufferSize = size => { udp.receiveSize = size; };
+    udp.getRecvBufferSize = () => udp.receiveSize ?? 65536;
     udp.sent = [];
     udp.send = (bytes, port, ip, done) => {
       assert.ok(!udp.closed && ip === address && port === (index === 1 ? host.port : viewer.port));
@@ -146,6 +148,13 @@ async function bench(t, env = {}, clock) {
   return { net, sockets, bind, stun, offer, reply, out: back.sent, back: front.sent,
     tick: ms => t.mock.timers.tick(ms) };
 }
+
+test("reserve room for host and return datagrams before emulating the link", async t => {
+  const { net, sockets } = await bench(t);
+  assert.deepEqual(sockets.map(udp => udp.getRecvBufferSize()), [65536, 524288, 524288]);
+  assert.deepEqual(net.snapshot().simulation.receiveSocketBytes, [524288, 524288]);
+  net.close();
+});
 
 for (const rtt of [0, 60, 100]) {
   test("baseline NAT and legacy snapshot with RTT " + rtt, async t => {

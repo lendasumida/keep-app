@@ -79,3 +79,10 @@ A ausência de exposição torna o cenário inconclusivo. A lista `missing` dist
 ## Verificação sem rede
 
 Na raiz do projeto, `node --test scripts/keep-edge-net.test.mjs` executa testes com relógio, interfaces e sockets simulados. Para restringir o processo também pelo Node com suporte a permissões, use `node --permission --allow-fs-read=. --test --test-isolation=none scripts/keep-edge-net.test.mjs`. Os testes não medem desempenho de transmissão real.
+
+
+O simulador solicita 512 KiB para receber datagramas em cada um dos dois sockets de trânsito.
+O tamanho efetivo é registrado em `simulation.receiveSocketBytes`. Uma rajada pode esgotar os
+64 KiB padrão do Windows antes que o simulador consiga contar as ofertas. A mudança é
+local a esses sockets e não altera a fila de 24.000 bytes do enlace simulado. Os contadores
+medem os datagramas entregues ao processo e não descartes internos do sistema operacional.
