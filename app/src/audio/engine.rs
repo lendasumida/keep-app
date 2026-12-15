@@ -313,7 +313,7 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
                     .map(CaptureKind::Process),
             );
         }
-        AudioMode::SystemExcept => match except(selection.except.as_deref(), processes) {
+        AudioMode::SystemExcept => match except(selection.valid_exception(), processes) {
             Ok(kind) => {
                 plan.captures.insert(kind);
             }
@@ -330,15 +330,19 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
     plan
 }
 
-/// A captura de "tudo, menos um app". Sem garantia de que o app fica de fora, o som do
-/// computador não é capturado: é melhor ficar mudo que transmitir o que deveria ficar fora.
+/// A captura de "tudo, menos um app". Sem app válido escolhido ou sem garantia de que ele
+/// fica de fora, o som do computador não é capturado: é melhor ficar mudo que transmitir
+/// o que deveria ficar fora.
 fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKind, String> {
     let Some(exe) = exe else {
-        return Ok(CaptureKind::System);
+        return Err("Escolha qual app deixar de fora. O som do computador não está sendo \
+                    transmitido até haver um app válido escolhido."
+            .to_owned());
     };
     let Some(processes) = processes else {
         return Err("Não foi possível conferir os programas abertos. O som do computador não \
-                    está sendo transmitido, para o app deixado de fora não vazar."
+                    está sendo transmitido, para o app deixado de fora não vazar. Ele volta quando for \
+                    possível conferir de novo."
             .to_owned());
     };
     let roots = sessions::root_pids(processes, exe);
@@ -380,7 +384,7 @@ fn problem_text(blocked: Option<String>, failures: BTreeSet<&'static str>) -> Op
 fn needs_processes(selection: &AudioSelection) -> bool {
     match selection.mode {
         AudioMode::Apps => !selection.apps.is_empty(),
-        AudioMode::SystemExcept => selection.except.is_some(),
+        AudioMode::SystemExcept => selection.valid_exception().is_some(),
         AudioMode::System | AudioMode::Off => false,
     }
 }
@@ -388,7 +392,7 @@ fn needs_processes(selection: &AudioSelection) -> bool {
 /// Se os programas abertos precisam ser conferidos a cada `WATCH`: só quando um app deve
 /// ficar de fora, porque aí a demora para notá-lo vaza o som dele.
 fn watches(selection: &AudioSelection) -> bool {
-    selection.mode == AudioMode::SystemExcept && selection.except.is_some()
+    selection.mode == AudioMode::SystemExcept && selection.valid_exception().is_some()
 }
 
 /// Se esta falha de listagem é nova e merece ir para o log: enquanto ela persiste, a
@@ -683,6 +687,28 @@ mod tests {
     }
 
     #[test]
+    fn missing_exclusion_never_requests_system_audio() {
+        let listed = processes();
+        for except in [None, Some(String::new()), Some("   ".to_owned())] {
+            for processes in [None, Some(listed.as_slice())] {
+                for microphone in [false, true] {
+                    let selection = AudioSelection {
+                        mode: AudioMode::SystemExcept,
+                        except: except.clone(),
+                        microphone,
+                        ..Default::default()
+                    };
+                    let result = plan(&selection, processes);
+                    assert!(result.blocked.is_some(), "{selection:?}");
+                    assert!(!result.captures.contains(&CaptureKind::System), "{selection:?}");
+                    assert_eq!(result.captures.contains(&CaptureKind::Microphone), microphone);
+                    assert_eq!(result.captures.len(), usize::from(microphone), "{selection:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn processes_are_listed_only_when_an_app_is_named() {
         let mut selection = AudioSelection::default();
         assert!(!needs_processes(&selection));
@@ -710,8 +736,11 @@ mod tests {
             assert!(!watches(&selection), "{:?}", selection.mode);
         }
         selection.mode = AudioMode::SystemExcept;
-        selection.except = None;
-        assert!(!watches(&selection));
+        for blank in [None, Some(String::new()), Some("  ".to_owned())] {
+            selection.except = blank;
+            assert!(!watches(&selection));
+            assert!(!needs_processes(&selection));
+        }
     }
 
     #[test]

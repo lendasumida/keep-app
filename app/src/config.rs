@@ -121,6 +121,13 @@ impl From<StoredAudioSelection> for AudioSelection {
     }
 }
 
+impl AudioSelection {
+    /// O app a deixar de fora, quando há um nome de verdade: ausente ou em branco não vale.
+    pub fn valid_exception(&self) -> Option<&str> {
+        self.except.as_deref().filter(|s| !s.trim().is_empty())
+    }
+}
+
 impl Default for AudioSelection {
     fn default() -> Self {
         Self {
