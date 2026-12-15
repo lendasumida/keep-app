@@ -52,6 +52,23 @@ test("only the first advancing native capture completes the return after a late 
   assert.equal(stalled.incomplete, true);
 });
 
+test("a lost callback between the hidden and visible video cannot prove a return gap", () => {
+  const begin = [anchor, event("show", 99), data, rtp(130, 40, 0)]
+  const s = measured([...begin, hide, rtp(350, 42, 12000)]);
+  assert.equal(s.incomplete, true);
+  assert.equal(s.nativeMissed, 1);
+  assert.equal(s.returnMs, null);
+  assert.equal(s.maxUnobservedMs, 250);
+  assert.equal(s.gapsAtLeast250, 0);
+  const visible = measured([...begin, rtp(135, 42, 3000), hide, rtp(350, 43, 12000)]);
+  assert.equal(visible.incomplete, false);
+  assert.equal(visible.returnMs, 210);
+  assert.equal(visible.gapsAtLeast250, 1);
+  const late = measured([...begin, { ...hide, at: 355 }, rtp(410, 42, 12000)]);
+  assert.equal(late.gapsAtLeast250, 1);
+  assert.equal(late.maxGapMs, 255);
+});
+
 test("a missing callback after a stale return is not proof of the time the image advanced", () => {
   const s = measured([anchor, data, hide, rtp(155, 50, 3000), rtp(350, 52, 12000)]);
   assert.equal(s.incomplete, true);

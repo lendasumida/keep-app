@@ -49,7 +49,7 @@ function createTimeline({ verifyRtp = false } = {}) {
     let pending, playableUntil, peakPlayableMs = 0, fallbackCount = 0;
     let generation = 0, currentEpoch = -1, retiredEpoch = -1, canvasVisible = false;
     let maxUnobservedMs = 0, staleNative = 0, unverifiedNative = 0;
-    let uncertainReturn = false, uncertainGap = false;
+    let uncertainReturn = false, uncertainGap = false, obscuredSeq;
     const gaps = [];
     const drawn = new Map();
     function gap(until) {
@@ -78,7 +78,7 @@ function createTimeline({ verifyRtp = false } = {}) {
         if (row.generation !== generation) {
           generation = row.generation;
           drawn.clear();
-          native = pending = offeredAt = playableUntil = undefined;
+          native = obscuredSeq = pending = offeredAt = playableUntil = undefined;
           currentEpoch = retiredEpoch = -1;
           canvasVisible = exposedMain = false;
           resumeAt = undefined;
@@ -94,7 +94,7 @@ function createTimeline({ verifyRtp = false } = {}) {
         visibleMs += Math.max(0, at - segment);
         hidden = true;
         uncertainReturn = false;
-        last = native = pending = returningAt = offeredAt = releasedAt = playableUntil = resumeAt = undefined;
+        last = native = obscuredSeq = pending = returningAt = offeredAt = releasedAt = playableUntil = resumeAt = undefined;
         exposedMain = false;
       } else if (kind === "visible" && hidden) {
         hidden = false;
@@ -113,11 +113,22 @@ function createTimeline({ verifyRtp = false } = {}) {
       if (kind === "show") canvasVisible = true;
       if (kind === "hide") {
         if (exposedMain && inWindow) hiddenMainCount++;
+        // A callback missed across the reveal could have advanced the
+        // picture. Count neither hidden frames nor time before the reveal
+        // as a successful return.
+        if (last?.profile === "main" && obscuredSeq !== undefined) {
+          native = obscuredSeq;
+          last.returnAt = at;
+        }
+        obscuredSeq = undefined;
         canvasVisible = exposedMain = false;
         resumeAt = undefined;
         if (last?.profile === "main") returningAt ??= at;
       }
-      if (kind === "native" && canvasVisible) continue;
+      if (kind === "native" && canvasVisible) {
+        if (verifyRtp && Number.isSafeInteger(seq) && seq >= 0) obscuredSeq = seq;
+        continue;
+      }
       if (kind === "ready") {
         pending = epoch ?? 0;
         offeredAt = at;
