@@ -409,15 +409,15 @@ fn fhd_probe_drained_repeats_keep_rate_and_real_deadline_for_each_increase() {
     let ms = Duration::from_millis;
     // O primeiro retorno saudável em uma rota de 100 ms fica pronto em ~280 ms.
     // Repetir o mesmo valor está liberado, dobrar ainda não.
-    assert_eq!(ramp_due(start, start, false, 0), start);
-    assert_eq!(ramp_due(start, start, true, 0), start + ms(500));
+    assert_eq!(ramp_due(&mut Some(start), start, false, 0), start);
+    assert_eq!(ramp_due(&mut Some(start), start, true, 0), start + ms(500));
     let second = start + ms(285);
-    assert_eq!(ramp_due(start, second, true, 0), start + ms(500));
-    assert_eq!(ramp_due(start, second, false, 1), second + ms(500));
-    assert_eq!(ramp_due(start, second, true, 1), second + ms(500));
+    assert_eq!(ramp_due(&mut Some(start), second, true, 0), start + ms(500));
+    assert_eq!(ramp_due(&mut Some(start), second, false, 1), second + ms(500));
+    assert_eq!(ramp_due(&mut Some(start), second, true, 1), second + ms(500));
     let next = start + ms(570);
-    assert_eq!(ramp_due(next, next, true, 0), next + ms(500));
-    assert_eq!(ramp_due(start, next, true, 0), next);
+    assert_eq!(ramp_due(&mut None, next, true, 0), next + ms(500));
+    assert_eq!(ramp_due(&mut Some(start), next, true, 0), next);
 }
 
 #[test]
@@ -439,4 +439,38 @@ fn fhd_probe_distinguishes_a_single_slow_frame_from_sustained_pressure_at_low_ra
         m["assemblyUs"] = json!(total);
         assert_eq!(sample.add(&read(&m), 12500, 0), Err(Outcome::Limited));
     }
+}
+
+#[test]
+fn fhd_probe_repeat_keeps_its_quiet_control_and_missing_counts_are_inconclusive() {
+    for (loaded, result) in [
+        (json!(21100), Err(Outcome::Limited)),
+        (Value::Null, Err(Outcome::Unknown)),
+        (json!(1100), Ok(())),
+    ] {
+        let mut s = Samples { bytes_per_ms: 125, ..Default::default() };
+        let mut msg = report(7, 40, 100, 11500);
+        msg["healthMs"] = json!(180);
+        msg["quietUs"] = json!(100);
+        msg["assemblyUs"] = json!(21100);
+        msg["assembled"] = json!(7);
+        s.add(&serde_json::from_value(msg.clone()).unwrap(), 12500, 0).unwrap();
+        assert!(s.repeat_pressure);
+        s.next_step();
+        msg["quietUs"] = Value::Null;
+        msg["assemblyUs"] = loaded;
+        assert_eq!(s.add(&serde_json::from_value(msg).unwrap(), 12500, 0), result);
+    }
+}
+
+#[test]
+fn fhd_probe_growth_clock_does_not_include_validation_wait() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    let mut first = None;
+    let written = start + ms(60);
+    assert_eq!(ramp_due(&mut first, written, false, 0), written);
+    let subsequent = ramp_due(&mut first, written + ms(280), true, 0);
+    assert_eq!(first, Some(written));
+    assert_eq!(subsequent, start + ms(560));
 }

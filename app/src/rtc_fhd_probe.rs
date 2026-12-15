@@ -101,6 +101,7 @@ struct Samples {
     rtt_grew: bool,
     queue_grew: bool,
     repeat_pressure: bool,
+    quiet_before_pressure: Option<u32>,
     windows: Vec<Window>,
 }
 
@@ -131,11 +132,21 @@ impl Samples {
         // A montagem de várias imagens leves ocupou parte expressiva do
         // intervalo de exploração. Não dobrar a carga diante dessa pressão.
         let repeat = std::mem::take(&mut self.repeat_pressure);
+        // A repetição pode começar antes de o RTP acumular outra referência.
+        // Uma linha de base nova (ou ausente) não apaga a pressão anterior.
+        let quiet = self.quiet_before_pressure.take().or(r.quiet_us);
+        if repeat
+            && (r.health_ms.is_none()
+                || r.assembly_us.is_none()
+                || r.assembled.is_none_or(|n| n < 2))
+        {
+            return Err(Outcome::Unknown);
+        }
         if r.ms == 100
             && r.health_ms.is_some()
             && let (Some(us), Some(n)) = (r.assembly_us, r.assembled)
             && n >= 2
-            && match r.quiet_us {
+            && match quiet {
                 // Medir a piora sobre o intervalo sem sonda do mesmo par.
                 // RTT alto ou espaçamento natural do RTP não bastam.
                 Some(floor) => {
@@ -150,13 +161,14 @@ impl Samples {
             // ocorrem sem limitação. Só repetir com referência local e
             // média abaixo de 3,5 ms, mantendo todos os sinais de perda.
             let mild = self.bytes_per_ms <= 125
-                && r.quiet_us.is_some()
+                && quiet.is_some()
                 && us < 25_000
                 && us < n.saturating_mul(3500);
             if repeat || (us >= 18_000 && !mild) || !(1..=250).contains(&self.bytes_per_ms) {
                 return Err(Outcome::Limited);
             }
             self.repeat_pressure = true;
+            self.quiet_before_pressure = quiet;
         }
         let Some(video) = r.video else {
             return Err(Outcome::Unknown);
@@ -652,14 +664,13 @@ impl Attempt {
             // O espaçamento de 500 ms começa no primeiro envio de cada
             // taxa. A mesma taxa pode ser repetida após resposta saudável
             // e drenagem. Não abre novo prazo nem renova o saldo de bytes.
-            let step = Instant::now();
+            let mut step = None;
             loop {
-                let start = Instant::now();
-                self.burst(&dc, rate, 100, &mut progress).await?;
+                let start = self.burst(&dc, rate, 100, &mut progress).await?;
                 let increase = rate < plan.extra_kbps
                     && !progress.repeat_pressure
                     && ramp(rate, progress.bytes, 0).is_ok();
-                let due = ramp_due(step, start, increase, dc.buffered_amount().await);
+                let due = ramp_due(&mut step, start, increase, dc.buffered_amount().await);
                 if due > Instant::now() {
                     tokio::time::sleep_until(due.into()).await;
                 }
@@ -685,7 +696,7 @@ impl Attempt {
         kbps: u32,
         duration: u16,
         samples: &mut Samples,
-    ) -> Check<()> {
+    ) -> Check<Instant> {
         let last_id = self.channels.probe_id.load(Ordering::Relaxed);
         let id = last_id.checked_add(1).ok_or(Outcome::Unknown)?;
         self.channels
@@ -700,6 +711,7 @@ impl Attempt {
         samples.next_step();
         samples.bytes_per_ms = (kbps as usize).div_ceil(8);
         let start = Instant::now();
+        let mut first_write = None;
         let mut ticks = paced_ticks(start, slots);
         let mut last = start;
         let mut received = 0;
@@ -745,11 +757,12 @@ impl Attempt {
                     let count=tokio::time::timeout_at(deadline.into(),dc.send(&bytes)).await
                         .map_err(|_|Outcome::Unknown)?.map_err(|_|Outcome::Unknown)?;
                     if count!=bytes.len(){return Err(Outcome::Unknown);}
+                    if slot==0 {first_write=Some(Instant::now());}
                     sent[usize::from(slot/200)]+=len;
                 }
             }
         }
-        Ok(())
+        first_write.ok_or(Outcome::Unknown)
     }
 }
 
@@ -761,7 +774,8 @@ fn can_confirm(elapsed: Duration, rtt: Option<u32>, used: usize, extra: u32) -> 
 
 // Com pendência, preservar a espera integral desde a última emissão.
 // Uma retransmissão de controle não pode encurtar o prazo de drenagem.
-fn ramp_due(step: Instant, last: Instant, increase: bool, queued: usize) -> Instant {
+fn ramp_due(first: &mut Option<Instant>, last: Instant, increase: bool, queued: usize) -> Instant {
+    let step = *first.get_or_insert(last);
     if queued > 0 {
         last + WATCHDOG
     } else if increase {

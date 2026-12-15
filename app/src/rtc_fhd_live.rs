@@ -293,7 +293,7 @@ impl Live {
             return;
         }
         let Some(sent) = self.verified else { return };
-        let (main_kbps, main_active, queue_bytes) = lab.delivery_sample();
+        let (main_kbps, main_active, queue_bytes) = lab.delivery_sample(now);
         self.capacity.observe(
             capacity::Sample {
                 remote: &msg["sample"],
@@ -346,6 +346,15 @@ impl Live {
             self.capacity.healthy_light(now),
             self.capacity.useful_light(now),
         )
+    }
+
+    #[cfg(any(test, feature = "standby"))]
+    pub(super) fn standby_eligible(&self, now: Instant) -> bool {
+        self.negotiated.probe
+            && self.negotiated.prepare
+            && self.negotiated.capacity
+            && !self.economy
+            && self.capacity.long_light(now)
     }
 
     pub(super) fn admit_preparation(&self, now: Instant) -> bool {
@@ -477,6 +486,18 @@ impl Host {
         }
         let mut used = self.charged_kbps(peers) - self.retiring_data(peers);
         if used > common {
+            // Ceder o adicional do leve antes de retirar um principal.
+            // A cobrança de escrita em voo permanece em charged_kbps().
+            for v in peers.values_mut().filter_map(|p| p.video.as_mut()) {
+                if v.lab.standby_running() {
+                    let before = v.charged_kbps();
+                    v.drop_standby();
+                    used -= before.saturating_sub(v.charged_kbps());
+                    if used <= common {
+                        return;
+                    }
+                }
+            }
             let mut active: Vec<_> = peers
                 .values_mut()
                 .filter_map(|p| {
@@ -523,6 +544,17 @@ impl Host {
             v.lab.cancel(if live.economy { "economy" } else { "route" });
         } else if v.lab.preparing_overlap() && !live.admit_preparation(now) {
             v.lab.cancel("lag");
+        } else {
+            #[cfg(any(test, feature = "standby"))]
+            if v.lab.standby_running()
+                && (!live.negotiated.probe
+                    || !live.negotiated.prepare
+                    || !live.negotiated.capacity
+                    || live.capacity.standby_pressure(now)
+                    || v.lab.standby_due(now) && !live.capacity.healthy_standby(now))
+            {
+                v.drop_standby();
+            }
         }
     }
 

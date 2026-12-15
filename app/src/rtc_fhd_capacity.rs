@@ -185,6 +185,41 @@ impl Capacity {
             })
     }
 
+    #[cfg(any(test, feature = "standby"))]
+    pub(super) fn long_light(&self, now: Instant) -> bool {
+        !self.main_active
+            && self.healthy_light(now)
+            && self.last.as_ref().and_then(|d| d.rtt).is_some_and(|rtt| rtt >= 45)
+    }
+
+    #[cfg(any(test, feature = "standby"))]
+    pub(super) fn standby_pressure(&self, now: Instant) -> bool {
+        let pressure =
+            |d: &Delta| [d.loss, d.audio_loss, d.concealed].into_iter().flatten().any(|v| v > 0);
+        self.sent.is_some_and(|at| fresh(at, now)) && self.last.as_ref().is_some_and(pressure)
+            || self.partial.as_ref().is_some_and(|(at, d)| fresh(*at, now) && pressure(d))
+    }
+
+    // A autorização é sempre feita em Live. Aqui só decidimos se vale
+    // manter o vídeo leve redundante depois de observar a carga combinada.
+    #[cfg(any(test, feature = "standby"))]
+    pub(super) fn healthy_standby(&self, now: Instant) -> bool {
+        self.main_active
+            && self.sent.is_some_and(|at| fresh(at, now))
+            && self.decision(now) != Decision::ReturnLight
+            && self.last.as_ref().is_some_and(|d| {
+                d.video > 0
+                    && d.data > 0
+                    && d.rtt.is_some()
+                    && d.loss == Some(0)
+                    && d.audio_loss == Some(0)
+                    && d.concealed == Some(0)
+            })
+            && self.partial.as_ref().is_none_or(|(_, d)| {
+                d.loss == Some(0) && d.audio_loss == Some(0) && d.concealed == Some(0)
+            })
+    }
+
     pub(super) fn decision(&self, now: Instant) -> Decision {
         // A taxa exige uma janela completa. Uma perda positiva no leve já
         // basta para suspender a sondagem, inclusive num ciclo de 499 ms.
@@ -355,6 +390,47 @@ mod tests {
 
     fn sample(remote: &Value, sent: Instant) -> Sample<'_> {
         Sample { remote, sent, main_kbps: 12_000, main_active: false, queue_bytes: None }
+    }
+
+    #[test]
+    fn fhd_capacity_standby_checks_both_copies_and_never_uses_a_stale_rtt() {
+        let start = Instant::now();
+        let mut meter = Capacity::default();
+        let mut d = json!({"ms":500,"video":125000,"data":0,"loss":0,
+            "audioLoss":0,"concealed":0,"rtt":104});
+        meter.observe(sample(&d, start), start);
+        assert!(meter.long_light(start));
+        assert!(!meter.long_light(start + LEASE));
+        assert!(!meter.healthy_standby(start));
+        d["rtt"] = json!(8);
+        let mut now = start + TICK;
+        meter.observe(sample(&d, now), now);
+        assert!(!meter.long_light(now));
+        d["rtt"] = json!(101);
+        d["data"] = json!(750000);
+        now += TICK;
+        meter.observe(Sample { main_active: true, ..sample(&d, now) }, now);
+        assert!(meter.healthy_standby(now));
+        assert!(!meter.healthy_standby(now + LEASE));
+        assert!(!meter.long_light(now));
+        for (key, value) in [
+            ("video", json!(0)),
+            ("data", json!(0)),
+            ("loss", json!(1)),
+            ("audioLoss", json!(1)),
+            ("concealed", json!(1)),
+            ("rtt", Value::Null),
+        ] {
+            let mut bad = d.clone();
+            bad[key] = value;
+            now += TICK;
+            meter.observe(Sample { main_active: true, ..sample(&bad, now) }, now);
+            assert!(!meter.healthy_standby(now), "{key}");
+            assert_eq!(
+                meter.standby_pressure(now),
+                matches!(key, "loss" | "audioLoss" | "concealed")
+            );
+        }
     }
 
     #[test]

@@ -39,12 +39,13 @@ enum Delay {
 pub(in crate::rtc) struct Switch {
     #[cfg(test)]
     pub(in crate::rtc) remote_timing: bool,
-    #[cfg(test)]
+    // A cópia leve em paralelo só existe enquanto as duas taxas têm saldo.
     warm_rtp: bool,
     pub(in crate::rtc) cut: bool,
     overlap: bool,
     // Reserva única do RTP ativo ou do seu retorno, inclusive no cancelamento.
     pub(in crate::rtc) return_kbps: u32,
+    return_floor: u32,
     cancelled: Arc<tokio::sync::Notify>,
     pub(in crate::rtc) light_epoch: Option<u64>,
     #[cfg(test)]
@@ -203,11 +204,45 @@ impl Switch {
     }
 
     fn allows_write(&self, paused: bool) -> bool {
-        #[cfg(test)]
-        let paused = paused || (self.warm_rtp && self.cut);
         self.mode == LabMode::Data
-            && ((self.cut && paused)
-                || (self.overlap && self.return_kbps > 0 && !self.cut && !paused))
+            && if self.cut && !self.warm_rtp {
+                paused
+            } else {
+                self.overlap && self.return_kbps > 0 && !paused
+            }
+    }
+
+    #[cfg(any(test, feature = "standby"))]
+    fn reserve_standby(&self, budget: DataBudget, healthy: bool, now: Instant) -> bool {
+        let ceiling = crate::bitrate::LIGHT_CEILING_KBPS;
+        self.overlap
+            && healthy
+            && self.retry_rtt.is_some_and(|rtt| rtt >= Duration::from_millis(45))
+            && self.nominal_room_for_light()
+            && self.offer_kbps(now).is_some_and(|rate| {
+                // A margem observada na carga de 125%, com tolerância
+                // de 5%, precisa cobrir inclusive o pico do leve.
+                u64::from(rate) * 19 >= (u64::from(rate) + u64::from(ceiling)) * 16
+            })
+            && budget.admits(self.required_rate(), Some(ceiling))
+    }
+
+    fn nominal_room_for_light(&self) -> bool {
+        u64::from(self.main_rate) * 3 >= u64::from(crate::bitrate::LIGHT_CEILING_KBPS) * 16
+    }
+
+    pub(super) fn standby_running(&self) -> bool {
+        self.warm_rtp && self.cut && self.mode == LabMode::Data
+    }
+
+    #[cfg(any(test, feature = "standby"))]
+    pub(super) fn standby_due(&self, now: Instant) -> bool {
+        self.warm_rtp
+            && self.mode == LabMode::Data
+            && self.cut
+            && self
+                .first_presented
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(1500))
     }
 
     // O SCTP inclui no buffer os bytes em trânsito. Descontar uma janela
@@ -276,10 +311,22 @@ impl Switch {
         if self.mode == LabMode::Data { self.rate } else { 0 }
     }
 
-    pub(super) fn delivery_sample(&self) -> (u32, bool, usize) {
+    #[cfg(any(test, feature = "capacity-probe"))]
+    fn offer_kbps(&self, now: Instant) -> Option<u32> {
+        self.offer
+            .filter(|(_, at)| {
+                now.checked_duration_since(*at).is_some_and(|age| age < Duration::from_millis(1500))
+            })
+            .map(|(rate, _)| rate.min(self.main_rate))
+    }
+
+    pub(super) fn delivery_sample(&self, _now: Instant) -> (u32, bool, usize) {
         let active = self.mode == LabMode::Data && self.first_presented.is_some();
         let queued = self.queue.iter().map(|p| p.frame.data.len()).sum();
-        (self.main_rate, active, queued)
+        let rate = self.main_rate;
+        #[cfg(any(test, feature = "capacity-probe"))]
+        let rate = self.offer_kbps(_now).unwrap_or(rate);
+        (rate, active, queued)
     }
 
     #[cfg(any(test, feature = "capacity-probe"))]
@@ -292,14 +339,9 @@ impl Switch {
         // A estimativa de demanda usa bytes gerados no último segundo.
         // Uma cena quase estática ainda precisa suportar a taxa de partida.
         // O custo da reserva da sala continua sendo required_rate().
-        let rate = self
-            .offer
-            .filter(|(_, at)| {
-                now.checked_duration_since(*at).is_some_and(|age| age < Duration::from_millis(1500))
-            })
-            .map_or(self.main_rate, |(useful, _)| {
-                useful.max(crate::bitrate::START_KBPS).min(self.main_rate)
-            });
+        let rate = self.offer_kbps(now).map_or(self.main_rate, |useful| {
+            useful.max(crate::bitrate::START_KBPS).min(self.main_rate)
+        });
         (self.mode == LabMode::Rtp && !self.residual && !self.cut).then_some(rate)
     }
 
@@ -335,6 +377,7 @@ impl Switch {
             "delays":self.delays,"drops":self.drops,"reason":self.reason});
         if self.overlap {
             row["cut"] = json!(self.cut);
+            row["standby"] = json!(self.warm_rtp && self.cut);
             row["returnKbps"] = json!(self.return_kbps);
         }
         if self.remote_timing {
@@ -563,6 +606,23 @@ impl PeerVideo {
             || self.live.as_ref().is_some_and(|live| {
                 live.negotiated.prepare && live.admit_preparation(Instant::now())
             })
+    }
+
+    fn standby_active(&self, host: &Host) -> bool {
+        self.lab.warm_rtp
+            && self.profile == Light
+            && self.lab.return_kbps > 0
+            && self.grant[1] == self.lab.return_kbps
+            && self.lab.light_epoch == Some(self.epoch.load(Ordering::Acquire))
+            && self.active(&host.light_generation)
+            && self.can_request(Light)
+    }
+
+    pub(super) fn drop_standby(&mut self) {
+        if std::mem::take(&mut self.lab.warm_rtp) {
+            self.lab.return_kbps = self.lab.return_floor;
+        }
+        self.pause_video();
     }
 
     // A mesma condição na reserva inicial, no hello e na retirada de RTP.
@@ -848,6 +908,8 @@ impl Host {
                 epoch,
                 rate,
                 main_rate: v.lab.main_rate,
+                #[cfg(any(test, feature = "capacity-probe"))]
+                offer: v.lab.offer,
                 configured: v.lab.configured,
                 light_epoch: v.lab.light_epoch,
                 progress: Some(self.video_now()),
@@ -979,6 +1041,21 @@ impl DataWriter {
                     // Esta verificação e o débito são feitos com a mesma trava
                     // da sala. Um segundo escritor vê as duas reservas.
                     self.light = v.charged_kbps().max(v.grant[1]);
+                    v.lab.return_floor = self.light;
+                    #[cfg(any(test, feature = "standby"))]
+                    {
+                        #[cfg(test)]
+                        let enabled = std::env::var("KEEP_TEST_WARM_RTP").as_deref() == Ok("1");
+                        #[cfg(not(test))]
+                        let enabled = true;
+                        let healthy = enabled
+                            && v.live.as_ref().is_some_and(|live| live.standby_eligible(now));
+                        v.lab.warm_rtp = v.lab.reserve_standby(spare, healthy, now);
+                        if v.lab.warm_rtp {
+                            self.light = self.light.max(crate::bitrate::LIGHT_CEILING_KBPS);
+                            v.grant[1] = self.light;
+                        }
+                    }
                     v.lab.return_kbps = self.light;
                 } else {
                     v.pause_video();
@@ -994,21 +1071,16 @@ impl DataWriter {
             v.lab.progress = Some(now);
             v.lab.recover(host);
         }
+        if v.lab.standby_running() && (!v.standby_active(host) || !v.lab.nominal_room_for_light()) {
+            v.drop_standby();
+        }
         ensure!(ready && self.charged == v.lab.rate && v.lab.allows_write(v.paused));
         self.progress(host, &mut v.lab, now, false, 0);
         ensure!(v.lab.mode == LabMode::Data);
         if v.lab.overlap && !v.lab.cut {
             if v.lab.first_presented.is_some() {
-                #[cfg(test)]
-                let warm = {
-                    v.lab.warm_rtp = self.generation == 2
-                        && std::env::var("KEEP_TEST_WARM_RTP").as_deref() == Ok("1");
-                    v.lab.warm_rtp
-                };
-                #[cfg(not(test))]
-                let warm = false;
-                if !warm {
-                    v.pause_video();
+                if !v.standby_active(host) {
+                    v.drop_standby();
                 }
                 v.lab.cut = true;
             } else {
@@ -1440,11 +1512,18 @@ impl DataWriter {
                     };
                     live.finished(Instant::now(), playback, cause);
                 }
+                let already_active = v.standby_active(&host);
+                if self.overlap && v.lab.return_kbps > 0 {
+                    self.light = v.lab.return_kbps;
+                }
+                v.lab.warm_rtp = false;
                 v.lab.mode = LabMode::Rtp;
                 v.lab.residual = !drained;
                 v.lab.rate = 0;
                 if std::mem::take(&mut v.lab.cut) {
-                    v.invalidate();
+                    if !already_active {
+                        v.invalidate();
+                    }
                     v.prefer_light = true;
                     v.grant[1] = self.light;
                     *peer.reports.lock().unwrap() = Reports::default();
@@ -1650,4 +1729,89 @@ fn fhd_switch_partial_drain_with_fresh_presentation_must_not_cut_a_healthy_ramp(
         20000,
         Duration::from_millis(26)
     ));
+}
+
+#[test]
+fn fhd_switch_standby_requires_a_long_path_valid_light_and_room_for_its_peak() {
+    let check = |prepare, healthy, rtt, rate, aggregate| {
+        let budget = DataBudget { aggregate, main: 20_000 };
+        let lab = Switch {
+            overlap: prepare,
+            retry_rtt: Some(Duration::from_millis(rtt)),
+            main_rate: rate,
+            configured: 20_000,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut lab = lab;
+        lab.observe_offer(rate, now);
+        lab.reserve_standby(budget, healthy, now)
+    };
+    assert!(check(true, true, 100, 12_000, 22_000));
+    assert!(check(true, true, 60, 20_000, 22_000));
+    assert!(!check(false, true, 100, 12_000, 22_000));
+    assert!(!check(true, false, 100, 12_000, 22_000));
+    assert!(!check(true, true, 10, 12_000, 22_000));
+    assert!(!check(true, true, 100, 12_000, 21_999));
+    assert!(!check(true, true, 100, 4_320, 22_000));
+}
+
+#[test]
+fn fhd_switch_standby_never_masks_a_paused_or_uncharged_copy() {
+    let mut lab = Switch {
+        mode: LabMode::Data,
+        cut: true,
+        overlap: true,
+        warm_rtp: true,
+        return_kbps: 2000,
+        ..Default::default()
+    };
+    assert!(lab.allows_write(false));
+    assert!(!lab.allows_write(true));
+    lab.return_kbps = 0;
+    assert!(!lab.allows_write(false));
+    lab.return_kbps = 2000;
+    lab.overlap = false;
+    assert!(!lab.allows_write(false));
+    lab.warm_rtp = false;
+    assert!(lab.allows_write(true));
+    assert!(!lab.allows_write(false));
+}
+
+#[test]
+fn fhd_switch_standby_covers_the_actual_offer_and_releases_only_surplus() {
+    let now = Instant::now();
+    let mut s = Switch {
+        main_rate: 12_000,
+        configured: 20_000,
+        overlap: true,
+        retry_rtt: Some(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    let budget = DataBudget { aggregate: 22_000, main: 20_000 };
+    for (rate, can) in
+        [(4_320, false), (8_000, false), (10_666, false), (10_667, true), (12_000, true)]
+    {
+        s.observe_offer(rate, now);
+        assert_eq!(s.reserve_standby(budget, true, now), can);
+    }
+    s.mode = LabMode::Data;
+    s.first_presented = Some(now);
+    s.observe_offer(3000, now);
+    assert_eq!(s.delivery_sample(now).0, 3000);
+    assert_eq!(s.required_rate(), 20_000);
+    assert_eq!(s.delivery_sample(now + Duration::from_millis(1500)).0, 12_000);
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let mut v = PeerVideo::new(tx);
+    v.lab = s;
+    v.lab.cut = true;
+    v.lab.warm_rtp = true;
+    v.lab.return_kbps = 2000;
+    v.lab.return_floor = 1500;
+    v.in_flight = 2000;
+    v.drop_standby();
+    assert_eq!(v.charged_kbps(), 2000);
+    v.in_flight = 0;
+    assert_eq!(v.charged_kbps(), 1500);
+    assert!(v.lab.allows_write(v.paused));
 }
