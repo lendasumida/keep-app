@@ -257,6 +257,8 @@ pub(super) struct State {
     unknowns: u8,
     confirmed: Option<Instant>,
     confirmed_rate: u32,
+    #[cfg(any(test, feature = "standby"))]
+    confirmed_total: u32,
 }
 
 impl State {
@@ -292,6 +294,11 @@ impl State {
         // para uma promoção. Uma queda posterior exige nova evidência.
         self.unknowns = 0;
         self.confirmed = None;
+    }
+
+    #[cfg(any(test, feature = "standby"))]
+    pub(super) fn standby_capacity(&self, now: Instant) -> Option<(u32, Instant)> {
+        self.confirmed.filter(|&until| now < until).map(|until| (self.confirmed_total, until))
     }
 
     fn covers(&self, main: u32) -> bool {
@@ -392,6 +399,8 @@ impl Host {
         let now = Instant::now();
         let Some(round) = live.probe_round(now) else { return false };
         let (resume, healthy, useful) = live.probe_inputs(now);
+        #[cfg(any(test, feature = "standby"))]
+        let long = live.standby_eligible(now);
         let state = &mut live.probing;
         if resume {
             return true;
@@ -413,8 +422,16 @@ impl Host {
             }
             return false;
         }
-        let Some(plan) = ProbePlan::for_path(main, useful.unwrap_or_default().min(light), spare)
-        else {
+        let useful = useful.unwrap_or_default().min(light);
+        #[cfg(any(test, feature = "standby"))]
+        let plan = if long {
+            ProbePlan::with_standby(main, useful, spare, crate::bitrate::LIGHT_CEILING_KBPS)
+        } else {
+            ProbePlan::for_path(main, useful, spare)
+        };
+        #[cfg(not(any(test, feature = "standby")))]
+        let plan = ProbePlan::for_path(main, useful, spare);
+        let Some(plan) = plan else {
             state.finish(now, round, Outcome::Unknown);
             #[cfg(test)]
             route_trace(generation, None, Some(round), "probe-skip", None, "cost");
@@ -642,6 +659,10 @@ impl Attempt {
             );
             live.probing.finish(now, round, result);
             live.probing.confirmed_rate = self.main;
+            #[cfg(any(test, feature = "standby"))]
+            {
+                live.probing.confirmed_total = (u64::from(plan.target_kbps) * 19 / 20) as u32;
+            }
         } else {
             live.probing.revoke();
         }

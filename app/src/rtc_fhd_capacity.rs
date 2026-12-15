@@ -306,6 +306,10 @@ impl ProbePlan {
 
     pub(super) fn new(main_kbps: u32, light_kbps: u32, spare_kbps: u32) -> Option<Self> {
         let target_kbps = main_kbps.checked_add(main_kbps.div_ceil(4))?;
+        Self::full_target(target_kbps, light_kbps, spare_kbps)
+    }
+
+    fn full_target(target_kbps: u32, light_kbps: u32, spare_kbps: u32) -> Option<Self> {
         let extra_kbps = target_kbps.checked_sub(light_kbps)?;
         if extra_kbps == 0 || extra_kbps > spare_kbps {
             return None;
@@ -328,21 +332,42 @@ impl ProbePlan {
         Some(Self { full: true, target_kbps, extra_kbps, steps, total_bytes })
     }
 
+    // Os dois segundos de confirmação têm tolerância de 5%. Para manter
+    // também o RTP, o piso comprovado deve cobrir o vídeo combinado.
+    #[cfg(any(test, feature = "standby"))]
+    pub(super) fn with_standby(main: u32, light: u32, spare: u32, ceiling: u32) -> Option<Self> {
+        let ordinary = Self::for_path(main, light, spare)?;
+        let target =
+            u32::try_from((u64::from(main.checked_add(ceiling)?) * 20).div_ceil(19)).ok()?;
+        if !ordinary.full || ordinary.target_kbps >= target {
+            return Some(ordinary);
+        }
+        Some(
+            Self::full_target(target, light, spare)
+                .and_then(|plan| plan.screen_light(light))
+                .unwrap_or(ordinary),
+        )
+    }
+
+    fn screen_light(mut self, light: u32) -> Option<Self> {
+        let mid = 4500u32.saturating_sub(light).clamp(2500, 4000);
+        // Observar o efeito de um pequeno excesso antes de dobrar a sonda.
+        if mid < 4000
+            && let Some(index) = self.steps.iter().position(|&rate| rate > mid)
+        {
+            self.steps.insert(index, mid);
+            self.total_bytes += (u64::from(mid) * 100).div_ceil(8);
+        }
+        (self.wire_bytes() <= MAX_WIRE as u64 && self.steps.len() * 500 + 2000 <= 6000)
+            .then_some(self)
+    }
+
     // Não abandonar toda a triagem se uma prova de dois segundos
     // excederia a reserva disponível ou o teto de 4 MiB do experimento.
     pub(super) fn for_path(main: u32, light: u32, spare: u32) -> Option<Self> {
         let mid = 4500u32.saturating_sub(light).clamp(2500, 4000);
-        if let Some(mut plan) = Self::new(main, light, spare) {
-            // Observar o efeito de um pequeno excesso antes de dobrar a sonda.
-            if mid < 4000
-                && let Some(index) = plan.steps.iter().position(|&rate| rate > mid)
-            {
-                plan.steps.insert(index, mid);
-                plan.total_bytes += (u64::from(mid) * 100).div_ceil(8);
-            }
-            if plan.wire_bytes() <= MAX_WIRE as u64 && plan.steps.len() * 500 + 2000 <= 6000 {
-                return Some(plan);
-            }
+        if let Some(plan) = Self::new(main, light, spare).and_then(|p| p.screen_light(light)) {
+            return Some(plan);
         }
         let target_kbps = main.checked_add(main.div_ceil(4))?;
         // Uma confirmação longa pode exceder o teto. Ainda exercitar, sob

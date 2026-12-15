@@ -474,3 +474,36 @@ fn fhd_probe_growth_clock_does_not_include_validation_wait() {
     assert_eq!(first, Some(written));
     assert_eq!(subsequent, start + ms(560));
 }
+
+#[test]
+fn fhd_probe_standby_tests_the_combined_rate_without_weakening_the_regular_proof() {
+    let p = ProbePlan::with_standby(8000, 1500, 20000, 2000).unwrap();
+    assert_eq!(p.target_kbps, 10527);
+    assert_eq!(p.extra_kbps, 9027);
+    assert!(p.full && p.wire_bytes() <= MAX_WIRE as u64);
+    assert_eq!(p.steps.last(), Some(&9027));
+    // Em sala apertada a sonda normal continua disponível, sem valer
+    // como autorização para manter os dois fluxos.
+    let tight = ProbePlan::with_standby(8000, 1500, 8500, 2000).unwrap();
+    assert_eq!(tight.target_kbps, 10000);
+    let ordinary = ProbePlan::with_standby(12000, 2000, 20000, 2000).unwrap();
+    assert_eq!(ordinary.target_kbps, 15000);
+    let large = ProbePlan::with_standby(20000, 1500, 23000, 2000).unwrap();
+    assert!(!large.full);
+    assert!(ProbePlan::with_standby(u32::MAX, 1500, 30000, 2000).is_none());
+}
+
+#[test]
+fn fhd_probe_only_lends_standby_capacity_to_one_current_writer() {
+    let now = Instant::now();
+    let mut s = State::default();
+    s.confirmed_rate = 8000;
+    s.confirmed_total = 10000;
+    s.finish(now, 7, Outcome::Unknown);
+    assert_eq!(s.standby_capacity(now), None);
+    s.finish(now, 8, Outcome::Confirmed);
+    assert_eq!(s.standby_capacity(now).map(|v| v.0), Some(10000));
+    assert_eq!(s.standby_capacity(now + Duration::from_millis(1500)), None);
+    s.consume();
+    assert_eq!(s.standby_capacity(now), None);
+}

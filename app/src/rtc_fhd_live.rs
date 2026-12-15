@@ -350,6 +350,10 @@ impl Live {
 
     #[cfg(any(test, feature = "standby"))]
     pub(super) fn standby_eligible(&self, now: Instant) -> bool {
+        #[cfg(test)]
+        if std::env::var("KEEP_TEST_WARM_RTP").as_deref() != Ok("1") {
+            return false;
+        }
         self.negotiated.probe
             && self.negotiated.prepare
             && self.negotiated.capacity

@@ -46,6 +46,8 @@ pub(in crate::rtc) struct Switch {
     // Reserva única do RTP ativo ou do seu retorno, inclusive no cancelamento.
     pub(in crate::rtc) return_kbps: u32,
     return_floor: u32,
+    #[cfg(any(test, feature = "standby"))]
+    confirmed_total: Option<(u32, Instant)>,
     cancelled: Arc<tokio::sync::Notify>,
     pub(in crate::rtc) light_epoch: Option<u64>,
     #[cfg(test)]
@@ -221,17 +223,29 @@ impl Switch {
         self.overlap
             && healthy
             && self.retry_rtt.is_some_and(|rtt| rtt >= Duration::from_millis(45))
-            && self.nominal_room_for_light()
             && self.offer_kbps(now).is_some_and(|rate| {
-                // A margem observada na carga de 125%, com tolerância
-                // de 5%, precisa cobrir inclusive o pico do leve.
-                u64::from(rate) * 19 >= (u64::from(rate) + u64::from(ceiling)) * 16
+                // No perfil menor só iniciar com medida combinada válida.
+                // Na faixa maior a sobreposição é provisória até termos
+                // amostras reais saudáveis dos dois fluxos simultâneos.
+                self.confirmed_total.is_some_and(|(total, until)| {
+                    now < until && total >= self.main_rate.saturating_add(ceiling)
+                }) || u64::from(rate) * 3 >= u64::from(ceiling) * 16
             })
             && budget.admits(self.required_rate(), Some(ceiling))
     }
 
     fn nominal_room_for_light(&self) -> bool {
-        u64::from(self.main_rate) * 3 >= u64::from(crate::bitrate::LIGHT_CEILING_KBPS) * 16
+        let ceiling = crate::bitrate::LIGHT_CEILING_KBPS;
+        #[cfg(any(test, feature = "standby"))]
+        if self
+            .confirmed_total
+            .is_some_and(|(total, _)| total >= self.main_rate.saturating_add(ceiling))
+        {
+            // A validade foi checada na entrada. As respostas e a saúde
+            // em tempo real continuam obrigatórias durante a transmissão.
+            return true;
+        }
+        u64::from(self.main_rate) * 3 >= u64::from(ceiling) * 16
     }
 
     pub(super) fn standby_running(&self) -> bool {
@@ -897,6 +911,9 @@ impl Host {
                 return false;
             }
             let Some(epoch) = v.lab.epoch.checked_add(1) else { return false };
+            #[cfg(any(test, feature = "standby"))]
+            let confirmed_total =
+                v.live.as_ref().and_then(|live| live.probing.standby_capacity(Instant::now()));
             #[cfg(any(test, feature = "capacity-probe"))]
             if let Some(live) = &mut v.live {
                 live.probing.consume();
@@ -913,6 +930,8 @@ impl Host {
                 main_rate: v.lab.main_rate,
                 #[cfg(any(test, feature = "capacity-probe"))]
                 offer: v.lab.offer,
+                #[cfg(any(test, feature = "standby"))]
+                confirmed_total,
                 configured: v.lab.configured,
                 light_epoch: v.lab.light_epoch,
                 progress: Some(self.video_now()),
@@ -1047,12 +1066,8 @@ impl DataWriter {
                     v.lab.return_floor = self.light;
                     #[cfg(any(test, feature = "standby"))]
                     {
-                        #[cfg(test)]
-                        let enabled = std::env::var("KEEP_TEST_WARM_RTP").as_deref() == Ok("1");
-                        #[cfg(not(test))]
-                        let enabled = true;
-                        let healthy = enabled
-                            && v.live.as_ref().is_some_and(|live| live.standby_eligible(now));
+                        let healthy =
+                            v.live.as_ref().is_some_and(|live| live.standby_eligible(now));
                         v.lab.warm_rtp = v.lab.reserve_standby(spare, healthy, now);
                         if v.lab.warm_rtp {
                             self.light = self.light.max(crate::bitrate::LIGHT_CEILING_KBPS);
@@ -1820,4 +1835,25 @@ fn fhd_switch_standby_covers_the_actual_offer_and_releases_only_surplus() {
     v.in_flight = 0;
     assert_eq!(v.charged_kbps(), 1500);
     assert!(v.lab.allows_write(v.paused));
+}
+
+#[test]
+fn fhd_switch_factory_bitrate_only_keeps_both_copies_with_combined_evidence() {
+    let now = Instant::now();
+    let mut v = Switch {
+        overlap: true,
+        main_rate: 8000,
+        configured: 8000,
+        retry_rtt: Some(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    v.observe_offer(8000, now);
+    let spare = DataBudget { aggregate: 10_000, main: 8_000 };
+    assert!(!v.reserve_standby(spare, true, now));
+    v.confirmed_total = Some((9999, now + Duration::from_millis(100)));
+    assert!(!v.reserve_standby(spare, true, now));
+    v.confirmed_total = Some((10000, now + Duration::from_millis(100)));
+    assert!(v.reserve_standby(spare, true, now));
+    assert!(!v.reserve_standby(spare, true, now + Duration::from_millis(100)));
+    assert!(!v.reserve_standby(DataBudget { aggregate: 9999, ..spare }, true, now));
 }
