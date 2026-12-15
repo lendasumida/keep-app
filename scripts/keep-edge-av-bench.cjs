@@ -214,6 +214,7 @@ async function measure({ views, rpc, network, write, pause, now, aggregate }) {
       transportMaxGapMs: full.maxGapMs, distinctMaxGapMs,
       maxGapMs: Math.max(full.maxGapMs, distinctMaxGapMs ?? 0),
       firstFrameMs, switches: full.switches,
+      fallbackCount: full.fallbackCount, hiddenMainCount: full.hiddenMainCount,
       switchesPerMinute: full.switchesPerMinute, maxUnobservedMs: full.maxUnobservedMs,
       peakPlayableMs: full.peakPlayableMs, ...(light(i) && { flashFrames: full.flashFrames }),
       incomplete: pictures.incomplete || full.incomplete || firstFrameMs == null || full.visibleMs !== tail[i].at - first ||
@@ -435,6 +436,8 @@ function selfTest() {
       assert.doesNotMatch(JSON.stringify(report), /private|QpcUs|seq"|stamp"|reason"|captures"|visual"|pulses"|images"/);
       for (const [i, row] of report.results.entries()) {
         assert.equal(row.windows.length, 3);
+        assert.equal(row.fallbackCount, 0);
+        assert.equal(row.hiddenMainCount, 0);
         assert.ok(row.windows.every(w => w.durationMs >= 60000 && !w.incomplete));
         assert.ok(row.windows.every(w => w.transportFps === (limited && i ? 30 : 60)));
         assert.ok(row.windows.every(w => w.presentedFps === ((limited || repeated) && i ? 30 : 60)));

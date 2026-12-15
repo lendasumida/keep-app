@@ -16,7 +16,8 @@ function createTimeline() {
     const rows = events.filter(row => row.at <= endMs).sort((a, b) => a.at - b.at);
     const presented = { main: 0, light: 0 };
     const decoded = new Set();
-    let last, firstFrameMs = null, switchMs = null, returnMs = null, resumeMs = null;
+    let last, firstFrameMs = null, switchMs = null, returnMs = null, resumeAt;
+    let exposedMain = false, hiddenMainCount = 0, firstMinute;
     let fallbackReason = null, offeredAt, returningAt, releasedAt, limited = false;
     let awaitLight = false, hidden = false, segment = startMs, visibleMs = 0, native, nativeMissed = 0;
     let maxGapMs = 0, gapsOver150 = 0, gapsAtLeast250 = 0, switches = 0, flashFrames = 0;
@@ -48,7 +49,8 @@ function createTimeline() {
           drawn.clear();
           native = pending = offeredAt = playableUntil = undefined;
           currentEpoch = retiredEpoch = -1;
-          canvasVisible = false;
+          canvasVisible = exposedMain = false;
+          resumeAt = undefined;
         }
       }
       if (epoch != null) {
@@ -60,7 +62,8 @@ function createTimeline() {
         gap(at);
         visibleMs += Math.max(0, at - segment);
         hidden = true;
-        last = native = pending = returningAt = offeredAt = releasedAt = playableUntil = undefined;
+        last = native = pending = returningAt = offeredAt = releasedAt = playableUntil = resumeAt = undefined;
+        exposedMain = false;
       } else if (kind === "visible" && hidden) {
         hidden = false;
         segment = Math.max(startMs, at);
@@ -72,12 +75,14 @@ function createTimeline() {
       if (kind === "release") {
         limited = false;
         releasedAt = at;
-        resumeMs = null;
+        resumeAt = firstMinute = undefined;
       }
       if (hidden) continue;
       if (kind === "show") canvasVisible = true;
       if (kind === "hide") {
-        canvasVisible = false;
+        if (exposedMain && inWindow) hiddenMainCount++;
+        canvasVisible = exposedMain = false;
+        resumeAt = undefined;
         if (last?.profile === "main") returningAt ??= at;
       }
       if (kind === "native" && canvasVisible) continue;
@@ -95,6 +100,7 @@ function createTimeline() {
         if (last?.profile === "main" && last.epoch != null && epoch != null && epoch !== last.epoch) continue;
         if (inWindow && (!fallbackReason || kind !== "stop" && row.reason)) fallbackReason = row.reason ?? kind;
         if (epoch != null) retiredEpoch = Math.max(retiredEpoch, epoch);
+        resumeAt = undefined;
         if (last?.profile === "main") returningAt ??= at;
         pending = offeredAt = playableUntil = undefined;
       }
@@ -107,8 +113,15 @@ function createTimeline() {
         drawn.set(epoch ?? 0, seq);
         if (inWindow && limited && !awaitLight) flashFrames++;
         if (inWindow && offeredAt !== undefined) switchMs = at - offeredAt;
-        if (inWindow && releasedAt >= startMs && last?.profile !== "main") resumeMs = at - releasedAt;
-        releasedAt = undefined;
+        exposedMain = true;
+        // A flash can precede a successful return in the very same phase.
+        // Keep the release timestamp, and start again on the first real draw.
+        if (inWindow && releasedAt >= startMs &&
+            (resumeAt === undefined || last.epoch !== epoch || at - last.at >= 250)) resumeAt = at;
+        // A failure after a whole minute is separate from time to recovery.
+        if (resumeAt !== undefined && at - resumeAt >= 60000 && (!firstMinute || firstMinute.at === resumeAt)) {
+          firstMinute = { at: resumeAt, elapsed: resumeAt - releasedAt, sustained: at - resumeAt };
+        }
         pending = offeredAt = undefined;
       } else {
         if (native !== undefined && seq <= native) continue;
@@ -118,6 +131,8 @@ function createTimeline() {
           uncertain = true;
         }
         if (inWindow && last?.profile === "main") fallbackCount++;
+        exposedMain = false;
+        resumeAt = undefined;
         native = seq;
         awaitLight = false;
         if (returningAt !== undefined && inWindow) returnMs = at - returningAt;
@@ -136,13 +151,16 @@ function createTimeline() {
       gap(endMs);
     }
     const frames = presented.main + presented.light;
+    const running = resumeAt !== undefined && endMs - last.at < 250;
+    const resumeMs = firstMinute?.elapsed ?? (running ? resumeAt - releasedAt : null);
+    const sustainedMs = firstMinute?.sustained ?? (running ? last.at - resumeAt : 0);
     return { maxGapMs, maxUnobservedMs, gapsOver150, gapsAtLeast250, gaps, firstFrameMs, switchMs, resumeMs, returnMs,
       flashFrames, switches, switchesPerMinute: visibleMs ? switches * 60000 / visibleMs : null,
-      fallbackCount, fallbackReason, presented, decodedMain: decoded.size, nativeMissed, visibleMs,
+      fallbackCount, hiddenMainCount, fallbackReason, sustainedMs, presented, decodedMain: decoded.size, nativeMissed, visibleMs,
       presentedFps: frames && visibleMs ? frames * 1000 / visibleMs : null,
       playableMs: playableUntil == null ? null : Math.max(0, playableUntil - endMs), peakPlayableMs,
       incomplete: !frames || nativeMissed > 0 || pending !== undefined || returningAt !== undefined ||
-        (releasedAt >= startMs && last?.profile !== "main") };
+        (releasedAt >= startMs && !running && !firstMinute) };
   }
   return { record, summarize };
 }

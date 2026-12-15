@@ -247,8 +247,10 @@ async function client({ late, stun, mapped, trace, av, margin }) {
     }
   };
   window.preference = value => {
+    const at = performance.now();
     interrupt = value === "loss";
     view.setPreference(value === "light" ? "light" : "auto");
+    return at;
   };
   window.snapshot = async () => {
     const stats = await pc.getStats();
@@ -313,17 +315,13 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
   const { networkReport, counterDelta } = require("./keep-edge-windows.cjs");
   const trace = process.env.KEEP_TEST_TRACE === "1";
   const timelines = pages.map(() => createTimeline());
-  const firstImage = [];
   const reference = process.env.KEEP_TEST_REFERENCE === "1";
   const allFailures = new Set();
   const file = process.env.KEEP_TEST_EVENTS;
   if (file) fs.writeFileSync(file, "", { flag: "wx" });
   function record(i, events) {
     if (file && events.length) fs.appendFileSync(file, JSON.stringify({ viewer: i, events }) + "\n");
-    for (const event of events) {
-      if (event.kind === "native" || event.kind === "draw") firstImage[i] ??= event.at;
-      timelines[i].record(event);
-    }
+    for (const event of events) timelines[i].record(event);
   }
   const snapshot = () => Promise.all(pages.map(async (page, i) => {
     const { media, ...status } = await page.evaluate(() => snapshot());
@@ -334,7 +332,7 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
     row.width === (full ? 1920 : 960) && row.height === (full ? 1080 : 540);
   const pause = () => new Promise(resolve => setTimeout(resolve, 250));
   let started = false;
-  let previousDrops = 0;
+  let previousDrops = 0, previousA;
   for (const phase of phases) {
     const failures = new Set();
     function networkSnapshot() {
@@ -348,29 +346,47 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
     }
     const cold = phase === "limitedJoin";
     const limited = network && (cold || phase === "light");
-    const releasing = phase === "auto" || phase === "start" && phases.includes("limitedJoin");
+    const releasing = phase === "auto" || phase === "recovered" ||
+      phase === "start" && phases.includes("limitedJoin");
     // Bracket the simulator change with the viewer's own monotonic clock.
     const marks = await Promise.all(pages.map(page => page.evaluate(() => performance.now())));
-    const releaseAt = releasing ? marks[1] : null;
-    if (limited || releasing) record(1, [{ kind: limited ? "limit" : "release", at: marks[1], hot: phase === "light" }]);
     if (network) network.limit(limited);
-    await pages[1].evaluate(value => preference(value), limited ? "auto" : phase);
+    const changed = await pages[1].evaluate(value => preference(value), limited ? "auto" : phase);
+    // The loss ends inside B, independently of the network simulator.
+    if (phase === "recovered" || (releasing && !network)) marks[1] = changed;
+    if (limited || releasing) record(1, [{ kind: limited ? "limit" : "release", at: marks[1], hot: phase === "light" }]);
     const full = !cold && phase !== "light" && phase !== "loss";
     const duration = durationMs(phase);
     const requested = Date.now();
-    let transitionMs, resumeMs;
+    let transitionMs;
     let baseline;
     let before;
     let previous = 0, previousLight;
-    function summary(rows) {
-      return rows.map((row, i) => {
-        const t = timelines[i], begin = marks[i];
-        const entry = !started || phase === "limitedJoin" || phase === "start" && !phases.includes("limitedJoin");
-        const first = entry ? firstImage[i] : null;
-        const start = first != null ? Math.max(begin, first) : begin;
-        const transition = t.summarize(start, row.at);
-        return { ...transition, joinMs: first != null ? first - begin : null };
+    function evidence(rows) {
+      const continuity = rows.map((row, i) => {
+        const t = timelines[i], begin = i ? marks[i] : previousA ?? marks[i];
+        // Resolve the first visible frame after ordering late callbacks, and
+        // keep A under observation between two adjacent simulator phases.
+        const joinMs = phase === phases[0] ? t.summarize(begin, row.at).firstFrameMs : null;
+        const start = joinMs != null && begin + joinMs < row.at ? begin + joinMs : begin;
+        const transition = t.summarize(start, row.at, { excludeStart: !i && previousA != null });
+        return { ...transition, joinMs };
       });
+      if (continuity[0].fallbackCount || continuity[0].hiddenMainCount) failures.add("peer-A-lost-FHD");
+      if (limited && continuity[1].flashFrames > 0) failures.add("flashed-FHD-on-limited-link");
+      if (continuity.some(s => s.maxGapMs >= 250)) failures.add("visible-gap");
+      if (continuity.some(s => s.incomplete)) failures.add("incomplete-coverage");
+      if (!releasing) return { continuity };
+      const { resumeMs, sustainedMs } = continuity[1];
+      const late = resumeMs == null ? rows[1].at - marks[1] >= 30000 : resumeMs > 30000;
+      if (late) failures.add("late-resume-" + phase);
+      const complete = late || sustainedMs >= 60000;
+      return { continuity, released: true, resumeMs, recovery: { resumeMs, sustainedMs, complete } };
+    }
+    function interruptedReport(rows, failure, extra = {}) {
+      failures.add(failure);
+      write({ phase, reference, incomplete: true, ...evidence(rows), ...extra, failures: [...failures] });
+      throw Error(failure);
     }
     while (true) {
       await pause();
@@ -385,13 +401,14 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
       }
       if (started && !valid(a, true)) {
         write({ phase, status: rows });
-        throw Error("peer-A-lost-FHD");
+        interruptedReport(rows, "peer-A-lost-FHD");
       }
       if (!baseline) {
         if (Date.now() - requested > (routeOnly && !network ? 12000 : 35000)) {
-          write({ phase, incomplete: true, continuity: summary(rows), proof: b.directNow, playerDrops: drops,
-            ...(phase === "loss" && !drops && { inconclusive: true, failures: ["missing-player-drops"] }) });
-          throw Error("timeout-" + phase);
+          const missingDrops = phase === "loss" && !drops;
+          if (missingDrops) failures.add("missing-player-drops");
+          interruptedReport(rows, "timeout-" + phase, { proof: b.directNow, playerDrops: drops,
+            ...(missingDrops && { inconclusive: true }) });
         }
         if (cold) {
           const qualified = selectsLight(b, previousLight);
@@ -401,10 +418,6 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
         if (!valid(a, true) || !valid(b, full) || (phase === "loss" && !drops)) continue;
         if (phase === "start" && rows.some(row => !row.mdns || !row.proofs)) throw Error("missing-mDNS-or-proof");
         if (b.earlyHello || b.heldChecks !== 3) throw Error("unconfirmed-late-path");
-        if (releaseAt !== null) {
-          resumeMs = b.trial?.drawAt - releaseAt;
-          if (!Number.isFinite(resumeMs) || resumeMs < 0 || resumeMs > 30000) throw Error("late-resume-" + phase);
-        }
         baseline = rows;
         transitionMs = Date.now() - requested;
         before = networkSnapshot();
@@ -423,15 +436,20 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
             write({ phase, status: await snapshot(), network: networkSnapshot() });
           }
         }
-        write({ phase, incomplete: true, continuity: summary(await snapshot()) });
-        throw Error((interrupted ? "interrupted-FHD-" : "unexpected-B-state-") + phase);
+        interruptedReport(rows, (interrupted ? "interrupted-FHD-" : "unexpected-B-state-") + phase);
       }
       if (limited && (cold ? b.acks : b.acks - baseline[1].acks) > 0) failures.add("flashed-FHD-on-limited-link");
       if (rows.some((row, i) => row.at - baseline[i].at < duration)) continue;
       const after = networkSnapshot();
+      const measured = evidence(rows);
+      const { continuity, recovery } = measured;
+      // A snapshot can land just before the draw that completes a minute.
+      // Allow one more sample without counting a frozen tail.
+      if (recovery && !recovery.complete && duration >= 60000 && recovery.resumeMs != null &&
+          b.at - marks[1] - recovery.resumeMs < 60250 && continuity[1].maxGapMs < 250) continue;
+      if (recovery && !recovery.complete && duration >= 60000) failures.add("incomplete-coverage");
       const { failure: networkFailure, ...traffic } = network
         ? networkReport({ before, after, exposure: network.window(before, after), limited }) : {};
-      const continuity = summary(rows);
       const results = rows.map((row, i) => {
         const prev = baseline[i];
         const elapsed = row.at - prev.at;
@@ -450,25 +468,26 @@ async function measure(pages, network, { phases, routeOnly, durationMs, faultDra
           lostAudio: row.lostAudio - prev.lostAudio };
       });
       if (networkFailure) failures.add(networkFailure);
-      if (limited && continuity[1].flashFrames > 0) failures.add("flashed-FHD-on-limited-link");
-      if (continuity.some(s => s.maxGapMs >= 250)) failures.add("visible-gap");
-      if (continuity.some(s => s.incomplete)) failures.add("incomplete-coverage");
       for (const [i, result] of results.entries()) {
-        if (result.stable.visibleMs < duration || result.fps == null || result.presentedFps == null) {
+        const { incomplete, visibleMs, presented, nativeMissed } = result.stable;
+        if (incomplete || visibleMs < duration || result.fps == null || result.presentedFps == null) {
           failures.add("incomplete-coverage");
-        } else if (!result.stable.incomplete && duration >= 60000 &&
-            Math.min(result.fps, result.presentedFps) < (i && !full ? 28.5 : 57)) {
-          failures.add("cadence");
         }
+        if (duration < 60000 || visibleMs < duration) continue;
+        const light = i === 1 && !full;
+        const best = light ? presented.light + nativeMissed : presented.main;
+        const floor = light ? 28.5 : 57;
+        if ((result.fps != null && result.fps < floor) || 1000 * best / visibleMs < floor) failures.add("cadence");
       }
       if (!valid(b, full)) failures.add("wrong-profile");
       for (const failure of failures) allFailures.add(failure);
-      const report = { phase, continuity, ...traffic, playerDrops: drops, transitionMs, resumeMs, reference,
+      const report = { phase, ...measured, ...traffic, playerDrops: drops, transitionMs, reference,
         failures: [...failures], load: after };
       if (cold) write({ ...report, limitedJoin: results, initialFullFrames: continuity[1].flashFrames });
       else write({ ...report, results });
       if (networkFailure) throw Error(networkFailure);
       if (results.some(row => !row.audio || !row.frames || !row.proofs)) throw Error("no-media-or-proof-" + phase);
+      previousA = a.at;
       previousDrops = b.dropped;
       break;
     }
@@ -522,7 +541,7 @@ async function run() {
   }
 }
 
-module.exports = { chromium, viewer, forwardSignal, write };
+module.exports = { chromium, viewer, forwardSignal, write, measure };
 if (require.main === module) run().catch(error => {
   const configError = /^(invalid-test-[a-z-]+|missing-network-proxy|missing-upload-cap)$/.test(error.message);
   write({ failure: configError ? error.message : error.name || "error" });

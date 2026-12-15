@@ -176,10 +176,23 @@ export function continuityVerdict(evidence={}) {
   const {version,scenario,profile,maxGapMs,incomplete,reservedKbps,relayKbps,vpsKbps}=evidence
   const windows=Array.isArray(evidence.windows)?Array.from(evidence.windows):[]
   const optical=evidence.diagnostics!==undefined || windows.some(w=>w?.distinctFps!==undefined)
-  const covered=minutes(windows) && windows.every(w=>w.incomplete===false && (!optical || imageCoverage(w)))
+  const covered=minutes(windows) && windows.every(w=>w.incomplete===false &&
+    (w.nativeMissed===undefined || w.nativeMissed===0) && (!optical || imageCoverage(w)))
   const floor=profile==='light'?28.5:profile==='main'?57:null
-  const rates=windows.flatMap(w=>optical?[w?.decodedFps,w?.presentedFps,w?.distinctFps,w?.transportFps]:
-    [w?.decodedFps,w?.presentedFps])
+  const rates=windows.flatMap(w=>{
+    const displayed=optical?[w?.presentedFps,w?.distinctFps,w?.transportFps]:[w?.presentedFps]
+    // Um salto no contador nativo deixa apenas um limite inferior de apresentação.
+    // Mesmo se todos os callbacks ausentes fossem imagens novas, caberia atingir o piso?
+    if (profile==='light' && w?.nativeMissed!==undefined && w.nativeMissed!==0) {
+      const missing=count(w.nativeMissed) && time(w.durationMs) && w.durationMs>0
+        ? 1000*w.nativeMissed/w.durationMs : null
+      return [w.decodedFps,...displayed.map(n=>time(n) && missing!==null ? n+missing : null)]
+    }
+    return [w?.decodedFps,...displayed]
+  })
+  const protectA=evidence.role==='A'
+  const droppedA=protectA && (evidence.fallbackCount>0 || evidence.hiddenMainCount>0 || evidence.switches>1)
+  const observedA=!protectA || (evidence.fallbackCount===0 && evidence.hiddenMainCount===0)
   const gaps=[maxGapMs,...windows.map(w=>w?.maxGapMs)]
   if (optical) {
     gaps.push(evidence.transportMaxGapMs,evidence.distinctMaxGapMs)
@@ -189,14 +202,14 @@ export function continuityVerdict(evidence={}) {
   const requirements={
     cadence:verdict(floor!==null && rates.some(n=>time(n) && n<floor),
       covered && floor!==null && rates.every(time)),
-    continuity:verdict(gaps.some(n=>time(n) && n>=250),
-      covered && incomplete===false && gaps.every(time)),
+    continuity:verdict(droppedA || gaps.some(n=>time(n) && n>=250),
+      observedA && covered && incomplete===false && gaps.every(time)),
     budget:verdict(limits.some(([n,max])=>time(n) && n>max),limits.every(([n])=>time(n))),
     ...mediaVerdicts(evidence.audio,evidence.sync,evidence.diagnostics)
   }
   if ('flashFrames' in evidence || (scenario==='limitedJoin' && profile==='light'))
     requirements.flash=verdict(count(evidence.flashFrames) && evidence.flashFrames>0,count(evidence.flashFrames))
-  const release=evidence.released===true || scenario==='release' || scenario==='auto'
+  const release=evidence.released===true || ['release','auto','recovered'].includes(scenario)
   if ('recovery' in evidence || (release && evidence.role!=='A')) {
     const {resumeMs,sustainedMs,complete}=evidence.recovery??{}
     const measured=complete===true && (resumeMs===null || (time(resumeMs) && time(sustainedMs)))

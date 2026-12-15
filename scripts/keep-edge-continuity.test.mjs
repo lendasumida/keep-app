@@ -201,3 +201,57 @@ test("ignore retired epochs and permit a fresh sequence on a new generation", ()
   assert.equal(s.maxGapMs,89);
   assert.equal(run(events,0,72).incomplete,true);
 });
+
+test("a failed preparation never counts as an exposed Main, but a hide with no native callback does", () => {
+  const events = [event("native", 0, 1), event("ready", 10, null, {epoch: 1}),
+    event("fallback", 15, null, {epoch: 1}), event("native", 34, 2),
+    event("show", 44, null, {epoch: 2}), event("draw", 44, 1, {epoch: 2})];
+  const entry = run(events, 0, 60);
+  assert.deepEqual([entry.fallbackCount, entry.hiddenMainCount], [0, 0]);
+  events.push(event("hide", 77, null, {epoch: 2}), event("hide", 80, null, {epoch: 2}));
+  const interrupted = run(events, 0, 100);
+  assert.deepEqual([interrupted.fallbackCount, interrupted.hiddenMainCount], [0, 1]);
+  events.push(event("native", 122, 3));
+  const restored = run(events, 0, 130);
+  assert.deepEqual([restored.fallbackCount, restored.hiddenMainCount], [1, 1]);
+  assert.equal(run(events, 90, 130).hiddenMainCount, 0);
+});
+
+test("resume anchors to the first drawing of the uninterrupted run, never to a flash or ACK", () => {
+  const events = [event("native", 10, 1), event("release", 30),
+    event("show", 90, null, {epoch: 1}), event("draw", 90, 1, {epoch: 1}),
+    event("ack", 95, 1, {epoch: 1}), event("hide", 132, null, {epoch: 1}),
+    event("native", 190, 2)];
+  assert.equal(run(events, 30, 210).resumeMs, null);
+  events.push(event("show", 260, null, {epoch: 2}));
+  for (let n = 0; n <= 3600; n++) {
+    events.push(event("draw", 260 + n * 1000 / 60, n, {epoch: 2}));
+    events.push(event("ack", 265 + n * 1000 / 60, n, {epoch: 2}));
+  }
+  const stable = run(events, 30, 60280);
+  assert.equal(stable.resumeMs, 230);
+  assert.equal(stable.sustainedMs, 60000);
+  assert.equal(stable.incomplete, false);
+  assert.equal(run(events, 200, 60280).resumeMs, null);
+  // A later fall remains a failure of continuity, without erasing the
+  // independently completed first minute of recovery.
+  events.push(event("hide", 60300, null, {epoch: 2}), event("native", 60600, 3));
+  const after = run(events, 30, 60680);
+  assert.equal(after.resumeMs, 230);
+  assert.equal(after.sustainedMs, 60000);
+  assert.equal(after.maxGapMs, 340);
+  assert.equal(after.fallbackCount, 2);
+});
+
+test("a new epoch, an actual 250 ms gap or hiding interrupts the qualified recovery", () => {
+  const events = [event("release", 1), event("draw", 20, 1, {epoch: 1}),
+    event("draw", 269.9, 2, {epoch: 1}), event("draw", 519.9, 3, {epoch: 1}),
+    event("draw", 550, 4, {epoch: 1}), event("draw", 600, 1, {epoch: 2}),
+    event("hide", 650, null, {epoch: 2})];
+  assert.equal(run(events, 0, 270).resumeMs, 19);
+  const resumed = run(events, 0, 570);
+  assert.equal(resumed.resumeMs, 518.9);
+  assert.ok(Math.abs(resumed.sustainedMs - 30.1) < .001);
+  assert.equal(run(events, 0, 620).resumeMs, 599);
+  assert.equal(run(events, 0, 680).resumeMs, null);
+});

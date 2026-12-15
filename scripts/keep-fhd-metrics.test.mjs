@@ -75,7 +75,7 @@ test('veredito inclui flash, reservas de rota e retorno contínuo em até 30 seg
 
 test('liberação exige evidência de recuperação para B mesmo quando o relatório a omite',()=>{
   const result=change=>metrics.continuityVerdict({...runEvidence('main'),...change}).requirements.recovery
-  for (const scenario of ['release','auto']) {
+  for (const scenario of ['release','auto','recovered']) {
     assert.equal(result({scenario,role:'A'}),undefined)
     assert.equal(result({scenario,role:'B'}),'inconclusivo')
     assert.equal(result({scenario}),'inconclusivo')
@@ -666,4 +666,42 @@ test('janela ausente ou leitura perdida não vira erro de fluxo', () => {
   const windows = split(readings('data'))
   delete windows[1]
   assert.equal(qualifyFhdRun(windows,60).status,'inconclusiva')
+})
+
+test('callbacks ausentes limitam a observação sem anular uma falha independente',()=>{
+  const evidence=runEvidence()
+  const row=evidence.windows[1]
+  Object.assign(row,{decodedFps:30,presentedFps:null,distinctFps:null,transportFps:28,
+    transportMaxGapMs:180,distinctMaxGapMs:null,nativeMissed:120,incomplete:true})
+  const result=()=>metrics.continuityVerdict(evidence).requirements
+  assert.equal(result().cadence,'inconclusivo')
+  row.nativeMissed=30 // No melhor caso, 1.710 quadros em 60 s.
+  assert.equal(result().cadence,'inconclusivo')
+  row.nativeMissed=29
+  assert.equal(result().cadence,'reprovado')
+  row.nativeMissed=120
+  row.decodedFps=28.499
+  assert.equal(result().cadence,'reprovado')
+  row.decodedFps=30
+  row.transportMaxGapMs=250
+  assert.equal(result().continuity,'reprovado')
+  assert.equal(result().cadence,'inconclusivo')
+})
+
+test('um minuto sem observação completa não aprova cadência mesmo com limite superior alto',()=>{
+  const evidence=runEvidence()
+  Object.assign(evidence.windows[1],{decodedFps:30,presentedFps:28,nativeMissed:30})
+  assert.equal(metrics.continuityVerdict(evidence).requirements.cadence,'inconclusivo')
+  evidence.windows[1].nativeMissed=29
+  assert.equal(metrics.continuityVerdict(evidence).requirements.cadence,'reprovado')
+})
+
+test('A perde a continuidade ao sair do primeiro Full HD mesmo antes do minuto estável',()=>{
+  const status=(change)=>metrics.continuityVerdict({...runEvidence('main'),role:'A',
+    scenario:'start',fallbackCount:0,hiddenMainCount:0,...change}).requirements
+  assert.equal(status({fallbackCount:1}).continuity,'reprovado')
+  assert.equal(status({hiddenMainCount:1}).continuity,'reprovado')
+  assert.equal(status({fallbackCount:null}).continuity,'inconclusivo')
+  assert.equal(status({}).continuity,'aprovado')
+  assert.equal(status({role:'B',fallbackCount:1}).continuity,'aprovado')
 })

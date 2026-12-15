@@ -1,4 +1,7 @@
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { createContext, runInContext, runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import proxy from "./keep-edge-net.cjs";
 import { phasePlan, networkReport, counterDelta } from "./keep-edge-windows.cjs";
@@ -142,4 +145,122 @@ test("player drops include the transition while loss accounting stays per proxy 
   args.after.losses.audio--;
   args.after.losses.data++;
   assert.equal(networkReport(args).failure, "invalid-loss-count");
+});
+
+// Exercise the actual reporting loop with two virtual page clocks. No browser,
+// media capture, UDP sockets, operator environment or wall-clock timers.
+async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, lightFps } = {}) {
+  let now = 0, page, phase, begin = 0, drops = 0;
+  const rows = [], entry = { exports: {} }, seq = [0, 0];
+  const require = createRequire(import.meta.url);
+  const imports = name => name === "@playwright/test" ? {} : require(name);
+  imports.resolve = name => name;
+  function snapshot() {
+    const light = page && phase === "loss";
+    const first = now - begin === 250;
+    const media = [];
+    const push = (kind, at, epoch = 2) => media.push({ kind, at, epoch, seq: ++seq[page] });
+    if (first && !page && phase === "start" && dropA) {
+      push("show", 10, 1); push("draw", 10, 1); push("hide", 30, 1); push("native", 40, 1);
+    }
+    if (first && page && phase === "loss") { push("hide", begin + 1); drops++; }
+    if (first && page && phase === "recovered") {
+      push("show", begin + 12, 3); push("draw", begin + 12, 3);
+      push("hide", begin + 26, 3); push("native", begin + 40, 3);
+    }
+    const recovery = page && phase === "recovered";
+    const lost = !page && loseA && now >= 500;
+    const epoch = recovery ? 4 : 2;
+    const start = recovery ? begin + 125 + releaseDelay : 50;
+    if (lost) push("hide", now - 50);
+    if (!light && !lost && now >= start && now - 250 < start) push("show", start, epoch);
+    const previousFrame = Math.floor((now - 250 - start) * 60 / 1000);
+    for (let i = 1; i <= 15; i++) {
+      const at = start + (previousFrame + i) * 1000 / 60;
+      if (at < start || lost) continue;
+      if (light && lightFps && (now - begin) === 1000 && i === 3) seq[page]++;
+      else if (light) push("native", at);
+      else { push("decoded", at, epoch); push("draw", at, epoch); }
+    }
+    const full = !light && !lost && now >= start;
+    return { media, at: now, trial: { epoch, drawAt: start + 8 }, canvas: full, state: "connected",
+      width: full ? 1920 : 960, height: full ? 1080 : 540, proofs: now, mdns: 1, heldChecks: 3,
+      decoded: light && lightFps ? Math.floor(now * lightFps / 1000) : now,
+      audio: now, nativeFrames: now, dropped: drops, gaps: [] };
+  }
+  runInNewContext(readFileSync(new URL("./keep-edge-route.cjs", import.meta.url), "utf8"), {
+    module: entry, require: imports, Date: { now: () => now },
+    setTimeout(callback, ms) { now += ms; callback(); },
+    process: { env: { KEEP_TEST_REFERENCE: "1" }, stdout: { write(line) { rows.push(JSON.parse(line)); } } }
+  });
+  // Page.evaluate serializes the function and runs it in the page, with no
+  // access to the runner's similarly named snapshot() closure.
+  const context = createContext({ performance: { now: () => now }, snapshot,
+    preference(value) { phase = value; if (value === "recovered") now += 5; return begin = now; } });
+  const pages = [0, 1].map(i => ({ evaluate(fn, value) {
+    page = i;
+    return runInContext("(" + fn + ")", context)(value);
+  } }));
+  const plan = { phases: ["start", "loss", "recovered"],
+    durationMs: name => name === "recovered" || name === "loss" && lightFps ? 60000 : 2000 };
+  let failure;
+  try { await entry.exports.measure(pages, null, plan); } catch (error) { failure = error.message; }
+  return { rows, failure };
+}
+
+test("reference runs retain A's pre-baseline fall and the time to first visible image", async () => {
+  const { rows, failure } = await reportedTrial({ dropA: true });
+  assert.equal(failure, undefined);
+  const first = rows.find(row => row.results);
+  assert.equal(first.continuity[0].joinMs, 10);
+  assert.ok(first.failures.includes("peer-A-lost-FHD"));
+  assert.equal(rows.at(-1).done, true);
+});
+
+test("recovered measures from unblocking the viewer through the first real draw of a full minute", async () => {
+  const { rows, failure } = await reportedTrial();
+  assert.equal(failure, undefined);
+  const report = rows.find(row => row.phase === "recovered" && row.results);
+  assert.equal(report.released, true);
+  assert.equal(report.resumeMs, 125);
+  assert.equal(report.recovery.complete, true);
+  assert.equal(report.recovery.resumeMs, 125);
+  assert.ok(report.recovery.sustainedMs >= 60000);
+  assert.deepEqual(report.failures, []);
+  assert.equal(rows.find(r => r.phase === "start" && r.results).recovery, undefined);
+});
+
+test("even a reference timeout or post-admission A loss keeps the failing phase's summary", async () => {
+  const { rows, failure } = await reportedTrial({ loseA: true });
+  assert.equal(failure, "peer-A-lost-FHD");
+  assert.equal(rows.at(-1).continuity[0].hiddenMainCount, 1);
+  assert.ok(rows.at(-1).failures.includes(failure));
+  assert.equal(rows.at(-1).incomplete, true);
+});
+
+test("a late return remains a failure when the reference run continues", async () => {
+  const { rows, failure } = await reportedTrial({ releaseDelay: 30000 });
+  assert.equal(failure, undefined);
+  const last = rows.find(row => row.phase === "recovered" && row.results);
+  assert.ok(last.failures.includes("late-resume-recovered"));
+  assert.equal(last.recovery.resumeMs, 30125);
+  assert.equal(last.recovery.complete, true);
+});
+
+test("a timed-out return records no qualifying draw despite an earlier flash", async () => {
+  const { rows, failure } = await reportedTrial({ releaseDelay: 40000 });
+  assert.equal(failure, "timeout-recovered");
+  assert.equal(rows.at(-1).recovery.resumeMs, null);
+  assert.ok(rows.at(-1).failures.includes("late-resume-recovered"));
+  assert.equal(rows.at(-1).recovery.complete, true);
+});
+
+test("an incomplete native callback series cannot hide a proven low decode rate", async () => {
+  const { rows, failure } = await reportedTrial({ lightFps: 28 });
+  assert.equal(failure, undefined);
+  const loss = rows.find(r => r.phase === "loss" && r.results);
+  assert.equal(loss.results[1].stable.nativeMissed, 1);
+  assert.equal(loss.results[1].fps, 28);
+  assert.ok(loss.failures.includes("incomplete-coverage"));
+  assert.ok(loss.failures.includes("cadence"));
 });
