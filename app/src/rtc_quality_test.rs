@@ -906,8 +906,14 @@ async fn receiver_caps_late_hardware() {
         let mut healthy_pts = Vec::new();
         for (i, (profile, frame)) in samples.into_iter().enumerate() {
             if i != 0 {
-                host.lock().get_mut("first").unwrap().video.as_mut().unwrap().pending =
-                    Some((profile, Instant::now() + Duration::from_secs(5)));
+                let mut peers = host.lock();
+                let first = peers.get_mut("first").unwrap().video.as_mut().unwrap();
+                // The normal plan grants this healthy viewer only Main. Our forced
+                // round trip also needs a Light grant. Leave the late viewer on policy.
+                if profile == Light {
+                    first.grant[Light.index()] = limits_for(8_000).light_rate;
+                }
+                first.pending = Some((profile, Instant::now() + Duration::from_secs(5)));
             }
             if let Some(g) = frame.light_generation {
                 host.light_generation.store(g, Ordering::Release)
@@ -918,11 +924,18 @@ async fn receiver_caps_late_hardware() {
             assert_eq!(accepted, profile == Light);
             let before = stream.count();
             host.send_video(profile, frame);
-            let packet = initial.recv().await.unwrap();
+            let packet = tokio::time::timeout(Duration::from_secs(5), initial.recv())
+                .await
+                .unwrap_or_else(|_| panic!("first did not receive {profile:?}"))
+                .unwrap();
             assert_eq!(packet.header.payload_type, pt);
             healthy_pts.push(packet.header.timestamp);
             if accepted {
-                assert_eq!(stream.recv().await.unwrap().header.payload_type, pt);
+                let packet = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("late did not receive {profile:?}"))
+                    .unwrap();
+                assert_eq!(packet.header.payload_type, pt);
             } else {
                 assert!(
                     tokio::time::timeout(Duration::from_millis(150), stream.recv()).await.is_err()
