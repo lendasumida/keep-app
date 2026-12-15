@@ -42,12 +42,19 @@ struct Delta {
 }
 
 impl Delta {
-    fn read(remote: &Value, partial: Option<Self>) -> Option<Self> {
+    fn damaged(&self) -> bool {
+        [self.loss, self.audio_loss, self.concealed].into_iter().flatten().any(|v| v > 0)
+    }
+
+    fn read(remote: &Value, partial: Option<Self>) -> Option<(Self, bool)> {
         remote.as_object()?;
         let mut d = Self::deserialize(remote).ok()?;
         if !(1..=1000).contains(&d.ms) {
             return None;
         }
+        // Só a parcela nova pode renovar a espera. Não datar a perda
+        // da anterior como se tivesse ocorrido no fim da soma.
+        let damaged = d.damaged();
         // Dois ciclos de 499 e 501 ms formam uma janela completa. RTT e
         // estimativa são instantâneos; apenas os contadores são aditivos.
         if let Some(p) = partial.filter(|p| p.ms + d.ms <= 1000) {
@@ -66,7 +73,7 @@ impl Delta {
                 };
             }
         }
-        Some(d)
+        Some((d, damaged))
     }
 }
 
@@ -86,6 +93,7 @@ enum Signal {
 #[derive(Default)]
 pub(super) struct Capacity {
     latest: Option<Instant>,
+    last_light_damage: Option<Instant>,
     sent: Option<Instant>,
     partial: Option<(Instant, Delta)>,
     last: Option<Delta>,
@@ -115,13 +123,24 @@ impl Capacity {
             .take()
             .filter(|(at, _)| fresh(*at, now) && self.main_active == main_active);
         if self.sent.is_none_or(|old| !fresh(old, now)) || self.main_active != main_active {
-            *self = Self { main_active, ..Self::default() };
+            *self = Self {
+                main_active,
+                last_light_damage: if main_active { None } else { self.last_light_damage },
+                ..Self::default()
+            };
         }
         let start = partial.as_ref().map_or(sent, |p| p.0);
-        let Some(d) = Delta::read(remote, partial.map(|p| p.1)) else {
-            *self = Self { latest: Some(sent), ..Self::default() };
+        let Some((d, damaged)) = Delta::read(remote, partial.map(|p| p.1)) else {
+            *self = Self {
+                latest: Some(sent),
+                last_light_damage: self.last_light_damage,
+                ..Self::default()
+            };
             return Decision::Measure;
         };
+        if !main_active && damaged {
+            self.last_light_damage = Some(sent);
+        }
         self.latest = Some(sent);
         if d.ms < 500 {
             self.partial = Some((start, d));
@@ -181,6 +200,14 @@ impl Capacity {
     }
 
     #[cfg(any(test, feature = "capacity-probe"))]
+    pub(super) fn can_start_probe(&self, now: Instant) -> bool {
+        // Quatro períodos de rota sem novo dano ao leve. Corre em paralelo
+        // ao recuo e não serve como prova, permissão ou resultado de sonda.
+        self.last_light_damage
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2))
+    }
+
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn healthy_light(&self, now: Instant) -> bool {
         self.signal == Signal::Light
             && self.partial.as_ref().is_none_or(|(_, d)| {
@@ -201,10 +228,8 @@ impl Capacity {
 
     #[cfg(any(test, feature = "standby"))]
     pub(super) fn standby_pressure(&self, now: Instant) -> bool {
-        let pressure =
-            |d: &Delta| [d.loss, d.audio_loss, d.concealed].into_iter().flatten().any(|v| v > 0);
-        self.sent.is_some_and(|at| fresh(at, now)) && self.last.as_ref().is_some_and(pressure)
-            || self.partial.as_ref().is_some_and(|(at, d)| fresh(*at, now) && pressure(d))
+        self.sent.is_some_and(|at| fresh(at, now)) && self.last.as_ref().is_some_and(Delta::damaged)
+            || self.partial.as_ref().is_some_and(|(at, d)| fresh(*at, now) && d.damaged())
     }
 
     // A autorização é sempre feita em Live. Aqui só decidimos se vale
@@ -231,10 +256,7 @@ impl Capacity {
         // A taxa exige uma janela completa. Uma perda positiva no leve já
         // basta para suspender a sondagem, inclusive num ciclo de 499 ms.
         if !self.main_active
-            && self.partial.as_ref().is_some_and(|(at, d)| {
-                fresh(*at, now)
-                    && [d.loss, d.audio_loss, d.concealed].into_iter().flatten().any(|n| n > 0)
-            })
+            && self.partial.as_ref().is_some_and(|(at, d)| fresh(*at, now) && d.damaged())
         {
             return Decision::Hold;
         }
@@ -728,6 +750,62 @@ mod tests {
     }
 
     #[test]
+    fn fhd_capacity_probes_wait_after_damage_to_light_only() {
+        let t = Instant::now();
+        let quiet = t + TICK * 4;
+        let clean = json!({"ms":500,"video":125000,"data":0,"loss":0,"audioLoss":0,"concealed":0});
+        for counter in ["loss", "audioLoss", "concealed"] {
+            let mut damaged = clean.clone();
+            damaged[counter] = json!(1);
+            let mut meter = Capacity::default();
+            assert!(meter.can_start_probe(t));
+            assert_eq!(meter.observe(sample(&damaged, t), t + TICK), Hold);
+            assert!(!meter.can_start_probe(t + TICK));
+            let at = t + TICK * 2;
+            assert_eq!(meter.observe(sample(&clean, at), at), Measure);
+            assert!(meter.healthy_light(at));
+            assert!(!meter.can_start_probe(quiet - Duration::from_millis(1)));
+            assert!(meter.can_start_probe(quiet));
+            let mut active = Capacity::default();
+            active.observe(Sample { main_since: Some(t), ..sample(&damaged, t) }, t);
+            assert!(active.can_start_probe(t));
+        }
+    }
+
+    #[test]
+    fn fhd_capacity_partial_damage_wait_survives_missing_data_and_counts_just_once() {
+        let t = Instant::now();
+        let bad = json!({"ms":499,"video":125000,"data":0,"audioLoss":1});
+        let good = json!({"ms":501,"video":125000,"data":0,"audioLoss":0});
+        for follow_up in [&good, &Value::Null] {
+            let mut meter = Capacity::default();
+            meter.observe(sample(&bad, t), t);
+            assert!(!meter.can_start_probe(t));
+            meter.observe(sample(follow_up, t + TICK), t + TICK);
+            meter.observe(sample(&good, t + TICK * 2), t + TICK * 2);
+            assert!(!meter.can_start_probe(t + TICK * 3));
+            meter.observe(sample(&bad, t + TICK), t + TICK * 3);
+            assert!(meter.can_start_probe(t + TICK * 4));
+        }
+    }
+
+    #[test]
+    fn fhd_capacity_only_a_new_valid_loss_can_restart_the_quiet_interval() {
+        let t = Instant::now();
+        let bad = json!({"ms":500,"video":125000,"data":0,"concealed":10});
+        let mut meter = Capacity::default();
+        meter.observe(sample(&bad, t), t);
+        meter.observe(sample(&bad, t + TICK), t + TICK);
+        assert!(!meter.can_start_probe(t + TICK * 4));
+        let invalid = json!({"ms":1001,"video":125000,"data":0,"concealed":10});
+        meter.observe(sample(&invalid, t + TICK * 4), t + TICK * 4);
+        assert!(!meter.can_start_probe(t + TICK * 4));
+        assert!(meter.can_start_probe(t + TICK * 5));
+        meter.observe(sample(&bad, t + TICK * 5), t + TICK * 5 + LEASE);
+        assert!(meter.can_start_probe(t + TICK * 5 + LEASE));
+    }
+
+    #[test]
     fn fhd_capacity_queue_and_rtt_growth_are_tracked_independently() {
         for reason in ["queue", "rtt"] {
             let mut meter = Capacity::default();
@@ -741,6 +819,7 @@ mod tests {
                 assert_eq!(meter.observe(row, at), want);
                 if want == Hold {
                     assert_eq!(meter.snapshot(at)["blockedBy"], reason);
+                    assert!(meter.can_start_probe(at));
                 }
                 at += TICK;
             }

@@ -364,6 +364,11 @@ impl Live {
     }
 
     #[cfg(any(test, feature = "capacity-probe"))]
+    pub(super) fn can_start_probe(&self, now: Instant) -> bool {
+        self.capacity.can_start_probe(now)
+    }
+
+    #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn probe_inputs(&self, now: Instant) -> (bool, bool, Option<u32>) {
         (
             self.resumed_until.is_some_and(|until| now < until),
@@ -725,6 +730,28 @@ impl Host {
 mod proof_tests {
     use super::*;
     use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+
+    #[test]
+    fn fhd_probe_pair_loss_clears_damage_but_does_not_grant_permission() {
+        let mut live = Live::new(1);
+        let now = Instant::now();
+        let d = json!({"ms":500,"video":125000,"data":0,"loss":1});
+        let damage = live.capacity.observe(
+            capacity::Sample {
+                remote: &d,
+                sent: now,
+                main_kbps: 12000,
+                main_since: None,
+                queue_bytes: None,
+            },
+            now,
+        );
+        live.observe_capacity(damage);
+        assert!(!live.can_start_probe(now));
+        live.invalidate();
+        assert!(live.can_start_probe(now));
+        assert!(live.probe_round(now).is_none());
+    }
 
     #[test]
     fn fhd_live_a_stable_route_without_presentations_does_not_reset_the_retry_delay() {

@@ -665,6 +665,7 @@ impl Host {
         let now = Instant::now();
         let Some(round) = live.probe_round(now) else { return false };
         let (resume, healthy, useful) = live.probe_inputs(now);
+        let can_probe = live.can_start_probe(now);
         #[cfg(any(test, feature = "standby"))]
         let long = live.standby_eligible(now);
         let state = &mut live.probing;
@@ -677,6 +678,7 @@ impl Host {
         match state.action(now, round, healthy) {
             Action::Protected => return true,
             Action::Wait => return false,
+            Action::Probe if !can_probe => return false,
             Action::Probe => {}
         }
         let spare = spare.saturating_sub(light);
