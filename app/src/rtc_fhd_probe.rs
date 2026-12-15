@@ -448,6 +448,11 @@ enum Drain {
     Release,
 }
 
+fn transport_done(peer: Option<RTCPeerConnectionState>) -> bool {
+    // Fechar apenas o DataChannel não conclui as escritas SCTP residentes.
+    matches!(peer, None | Some(RTCPeerConnectionState::Closed))
+}
+
 fn drain(bytes: usize, elapsed: Duration, transport_closed: bool) -> Drain {
     if bytes == 0 || transport_closed {
         Drain::Release
@@ -555,12 +560,8 @@ impl Attempt {
             let draining = Instant::now();
             let mut retired = false;
             while self.host.strong_count() > 0 {
-                let closed = self.channels.pc.upgrade().is_none_or(|pc| {
-                    matches!(
-                        pc.connection_state(),
-                        RTCPeerConnectionState::Closed | RTCPeerConnectionState::Failed
-                    )
-                }) || dc.ready_state() == RTCDataChannelState::Closed;
+                let closed =
+                    transport_done(self.channels.pc.upgrade().map(|pc| pc.connection_state()));
                 if closed {
                     break;
                 }
@@ -585,7 +586,8 @@ impl Attempt {
                             }
                             host.retired_probe.store(true, Ordering::Release);
                         }
-                        let _ = timeout(WATCHDOG, dc.close()).await;
+                        // O reset do stream não prova drenagem e impediria o
+                        // reaproveitamento deste canal após os últimos ACKs.
                     }
                     _ => sleep(Duration::from_millis(if retired { 100 } else { 10 })).await,
                 }

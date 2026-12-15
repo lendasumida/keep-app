@@ -233,6 +233,12 @@ impl Host {
 
 #[test]
 fn fhd_probe_slow_drain_holds_charge_until_the_transport_is_really_gone() {
+    for state in [RTCPeerConnectionState::Connected, RTCPeerConnectionState::Failed] {
+        let done = transport_done(Some(state));
+        assert_eq!(drain(512, Duration::from_millis(750), done), Drain::Retire);
+    }
+    assert!(transport_done(Some(RTCPeerConnectionState::Closed)));
+    assert!(transport_done(None));
     assert_eq!(drain(10, Duration::from_millis(499), false), Drain::Wait);
     assert_eq!(drain(10, Duration::from_millis(500), false), Drain::Retire);
     assert_eq!(drain(10, Duration::from_millis(750), true), Drain::Release);

@@ -99,7 +99,7 @@ pub(in crate::rtc) struct Live {
     offer: Extensions,
     pub(super) negotiated: Extensions,
     resume_until: Option<Instant>,
-    resumed: bool,
+    resumed_until: Option<Instant>,
     capacity: capacity::Capacity,
     #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) probing: probe::State,
@@ -149,7 +149,7 @@ impl Live {
             offer: Extensions::supported(),
             negotiated: Extensions::default(),
             resume_until: None,
-            resumed: false,
+            resumed_until: None,
             capacity: capacity::Capacity::default(),
             #[cfg(any(test, feature = "capacity-probe"))]
             probing: Default::default(),
@@ -176,7 +176,7 @@ impl Live {
         self.verified_round = None;
         self.capacity = capacity::Capacity::default();
         self.stable_since = None;
-        self.resumed = false;
+        self.resumed_until = None;
     }
 
     pub(in crate::rtc) fn invalidate(&mut self) {
@@ -267,9 +267,11 @@ impl Live {
             self.stable_since = authorized.then_some(now);
             // A hipótese é consumida uma única vez na prova de retorno. A
             // preparação continua dependente da prova e do recuo reais.
-            self.resumed = authorized
-                && self.negotiated.pause
-                && self.resume_until.take().is_some_and(|limit| now < limit);
+            self.resumed_until = if authorized && self.negotiated.pause {
+                self.resume_until.take().filter(|&limit| now < limit)
+            } else {
+                None
+            };
         }
         if self.economy || msg["direct"] != true || !self.negotiated.pause {
             self.resume_until = None;
@@ -339,7 +341,11 @@ impl Live {
 
     #[cfg(any(test, feature = "capacity-probe"))]
     pub(super) fn probe_inputs(&self, now: Instant) -> (bool, bool, Option<u32>) {
-        (self.resumed, self.capacity.healthy_light(now), self.capacity.useful_light(now))
+        (
+            self.resumed_until.is_some_and(|until| now < until),
+            self.capacity.healthy_light(now),
+            self.capacity.useful_light(now),
+        )
     }
 
     pub(super) fn admit_preparation(&self, now: Instant) -> bool {
@@ -355,7 +361,9 @@ impl Live {
 
     pub(super) fn ready(&self, now: Instant) -> bool {
         self.retry.ready(now)
-            && self.stable_since.is_some_and(|at| now - at >= PERIOD || self.resumed)
+            && self
+                .stable_since
+                .is_some_and(|at| now - at >= PERIOD || self.resumed_until.is_some())
     }
 
     pub(super) fn pause(&mut self, now: Instant, healthy: bool) {
@@ -367,6 +375,10 @@ impl Live {
     }
 
     pub(super) fn finished(&mut self, now: Instant, playback: Duration, cause: EndCause) {
+        // Só há uma tentativa ativa por conexão. Uma nova admissão, mesmo
+        // após perder o saldo, requer outra medição. Preservar uma eventual
+        // pausa posterior que ainda aguarda a primeira prova de retorno.
+        self.resumed_until = None;
         if matches!(cause, EndCause::Hidden | EndCause::Budget) {
             return;
         }
@@ -825,6 +837,44 @@ mod proof_tests {
         let round = live.check(Some(&pair), resume + PERIOD).unwrap();
         live.reply(1, &grant(round), resume + PERIOD);
         assert!(!live.ready(resume + PERIOD));
+    }
+
+    #[test]
+    fn fhd_live_hidden_fast_path_expires_with_budget_and_after_one_admission() {
+        let endpoint = RTCIceCandidate {
+            address: "192.0.2.15".into(),
+            port: 1234,
+            component: 1,
+            protocol: RTCIceProtocol::Udp,
+            typ: RTCIceCandidateType::Host,
+            ..Default::default()
+        };
+        let pair = RTCIceCandidatePair::new(endpoint.clone(), endpoint);
+        let start = Instant::now();
+        for cancel in [true, false] {
+            let mut live = Live::new(1);
+            live.offer.pause = true;
+            let grant = |round: u64| {
+                json!({"type":"route_status","round":round,
+                "direct":true,"preference":"auto","full":true,"ext":{"pause":1}})
+            };
+            let round = live.check(Some(&pair), start).unwrap();
+            live.reply(1, &grant(round), start);
+            live.pause(start, true);
+            for i in 2..=82 {
+                let now = start + PERIOD * i;
+                let round = live.check(Some(&pair), now).unwrap();
+                live.reply(1, &grant(round), now);
+                assert_eq!(
+                    live.probe_inputs(now).0,
+                    i < 20 && (!cancel || i == 2),
+                    "cancel={cancel} tick={i}"
+                );
+                if i == 2 && cancel {
+                    live.finished(now, Duration::ZERO, EndCause::Budget);
+                }
+            }
+        }
     }
 
     #[test]
