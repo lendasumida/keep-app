@@ -149,7 +149,7 @@ test("player drops include the transition while loss accounting stays per proxy 
 
 // Exercise the actual reporting loop with two virtual page clocks. No browser,
 // media capture, UDP sockets, operator environment or wall-clock timers.
-async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, lightFps, onEdge = false, device, skipEvidence } = {}) {
+async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, lightFps, onEdge = false, device, skipEvidence, missingClock = false } = {}) {
   let now = 0, page, phase, begin = 0, drops = 0;
   const rows = [], entry = { exports: {} }, seq = [0, 0];
   const require = createRequire(import.meta.url);
@@ -159,7 +159,16 @@ async function reportedTrial({ dropA = false, loseA = false, releaseDelay = 0, l
     const light = page && (phase === "loss" || device && phase === "auto");
     const first = now - begin === 250;
     const media = [];
-    const push = (kind, at, epoch = 2) => media.push({ kind, at, epoch, seq: ++seq[page] });
+    const generation = page + 1;
+    if (!seq[page] && !(page && missingClock)) {
+      media.push({ kind: "rtpAnchor", generation, at: 0, rtpTimestamp: 0, ptsUs: 0 });
+    }
+    const push = (kind, at, epoch = 2) => {
+      const ptsUs = Math.round(at * 1000);
+      media.push({ kind, at, epoch, generation, seq: ++seq[page],
+        ...(kind === "draw" && { ptsUs }),
+        ...(kind === "native" && { rtpTimestamp: Math.floor(ptsUs * 9 / 100) }) });
+    };
     if (first && !page && phase === "start" && dropA) {
       push("show", 10, 1); push("draw", 10, 1); push("hide", 30, 1); push("native", 40, 1);
     }
@@ -224,6 +233,17 @@ test("reference runs retain A's pre-baseline fall and the time to first visible 
   assert.equal(first.continuity[0].joinMs, 10);
   assert.ok(first.failures.includes("peer-A-lost-FHD"));
   assert.equal(rows.at(-1).done, true);
+});
+
+test("the live measurement path disqualifies unanchored native recovery only for the affected viewer", async () => {
+  const { rows, failure } = await reportedTrial({ missingClock: true });
+  assert.equal(failure, undefined);
+  const report = rows.find(row => row.phase === "loss" && row.results);
+  assert.equal(report.continuity[0].incomplete, false);
+  assert.equal(report.continuity[1].incomplete, true);
+  assert.equal(report.continuity[1].returnMs, null);
+  assert.ok(report.continuity[1].unverifiedNative > 0);
+  assert.ok(report.failures.includes("incomplete-coverage"));
 });
 
 test("recovered measures from unblocking the viewer through the first real draw of a full minute", async () => {

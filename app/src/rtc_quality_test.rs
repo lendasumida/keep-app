@@ -1140,6 +1140,7 @@ use webrtc::interceptor::{self as ic, stream_info::StreamInfo};
 #[derive(Default)]
 pub(super) struct Gate {
     pub(super) clock: Mutex<Option<Instant>>,
+    pub(super) video_clock: AtomicBool,
     pub(super) data_hold: AtomicBool,
     pub(super) data_pre_hold: AtomicBool,
     pub(super) data_entered: tokio::sync::Notify,
@@ -1221,9 +1222,119 @@ impl ic::RTPWriter for Observe {
     async fn write(&self, p: &Packet, a: &ic::Attributes) -> std::result::Result<usize, ic::Error> {
         let result = self.1.write(p, a).await?;
         self.0.record(p.header.payload_type);
+        if p.header.marker && result > 0 {
+            let _ = VIDEO_STAMP.try_with(|slot| slot.set(Some(p.header.timestamp)));
+        }
         Ok(result)
     }
 }
+// Somente a bancada de duas páginas habilita a correlação via pipe local.
+// O escopo acompanha esta escrita através de await, sem compartilhar o
+// timestamp com outra conexão ou com retransmissões em tarefas separadas.
+tokio::task_local! {
+    static VIDEO_STAMP: std::cell::Cell<Option<u32>>;
+}
+
+async fn capture_stamp(write: impl Future<Output = bool>) -> (bool, Option<u32>) {
+    VIDEO_STAMP
+        .scope(std::cell::Cell::new(None), async {
+            (write.await, VIDEO_STAMP.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+#[derive(Default)]
+pub(super) enum VideoAnchor {
+    #[default]
+    Pending,
+    Anchored(u32),
+    Invalid,
+}
+
+impl VideoAnchor {
+    fn sample(&mut self, generation: u64, time: Duration, timestamp: u32) -> Option<Value> {
+        // Mesmo truncamento do VideoClock. Uma nova origem na mesma
+        // conexão invalida o mapeamento anterior em vez de emendar as séries.
+        let origin = timestamp.wrapping_sub((time.as_micros() * 9 / 100) as u32);
+        match *self {
+            Self::Pending => {
+                *self = Self::Anchored(origin);
+                Some(
+                    json!({"videoClock":{"generation":generation, "rtpTimestamp":timestamp, "ptsUs":time.as_micros()}}),
+                )
+            }
+            Self::Anchored(previous) if origin != previous => {
+                *self = Self::Invalid;
+                Some(json!({"videoClock":{"generation":generation}}))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) async fn observe(
+        &mut self,
+        host: &Host,
+        generation: u64,
+        time: Duration,
+        write: impl Future<Output = bool>,
+    ) -> bool {
+        if !host.gate.video_clock.load(Ordering::Acquire) || matches!(self, Self::Invalid) {
+            return write.await;
+        }
+        let (sent, stamp) = capture_stamp(write).await;
+        if sent
+            && let Some(timestamp) = stamp
+            && let Some(anchor) = self.sample(generation, time, timestamp)
+        {
+            let _ = host.outgoing.send(anchor);
+        }
+        sent
+    }
+}
+
+#[test]
+fn fhd_edge_video_anchor_matches_wrapped_marks_and_rejects_a_clock_change() {
+    let mut clock = VideoAnchor::default();
+    let first = Duration::from_secs(1);
+    let ts = u32::MAX - 2047;
+    assert_eq!(
+        clock.sample(2, first, ts),
+        Some(json!({"videoClock":{"generation":2,"ptsUs":1000000,"rtpTimestamp":ts}}))
+    );
+    assert!(clock.sample(2, Duration::from_micros(1_033_334), ts.wrapping_add(3000)).is_none());
+    assert!(clock.sample(2, Duration::from_secs(3), ts.wrapping_add(180000)).is_none());
+    assert_eq!(
+        clock.sample(2, Duration::from_secs(4), 7),
+        Some(json!({"videoClock":{"generation":2}}))
+    );
+    assert!(clock.sample(2, Duration::from_secs(5), 13).is_none());
+}
+
+#[tokio::test]
+async fn fhd_edge_video_anchor_observes_only_markers_in_the_current_write() {
+    use ic::RTPWriter;
+    let writer = Observe(
+        Default::default(),
+        Arc::new(ic::RTPWriterFn(Box::new(|_, _| Box::pin(async { Ok(1) })))),
+    );
+    let sample = |timestamp, marker| {
+        let writer = &writer;
+        capture_stamp(async move {
+            let packet = Packet {
+                header: webrtc::rtp::header::Header { timestamp, marker, ..Default::default() },
+                ..Default::default()
+            };
+            writer.write(&packet, &ic::Attributes::default()).await.unwrap();
+            tokio::task::yield_now().await;
+            true
+        })
+    };
+    let (a, b, partial) = tokio::join!(sample(0, true), sample(91, true), sample(13, false));
+    assert_eq!(a, (true, Some(0)));
+    assert_eq!(b, (true, Some(91)));
+    assert_eq!(partial, (true, None));
+}
+
 struct Block(Arc<Gate>, Writer);
 #[async_trait::async_trait]
 impl ic::RTPWriter for Block {

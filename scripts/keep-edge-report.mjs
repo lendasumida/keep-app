@@ -99,14 +99,17 @@ function viewer(row, i, profile, cold) {
   const stable = result?.stable
   const continuity = { ...pick(c, ['joinMs', 'firstFrameMs', 'switchMs', 'returnMs', 'maxGapMs',
     'gapsOver150', 'gapsAtLeast250', 'maxUnobservedMs', 'nativeMissed', 'flashFrames', 'switches',
-    'switchesPerMinute', 'fallbackCount', 'hiddenMainCount', 'peakPlayableMs', 'visibleMs']),
+    'switchesPerMinute', 'fallbackCount', 'hiddenMainCount', 'peakPlayableMs', 'visibleMs',
+    'staleNative', 'unverifiedNative']),
     presented: pick(c?.presented, ['main', 'light']),
     fallbackReason: c?.fallbackReason == null ? null : reasons.has(c.fallbackReason) ? c.fallbackReason : 'other',
-    incomplete: c?.incomplete !== false || c?.nativeMissed !== 0 || numeric(c?.maxGapMs) === null }
+    incomplete: c?.incomplete !== false || c?.nativeMissed !== 0 || numeric(c?.maxGapMs) === null ||
+      c?.unverifiedNative !== undefined && c.unverifiedNative !== 0 }
   const window = { ...pick(result, ['height', 'frames', 'presentedFps', 'elapsed', 'proofs', 'dropped', 'lostAudio', 'concealedSamples']),
-    ...pick(stable, ['maxGapMs', 'nativeMissed', 'gapsOver150', 'gapsAtLeast250']),
+    ...pick(stable, ['maxGapMs', 'nativeMissed', 'gapsOver150', 'gapsAtLeast250', 'staleNative', 'unverifiedNative']),
     durationMs: numeric(stable?.visibleMs), decodedFps: numeric(result?.fps),
     incomplete: stable?.incomplete !== false || stable?.nativeMissed !== 0 ||
+      (stable?.unverifiedNative !== undefined && stable.unverifiedNative !== 0) ||
       [result?.fps, result?.presentedFps, stable?.maxGapMs].some(n => numeric(n) === null) ||
       result?.height !== (profile === 'main' ? 1080 : 540) }
   const direct = typeof result?.pair === 'string' && /^(host|srflx|prflx)\/(host|srflx|prflx)$/.test(result.pair)

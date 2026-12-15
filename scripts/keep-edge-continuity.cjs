@@ -1,11 +1,36 @@
 "use strict";
 
+// A callback number proves presentation, not progress across technologies.
+// The test sender reports the RTP marker and source PTS of one written frame.
+// Neither is a receiver clock, so use only their 90 kHz difference.
+const stamp = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+const ticks = us => Number.isSafeInteger(us) && us >= 0 && Number.isSafeInteger(us * 9)
+  ? Math.floor(us * 9 / 100) : undefined;
+
+function advances(anchor, timestamp, drawnUs) {
+  const drawn = ticks(drawnUs);
+  if (!anchor || drawn === undefined || !stamp(timestamp)) return;
+  const delta = (timestamp - anchor.rtpTimestamp) >>> 0;
+  // Any genuine window of this bench is much shorter than half a wrap.
+  if (delta >= 0x80000000) return;
+  return anchor.tick + delta > drawn;
+}
+
 // Only local timestamps from a single page. Raw records may arrive out of order
 // because the native presentation can precede its requestVideoFrameCallback.
-function createTimeline() {
-  const events = [];
+function createTimeline({ verifyRtp = false } = {}) {
+  const events = [], anchors = new Map();
   function record(event) {
     if (!Number.isFinite(event.at) || event.at < 0) throw new TypeError("invalid media clock");
+    if (event.kind === "rtpAnchor") {
+      const { generation, rtpTimestamp } = event;
+      const tick = ticks(event.ptsUs);
+      if (!Number.isSafeInteger(generation) || generation < 1) return;
+      // A changed origin on the same connection makes that clock ambiguous.
+      // The sender sends one anchor, then only a notice if the origin breaks.
+      anchors.set(generation, !anchors.has(generation) && stamp(rtpTimestamp) && tick !== undefined
+        ? { rtpTimestamp, tick } : null);
+    }
     events.push({ ...event });
   }
 
@@ -23,13 +48,19 @@ function createTimeline() {
     let maxGapMs = 0, gapsOver150 = 0, gapsAtLeast250 = 0, switches = 0, flashFrames = 0;
     let pending, playableUntil, peakPlayableMs = 0, fallbackCount = 0;
     let generation = 0, currentEpoch = -1, retiredEpoch = -1, canvasVisible = false;
-    let maxUnobservedMs = 0;
+    let maxUnobservedMs = 0, staleNative = 0, unverifiedNative = 0;
+    let uncertainReturn = false, uncertainGap = false;
     const gaps = [];
     const drawn = new Map();
     function gap(until) {
       if (until < startMs || hidden) return;
       const from = last?.at ?? segment;
       const ms = until - from;
+      if (uncertainReturn) {
+        uncertainGap = true;
+        maxUnobservedMs = Math.max(maxUnobservedMs, ms);
+        return;
+      }
       maxGapMs = Math.max(maxGapMs, ms);
       if (ms > 150) {
         gapsOver150++;
@@ -62,6 +93,7 @@ function createTimeline() {
         gap(at);
         visibleMs += Math.max(0, at - segment);
         hidden = true;
+        uncertainReturn = false;
         last = native = pending = returningAt = offeredAt = releasedAt = playableUntil = resumeAt = undefined;
         exposedMain = false;
       } else if (kind === "visible" && hidden) {
@@ -130,12 +162,33 @@ function createTimeline() {
           maxUnobservedMs = Math.max(maxUnobservedMs, at - last.at);
           uncertain = true;
         }
+        if (verifyRtp && last?.profile === "main") {
+          if (last.returnAt !== undefined && native !== undefined && seq > native + 1) {
+            if (!uncertainReturn) gap(last.returnAt);
+            if (inWindow) nativeMissed += seq - native - 1;
+            uncertainReturn = true;
+          }
+          const fresh = advances(anchors.get(row.generation), row.rtpTimestamp, last.ptsUs);
+          if (!fresh) {
+            last.returnAt = at;
+            native = seq;
+            if (fresh === false) {
+              if (inWindow) staleNative++;
+            } else {
+              // Only the time up to the first ambiguous callback is known.
+              if (!uncertainReturn && inWindow) gap(at);
+              uncertainReturn = true;
+              if (inWindow) unverifiedNative++;
+            }
+            continue;
+          }
+        }
         if (inWindow && last?.profile === "main") fallbackCount++;
         exposedMain = false;
         resumeAt = undefined;
         native = seq;
         awaitLight = false;
-        if (returningAt !== undefined && inWindow) returnMs = at - returningAt;
+        if (returningAt !== undefined && inWindow) returnMs = uncertainReturn ? null : at - returningAt;
         returningAt = undefined;
       }
       if (inWindow) {
@@ -144,7 +197,8 @@ function createTimeline() {
         firstFrameMs ??= at - startMs;
         presented[profile]++;
       }
-      last = { profile, at, epoch };
+      uncertainReturn = false;
+      last = { profile, at, epoch, ptsUs: row.ptsUs };
     }
     if (!hidden) {
       visibleMs += endMs - segment;
@@ -159,7 +213,9 @@ function createTimeline() {
       fallbackCount, hiddenMainCount, fallbackReason, sustainedMs, presented, decodedMain: decoded.size, nativeMissed, visibleMs,
       presentedFps: frames && visibleMs ? frames * 1000 / visibleMs : null,
       playableMs: playableUntil == null ? null : Math.max(0, playableUntil - endMs), peakPlayableMs,
-      incomplete: !frames || nativeMissed > 0 || pending !== undefined || returningAt !== undefined ||
+      ...(verifyRtp && { staleNative, unverifiedNative }),
+      incomplete: !frames || nativeMissed > 0 || uncertainGap || unverifiedNative > 0 ||
+        pending !== undefined || returningAt !== undefined ||
         (releasedAt >= startMs && !running && !firstMinute) };
   }
   return { record, summarize };

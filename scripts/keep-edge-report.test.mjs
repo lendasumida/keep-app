@@ -495,6 +495,22 @@ test('canceled probe slots are accounted separately from accepted bytes', () => 
   assert.equal(r.probeBytes[2], 34000)
 })
 
+test('transport timestamps stay local and a missing comparison cannot establish continuity', () => {
+  const report = edgeReport([1, 2, 3].map(id => trial(id, cold => {
+    Object.assign(cold.continuity[1], { staleNative: 2, unverifiedNative: 1, rtpTimestamp: 1234567890 })
+    Object.assign(cold.limitedJoin[1].stable, { staleNative: 1, unverifiedNative: 1 })
+  })))
+  const B = report.runs[0].phases[0].B
+  assert.equal(B.continuity.staleNative, 2)
+  assert.equal(B.continuity.unverifiedNative, 1)
+  assert.equal(B.window.staleNative, 1)
+  assert.equal(B.window.unverifiedNative, 1)
+  assert.equal(B.continuity.incomplete, true)
+  assert.equal(B.window.incomplete, true)
+  assert.equal(group(report, 'start').B.resumeMs.count, 0)
+  assert.ok(!JSON.stringify(report).includes('1234567890'))
+})
+
 function deviceTrial(id, edit = () => {}) {
   return trial(id, (cold, release, meta) => {
     meta.params.push({ Name: 'KEEP_TEST_DEVICE', Value: 'light' }, { Name: 'KEEP_TEST_KBPS', Value: '40000' })

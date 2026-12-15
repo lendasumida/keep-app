@@ -290,6 +290,7 @@ async fn edge_adaptive_two_viewers() {
     assert!(h264::active_sps(&small.units[0], 960, 540).is_some());
 
     let (host, mut signals) = local_host(stun).await.unwrap();
+    host.gate.video_clock.store(true, Ordering::Release);
     host.offer_to("A".into());
     host.offer_to("B".into());
     let generations = {

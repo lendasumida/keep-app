@@ -2937,6 +2937,8 @@ async fn write_video(
     metrics: Option<Arc<CopyMetrics>>,
 ) {
     let mut clock = VideoClock::default();
+    #[cfg(test)]
+    let mut anchor = quality_test::VideoAnchor::default();
     let mut needs_keyframe = true;
     while let Some(frame) = queue.recv().await {
         if frame.epoch != current_epoch.load(Ordering::Relaxed) {
@@ -3068,7 +3070,10 @@ async fn write_video(
             )
         };
         let size = frame.data.len();
-        needs_keyframe = !send(&track, frame.data, Duration::ZERO).await;
+        let write = send(&track, frame.data, Duration::ZERO);
+        #[cfg(test)]
+        let write = anchor.observe(&host, peer_id.2, frame.time, write);
+        needs_keyframe = !write.await;
         let accepted = !needs_keyframe && unpaused.is_some_and(|paused| !paused());
         let record_light = host.adaptive_delivery && frame.keyframe && accepted;
         #[cfg(test)]

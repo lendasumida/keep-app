@@ -94,6 +94,9 @@ async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJi
   const device = window.keepDevice;
   const routeEvents = [], media = [];
   const mark = (kind, extra = {}) => media.push({ kind, at: performance.now(), generation: window.keepGeneration, ...extra });
+  window.keepRtpAnchor = ({ generation, ptsUs, rtpTimestamp }) => {
+    if (generation === window.keepGeneration) mark("rtpAnchor", { ptsUs, rtpTimestamp });
+  };
   window.keepMedia = (kind, { seq, ptsUs, epoch }, slots, completedMs) => {
     if (av && kind === "draw" && !canvas.hidden && !document.hidden) window.keepEdgeAv.draw(canvas);
     mark(kind, { seq, ptsUs, completedMs, epoch: epoch ?? lastReady?.epoch,
@@ -138,7 +141,7 @@ async function client({ late, stun, mapped, trace, av, audioPilot, margin, minJi
   function nativeFrame(now, meta) {
     // The callback may run after the canvas has changed visibility. Sort the
     // actual presentation timestamp against show/hide before counting it.
-    mark("native", { at: meta.presentationTime, seq: meta.presentedFrames,
+    mark("native", { at: meta.presentationTime, seq: meta.presentedFrames, rtpTimestamp: meta.rtpTimestamp,
       ...(trace && { receiveMs: meta.receiveTime,
         processMs: meta.processingDuration == null ? undefined : meta.processingDuration * 1000 }) });
     if (canvas.hidden && !document.hidden) {
@@ -361,7 +364,7 @@ async function forwardSignal(pages, network, message) {
 async function measurePhases(pages, network, { phases, routeOnly, durationMs, faultDrainMs, device }, pilot) {
   const { networkReport, counterDelta } = require("./keep-edge-windows.cjs");
   const trace = process.env.KEEP_TEST_TRACE === "1";
-  const timelines = pages.map(() => createTimeline());
+  const timelines = pages.map(() => createTimeline({ verifyRtp: true }));
   const reference = process.env.KEEP_TEST_REFERENCE === "1";
   const allFailures = new Set();
   const file = process.env.KEEP_TEST_EVENTS;
@@ -603,10 +606,17 @@ async function run() {
       const reason = /^[a-zA-Z0-9-]+$/.test(error.message) ? error.message : error.name;
       write({ failure: reason });
     });
+    let generations = [];
     for await (const line of readline.createInterface({ input: process.stdin })) {
       const message = JSON.parse(line);
       if (message.finish) break;
+      if (message.videoClock) {
+        const page = pages[generations.indexOf(message.videoClock.generation)];
+        if (page) await page.evaluate(value => window.keepRtpAnchor(value), message.videoClock);
+        continue;
+      }
       if (message.generations) {
+        generations = message.generations;
         await Promise.all(pages.map((page, i) => page.evaluate(g => { window.keepGeneration = g; }, message.generations[i])));
         continue;
       }

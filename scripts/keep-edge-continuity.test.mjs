@@ -9,6 +9,95 @@ function run(rows, start, end) {
   return timeline.summarize(start, end);
 }
 
+function measured(rows, end = 500) {
+  const t = createTimeline({ verifyRtp: true });
+  for (const row of rows) t.record({ generation: 1, ...row });
+  return t.summarize(0, end);
+}
+
+// A lost first packet can still anchor the stream. The next timestamps wrap
+// to small positive values and must be compared on the sender's 90 kHz clock.
+const origin = 0xfffff800;
+const anchor = event("rtpAnchor", 24, null, { ptsUs: 1_000_000, rtpTimestamp: origin });
+const data = event("draw", 100, 10, { epoch: 7, ptsUs: 1_033_334 });
+const hide = event("hide", 140, null, { epoch: 7 });
+const rtp = (at, seq, delta, generation = 1) =>
+  event("native", at, seq, { rtpTimestamp: (origin + delta) >>> 0, generation });
+
+test("a stale or equal native capture cannot hide a 250 ms return gap across RTP wrap", () => {
+  const s = measured([data, hide, rtp(155, 50, 0), rtp(189, 51, 3000),
+    rtp(350, 52, 18000), anchor]);
+  assert.equal(s.maxGapMs, 250);
+  assert.equal(s.gapsAtLeast250, 1);
+  assert.equal(s.returnMs, 210);
+  assert.equal(s.staleNative, 2);
+  assert.equal(s.unverifiedNative, 0);
+  assert.equal(s.fallbackCount, 1);
+  assert.deepEqual(s.presented, { main: 1, light: 1 });
+  assert.equal(s.incomplete, false);
+});
+
+test("only the first advancing native capture completes the return after a late callback", () => {
+  const s = measured([anchor, event("show", 99), data, hide, rtp(155, 50, 0),
+    rtp(110, 49, 0), rtp(189, 51, 6000), rtp(425, 52, 27000)]);
+  assert.equal(s.returnMs, 49);
+  assert.equal(s.maxGapMs, 236);
+  assert.equal(s.staleNative, 1);
+  assert.deepEqual(s.presented, { main: 1, light: 2 });
+  assert.equal(s.incomplete, false);
+  const stalled = measured([anchor, data, hide, rtp(173, 51, 3000)], 350);
+  assert.equal(stalled.returnMs, null);
+  assert.equal(stalled.fallbackCount, 0);
+  assert.equal(stalled.maxGapMs, 250);
+  assert.equal(stalled.incomplete, true);
+});
+
+test("a missing callback after a stale return is not proof of the time the image advanced", () => {
+  const s = measured([anchor, data, hide, rtp(155, 50, 3000), rtp(350, 52, 12000)]);
+  assert.equal(s.incomplete, true);
+  assert.equal(s.nativeMissed, 1);
+  assert.equal(s.returnMs, null);
+  assert.equal(s.maxUnobservedMs, 250);
+  assert.equal(s.gapsAtLeast250, 0);
+  const late = measured([anchor, data, hide, rtp(350, 50, 3000), rtp(450, 52, 12000)]);
+  assert.equal(late.gapsAtLeast250, 1);
+  assert.equal(late.maxGapMs, 250);
+});
+
+test("unverified return stays inconclusive without inventing a display or a measured gap", () => {
+  for (const rows of [
+    [data, hide, rtp(166, 1, 6000)],
+    [anchor, data, hide, event("native", 166, 1)],
+    [anchor, { ...data, ptsUs: undefined }, hide, rtp(166, 1, 6000)],
+    [anchor, data, hide, rtp(166, 1, 0x80000000)],
+    [anchor, data, hide, rtp(166, 1, -1)],
+    [anchor, data, hide, rtp(166, 1, 6000, 2)],
+    [anchor, data, hide, { ...anchor, rtpTimestamp: 157 }, rtp(166, 1, 6000)],
+    [anchor, data, hide, { ...rtp(166, 1, 6000), rtpTimestamp: -1 }],
+  ]) {
+    const s = measured(rows);
+    assert.equal(s.incomplete, true);
+    assert.equal(s.unverifiedNative, 1);
+    assert.equal(s.fallbackCount, 0);
+    assert.equal(s.returnMs, null);
+    assert.equal(s.presented.light, 0);
+    assert.equal(s.gapsAtLeast250, 0);
+    assert.equal(s.maxUnobservedMs, 400);
+  }
+});
+
+test("a new data epoch reuses the RTP clock but a new peer requires its own anchor", () => {
+  const latest = event("draw", 210, 1, { epoch: 8, ptsUs: 1_100_000 });
+  const s = measured([anchor, data, hide, rtp(169, 100, 6000),
+    event("show", 209, null, { epoch: 8 }), latest, event("hide", 230, null, { epoch: 8 }),
+    rtp(265, 101, 9000), { ...anchor, at: 268, generation: 2, rtpTimestamp: 20, ptsUs: 1_133_334 },
+    rtp(280, 102, 12000), event("native", 300, 1, { generation: 2, rtpTimestamp: 20 })]);
+  assert.equal(s.fallbackCount, 2);
+  assert.equal(s.staleNative, 1);
+  assert.equal(s.returnMs, 70);
+  assert.equal(s.incomplete, false);
+});
+
 test("three adjacent AV windows count 10,258 unique frames once, including late callbacks", () => {
   const timeline = createTimeline();
   let seq = 0;
