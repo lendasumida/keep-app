@@ -792,6 +792,89 @@ async fn last_writer_draining(cap: u32, residual: bool) {
     host.close().await;
 }
 
+async fn overlap_ready(host: &Arc<Host>, viewer: &mut Viewer) -> u32 {
+    host.send_video(Main, main_idr(0, 12000));
+    assert!(host.quality_feedback(12000, 12000, true, limits_for(20000)).await.wants_light);
+    light(host, 100);
+    assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+    let epoch = loop {
+        let mut msg = viewer.text().await;
+        if msg["type"] == "hello" {
+            msg["type"] = json!("ready");
+            viewer.send(msg.clone()).await;
+            break msg["epoch"].as_u64().unwrap() as u32;
+        }
+        assert_eq!(msg["ext"]["prepare"], 1);
+        let mut reply = status(&msg["round"], true, "auto", true);
+        reply["ext"] = json!({"prepare":1});
+        viewer.send(reply).await;
+    };
+    wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 20000).await;
+    epoch
+}
+
+#[tokio::test]
+async fn fhd_switch_no_cut_before_presented() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = overlap_ready(&host, &mut viewer).await;
+        let state = || {
+            let peers = host.lock();
+            let v = peers[FIRST].video.as_ref().unwrap();
+            (v.paused, v.lab.cut, host.charged_kbps(&peers))
+        };
+        assert_eq!(state(), (false, false, 22000));
+        light_delta(&host, 134);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 85);
+        host.send_video(Main, main_idr(200, 12000));
+        let key = viewer.packet().await;
+        assert_eq!(key[1], 1);
+        viewer.send(json!({"type":"prepared","epoch":epoch,"seq":0,"ptsUs":200000})).await;
+        viewer.send(json!({"type":"presented","epoch":epoch,"seq":1,"ptsUs":200000})).await;
+        viewer.send(json!({"type":"presented","epoch":epoch,"seq":0,"ptsUs":201000})).await;
+        viewer.send(json!({"type":"fallback","epoch":epoch-1})).await;
+        sleep(Duration::from_millis(25)).await;
+        assert_eq!(state(), (false, false, 22000));
+        light_delta(&host, 234);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 85);
+        viewer.send(json!({"type":"presented","epoch":epoch,"seq":0,"ptsUs":200000})).await;
+        wait_for(|| state().0).await;
+        assert_eq!(state(), (true, true, 22000));
+        host.gate.data_buffer.store(1000, Ordering::Release);
+        viewer.send(json!({"type":"fallback","epoch":epoch})).await;
+        wait_for(|| !state().1).await;
+        assert_eq!(state(), (false, false, 22000));
+        light(&host, 300);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 84);
+        host.gate.data_buffer.store(0, Ordering::Release);
+        wait_for(|| state().2 == 2000).await;
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fhd_switch_prepare_without_a_key_keeps_rtp_on_downgrade() {
+    timeout(TIMEOUT, async {
+        let (host, mut signals) = room().await;
+        let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
+        let epoch = overlap_ready(&host, &mut viewer).await;
+        viewer.send(json!({"type":"prepared","epoch":epoch,"seq":0,"ptsUs":0})).await;
+        viewer.answer_check(true, "auto", true).await;
+        wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
+        assert!(!host.lock()[FIRST].video.as_ref().unwrap().paused);
+        light_delta(&host, 134);
+        assert_eq!(next_marker(&mut viewer.rtp).await, 85);
+        viewer.pc.close().await.unwrap();
+        host.close().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn fhd_live_startup_limits_the_initial_burst_until_the_first_presentation() {
     timeout(TIMEOUT, async {

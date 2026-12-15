@@ -89,6 +89,8 @@ struct Session {
     presented: Option<Presented>,
     // Último fragmento que send() confirmou nesta época.
     committed: Option<u32>,
+    // Diagnóstico apenas. Não retira vídeo nativo nem renova progresso.
+    prepared: Option<u32>,
 }
 
 pub(super) struct Channels {
@@ -149,6 +151,13 @@ impl Session {
         match reply["type"].as_str() {
             Some("reject" | "stop") => self.phase = Phase::Closed,
             Some("need_idr") if self.ready(epoch) => self.need_idr = true,
+            Some("prepared") if self.ready(epoch) && self.prepared.is_none() => {
+                self.prepared = self
+                    .sent
+                    .iter()
+                    .find(|au| reply["seq"] == au.seq && reply["ptsUs"] == au.pts_us)
+                    .map(|au| au.seq);
+            }
             Some("presented") if self.ready(epoch) => {
                 if let Some(index) = self
                     .sent
@@ -281,6 +290,8 @@ impl Channels {
                         "received",
                     );
                     host.route_status(&id, generation, &reply);
+                } else if reply["type"] == "fallback" {
+                    host.on_fhd_fallback(&id, generation, &pair, &reply);
                 } else if reply["type"] == "pause"
                     || reply["type"] == "reject" && reply["reason"] == "hidden"
                 {

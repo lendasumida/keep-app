@@ -296,7 +296,7 @@ impl CopyMetrics {
         let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
         let data = v.live.is_some() && v.lab.active_rate() > 0;
         copy.paused = v.paused && !data;
-        copy.reserved_kbps = if data { v.lab.active_rate() } else { v.charged_kbps() };
+        copy.reserved_kbps = v.lab.active_rate() + v.charged_kbps();
         copy.profile = if data { VideoProfile::Main } else { v.profile }.index();
         copy.pending = v.pending.map(|(p, _)| p.index());
         copy.audio_packets = take(&self.audio_packets);
@@ -503,7 +503,7 @@ impl PeerVideo {
     }
 
     fn charged_kbps(&self) -> u32 {
-        self.reserved.max(self.committed).max(self.in_flight)
+        self.reserved.max(self.committed).max(self.in_flight).max(self.lab.return_kbps)
     }
 
     fn pause_video(&mut self) {
@@ -2307,13 +2307,17 @@ impl Host {
             v.select(selected);
             if v.fhd.is_some() {
                 v.lab.configured = limits.configured;
-                if v.lab.cut {
+                if v.lab.controls_rtp() {
                     *peer.reports.lock().unwrap_or_else(|e| e.into_inner()) = Reports::default();
                     let rate = v.lab.active_rate();
                     if v.live.is_some() && rate > 0 {
                         // O RTCP residual pertence ao Light interrompido.
                         signals.insert(peer.generation, (None, None, None, false, false, false));
-                        room.push(fhd_lab::Live::candidate(id, peer.generation, rate));
+                        room.push(fhd_lab::Live::candidate(
+                            id,
+                            peer.generation,
+                            rate + v.lab.return_kbps,
+                        ));
                     }
                     continue;
                 }
@@ -2488,7 +2492,7 @@ impl Host {
             || high.backoff_kbps.is_some_and(|k| k < main_target);
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
         let previous_owner = probe.owner();
-        let cut = peers.values().any(|p| p.video.as_ref().is_some_and(|v| v.lab.cut));
+        let cut = peers.values().any(|p| p.video.as_ref().is_some_and(|v| v.lab.controls_rtp()));
         let pressure = pressure || self.data_kbps.load(Ordering::Relaxed) > 0 || cut;
         let retiring = if self.adaptive_delivery { self.retiring_data(&peers) } else { 0 };
         // A leitura do encoder antecede a trava da sala. Para preservar uma
@@ -2518,7 +2522,7 @@ impl Host {
         for c in &room {
             let peer = peers.get_mut(&c.id).unwrap();
             let v = peer.video.as_mut().unwrap();
-            if v.lab.cut {
+            if v.lab.controls_rtp() {
                 continue;
             }
             // O planejador pode retirar a promoção antes da fila ou enquanto
@@ -2596,7 +2600,7 @@ impl Host {
                 });
         for c in &room {
             if let Some(target) = c.target
-                && !peers[&c.id].video.as_ref().unwrap().lab.cut
+                && !peers[&c.id].video.as_ref().unwrap().lab.controls_rtp()
             {
                 let v = peers[&c.id].video.as_ref().unwrap();
                 let mut rate = plan.ceilings[target.index()];
@@ -2647,7 +2651,7 @@ impl Host {
             if let Some(m) = &v.metrics {
                 let (estimate, loss, _, _, full, _) = signals[&c.generation];
                 let main_block = c.main_block;
-                let reason = if v.lab.cut {
+                let reason = if v.lab.controls_rtp() {
                     "data"
                 } else if v.paused {
                     if !can_light

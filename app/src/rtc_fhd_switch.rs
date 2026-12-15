@@ -40,6 +40,10 @@ pub(in crate::rtc) struct Switch {
     #[cfg(test)]
     pub(in crate::rtc) remote_timing: bool,
     pub(in crate::rtc) cut: bool,
+    overlap: bool,
+    // Reserva única do RTP ativo ou do seu retorno, inclusive no cancelamento.
+    pub(in crate::rtc) return_kbps: u32,
+    cancelled: Arc<tokio::sync::Notify>,
     pub(in crate::rtc) light_epoch: Option<u64>,
     #[cfg(test)]
     pub(in crate::rtc) light_accepted: u64,
@@ -95,7 +99,22 @@ pub(in crate::rtc) struct Switch {
     reason: Option<&'static str>,
 }
 
+fn reserve_overlap(spare: u32, light: u32, main: u32) -> Option<u32> {
+    let total = light.checked_add(main)?;
+    (light > 0 && main > 0 && total <= spare).then_some(total)
+}
+
 impl Switch {
+    pub(in crate::rtc) fn controls_rtp(&self) -> bool {
+        self.cut || self.return_kbps > 0
+    }
+
+    fn allows_write(&self, paused: bool) -> bool {
+        self.mode == LabMode::Data
+            && ((self.cut && paused)
+                || (self.overlap && self.return_kbps > 0 && !self.cut && !paused))
+    }
+
     // O SCTP inclui no buffer os bytes em trânsito. Descontar uma janela
     // inteira à taxa reservada, usando o tempo de ida e volta de hello/ready.
     // Quatro quadros a 60 Hz e duas viagens dão tempo para o player confirmar
@@ -180,6 +199,10 @@ impl Switch {
             "peakPendingMs":self.peak_pending.map(|age|age.as_millis()),
             "queueDelays":self.queue_delays,"ackDelays":self.ack_delays,"pendingDelays":self.pending_delays,
             "delays":self.delays,"drops":self.drops,"reason":self.reason});
+        if self.overlap {
+            row["cut"] = json!(self.cut);
+            row["returnKbps"] = json!(self.return_kbps);
+        }
         if self.remote_timing {
             row["recoveries"] = json!(self.chain.saturating_sub(1));
         }
@@ -190,6 +213,7 @@ impl Switch {
         if matches!(self.mode, LabMode::Preparing | LabMode::Data) {
             self.mode = LabMode::Returning;
             self.reason = Some(reason);
+            self.cancelled.notify_one();
             self.queue.clear();
             self.wake.notify_one();
         }
@@ -308,6 +332,23 @@ impl Switch {
 
 #[cfg(test)]
 #[test]
+fn fhd_switch_overlap_charges_the_configured_rate_and_keeps_a_return_slot() {
+    for (configured, other, expected) in [
+        (12000, 37000, None),
+        (12000, 36000, Some(14000)),
+        (20000, 28000, Some(22000)),
+        (20000, 29000, None),
+        (20000, 27000, Some(22000)),
+    ] {
+        let lab = Switch { configured, main_rate: 12000, ..Default::default() };
+        let total = reserve_overlap(50000 - other, 2000, lab.required_rate());
+        assert_eq!(total, expected);
+    }
+    assert_eq!(reserve_overlap(50000, 0, 12000), None);
+    assert_eq!(reserve_overlap(50000, 2000, u32::MAX), None);
+}
+
+#[test]
 fn fhd_live_hidden_checks_committed_ack_before_revoking() {
     let start = Instant::now();
     let mut lab = Switch {
@@ -367,6 +408,21 @@ impl Channels {
 }
 
 impl PeerVideo {
+    fn can_reserve_data(&self, spare: u32) -> bool {
+        if !self.lab.overlap {
+            return self.lab.required_rate() <= spare;
+        }
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.negotiated.prepare && live.admit_preparation(Instant::now()))
+            && reserve_overlap(
+                spare,
+                self.charged_kbps().max(self.grant[1]),
+                self.lab.required_rate(),
+            )
+            .is_some()
+    }
+
     // A mesma condição na reserva inicial, no hello e na retirada de RTP.
     fn can_leave_light(&self, host: &Host) -> bool {
         self.profile == Light
@@ -486,6 +542,33 @@ impl Host {
         plan
     }
 
+    pub(super) fn on_fhd_fallback(
+        &self,
+        id: &str,
+        generation: u64,
+        channels: &Arc<Channels>,
+        msg: &Value,
+    ) {
+        let mut peers = self.lock();
+        let Some(peer) = peers.get_mut(id).filter(|p| p.generation == generation) else { return };
+        let Some(v) = peer.video.as_mut() else { return };
+        let Some(live) = v.live.as_mut() else { return };
+        if !v.fhd.as_ref().is_some_and(|c| Arc::ptr_eq(c, channels))
+            || !live.negotiated.prepare
+            || !v.lab.overlap
+            || msg["epoch"] != v.lab.epoch
+            || !matches!(v.lab.mode, LabMode::Preparing | LabMode::Data)
+        {
+            return;
+        }
+        let mut session = channels.session.lock().unwrap();
+        if session.epoch == Some(v.lab.epoch) && session.phase != Phase::Closed {
+            session.phase = Phase::Closed;
+            live.revoke();
+            v.lab.cancel("lag");
+        }
+    }
+
     // Ordem única de travas: peers antes da sessão. Um reject da versão
     // anterior encerra a época, mas só um aviso negociado evita o recuo.
     pub(super) fn on_fhd_pause(
@@ -557,6 +640,7 @@ impl Host {
                 return false;
             };
             let rate = v.lab.required_rate();
+            let overlap = v.live.as_ref().is_some_and(|live| live.negotiated.prepare);
             let blocked = if v.lab.mode != LabMode::Rtp {
                 Some("active")
             } else if v.lab.residual {
@@ -575,13 +659,18 @@ impl Host {
                 } else {
                     "light"
                 })
+            } else if v.live.as_ref().is_some_and(|live| !live.admit_preparation(Instant::now())) {
+                Some("delivery")
             } else if self.probe.lock().unwrap().owner().is_some() {
                 Some("room-probe")
             } else if stream.format != (1920, 1080, 60)
                 || v.lab.main_rate < crate::bitrate::FLOOR_KBPS
             {
                 Some("format")
-            } else if rate > spare {
+            } else if rate > spare
+                || overlap
+                    && reserve_overlap(spare, v.charged_kbps().max(v.grant[1]), rate).is_none()
+            {
                 Some("budget")
             } else {
                 None
@@ -596,6 +685,7 @@ impl Host {
                 #[cfg(test)]
                 remote_timing: self.remote_lab || self.adaptive_delivery,
                 mode: LabMode::Preparing,
+                overlap,
                 pair: Some(pair),
                 sps: Some(stream.sps),
                 epoch,
@@ -616,6 +706,8 @@ impl Host {
                 #[cfg(test)]
                 gate: self.gate.clone(),
                 wake: v.lab.wake.clone(),
+                cancelled: v.lab.cancelled.clone(),
+                overlap,
                 light: v.grant[1],
                 charged: 0,
             }
@@ -635,6 +727,8 @@ struct DataWriter {
     #[cfg(test)]
     gate: Arc<quality_test::Gate>,
     wake: Arc<tokio::sync::Notify>,
+    cancelled: Arc<tokio::sync::Notify>,
+    overlap: bool,
     light: u32,
     charged: u32,
 }
@@ -681,7 +775,7 @@ impl DataWriter {
                 && p.video.as_ref().is_some_and(|v| {
                     v.lab.mode == LabMode::Preparing
                         && v.can_leave_light(&host)
-                        && v.lab.required_rate() <= spare
+                        && v.can_reserve_data(spare)
                         && v.router.streams[0] == Some(self.stream)
                 })
         })
@@ -715,7 +809,7 @@ impl DataWriter {
             // O hello negocia o SPS, não congela a taxa. Conferir a rampa
             // atual antes do corte e de novo se havia uma escrita RTP em voo.
             v.lab.rate = v.lab.required_rate();
-            ensure!(v.lab.rate <= spare);
+            ensure!(v.can_reserve_data(spare));
             if !v.lab.cut {
                 ensure!(v.can_leave_light(host));
                 if !ready {
@@ -724,10 +818,17 @@ impl DataWriter {
                 if v.live.is_some() && v.lab.epoch > 1 {
                     v.lab.retry_rtt = Some(now.saturating_duration_since(v.lab.progress.unwrap()));
                 }
-                v.pause_video();
-                v.lab.cut = true;
+                if v.lab.overlap {
+                    // Esta verificação e o débito são feitos com a mesma trava
+                    // da sala. Um segundo escritor vê as duas reservas.
+                    self.light = v.charged_kbps().max(v.grant[1]);
+                    v.lab.return_kbps = self.light;
+                } else {
+                    v.pause_video();
+                    v.lab.cut = true;
+                }
             }
-            if v.in_flight != 0 {
+            if !v.lab.overlap && v.in_flight != 0 {
                 return Ok(None);
             }
             self.charged = v.lab.rate;
@@ -736,9 +837,24 @@ impl DataWriter {
             v.lab.progress = Some(now);
             v.lab.recover(host);
         }
-        ensure!(ready && self.charged == v.lab.rate && v.paused);
+        ensure!(ready && self.charged == v.lab.rate && v.lab.allows_write(v.paused));
         self.progress(host, &mut v.lab, now, false, 0);
         ensure!(v.lab.mode == LabMode::Data);
+        if v.lab.overlap && !v.lab.cut {
+            if v.lab.first_presented.is_some() {
+                v.pause_video();
+                v.lab.cut = true;
+            } else {
+                ensure!(v.active(&host.light_generation));
+                let rtt = v.lab.retry_rtt.unwrap_or(Duration::from_millis(150));
+                let deadline =
+                    (Duration::from_millis(650) + rtt * 2).min(Duration::from_millis(1400));
+                if now.saturating_duration_since(v.lab.progress.unwrap()) >= deadline {
+                    v.lab.cancel("stall");
+                    anyhow::bail!("preparo sem apresentação");
+                }
+            }
+        }
         Ok(v.lab.queue.pop_front())
     }
 
@@ -856,8 +972,7 @@ impl DataWriter {
                 ensure!(
                     v.bound()
                         && v.router.streams[0] == Some(self.stream)
-                        && v.paused
-                        && v.lab.mode == LabMode::Data
+                        && v.lab.allows_write(v.paused)
                         && self.charged == v.lab.rate
                         && frame.bitrate_kbps <= self.charged
                 );
@@ -890,11 +1005,17 @@ impl DataWriter {
                     && parts.is_none()
                     && amount >= BUFFER_START;
                 if !lab.slow && !starting && parts.is_none() {
-                    ensure!(v.last_queued.is_none_or(|last| frame.time > last));
+                    if !lab.overlap {
+                        ensure!(v.last_queued.is_none_or(|last| frame.time > last));
+                    }
+                    // Durante a sobreposição, o RTP pode já ter enfileirado
+                    // o mesmo instante. A sessão confere o PTS de dados.
                     parts = Some(self.channels.session.lock().unwrap().admit(au)?);
                     lab.resident_key = v.live.is_some() && frame.keyframe;
                     first_write = Some(now);
-                    v.last_queued = Some(frame.time);
+                    if !lab.overlap {
+                        v.last_queued = Some(frame.time);
+                    }
                 }
                 lab.slow || starting
             };
@@ -918,7 +1039,11 @@ impl DataWriter {
                     delay_round: pending.delay_round,
                 });
             }
-            let sent = timeout(LAG, self.channels.video.send(&packet)).await;
+            let sent = tokio::select! {
+                biased;
+                _ = self.cancelled.notified(), if self.overlap => anyhow::bail!("envio revogado"),
+                result = timeout(LAG, self.channels.video.send(&packet)) => result,
+            };
             #[cfg(test)]
             if sent.is_err() {
                 route_trace(
@@ -981,12 +1106,17 @@ impl DataWriter {
             }
         }
         self.channels.session.lock().unwrap().phase = Phase::Closed;
+        if self.overlap {
+            // O crédito de retorno é desta época. Pedir a chave RTP antes de
+            // esperar pelo canal de controle ou por dados antigos em voo.
+            self.restore_rtp(self.charged == 0, true);
+        }
         let _ = timeout(LAG, self.channels.control.send_text(stop.to_string())).await;
         let remaining = if self.charged == 0 { 0 } else { self.buffered().await };
         #[cfg(test)]
         route_trace(self.generation, Some(self.epoch), None, "drain", Some(remaining), "begin");
         let drained = remaining == 0;
-        if !self.restore_rtp(drained, false) {
+        if !self.overlap && !self.restore_rtp(drained, false) {
             let drained = timeout(LAG, async {
                 while self.buffered().await > 0 {
                     sleep(POLL).await;
@@ -1060,6 +1190,10 @@ impl DataWriter {
                 v.lab.mode = LabMode::Rtp;
                 v.lab.residual = !drained;
                 v.lab.rate = 0;
+                v.lab.return_kbps = 0;
+                if v.lab.overlap && !v.lab.cut {
+                    host.request_keyframe(Light);
+                }
                 if std::mem::take(&mut v.lab.cut) {
                     v.invalidate();
                     v.prefer_light = true;

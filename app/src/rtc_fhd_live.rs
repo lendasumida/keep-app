@@ -24,6 +24,7 @@ pub(super) enum EndCause {
 pub(super) struct Extensions {
     pub(super) pause: bool,
     pub(super) capacity: bool,
+    pub(super) prepare: bool,
 }
 
 impl Extensions {
@@ -35,13 +36,18 @@ impl Extensions {
         let measure = enabled && std::env::var("KEEP_TEST_CAPACITY").as_deref() != Ok("0");
         #[cfg(not(test))]
         let measure = enabled;
-        Self { pause: enabled, capacity: measure }
+        #[cfg(test)]
+        let prepare = enabled && std::env::var("KEEP_TEST_PREPARE").as_deref() != Ok("0");
+        #[cfg(not(test))]
+        let prepare = enabled;
+        Self { pause: enabled, capacity: measure, prepare }
     }
 
     fn echo(self, ext: &Value) -> Self {
         Self {
             pause: self.pause && ext["pause"].as_u64() == Some(1),
             capacity: self.capacity && ext["capacity"].as_u64() == Some(1),
+            prepare: self.prepare && ext["prepare"].as_u64() == Some(1),
         }
     }
 
@@ -51,6 +57,9 @@ impl Extensions {
         }
         if self.capacity {
             text["ext"]["capacity"] = json!(1);
+        }
+        if self.prepare {
+            text["ext"]["prepare"] = json!(1);
         }
     }
 }
@@ -210,7 +219,9 @@ impl Live {
         {
             self.economy = preference == Some("light");
         }
-        if previous.pause && !self.negotiated.pause {
+        if (previous.pause && !self.negotiated.pause)
+            || (previous.prepare && !self.negotiated.prepare)
+        {
             self.revoke();
             self.resume_until = None;
             return;
@@ -282,6 +293,17 @@ impl Live {
             && self.verified.is_some_and(|at| now - at < LEASE)
             && self.pair.as_ref() == Some(pair)
             && direct(pair)
+    }
+
+    pub(super) fn admit_preparation(&self, now: Instant) -> bool {
+        // O vídeo leve saudável é só um piso. A sobreposição pode resolver
+        // a incerteza, mas uma conclusão negativa impede nova pressão.
+        !self.negotiated.prepare
+            || !self.negotiated.capacity
+            || !matches!(
+                self.capacity.decision(now),
+                capacity::Decision::Hold | capacity::Decision::ReturnLight
+            )
     }
 
     pub(super) fn ready(&self, now: Instant) -> bool {
