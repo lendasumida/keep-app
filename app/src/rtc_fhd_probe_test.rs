@@ -798,3 +798,115 @@ fn fhd_probe_withdrawal_respects_cooldown_even_without_a_new_measurement() {
         assert!(live.ready(deadline));
     }
 }
+
+#[test]
+fn fhd_probe_drained_repeat_can_use_later_slots_without_promoting_a_partial_ramp() {
+    let now = Instant::now();
+    let end = now + Duration::from_millis(100);
+    for case in [
+        "clean", "queued", "loss", "rtt", "low", "missing", "slow", "pressure", "clock",
+        "complete", "sparse",
+    ] {
+        let mut s = Samples {
+            rtt: Some(70),
+            bytes_per_ms: if case == "low" { 500 } else { 1625 },
+            ..Default::default()
+        };
+        let sent = match case {
+            "clock" | "complete" => {
+                let sent = if case == "clock" { 154375 } else { 162500 };
+                s.finish_slots(162500, 100, [sent, 0]).unwrap();
+                sent
+            }
+            _ => {
+                assert_eq!(
+                    s.short_write(100, true, now, end, end),
+                    Ok(AfterTimeout::WaitForReport)
+                );
+                73125
+            }
+        };
+        let mut r: Reading = serde_json::from_value(report(1, 1, 100, sent)).unwrap();
+        r.rtt = Some(if case == "rtt" { 71 } else { 70 });
+        r.health_ms = (case != "missing").then_some(180);
+        r.assembly_us = Some(if case == "slow" { 19000 } else { 434 });
+        r.assembled = Some(6);
+        if case == "loss" {
+            r.bytes -= 1;
+        }
+        if case == "pressure" {
+            r.quiet_us = Some(100);
+            r.assembly_us = Some(15348);
+        }
+        if case == "sparse" {
+            r.assembled = Some(2);
+        }
+        s.add(&r, sent, usize::from(case == "queued")).unwrap();
+        s.next_step();
+        let expected = if matches!(case, "clean" | "clock") {
+            AfterTimeout::SkipSlot
+        } else {
+            AfterTimeout::WaitForReport
+        };
+        assert_eq!(s.short_write(100, true, now, end, end), Ok(expected), "{case}");
+        if case == "clean" {
+            assert_eq!(s.finish_slots(162500, 100, [105625, 0]), Ok(()));
+            s.bytes = 105625;
+            assert_eq!(s.admit_step(13000, 0), Err(Outcome::Unknown));
+            s.bytes = 162500;
+            assert_eq!(s.admit_step(13000, 0), Err(Outcome::Unknown));
+            assert_eq!(s.short_write(100, true, now, now, end), Err(Outcome::Revoked));
+            assert_eq!(s.short_write(100, true, now, end, now), Err(Outcome::Unknown));
+            assert_eq!(s.short_write(100, false, now, end, end), Err(Outcome::Unknown));
+            s.next_step();
+            assert_eq!(s.finish_slots(162500, 100, [105625, 0]), Err(Outcome::Unknown));
+        }
+    }
+}
+
+#[test]
+fn fhd_probe_rechecks_slow_assembly_with_a_short_high_rate_delivery_before_confirmation() {
+    let mut r: Reading = serde_json::from_value(report(1, 1, 100, 138252)).unwrap();
+    r.health_ms = Some(180);
+    r.quiet_us = Some(144);
+    r.assembly_us = Some(1490);
+    r.assembled = Some(6);
+    let mut s = Samples { bytes_per_ms: 1627, ..Default::default() };
+    s.add(&r, 162650, 0).unwrap();
+    assert_eq!(s.admit_step(13012, 0), Err(Outcome::Unknown));
+    assert!(!s.repeat_pressure);
+    s.next_step();
+    r.bytes = 146385;
+    r.assembly_us = Some(8421);
+    r.assembled = Some(5);
+    r.quiet_us = None;
+    s.add(&r, 162650, 0).unwrap();
+    assert_eq!(s.admit_step(13012, 0), Err(Outcome::Unknown));
+    assert!(s.repeat_pressure);
+    s.next_step();
+    assert_eq!(s.add(&r, 162650, 0), Err(Outcome::Limited));
+
+    for (bytes, time) in [(154518, 8421), (146385, 1065)] {
+        let mut s = Samples { bytes_per_ms: 1627, ..Default::default() };
+        r.quiet_us = Some(144);
+        r.bytes = bytes;
+        r.assembly_us = Some(time);
+        s.add(&r, 162650, 0).unwrap();
+        assert_eq!(s.admit_step(13012, 0), Ok(()));
+    }
+}
+
+#[test]
+fn fhd_probe_rechecks_pressure_with_enough_fresh_light_frames() {
+    let mut r: Reading = serde_json::from_value(report(1, 1, 100, 146385)).unwrap();
+    r.health_ms = Some(180);
+    r.assembly_us = Some(3368);
+    r.assembled = Some(2);
+    let mut s = Samples {
+        repeat_pressure: true,
+        step_quiet: Some(144),
+        bytes_per_ms: 1627,
+        ..Default::default()
+    };
+    assert_eq!(s.add(&r, 162650, 0), Err(Outcome::Unknown));
+}

@@ -108,6 +108,7 @@ struct Samples {
     queue_grew: bool,
     repeat_pressure: bool,
     partial_step: bool,
+    drained_repeat: bool,
     min_quiet: Option<u32>,
     step_quiet: Option<u32>,
     windows: Vec<Window>,
@@ -119,9 +120,9 @@ impl Samples {
         16 * 1024 + self.rtt.unwrap_or_default() as usize * self.bytes_per_ms
     }
 
-    // Uma parcela não enviada durante a rampa pode aquecer a janela
-    // SCTP, mas não autoriza a próxima taxa. Parar aqui, esperar o estado
-    // do RTP e exigir outro degrau completo dentro da mesma tentativa.
+    // Uma escrita expirada nunca é compensada. Repetindo uma rampa
+    // parcial que chegou inteira e drenou sem pressão, ainda podemos
+    // usar os instantes futuros daquele pulso para aquecer o SCTP.
     fn short_write(
         &mut self,
         duration: u16,
@@ -139,7 +140,11 @@ impl Samples {
         match duration {
             100 => {
                 self.partial_step = true;
-                Ok(AfterTimeout::WaitForReport)
+                Ok(if self.drained_repeat {
+                    AfterTimeout::SkipSlot
+                } else {
+                    AfterTimeout::WaitForReport
+                })
             }
             2000 => Ok(AfterTimeout::SkipSlot),
             _ => Err(Outcome::Unknown),
@@ -155,6 +160,16 @@ impl Samples {
     }
 
     fn finish_slots(&mut self, total: u32, duration: u16, sent: [u32; 2]) -> Check<()> {
+        if duration == 100
+            && self.partial_step
+            && self.drained_repeat
+            && sent[0] > 0
+            && sent[0] < total
+        {
+            // Mesmo destino de uma escrita curta na primeira tentativa:
+            // aguardar o relatório e, no máximo, repetir a mesma taxa.
+            return Ok(());
+        }
         if !exposed(total, duration, sent) {
             return Err(Outcome::Unknown);
         }
@@ -200,7 +215,7 @@ impl Samples {
         if repeat
             && (r.health_ms.is_none()
                 || r.assembly_us.is_none()
-                || r.assembled.is_none_or(|n| n < 2))
+                || r.assembled.is_none_or(|n| n < if self.bytes_per_ms > 500 { 3 } else { 2 }))
         {
             return Err(Outcome::Unknown);
         }
@@ -238,6 +253,24 @@ impl Samples {
                 && us < n.saturating_mul(3500);
             let low = (1..=250).contains(&self.bytes_per_ms) && (us < 18_000 || mild);
             if repeat || (!low && !drained) {
+                return Err(Outcome::Limited);
+            }
+            self.repeat_pressure = true;
+        }
+        // Acima da triagem, uma cauda curta isolada é comum. Se a
+        // rampa foi escrita inteira, mas faltaram mais de 5% na leitura
+        // e o RTP levou mais tempo para montar, repetir antes de manter
+        // a carga por dois segundos. Não confundir com falta de escrita.
+        if self.bytes_per_ms > 500
+            && !self.partial_step
+            && r.ms == 100
+            && r.health_ms == Some(180)
+            && (u64::from(r.bytes) + 1) * 100 < u64::from(sent) * 95
+            && let (Some(floor), Some(us), Some(n)) = (quiet, r.assembly_us, r.assembled)
+            && n >= 3
+            && us >= n.saturating_mul(floor.saturating_add(1000))
+        {
+            if repeat {
                 return Err(Outcome::Limited);
             }
             self.repeat_pressure = true;
@@ -289,6 +322,21 @@ impl Samples {
         if self.rtt_grew && rtt_up || self.queue_grew && queue_up {
             return Err(Outcome::Limited);
         }
+        // Um pulso parcial (por escrita vencida ou atraso do relógio)
+        // só autoriza usar parcelas futuras se o leve permaneceu saudável.
+        self.drained_repeat = r.ms == 100
+            && self.bytes_per_ms > 500
+            && self.partial_step
+            && !self.repeat_pressure
+            && queued == 0
+            && r.bytes == sent
+            && sent > 0
+            && video > 0
+            && r.health_ms == Some(180)
+            && r.assembled
+                .zip(r.assembly_us)
+                .is_some_and(|(n, us)| n >= 3 && us < 18_000 && us < n.saturating_mul(3500))
+            && self.rtt.zip(r.rtt).is_some_and(|(prev, last)| last <= prev);
         self.rtt = r.rtt;
         self.queue = Some(excess);
         self.rtt_grew = rtt_up;
@@ -803,6 +851,7 @@ impl Attempt {
             // taxa. A mesma taxa pode ser repetida após resposta saudável
             // e drenagem. Não abre novo prazo nem renova o saldo de bytes.
             progress.step_quiet = None;
+            progress.drained_repeat = false;
             let mut step = None;
             loop {
                 let start = self.burst(&dc, rate, 100, &mut progress, end).await?;
@@ -900,7 +949,7 @@ impl Attempt {
                         // e só as escritas concluídas entram em sent e nos dois pisos.
                         match samples.short_write(duration,first_write.is_some(),Instant::now(),lease,expires.min(end))? {
                             AfterTimeout::WaitForReport => complete=true,
-                            AfterTimeout::SkipSlot if can_still_confirm(total,slot,sent[usize::from(slot/200)]) => {},
+                            AfterTimeout::SkipSlot if duration == 100 || can_still_confirm(total,slot,sent[usize::from(slot/200)]) => {},
                             AfterTimeout::SkipSlot => return Err(Outcome::Unknown),
                         }
                         continue;
