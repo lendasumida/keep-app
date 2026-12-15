@@ -784,6 +784,8 @@ impl PeerVideo {
 
     pub(super) fn drop_standby(&mut self) {
         if std::mem::take(&mut self.lab.warm_rtp) {
+            self.lab.flight.standby_delta = false;
+            self.lab.flight.partial_growth = None;
             self.lab.return_kbps = self.lab.return_floor;
         }
         self.pause_video();
@@ -1447,8 +1449,10 @@ impl DataWriter {
                     && let Some(progress) = lab.progress
                     && lab.first_presented.is_some()
                 {
+                    // A captura pode ter adiantado a taxa enquanto esta
+                    // imagem aguardava na fila. Usar a taxa da própria AU.
                     let action =
-                        lab.flight.admission(&mut hold, now, amount, lab.main_rate, progress);
+                        lab.flight.admission(&mut hold, now, amount, frame.bitrate_kbps, progress);
                     let stop = action == FlightAction::Stop;
                     waiting = action == FlightAction::Hold;
                     #[cfg(test)]
@@ -2034,6 +2038,32 @@ fn fhd_switch_repeated_partial_drain_can_be_followed_by_a_fully_blocked_write_on
 }
 
 #[test]
+fn fhd_switch_repeated_partial_drain_excludes_queued_frames_from_an_earlier_rate() {
+    let start = Instant::now();
+    for (initial, expected) in [(8000, false), (8640, true)] {
+        let mut flight = Flight { baseline: 109000, frames: 300, ..Default::default() };
+        assert!(!flight.stalled(start, 119000, initial, Duration::from_millis(15)));
+        flight.committed(16696, true);
+        assert!(!flight.stalled(
+            start + Duration::from_millis(16),
+            127000,
+            8640,
+            Duration::from_millis(31)
+        ));
+        flight.committed(18052, true);
+        assert_eq!(
+            flight.stalled(
+                start + Duration::from_millis(32),
+                140000,
+                8640,
+                Duration::from_millis(46)
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
 fn fhd_switch_repeated_partial_drain_protects_a_stalled_subscriber_before_a_third_write() {
     let start = Instant::now();
     for (age, first, second, interval, sent, expect) in [
@@ -2164,7 +2194,23 @@ fn fhd_switch_standby_covers_the_actual_offer_and_releases_only_surplus() {
     v.lab.return_kbps = 2000;
     v.lab.return_floor = 1500;
     v.in_flight = 2000;
+    v.lab.flight = Flight { baseline: 174795, frames: 300, ..Default::default() };
+    assert!(!v.lab.flight.stalled(now, 166060, 12000, Duration::from_millis(14)));
+    v.lab.flight.committed(25052, true);
+    assert!(!v.lab.flight.stalled(
+        now + Duration::from_millis(16),
+        182869,
+        12000,
+        Duration::from_millis(30)
+    ));
+    v.lab.flight.committed(25052, true);
     v.drop_standby();
+    assert!(!v.lab.flight.stalled(
+        now + Duration::from_millis(30),
+        207921,
+        12000,
+        Duration::from_millis(44)
+    ));
     assert_eq!(v.charged_kbps(), 2000);
     v.in_flight = 0;
     assert_eq!(v.charged_kbps(), 1500);
