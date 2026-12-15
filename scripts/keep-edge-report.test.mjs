@@ -894,7 +894,8 @@ test('perda e retenção limitadas exigem prova do efeito e da retirada em cada 
       const zero = { video: 0, audio: 0, data: 0, other: 0 }
       const a = cold.networkWindow, b = next.networkWindow
       for (const w of [a, b]) Object.assign(w.config, { impairment: 'limited', lossEvery: 100, reorderEvery: 40 })
-      Object.assign(a, { forcedLosses: { ...zero, video: 12 }, held: { ...zero, audio: 20 },
+      Object.assign(a, { offered: { ...zero, video: 1000, audio: 201, other: 400 },
+        forcedLosses: { ...zero, video: 12 }, held: { ...zero, audio: 20 },
         reordered: { ...zero, audio: 18 } })
       // Um pacote já retido pode chegar tarde na janela seguinte.
       Object.assign(b, { forcedLosses: { ...zero }, held: { ...zero }, reordered: { ...zero, audio: 1 } })
@@ -907,7 +908,13 @@ test('perda e retenção limitadas exigem prova do efeito e da retirada em cada 
   assert.equal(report.runs[0].params.KEEP_TEST_IMPAIRMENT, 'limited')
   assert.equal(report.runs[0].phases[1].networkWindow.config.impairment, 'limited')
   assert.equal(report.runs[0].phases[1].networkWindow.reordered.audio, 1)
-  for (const change of [a => { a.forcedLosses.video = 0 }, a => { a.held.audio = 0 }, a => { a.reordered.audio = 0 },
+  assert.equal(group(exercise(a => { a.forcedLosses.video = 13 }), 'start').B.requirements.recovery, 'aprovado')
+  for (const change of [a => { a.forcedLosses.video = 1 }, a => { a.forcedLosses.video = 14 },
+    a => { delete a.offered }, a => { a.offered.video = 1.5 },
+    a => { Object.assign(a.forcedLosses, { video: 0, other: 12 }) },
+    a => { Object.assign(a.held, { audio: 0, other: 20 }) },
+    a => { Object.assign(a.reordered, { audio: 0, other: 18 }) },
+    a => { a.forcedLosses.video = 0 }, a => { a.held.audio = 0 }, a => { a.reordered.audio = 0 },
     (_, b) => { b.forcedLosses.data = 1 }, (_, b) => { b.held.audio = 1 },
     (_, b) => { delete b.held.audio }, (_, b) => { delete b.forcedLosses }, (_, b) => { delete b.config.impairment },
     (_, b) => { b.config.impairment = secret }, (a, b, m) => { m.params = m.params.filter(p => p.Name !== 'KEEP_TEST_IMPAIRMENT') }]) {

@@ -82,9 +82,24 @@ function limitedFaultGaps(config, limited, window) {
   const missing = [];
   const known = (group, active) => {
     const values = Object.keys(categories()).map(key => group?.[key]);
-    return values.every(v => Number.isSafeInteger(v) && v >= 0) && values.some(Boolean) === active;
+    return group?.other === 0 && values.every(v => Number.isSafeInteger(v) && v >= 0) && values.some(Boolean) === active;
   };
-  if (!known(window.forcedLosses, limited && config.lossEvery > 0)) missing.push("loss");
+  // Loss is injected before enqueue, once per N eligible datagrams. A
+  // window can straddle the counter's phase, hence floor or ceil. Holds
+  // happen after dequeue, so their denominator is different.
+  const dropping = limited && config.lossEvery > 0;
+  let validLoss = known(window.forcedLosses, dropping);
+  if (validLoss && dropping) {
+    const kinds = ["audio", "video", "data"];
+    const eligible = kinds.reduce((sum, k) => sum + window.offered?.[k], 0);
+    const count = kinds.reduce((sum, k) => sum + window.forcedLosses[k], 0);
+    const expected = eligible / config.lossEvery;
+    validLoss = Number.isSafeInteger(eligible) && kinds.every(k => {
+      const offered = window.offered[k];
+      return Number.isSafeInteger(offered) && offered >= window.forcedLosses[k];
+    }) && count >= Math.floor(expected) && count <= Math.ceil(expected);
+  }
+  if (!validLoss) missing.push("loss");
   const holding = limited && config.reorderEvery > 0;
   if (!known(window.held, holding) || (holding && !known(window.reordered, true))) missing.push("reorder");
   return missing;
