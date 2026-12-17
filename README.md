@@ -72,7 +72,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 |---|---|
 | Sistema | Windows 10 1903 ou mais novo, 64 bits |
 | Som por programa | Windows 10 2004 ou Windows 11; antes disso, só o som do computador inteiro |
-| Internet | 11 Mbps de vídeo por pessoa por padrão (ajustável de 1,5 a 20), até 50 Mbps de vídeo por sala. Com alguém assistindo pela retransmissão, a qualidade principal fica em até 8 Mbps |
+| Internet | 11 Mbps de vídeo por pessoa por padrão (ajustável de 1,5 a 11), até 50 Mbps de vídeo por sala, também pela retransmissão |
 | Espectadores | Até 10 por sala |
 | Edições "N" do Windows | Precisam do Media Feature Pack |
 
@@ -144,7 +144,7 @@ Nenhum segredo fica no app nem neste repositório.
 | Transporte | WebRTC (`webrtc-rs`) |
 | Interface | `egui` |
 
-O vídeo é codificado em até dois perfis: o principal, até o limite escolhido, e um leve, de 1,5 a 2 Mbps. Um espectador com perda alta ou banda baixa passa para o leve e volta a tentar o principal depois, para não puxar para baixo a imagem dos outros. Os dois perfis repartem até 50.000 kbps de vídeo por sala, e o principal não desce do piso de 1,2 Mbps. Enquanto o par ICE em uso de algum espectador do perfil principal passar por um relay TURN, esse perfil tem teto de 8.000 kbps (só o vídeo; áudio, protocolos e reenvios vão além); sem relay, volta a subir aos poucos até o limite escolhido. O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
+O vídeo é codificado em até dois perfis: o principal, até o limite escolhido, e um leve, de 1,5 a 2 Mbps. Um espectador com perda alta ou banda baixa passa para o leve e volta a tentar o principal depois, para não puxar para baixo a imagem dos outros. Os dois perfis repartem até 50.000 kbps de vídeo por sala, e o principal não desce do piso de 1,2 Mbps. Enquanto o par ICE em uso de algum espectador do perfil principal passar por um relay TURN, esse perfil tem teto de 11.000 kbps (só o vídeo; áudio, protocolos e reenvios vão além), o mesmo do maior limite que se pode escolher. O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
 
 ### Diagnóstico
 

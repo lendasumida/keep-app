@@ -6,7 +6,7 @@ pub const UPLOAD_BUDGET_KBPS: u32 = 50_000;
 pub const FLOOR_KBPS: u32 = 1_200;
 /// Teto do vídeo enquanto alguém assiste por um relay TURN, que gasta a franquia da
 /// Cloudflare. É o valor do vídeo: áudio, protocolos e reenvios vão além dele.
-pub const RELAY_CEILING_KBPS: u32 = 8_000;
+pub const RELAY_CEILING_KBPS: u32 = 11_000;
 pub(crate) const LIGHT_START_KBPS: u32 = 1_500;
 pub(crate) const LIGHT_CEILING_KBPS: u32 = 2_000;
 
@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(c.update(RELAYED), RELAY_CEILING_KBPS);
         assert_eq!(run(&mut c, RELAYED, 60), RELAY_CEILING_KBPS);
         // Sem relay, sobe um passo por segundo até o limite escolhido, que não mudou.
-        assert_eq!(c.update(DIRECT), 8_640);
+        assert_eq!(c.update(DIRECT), 11_880);
         assert_eq!(run(&mut c, DIRECT, 40), 20_000);
     }
 
@@ -581,9 +581,9 @@ mod tests {
         let crowd = Feedback { viewers: 10, ..RELAYED };
         assert_eq!(run(&mut c, crowd, 30), 5_000);
         run(&mut c, RELAYED, 40);
-        assert!(c.update(Feedback { loss: 0.3, ..RELAYED }) < 7_000);
+        assert!(c.update(Feedback { loss: 0.3, ..RELAYED }) < 10_000);
         run(&mut c, RELAYED, 40);
-        assert_eq!(c.update(Feedback { backoff_kbps: Some(100), ..RELAYED }), 5_600);
+        assert_eq!(c.update(Feedback { backoff_kbps: Some(100), ..RELAYED }), 7_700);
     }
 
     #[test]
@@ -634,12 +634,12 @@ mod tests {
         assert_eq!(c.adjustment(15_000), None);
         c.update(RELAYED);
         // Pouco acima do teto: menos de 5% de diferença, mas precisa baixar.
-        assert_eq!(c.adjustment(8_300), Some(8_000));
-        assert_eq!(c.adjustment(8_000), None);
+        assert_eq!(c.adjustment(11_300), Some(11_000));
+        assert_eq!(c.adjustment(11_000), None);
         // Abaixo do teto, uma oscilação pequena não mexe no encoder.
         c.update(Feedback { loss: 0.11, ..RELAYED });
         let target = c.update(Feedback { loss: 0.05, ..RELAYED });
-        assert!(target < 8_000);
+        assert!(target < 11_000);
         assert_eq!(c.adjustment(target + target / 50), None);
         assert_eq!(c.adjustment(target * 2 / 3), Some(target));
     }

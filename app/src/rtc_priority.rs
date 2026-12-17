@@ -943,10 +943,11 @@ mod tests {
             min_main_for_fps: 2_000,
         };
         for (mains, lights, direct, other_direct, expected) in [
-            (0, 1, false, false, 8_000),
+            (0, 1, false, false, 11_000),
             (0, 1, true, true, 11_000),
             (1, 1, true, false, 0),
-            (1, 1, false, true, 0),
+            // No limite padrão, o relay divide a cópia principal do direto.
+            (1, 1, false, true, 11_000),
             (3, 4, true, true, 11_000),
             (3, 5, true, true, 0),
             (3, 6, true, true, 0),
@@ -994,6 +995,24 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_viewer_shares_the_main_copy_at_the_default_limit() {
+        let limits = super::super::PolicyLimits {
+            configured: 11_000,
+            common: 50_000,
+            light_rate: 2_000,
+            min_main_for_fps: 2_000,
+        };
+        let direct = Candidate { direct: true, ..indirect(0, Main) };
+        let relay = indirect(1, Main);
+        let mut room = [direct, relay];
+        let plan =
+            RoomProbe::default().decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+        let relay = room.iter().find(|c| c.generation == 1).unwrap();
+        assert_eq!((relay.target, relay.main_block), (Some(Main), None));
+        assert_eq!(plan.ceilings[0], 11_000);
+    }
+
+    #[test]
     fn new_direct_main_respects_the_active_light_budget_before_its_first_idr() {
         for (common, expected) in [(12_999, Light), (13_000, Main)] {
             let limits = super::super::PolicyLimits {
@@ -1020,8 +1039,9 @@ mod tests {
 
     #[test]
     fn new_direct_viewer_waits_for_main_sps_without_displacing_a_relay() {
+        // Um limite acima do teto do relay, para separar as duas taxas.
         let limits = super::super::PolicyLimits {
-            configured: 11_000,
+            configured: 14_000,
             common: UPLOAD_BUDGET_KBPS,
             light_rate: 2_000,
             min_main_for_fps: 2_000,
@@ -1040,7 +1060,8 @@ mod tests {
             let plan =
                 RoomProbe::default()
                     .decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
-            assert_eq!(plan.ceilings[0], if known_main { 11_000 } else { 8_000 });
+            let relay = crate::bitrate::RELAY_CEILING_KBPS;
+            assert_eq!(plan.ceilings[0], if known_main { 14_000 } else { relay });
             for c in room {
                 if c.direct {
                     assert_eq!(c.target, known_main.then_some(Main));
@@ -1053,7 +1074,8 @@ mod tests {
 
     #[test]
     fn priority_room_draining_charges_active_light_before_the_indirect_floor() {
-        for (common, main) in [(3199, 0), (3200, 1200), (9999, 7999), (10000, 8000), (32000, 8000)]
+        for (common, main) in
+            [(3199, 0), (3200, 1200), (12999, 10999), (13000, 11000), (32000, 11000)]
         {
             let mut room = [indirect(0, Light), indirect(1, Main)];
             assert_eq!(draining(&mut room, common), [main, 2000], "saldo {common}");

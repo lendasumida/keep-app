@@ -139,7 +139,8 @@ mod delivery_regression_trace {
 
         // Estruturas Annex B de teste. Nenhum byte da sessão T3 foi coletado.
         let mut input = match profile {
-            Main => main_idr(1, 10_000),
+            // Acima do teto do relay, para a rota decidir; abaixo do saldo de 32 Mbps.
+            Main => main_idr(1, RELAY_CEILING_KBPS + 1_000),
             Light => idr(1, 81),
         };
         let f = input.encoder_format.as_mut().unwrap();
@@ -546,9 +547,9 @@ fn video_rate_and_binding_limits() {
     assert_eq!(video_rate(1, 0), None);
     for (main, light, relay, expected, reason) in [
         (4, 0, false, 12500, "copies"),
-        (6, 1, true, 8000, "copies+TURN"),
+        (4, 3, true, 11000, "copies+TURN"),
         (3, 1, false, 16000, "copies"),
-        (3, 1, true, 8000, "TURN"),
+        (3, 1, true, 11000, "TURN"),
     ] {
         let ceiling = profile_ceilings(main, light)[0];
         assert_eq!(limits(20000, ceiling, relay), (expected, reason));
@@ -3918,7 +3919,7 @@ async fn late_receiver_is_gated() {
             Instant::now(),
         );
         assert!(!q.profiles[0].relayed);
-        assert_eq!(q.ceilings[0], 8000);
+        assert_eq!(q.ceilings[0], RELAY_CEILING_KBPS);
         let mut excessive = idr(5, 81);
         excessive.bitrate_kbps = 12000;
         host.send_video(VideoProfile::Main, excessive);
@@ -4340,17 +4341,17 @@ async fn browser_mixed_late_promotion() {
         routes.remove("recovering");
         assert_eq!(
             host.feedback_for_routes(
-                10000,
-                10000,
+                12000,
+                12000,
                 true,
                 &routes,
-                limits_for(10000),
+                limits_for(12000),
                 Instant::now()
             )
             .ceilings[0],
-            10000
+            12000
         );
-        main(200, 10000);
+        main(200, 12000);
         let second = healthy.recv().await.unwrap().header.timestamp;
         assert_eq!(promoting(), None);
         assert!(host.lock()["recovering"].video.as_ref().unwrap().reserved <= 8000);
