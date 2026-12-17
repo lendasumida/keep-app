@@ -48,9 +48,21 @@ pub struct Packet {
 /// Tipos dos eventos do encoder da placa, na ordem em que acontecem.
 type Events = mpsc::Receiver<windows::core::Result<u32>>;
 
+/// Gerador de eventos de um encoder assíncrono, usado pelas threads da fila de trabalho do
+/// Media Foundation.
+struct EventSource(IMFMediaEventGenerator);
+
+// SAFETY: MFTs assíncronos são free-threaded por contrato do Media Foundation: o gerador de
+// eventos aceita `BeginGetEvent`/`EndGetEvent` de qualquer thread, e o callback já é chamado
+// nas threads da fila de trabalho. O windows 0.101 exige `Send + Sync` em `#[implement]`, mas
+// as interfaces COM não declaram isso sozinhas.
+unsafe impl Send for EventSource {}
+// SAFETY: veja acima; chamadas simultâneas ao gerador são seguras.
+unsafe impl Sync for EventSource {}
+
 #[implement(IMFAsyncCallback)]
 struct EventPump {
-    source: IMFMediaEventGenerator,
+    source: EventSource,
     events: mpsc::Sender<windows::core::Result<u32>>,
 }
 
@@ -61,7 +73,7 @@ impl IMFAsyncCallback_Impl for EventPump_Impl {
 
     fn Invoke(&self, result: Ref<IMFAsyncResult>) -> windows::core::Result<()> {
         let event = unsafe {
-            self.source.EndGetEvent(result.ok()?).and_then(|event| {
+            self.source.0.EndGetEvent(result.ok()?).and_then(|event| {
                 event.GetStatus()?.ok()?;
                 event.GetType()
             })
@@ -70,7 +82,7 @@ impl IMFAsyncCallback_Impl for EventPump_Impl {
         // Sem ninguém ouvindo, ou com o encoder encerrado, para de pedir eventos.
         if self.events.send(event).is_ok() && !failed {
             let callback: IMFAsyncCallback = self.to_interface();
-            unsafe { self.source.BeginGetEvent(&callback, None)? };
+            unsafe { self.source.0.BeginGetEvent(&callback, None)? };
         }
         Ok(())
     }
@@ -149,7 +161,7 @@ impl Encoder {
             let source: IMFMediaEventGenerator = transform.cast()?;
             let (sender, events) = mpsc::channel();
             let pump: IMFAsyncCallback =
-                EventPump { source: source.clone(), events: sender }.into();
+                EventPump { source: EventSource(source.clone()), events: sender }.into();
             source.BeginGetEvent(&pump, None)?;
             let input =
                 Input::Gpu { events, wanted: 0, _manager: manager, activate: activate.clone() };
