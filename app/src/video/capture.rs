@@ -78,7 +78,7 @@ pub struct Picture {
 impl Picture {
     #[cfg(test)]
     pub(super) fn capture_ticks(&self) -> Result<i64> {
-        Ok(self._frame.as_ref().context("quadro sem origem WGC")?.0.SystemRelativeTime()?.Duration)
+        Ok(self._frame.as_ref().context("quadro sem origem WGC")?.0.SystemRelativeTime()?.duration)
     }
 
     pub(super) fn desktop(texture: ID3D11Texture2D, (width, height): (u32, u32)) -> Self {
@@ -343,7 +343,7 @@ impl Grabber {
 /// quadro, mesmo sem a tela e o vídeo andarem no mesmo compasso.
 fn update_interval(fps: u32) -> TimeSpan {
     // Em unidades de 100 ns.
-    TimeSpan { Duration: 4_500_000 / i64::from(fps.max(1)) }
+    TimeSpan { duration: 4_500_000 / i64::from(fps.max(1)) }
 }
 
 pub struct ScreenCapture {
@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn asks_for_at_least_two_pictures_per_video_frame() {
         for (fps, frame) in [(30, 333_333), (60, 166_666)] {
-            let interval = update_interval(fps).Duration;
+            let interval = update_interval(fps).duration;
             assert!(interval * 2 < frame && interval * 3 > frame, "{fps} fps: {interval}");
         }
     }
