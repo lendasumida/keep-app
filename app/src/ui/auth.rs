@@ -53,6 +53,8 @@ impl KeepApp {
         }
         self.cancel_usage();
         self.forget_guilds();
+        self.cancel_exclusion();
+        self.forget_vps_check();
         self.avatar = None;
         self.usage = None;
         self.report = None;
@@ -123,6 +125,12 @@ impl KeepApp {
         self.live_list = sidebar::LiveList::default();
         self.cancel_usage();
         self.forget_guilds();
+        self.cancel_exclusion();
+        // A revisão da conta que saiu não volta sozinha no próximo login.
+        self.review_focus = None;
+        self.review_open = false;
+        self.review_jump = None;
+        self.forget_vps_check();
         let forgotten = (self.system.forget_account)();
         self.usage = None;
         self.report = None;

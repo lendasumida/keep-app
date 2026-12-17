@@ -23,6 +23,9 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // DLLs do sistema (d3d11.dll, dxgi.dll...) só vêm da System32. Sem isso, um d3d11.dll solto
+    // na pasta do exe (ex.: Downloads) é carregado no lugar e o Keep nem abre.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon("assets/keep.ico")

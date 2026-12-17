@@ -121,6 +121,16 @@ impl From<StoredAudioSelection> for AudioSelection {
     }
 }
 
+/// O motivo de não transmitir o som do computador sem um app a deixar de fora.
+pub const EXCEPT_REQUIRED: &str = "Escolha qual app fica de fora. O som do computador só volta a ser transmitido depois dessa escolha.";
+
+impl AudioSelection {
+    /// O app a deixar de fora, quando há um nome de verdade: ausente ou em branco não vale.
+    pub fn valid_exception(&self) -> Option<&str> {
+        self.except.as_deref().filter(|s| !s.trim().is_empty())
+    }
+}
+
 impl Default for AudioSelection {
     fn default() -> Self {
         Self {
@@ -149,6 +159,16 @@ pub enum SavedSource {
     },
     /// Programa (nome do executável) e título da janela.
     Window { app: String, title: String },
+}
+
+/// Retorno local ao mudar o estado do mic. Não altera o áudio enviado.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MicrophoneSound {
+    #[default]
+    Pixel,
+    Voice,
+    Off,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,8 +202,12 @@ pub struct Config {
     pub microphone_hotkey_keys: Hotkey,
     /// Fechar recolhe a janela sem sair do Keep. A chave antiga do TOML continua valendo.
     pub minimize_to_tray: bool,
-    /// Avisos sonoros da transmissão e da entrada de espectadores.
+    /// Chave geral dos sons do Keep.
     pub sounds: bool,
+    /// Som curto quando alguém entra para assistir. Depende de `sounds`.
+    pub join_sound: bool,
+    /// Retorno ao alternar o mic: Pixel, Voz original ou nada. Depende de `sounds`.
+    pub microphone_sound: MicrophoneSound,
     /// Mostra a transmissão na lista de lives de quem está no mesmo servidor do Discord.
     pub list_me: bool,
     /// O bot avisa no canal do Discord quando a transmissão começa.
@@ -215,7 +239,7 @@ impl Default for Config {
             fps: 60,
             monitor_capture: MonitorCapture::default(),
             legacy_capture: None,
-            max_bitrate_kbps: 8_000,
+            max_bitrate_kbps: 11_000,
             audio: AudioSelection::default(),
             discord_status: true,
             discord_watch_button: false,
@@ -225,6 +249,8 @@ impl Default for Config {
             microphone_hotkey_keys: Hotkey::microphone_default(),
             minimize_to_tray: false,
             sounds: true,
+            join_sound: true,
+            microphone_sound: MicrophoneSound::default(),
             list_me: true,
             announce: true,
             ui_scale: 100,

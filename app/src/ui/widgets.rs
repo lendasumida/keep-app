@@ -524,11 +524,17 @@ pub fn paint_keys(
         x = cap.right();
     }
 }
-/// Botão-chave pequeno, com um LED verde aceso quando está ligado.
-pub fn toggle_chip(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+/// O tamanho natural de um botão-chave: a legenda mais o espaço do indicador.
+pub fn toggle_chip_size(ui: &Ui, label: &str) -> egui::Vec2 {
+    let galley = ui.painter().layout_no_wrap(label.to_uppercase(), pixel_font(9.0), TEXT_PRIMARY);
+    vec2(galley.size().x + 32.0, 22.0)
+}
+
+/// Botão-chave pequeno num tamanho dado, para alinhar chaves em coluna. O indicador é um
+/// LED verde cheio quando ligado e só contorno quando desligado; indisponível, leva um traço.
+pub fn toggle_chip_sized(ui: &mut Ui, on: &mut bool, label: &str, size: egui::Vec2) -> Response {
     let enabled = ui.is_enabled();
     let galley = ui.painter().layout_no_wrap(label.to_uppercase(), pixel_font(9.0), TEXT_PRIMARY);
-    let size = vec2(galley.size().x + 32.0, 22.0);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
         *on = !*on;
@@ -546,11 +552,21 @@ pub fn toggle_chip(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     ui.painter().galley_with_override_text_color(at, galley, color);
     let led = Rect::from_center_size(pos2(rect.right() - 11.0, rect.center().y), vec2(8.0, 8.0));
     ui.painter().rect_filled(led, CornerRadius::ZERO, INK);
-    let light = if *on { GREEN } else { BORDER_STEEL };
-    ui.painter().rect_filled(led.shrink(1.0), CornerRadius::ZERO, light);
+    if *on {
+        ui.painter().rect_filled(led.shrink(1.0), CornerRadius::ZERO, GREEN);
+    } else {
+        // Contorno vazio: a diferença não depende da cor.
+        ui.painter().rect_filled(led.shrink(1.0), CornerRadius::ZERO, BORDER_STEEL);
+        ui.painter().rect_filled(led.shrink(2.0), CornerRadius::ZERO, fill);
+        if !enabled {
+            let dash = Rect::from_center_size(led.center(), vec2(4.0, 2.0));
+            ui.painter().rect_filled(dash, CornerRadius::ZERO, BORDER_STEEL);
+        }
+    }
     focus_ring(ui, &response, rect, CornerRadius::same(PIXEL_RADIUS));
     if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response }
 }
+
 fn paint_perimeter_spark(ui: &Ui, rect: Rect, phase: f32, color: Color32) {
     let p = phase.rem_euclid(1.0);
     let w = rect.width();

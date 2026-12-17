@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Align, CornerRadius, Layout, RichText, Ui, vec2};
 use keep::{
-    config::{MonitorCapture, UI_SCALES},
+    config::{MicrophoneSound, MonitorCapture, UI_SCALES},
     hotkey::Hotkey,
     server::{RelayReport, RelayState, RelayUsage},
     shell,
@@ -181,35 +181,16 @@ impl KeepApp {
             self.log_out();
         }
     }
+    /// Os quatro destinos do link juntos: o aviso no chat, a barra lateral do Keep, o
+    /// status e o botão do perfil. O acesso pelo link vale mesmo com todos desligados.
     fn discord_settings(&mut self, ui: &mut Ui) {
+        let mut review = false;
         section(ui, &self.assets, Some(PixelIcon::Discord), "DISCORD", None, |ui| {
             ui.horizontal(|ui| {
-                pixel_switch(
-                    ui,
-                    &mut self.config.discord_status,
-                    "Mostrar no meu status",
-                    ACCENT_GLOW,
-                );
-                help(
-                    ui,
-                    "Enquanto você transmite, o seu perfil mostra que está ao vivo. Precisa do \
-                     Discord para desktop aberto neste computador.",
-                );
+                // A mesma escolha da chave do rodapé.
+                pixel_switch(ui, &mut self.config.announce, "Avisar no chat", ACCENT_GLOW);
+                help(ui, "Envia o link ao canal do servidor quando a live começa.");
             });
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(self.config.discord_status, |ui| {
-                    pixel_switch(
-                        ui,
-                        &mut self.config.discord_watch_button,
-                        "Botão \"Assistir\" no status",
-                        ACCENT_GLOW,
-                    );
-                });
-                help(ui, "Quem abrir o seu perfil consegue entrar na sala.");
-            });
-            if self.config.discord_status && self.config.discord_watch_button {
-                ui.colored_label(YELLOW, "Qualquer pessoa que veja o seu perfil pode assistir.");
-            }
             ui.horizontal(|ui| {
                 let idle = matches!(self.stream, Stream::Idle);
                 ui.add_enabled_ui(idle, |ui| {
@@ -225,7 +206,48 @@ impl KeepApp {
             if let Some(problem) = &self.live_list.problem {
                 ui.colored_label(YELLOW, format!("Lista de lives: {problem}"));
             }
+            ui.horizontal(|ui| {
+                pixel_switch(
+                    ui,
+                    &mut self.config.discord_status,
+                    "Mostrar no meu status",
+                    ACCENT_GLOW,
+                );
+                help(
+                    ui,
+                    "Enquanto você transmite, o seu perfil mostra que está ao vivo. Precisa do \
+                     Discord para desktop aberto neste computador.",
+                );
+            });
+            // Depende do status; desligá-lo não apaga esta escolha.
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.add_enabled_ui(self.config.discord_status, |ui| {
+                    pixel_switch(
+                        ui,
+                        &mut self.config.discord_watch_button,
+                        "Botão \"Assistir\" no status",
+                        ACCENT_GLOW,
+                    );
+                });
+                help(ui, "Quem abrir o seu perfil consegue entrar na sala.");
+            });
+            if self.config.discord_status && self.config.discord_watch_button {
+                ui.colored_label(YELLOW, "Qualquer pessoa que veja o seu perfil pode assistir.");
+            }
+            ui.colored_label(
+                YELLOW,
+                "Quem receber o link pode entrar, mesmo com os avisos desligados.",
+            );
+            let link = RichText::new("Conferir o que vai ao ar").color(ACCENT_GLOW).underline();
+            let link = ui.add(egui::Button::new(link).frame(false));
+            focus_ring(ui, &link, link.rect, CornerRadius::same(PIXEL_RADIUS));
+            review = link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         });
+        if review {
+            self.go_to(Screen::Stream, ui.input(|i| i.time));
+            self.open_review();
+        }
     }
 
     fn hotkey_settings(&mut self, ui: &mut Ui) {
@@ -284,9 +306,40 @@ impl KeepApp {
                 pixel_switch(ui, &mut self.config.sounds, "Sons da transmissão", ACCENT_GLOW);
                 help(
                     ui,
-                    "Um som curto avisa que a live abriu, fechou, falhou ou que alguém entrou \
-                     para assistir, mesmo com o Keep escondido.",
+                    "Avisa quando a live começa, termina ou falha, mesmo com o Keep escondido. \
+                     Também controla os sons de entrada e do microfone. Ao transmitir o áudio \
+                     do computador, esses sons podem ir para a live. As notificações do \
+                     Windows seguem o som do sistema.",
                 );
+            });
+            // Subordinados à chave geral: recuados e desabilitados quando ela está desligada.
+            ui.indent("sons_subordinados", |ui| {
+                ui.add_enabled_ui(self.config.sounds, |ui| {
+                    pixel_switch(
+                        ui,
+                        &mut self.config.join_sound,
+                        "Som de entrada de espectadores",
+                        ACCENT_GLOW,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(body_text("Som do microfone", 13.0, TEXT_SECONDARY));
+                        help(
+                            ui,
+                            "Pixel: toques curtos. Voz: a gravação original do Keep. Sem som: só a \
+                             lateral mostra a mudança.",
+                        );
+                    });
+                    pixel_segmented(
+                        ui,
+                        "Som do microfone",
+                        &mut self.config.microphone_sound,
+                        &[
+                            (MicrophoneSound::Pixel, "Pixel"),
+                            (MicrophoneSound::Voice, "Voz"),
+                            (MicrophoneSound::Off, "Sem som"),
+                        ],
+                    );
+                });
             });
             ui.horizontal(|ui| {
                 ui.label(body_text("Tamanho da interface", 13.0, TEXT_SECONDARY));

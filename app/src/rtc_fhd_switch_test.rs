@@ -1218,6 +1218,7 @@ impl Round {
         let a = channels.recv().await.unwrap();
         let b = channels.recv().await.unwrap();
         let (control, video) = if a.ordered() { (a, b) } else { (b, a) };
+        reject_main_sps(&host, ID);
         host.send_video(Main, main_idr(0, 12000));
         let q = host.quality_feedback(12000, 12000, true, limits_for(12000)).await;
         {
