@@ -140,7 +140,7 @@ pub fn theme(context: &egui::Context) {
         style.visuals.window_fill = SURFACE;
         style.visuals.extreme_bg_color = SURFACE_SUNKEN;
         style.visuals.faint_bg_color = SURFACE_HEADER;
-        style.visuals.code_bg_color = SURFACE_SUNKEN;
+        style.visuals.code.bg_color = SURFACE_SUNKEN;
         style.visuals.override_text_color = Some(TEXT_PRIMARY);
         style.visuals.hyperlink_color = FOCUS;
         style.visuals.selection.bg_fill = ACCENT;

@@ -52,8 +52,8 @@ impl Preview {
         let (path, closing) = (self.path.clone(), context.clone());
         context.send_viewport_cmd(egui::ViewportCommand::Screenshot(
             egui::ScreenshotCallback::new(move |image| {
-                let [width, height] = image.size;
-                let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                let [width, height] = image.resolution();
+                let pixels: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
                 match image::save_buffer(
                     &path,
                     &pixels,
