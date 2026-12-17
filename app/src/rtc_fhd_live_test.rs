@@ -118,6 +118,9 @@ impl Viewer {
         })
         .await;
         assert!(host.lock()[name].video.as_ref().unwrap().fhd.is_some(), "canais ausentes");
+        if !high {
+            reject_main_sps(host, name);
+        }
         let control = control.recv().await.unwrap();
         assert_eq!(control.label(), "keep-fhd-control-v1");
         Self { pc, rtp, control, messages }
@@ -691,6 +694,7 @@ async fn fhd_live_review_new_native_preserves_existing_light() {
         start_at(&host, &mut viewer, 16000).await;
         let (low, mut rtp) =
             connect_before_feedback(&host, &mut signals, SECOND, false, false).await;
+        reject_main_sps(&host, SECOND);
         host.send_video(Main, main_idr(200, 16000));
         viewer.present_key(200).await;
         host.quality_feedback(16000, 16000, true, limits_for(16000)).await;
@@ -735,6 +739,7 @@ async fn last_writer_draining(cap: u32, residual: bool) {
     let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
     let epoch = start_at(&host, &mut viewer, 16000).await;
     let (low, mut rtp) = connect_before_feedback(&host, &mut signals, SECOND, false, false).await;
+    reject_main_sps(&host, SECOND);
     host.send_video(Main, main_idr(200, 16000));
     viewer.present_key(200).await;
     host.quality_feedback(16000, 16000, true, limits_for(16000)).await;
@@ -1228,6 +1233,9 @@ async fn cheaper_promotion(earlier: bool) {
     for id in names {
         let high = !id.starts_with("leve");
         let (pc, rtp) = connect_before_feedback(&host, &mut signals, id, high, false).await;
+        if !high {
+            reject_main_sps(&host, id);
+        }
         others.push((id, high, pc, rtp));
     }
     host.send_video(Main, main_idr(200, 12000));
@@ -1300,6 +1308,7 @@ async fn fhd_live_review_ramp_preserves_light_until_departure() {
         start_at(&host, &mut viewer, 16000).await;
         let (low, mut rtp) =
             connect_before_feedback(&host, &mut signals, SECOND, false, false).await;
+        reject_main_sps(&host, SECOND);
         let (pc, mut native) =
             connect_before_feedback(&host, &mut signals, "novo", true, false).await;
         host.send_video(Main, main_idr(200, 12000));

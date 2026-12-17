@@ -674,6 +674,7 @@ mod controls {
         let mut app = ready();
         let vps = keep::whip::GUILD_ID;
         let toggle = "Modo VPS";
+        let busy = "Modo VPS: VPS em uso";
         let password = "Senha da live (opcional)";
         set_guilds(
             &mut app,
@@ -688,8 +689,8 @@ mod controls {
         app.vps_availability = Some(false);
         assert!(has_button(&mut app, START));
         assert!(shows(&mut app, "VPS em uso"));
-        assert!(shows(&mut app, toggle));
-        click(&mut app, toggle);
+        assert!(shows(&mut app, busy));
+        click(&mut app, busy);
         assert!(!app.vps_mode);
         assert!(!shows(&mut app, password));
 
@@ -702,9 +703,735 @@ mod controls {
 
         app.vps_availability = Some(false);
         assert!(!is_enabled(&mut app, START));
-        click(&mut app, toggle);
+        click(&mut app, busy);
         assert!(!app.vps_mode);
         assert!(!shows(&mut app, password));
+    }
+
+    /// O servidor da VPS escolhido, com a vaga livre.
+    fn vps_ready() -> KeepApp {
+        let mut app = ready();
+        let vps = keep::whip::GUILD_ID;
+        set_guilds(
+            &mut app,
+            vec![approved("1", "Servidor A"), approved(vps, "Havaiana com Prego")],
+        );
+        app.config.guild_id = Some(vps.to_owned());
+        app.vps_availability = Some(true);
+        app
+    }
+
+    #[test]
+    fn ux_footer_places_vps_below_announcement() {
+        for size in [egui::vec2(440.0, 723.0), egui::vec2(440.0, 560.0), egui::vec2(500.0, 760.0)] {
+            let mut app = vps_ready();
+            let chat = rects_at(&mut app, "Avisar no chat", size);
+            let vps = rects_at(&mut app, "Modo VPS", size);
+            assert_eq!((chat.len(), vps.len()), (1, 1), "{size:?}");
+            assert!((chat[0].left() - vps[0].left()).abs() <= 1.0, "{size:?}");
+            assert!((chat[0].right() - vps[0].right()).abs() <= 1.0, "{size:?}");
+            assert!(vps[0].top() > chat[0].bottom(), "{size:?}");
+            assert!(vps[0].top() - chat[0].bottom() <= 8.0, "{size:?}");
+            // O botão principal continua inteiro, abaixo das chaves.
+            let start = rects_at(&mut app, START, size);
+            assert_eq!(start.len(), 1, "{size:?}");
+            assert!(start[0].top() > vps[0].bottom(), "{size:?}");
+            assert!(start[0].bottom() <= size.y, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn ux_footer_crowded_vps_keeps_warning_above_and_start_inside() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = vps_ready();
+        app.vps_mode = true;
+        app.vps_room_password = "s".repeat(128);
+        app.account.as_mut().unwrap().user.name = "Um nome de usuário muito comprido demais".into();
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = None;
+        let one = |app: &mut KeepApp, label: &str| {
+            let found = rects_at(app, label, size);
+            assert!(!found.is_empty(), "{label}");
+            found.into_iter().reduce(|a, b| a.union(b)).unwrap()
+        };
+        let chat = one(&mut app, "Avisar no chat");
+        let vps = one(&mut app, "Modo VPS");
+        let warning = one(&mut app, keep::config::EXCEPT_REQUIRED);
+        let vps_line = one(&mut app, "Até 11 Mbps · Com senha");
+        let password = one(&mut app, "Senha da live (opcional)");
+        let start = one(&mut app, START);
+        assert!(chat.bottom() <= vps.top() && vps.bottom() <= warning.top(), "chaves e aviso");
+        assert!(warning.bottom() <= vps_line.top(), "o aviso vem antes da linha da VPS");
+        assert!(vps_line.bottom() <= password.top(), "linha da VPS e senha");
+        assert!(password.bottom() <= start.top(), "senha e botão");
+        assert!(start.bottom() <= size.y && start.left() >= 0.0 && start.right() <= size.x);
+    }
+
+    #[test]
+    fn ux_footer_ignores_stale_vps_check() {
+        let mut app = vps_ready();
+        app.vps_availability = None;
+        let context = egui::Context::default();
+        let busy = "VPS em uso";
+        let asking = "Consultando a VPS…";
+        let switch = |app: &mut KeepApp, from: &str, to: &str| {
+            click(app, from);
+            click(app, to);
+            app.receive(&context);
+        };
+        started();
+        // A: a primeira consulta sai.
+        app.receive(&context);
+        assert_eq!(started(), ["vps-status"]);
+        let first = app.vps_check_generation;
+        // A → B → A: a segunda consulta sai; a primeira ainda não respondeu.
+        switch(&mut app, "Havaiana com Prego", "Servidor A");
+        switch(&mut app, "Servidor A", "Havaiana com Prego");
+        assert_eq!(started(), ["vps-status"]);
+        let second = app.vps_check_generation;
+        assert_ne!(first, second);
+        assert!(app.vps_check_pending);
+        // A segunda responde primeiro: ocupada. A primeira chega por último, livre.
+        app.mailbox.post(Event::VpsAvailability(second, Some(false)));
+        app.receive(&context);
+        app.mailbox.post(Event::VpsAvailability(first, Some(true)));
+        app.receive(&context);
+        assert_eq!(app.vps_availability, Some(false));
+        assert!(shows(&mut app, busy));
+        assert!(!switch_enabled(&mut app, "Modo VPS: VPS em uso"));
+
+        // Uma resposta antiga não apaga a consulta pendente nem libera a chave.
+        switch(&mut app, "Havaiana com Prego", "Servidor A");
+        switch(&mut app, "Servidor A", "Havaiana com Prego");
+        assert_eq!(started(), ["vps-status"]);
+        let third = app.vps_check_generation;
+        app.mailbox.post(Event::VpsAvailability(second, Some(true)));
+        app.receive(&context);
+        assert!(app.vps_check_pending);
+        assert_eq!(app.vps_availability, None);
+        assert!(shows(&mut app, asking));
+        assert!(!switch_enabled(&mut app, "Modo VPS: Consultando a VPS…"));
+        app.mailbox.post(Event::VpsAvailability(third, Some(true)));
+        app.receive(&context);
+        assert!(!app.vps_check_pending);
+        assert!(switch_enabled(&mut app, "Modo VPS"));
+
+        // Com o modo ligado, uma resposta antiga "livre" não libera o botão principal
+        // enquanto a consulta atual está pendente.
+        click(&mut app, "Modo VPS");
+        assert!(app.vps_mode);
+        assert!(is_enabled(&mut app, START));
+        app.stream = Stream::Starting;
+        app.receive(&context);
+        app.stream = Stream::Idle;
+        app.receive(&context);
+        assert_eq!(started(), ["vps-status"]);
+        let fourth = app.vps_check_generation;
+        assert_ne!(third, fourth);
+        app.mailbox.post(Event::VpsAvailability(third, Some(true)));
+        app.receive(&context);
+        assert!(app.vps_mode);
+        assert!(app.vps_check_pending);
+        assert_eq!(app.vps_availability, None);
+        assert!(!is_enabled(&mut app, START));
+        app.mailbox.post(Event::VpsAvailability(fourth, Some(true)));
+        app.receive(&context);
+        assert!(is_enabled(&mut app, START));
+        click(&mut app, "Modo VPS");
+        assert!(!app.vps_mode);
+
+        // A conta e a sessão também invalidam a consulta em andamento.
+        for change in [0, 1] {
+            app.vps_checked_at = None;
+            app.vps_availability = None;
+            app.receive(&context);
+            let pending = app.vps_check_generation;
+            assert!(app.vps_check_pending);
+            if change == 0 {
+                app.restore_account();
+            } else {
+                app.stream = Stream::Starting;
+                app.receive(&context);
+                app.stream = Stream::Idle;
+            }
+            assert!(!app.vps_check_pending);
+            app.mailbox.post(Event::VpsAvailability(pending, Some(true)));
+            app.receive(&context);
+            assert_eq!(app.vps_availability, None, "mudança {change}");
+            // A conta de volta, no mesmo servidor.
+            sign_in(&mut app);
+            set_guilds(&mut app, vec![approved(keep::whip::GUILD_ID, "Havaiana com Prego")]);
+            started();
+        }
+    }
+
+    #[test]
+    fn ux_footer_names_the_unavailable_vps_for_screen_readers() {
+        let mut app = vps_ready();
+        let named = |app: &mut KeepApp, name: &str| {
+            let names: Vec<_> =
+                texts(app).into_iter().filter(|text| text.starts_with("Modo VPS")).collect();
+            assert_eq!(names, [name]);
+        };
+        named(&mut app, "Modo VPS");
+        app.vps_availability = Some(false);
+        named(&mut app, "Modo VPS: VPS em uso");
+        app.vps_availability = None;
+        app.vps_check_pending = true;
+        named(&mut app, "Modo VPS: Consultando a VPS…");
+        app.vps_check_pending = false;
+        named(&mut app, "Modo VPS: VPS indisponível");
+        // Ligado com a VPS ocupada: ainda dá para desligar, e o nome diz por quê.
+        app.vps_mode = true;
+        app.vps_availability = Some(false);
+        named(&mut app, "Modo VPS: VPS em uso");
+        assert!(switch_enabled(&mut app, "Modo VPS: VPS em uso"));
+    }
+
+    #[test]
+    fn ux_footer_shows_the_effective_upload_limit() {
+        let mut app = vps_ready();
+        app.config.max_bitrate_kbps = 20_000;
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 20 Mbps"));
+        click(&mut app, "Modo VPS");
+        assert!(app.vps_mode);
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps"));
+        assert!(shows(&mut app, "Até 15 Mbps · Sem senha"));
+        app.vps_room_password = "segredo".to_owned();
+        assert!(shows(&mut app, "Até 15 Mbps · Com senha"));
+        // Confirmar outra resolução com a VPS escolhida não grava o teto dela.
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps");
+        click(&mut app, "720p");
+        assert!(shows(&mut app, "Qualidade: 720p · 60 fps · até 15 Mbps"));
+        assert_eq!(app.config.max_bitrate_kbps, 20_000);
+        click(&mut app, "Modo VPS");
+        assert!(!app.vps_mode);
+        assert!(shows(&mut app, "Qualidade: 720p · 60 fps · até 20 Mbps"));
+        assert!(!shows(&mut app, "Até 15 Mbps · Com senha"));
+        assert_eq!(app.config.max_bitrate_kbps, 20_000);
+
+        // Abaixo do teto, a VPS usa o limite da conexão direta.
+        app.config.max_bitrate_kbps = 10_500;
+        click(&mut app, "Modo VPS");
+        assert!(shows(&mut app, "Até 10,5 Mbps · Com senha"));
+        assert_eq!(app.config.max_bitrate_kbps, 10_500);
+    }
+
+    #[test]
+    fn ux_footer_vps_session_limit_is_temporary() {
+        let mut app = ready();
+        app.config.max_bitrate_kbps = 10_500;
+        let mut session = Session::inert(SourceId::Monitor(1), Phase::Live);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        app.stream = Stream::Live(Box::new(session));
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps");
+        let Stream::Live(session) = &app.stream else { unreachable!() };
+        let mut quality = session.quality().0;
+        quality.max_bitrate_kbps = 12_500;
+        session.set_quality(quality);
+        session.finish_inert_switch(true);
+        app.sync_choice();
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 12,5 Mbps"));
+        assert_eq!(app.config.max_bitrate_kbps, 10_500);
+        app.stop_stream();
+        app.stream = Stream::Idle;
+        assert_eq!(app.config.max_bitrate_kbps, 10_500);
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 10,5 Mbps"));
+    }
+
+    #[test]
+    fn ux_footer_announce_is_shared_by_both_modes() {
+        for initial in [true, false] {
+            let mut app = vps_ready();
+            app.config.announce = initial;
+            click(&mut app, "Modo VPS");
+            assert!(app.vps_mode);
+            assert_eq!(app.config.announce, initial, "ligar a VPS conserva o aviso");
+            click(&mut app, "Avisar no chat");
+            assert_eq!(app.config.announce, !initial);
+            click(&mut app, "Modo VPS");
+            assert!(!app.vps_mode);
+            assert_eq!(app.config.announce, !initial, "desligar a VPS conserva o aviso");
+            click(&mut app, "Avisar no chat");
+            assert_eq!(app.config.announce, initial);
+        }
+    }
+
+    #[test]
+    fn ux_review_lists_destinations_independently() {
+        use crate::ui::review::disclosure_rows;
+        for bits in 0..16u8 {
+            let [announce, listed, status, watch] = [0, 1, 2, 3].map(|bit| bits & (1 << bit) != 0);
+            let rows = disclosure_rows(announce, listed, status, watch);
+            let chat = if announce { "Aviso com link" } else { "Sem aviso" };
+            assert_eq!(rows[0], ("Chat do Discord", chat));
+            let sidebar = if listed { "Mostra sua foto" } else { "Não aparece" };
+            assert_eq!(rows[1], ("Barra lateral do Keep", sidebar));
+            let profile = disclosure_rows(announce, listed, status, watch)[2].1;
+            assert_eq!(rows[2].0, "Perfil do Discord");
+            assert_eq!(
+                profile,
+                match (status, watch) {
+                    (false, _) => "Sem status",
+                    (true, false) => "Só o status",
+                    (true, true) => "Botão Assistir",
+                }
+            );
+
+            // Na tela: cada destino na sua linha, e o link vale mesmo com tudo desligado.
+            let mut app = ready();
+            app.config.announce = announce;
+            app.config.list_me = listed;
+            app.config.discord_status = status;
+            app.config.discord_watch_button = watch;
+            click(&mut app, "Conferir");
+            let shown = texts(&mut app);
+            for (label, value) in rows {
+                assert!(shown.iter().any(|text| text == label), "{bits}: {label} {shown:?}");
+                assert!(shown.iter().any(|text| text == value), "{bits}: {value} {shown:?}");
+            }
+            assert!(shown.iter().any(|text| text == "Quem receber o link pode entrar na live."));
+
+            // O destino: as chaves de cada linha, juntas nas Configurações.
+            click(&mut app, "Divulgação");
+            assert_eq!(app.screen, Screen::Settings, "{bits}");
+            assert_eq!(switch_on(&mut app, "Avisar no chat"), announce, "{bits}");
+            assert_eq!(switch_on(&mut app, "Aparecer na lista de lives"), listed, "{bits}");
+            assert_eq!(switch_on(&mut app, "Mostrar no meu status"), status, "{bits}");
+            let button = "Botão \"Assistir\" no status";
+            assert_eq!(switch_on(&mut app, button), watch, "{bits}");
+            assert_eq!(switch_enabled(&mut app, button), status, "{bits}");
+        }
+    }
+
+    /// O nome do controle com o foco do teclado.
+    fn focused(app: &mut KeepApp) -> Option<String> {
+        let output = draw(app, Vec::new());
+        let update = output.platform_output.accesskit_update?;
+        let (_, node) = update.nodes.iter().find(|(id, _)| *id == update.focus)?;
+        node.label().map(str::to_owned)
+    }
+
+    #[test]
+    fn ux_review_is_optional_and_each_row_opens_the_real_controls() {
+        let mut app = ready();
+        // Sem abrir a revisão, o início segue a um clique.
+        assert!(is_enabled(&mut app, START));
+        click(&mut app, "Conferir");
+        assert!(shows(&mut app, "O QUE VAI AO AR?"));
+        assert!(has_button(&mut app, "Voltar"));
+        assert!(!has_button(&mut app, "Conferir"));
+        assert!(is_enabled(&mut app, START), "conferir não é obrigatório");
+
+        // Tela: o seletor de verdade; ao voltar, o foco está na linha de onde saiu.
+        click(&mut app, "Tela");
+        assert!(!app.review_open);
+        assert!(has_button(&mut app, "Atualizar a lista"));
+        click(&mut app, "Conferir");
+        assert_eq!(focused(&mut app).as_deref(), Some("Tela"));
+
+        // Som: os controles de áudio de verdade, com a troca em rascunho.
+        click(&mut app, "Som");
+        assert!(!app.review_open);
+        assert!(texts(&mut app).iter().any(|text| text.starts_with("ÁUDIO")));
+        click(&mut app, "Conferir");
+        assert_eq!(focused(&mut app).as_deref(), Some("Som"));
+
+        // Divulgação: as chaves nas Configurações; voltar devolve a revisão e o foco.
+        click(&mut app, "Divulgação");
+        assert_eq!(app.screen, Screen::Settings);
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.review_open);
+        assert_eq!(focused(&mut app).as_deref(), Some("Divulgação"));
+
+        // Esc, a seta e Voltar fecham a revisão sem mudar nada.
+        let before = app.config.clone();
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!app.review_open);
+        click(&mut app, "Conferir");
+        click(&mut app, "Voltar (Esc)");
+        assert!(!app.review_open);
+        click(&mut app, "Conferir");
+        click(&mut app, "Voltar");
+        assert!(!app.review_open);
+        assert!(has_button(&mut app, "Conferir"));
+        assert_eq!(app.config, before);
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn ux_review_sound_and_audio_section_share_one_description() {
+        let cases = [
+            (AudioMode::Apps, None, "Nenhum app", "Em uso · nenhum app"),
+            (
+                AudioMode::SystemExcept,
+                None,
+                "Falta escolher o app de fora",
+                "Em uso · falta escolher o app de fora",
+            ),
+            (
+                AudioMode::System,
+                None,
+                "Todo o som do computador",
+                "Em uso · todo o som do computador",
+            ),
+            (AudioMode::Off, None, "Nenhum som de apps", "Em uso · nenhum som de apps"),
+            (
+                AudioMode::SystemExcept,
+                Some("discord.exe"),
+                "Tudo, menos Discord",
+                "Em uso · tudo, menos Discord",
+            ),
+        ];
+        for (mode, except, review, section) in cases {
+            let mut app = ready();
+            app.config.audio.mode = mode;
+            app.config.audio.apps.clear();
+            app.config.audio.except = except.map(str::to_owned);
+            click(&mut app, "Conferir");
+            assert!(shows(&mut app, review), "{mode:?}: {review}");
+            // A seção de áudio, com a troca aberta, diz o mesmo em minúsculas.
+            click(&mut app, "Voltar");
+            app.audio_draft = Some(crate::ui::ExclusionDraft { target: None });
+            assert!(shows(&mut app, section), "{mode:?}: {section}");
+        }
+    }
+
+    #[test]
+    fn ux_review_leaving_through_disclosure_rechecks_the_source() {
+        let mut app = with_the_game(false, false);
+        click(&mut app, "Conferir");
+        open_windows(Vec::new());
+        click(&mut app, "Divulgação");
+        assert_eq!(app.screen, Screen::Settings);
+        assert!(!app.review_open);
+        // Relida ao sair: a janela fechada deu lugar ao monitor inteiro.
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert!(app.missing_source().is_some());
+    }
+
+    #[test]
+    fn ux_review_does_not_reopen_after_logout_or_another_screen() {
+        // Saindo da conta pelas Configurações depois de Divulgação.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        click(&mut app, "Divulgação");
+        assert!(app.log_out());
+        assert!(!app.review_open);
+        sign_in(&mut app);
+        click(&mut app, "Configurações");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(!app.review_open, "a revisão voltou sozinha depois do login");
+
+        // Das Configurações para outra tela e só então para a transmissão.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        click(&mut app, "Divulgação");
+        app.go_to(Screen::Guild, 0.0);
+        app.go_to(Screen::Stream, 0.0);
+        assert!(!app.review_open);
+        click(&mut app, "Configurações");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!app.review_open, "a revisão voltou sozinha mais tarde");
+
+        // Saindo da conta com a revisão aberta na própria tela da transmissão.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        app.review_jump = Some(crate::ui::review::ReviewRow::Sound);
+        assert!(app.log_out());
+        assert!(!app.review_open && app.review_jump.is_none());
+        // Sem conta, nada abre a revisão.
+        app.open_review();
+        assert!(!app.review_open);
+        sign_in(&mut app);
+        assert!(!app.review_open, "a revisão voltou sozinha depois do login");
+        assert!(has_button(&mut app, "Conferir"));
+
+        // Um login que chega com a revisão aberta também a fecha.
+        let mut app = ready();
+        click(&mut app, "Conferir");
+        app.account = None;
+        app.review_open = true;
+        app.system.save_account = |_| Ok(());
+        let attempt = Arc::new(AtomicBool::new(false));
+        app.login = Some(attempt.clone());
+        app.mailbox.post(Event::Login(attempt, Ok(Account::preview())));
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert!(!app.review_open);
+    }
+
+    #[test]
+    fn ux_review_closes_when_the_stream_starts() {
+        for from_tray in [false, true] {
+            let mut app = ready();
+            click(&mut app, "Conferir");
+            assert!(app.review_open);
+            started();
+            if from_tray {
+                from_the_tray(&mut app);
+            } else {
+                click(&mut app, START);
+            }
+            assert_eq!(started(), ["start"], "{from_tray}");
+            assert!(matches!(app.stream, Stream::Starting), "{from_tray}");
+            assert!(!app.review_open, "a revisão ficou aberta ao iniciar ({from_tray})");
+        }
+    }
+
+    #[test]
+    fn ux_review_only_replaces_the_idle_state_in_the_footer() {
+        let mut app = ready();
+        // Um erro continua no lugar do estado, e a revisão não aparece.
+        app.error = Some("Falhou".to_owned());
+        assert!(shows(&mut app, "VERIFIQUE"));
+        assert!(!has_button(&mut app, "Conferir"));
+        app.error = None;
+        assert!(has_button(&mut app, "Conferir"));
+        app.stream = Stream::Starting;
+        assert!(shows(&mut app, "PREPARANDO"));
+        assert!(!has_button(&mut app, "Conferir"));
+    }
+
+    #[test]
+    fn ux_review_screen_is_checked_again_by_the_button_tray_and_shortcut() {
+        let missing =
+            "“Jogo” não está disponível. Abra a janela ou inicie a transmissão pelo Keep.";
+        let notice = "“Jogo” não está disponível: o Monitor 1 inteiro está selecionado.";
+        let mut app = with_the_game(false, false);
+        click(&mut app, "Conferir");
+        assert!(shows(&mut app, "Jogo"));
+        started();
+
+        // A janela fecha com a revisão aberta: o botão não aceita a fonte que mudou.
+        open_windows(Vec::new());
+        click(&mut app, START);
+        assert!(started().is_empty());
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(app.error.as_deref(), Some(missing));
+
+        // A revisão mostra o monitor inteiro no lugar, com o aviso de que a janela sumiu.
+        assert!(app.review_open);
+        assert!(shows(&mut app, "Monitor 1"));
+        assert!(shows(&mut app, notice));
+
+        // Bandeja e atalho (o mesmo pedido) não aceitam o monitor provisório.
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(missing));
+        assert!(started().is_empty());
+
+        // O botão aceita o monitor já mostrado com o aviso certo.
+        click(&mut app, START);
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn ux_review_screen_uses_the_shown_source_and_rechecks_on_leaving() {
+        let mut app = with_the_game(false, false);
+        click(&mut app, "Conferir");
+        assert_eq!(app.shown_source.as_ref().map(|source| source.id), Some(SourceId::Window(2)));
+        // Minimizada: a revisão diz que ainda não há imagem.
+        set_window_state(SourceId::Window(2), true, false);
+        assert!(shows(&mut app, "Jogo (minimizada)"));
+        assert!(texts(&mut app).iter().any(|text| text.contains("está minimizada")));
+        // Fechada: sair da revisão relê as janelas, e a tela mostra o monitor no lugar.
+        open_windows(Vec::new());
+        click(&mut app, "Voltar (Esc)");
+        assert!(!app.review_open);
+        assert_eq!(app.source, Some(SourceId::Monitor(1)));
+        assert!(app.missing_source().is_some());
+    }
+
+    #[test]
+    fn ux_review_shows_a_pending_switch_without_moving_the_live_controls() {
+        let mut app = ready();
+        on_air(&mut app);
+        let stop = button_position(&mut app, STOP);
+        // Pelas Configurações, a revisão abre também no ar; o rodapé não muda.
+        click(&mut app, "Configurações");
+        click(&mut app, "Conferir o que vai ao ar");
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(app.review_open);
+        assert!(!has_button(&mut app, "Conferir"));
+        assert_eq!(button_position(&mut app, STOP), stop);
+        assert!(app.record_pending_source(SourceId::Monitor(1)).is_some());
+        assert!(shows(&mut app, "Confirmando a troca de tela…"));
+        assert_eq!(button_position(&mut app, STOP), stop);
+        click(&mut app, STOP);
+        assert_eq!(started(), ["stop"]);
+    }
+
+    #[test]
+    fn ux_review_sound_names_programs_and_microphone_even_when_silent() {
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::Apps;
+        app.config.audio.apps.clear();
+        app.config.audio.microphone = false;
+        click(&mut app, "Conferir");
+        let shown = texts(&mut app);
+        // A mesma descrição do "Em uso" da seção de áudio.
+        assert_eq!(texts(&mut app).iter().filter(|text| *text == "Nenhum app").count(), 1);
+        for text in ["Nenhum app", "Mic desligado", "A transmissão fica sem som."] {
+            assert!(shown.iter().any(|found| found == text), "{text}: {shown:?}");
+        }
+        app.config.audio.apps.insert("farol.exe".to_owned());
+        app.config.audio.volume = 0;
+        app.config.audio.microphone = true;
+        app.config.audio.microphone_volume = 0;
+        let shown = texts(&mut app);
+        for text in ["Farol", "Apps em 0% · Mic em 0%", "A transmissão fica sem som."] {
+            assert!(shown.iter().any(|found| found == text), "{text}: {shown:?}");
+        }
+        app.config.audio.volume = 80;
+        app.config.audio.microphone_volume = 100;
+        assert!(shows(&mut app, "Mic ligado"));
+        assert!(!shows(&mut app, "A transmissão fica sem som."));
+        // A troca ainda não aplicada aparece como pendente.
+        app.audio_draft = Some(crate::ui::ExclusionDraft { target: Some("discord.exe".into()) });
+        assert!(shows(&mut app, "Troca pendente: tudo, menos Discord"));
+    }
+
+    #[test]
+    fn ux_audio_list_says_what_is_playing_on_the_pc() {
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::Apps;
+        app.apps = vec![AudioApp { exe: "farol.exe".into(), playing: true }];
+        assert!(shows(&mut app, "TOCANDO NO PC"));
+    }
+
+    #[test]
+    fn ux_review_vps_says_the_password_only_when_known() {
+        let mut app = vps_ready();
+        app.config.announce = false;
+        app.config.list_me = true;
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+        click(&mut app, "Modo VPS");
+        click(&mut app, "Conferir");
+        let shown = texts(&mut app);
+        let has = |shown: &[String], text: &str| shown.iter().any(|found| found == text);
+        // Sem aviso no chat, o perfil ainda oferece Assistir; a VPS fica fora da lista.
+        for text in ["Sem aviso", "Fora da lista", "Botão Assistir", "Sala VPS", "Sem senha"] {
+            assert!(has(&shown, text), "{text}: {shown:?}");
+        }
+        assert!(has(&shown, "Quem receber o link pode entrar na live."));
+        assert!(!has(&shown, "Mostra sua foto"));
+
+        app.vps_room_password = "segredo".to_owned();
+        let shown = texts(&mut app);
+        assert!(has(&shown, "Com senha"), "{shown:?}");
+        assert!(has(&shown, "Quem receber o link precisará da senha para entrar na live."));
+        assert!(!shown.iter().any(|text| text.contains("segredo")), "{shown:?}");
+
+        // Só o status e sem status, com o Discord aberto ou fechado: a escolha é a mesma.
+        app.config.discord_watch_button = false;
+        assert!(shows(&mut app, "Só o status"));
+        app.config.discord_status = false;
+        assert!(shows(&mut app, "Sem status"));
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+
+        // No ar pela VPS: a senha não é mais conhecida e não há contagem.
+        let mut session = Session::inert(SourceId::Monitor(1), Phase::Live);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        session.link = format!("{}/assistir", keep::whip::ORIGIN);
+        app.stream = Stream::Live(Box::new(session));
+        app.vps_room_password.clear();
+        let shown = texts(&mut app);
+        assert!(has(&shown, "Fora da lista") && has(&shown, "Botão Assistir"), "{shown:?}");
+        for text in ["Sala VPS", "Sem senha", "Com senha"] {
+            assert!(!has(&shown, text), "{text}: {shown:?}");
+        }
+        assert!(has(
+            &shown,
+            "Quem receber o link pode entrar na live. Se a sala tiver senha, precisará dela."
+        ));
+        assert!(!shown.iter().any(|text| text.contains("assistindo")), "{shown:?}");
+    }
+
+    #[test]
+    fn ux_settings_group_the_four_discord_choices() {
+        let mut app = ready();
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+        click(&mut app, "Configurações");
+        let watch = "Botão \"Assistir\" no status";
+        for label in ["Avisar no chat", "Aparecer na lista de lives", "Mostrar no meu status"] {
+            assert!(switch_enabled(&mut app, label), "{label}");
+        }
+        // Desligar o status desativa o botão, mas lembra a escolha.
+        let status = switch_position(&mut app, "Mostrar no meu status");
+        click_at(&mut app, status);
+        assert!(!app.config.discord_status);
+        assert!(app.config.discord_watch_button);
+        assert!(!switch_enabled(&mut app, watch));
+        assert!(switch_on(&mut app, watch));
+        click_at(&mut app, status);
+        assert!(switch_enabled(&mut app, watch) && switch_on(&mut app, watch));
+
+        // A chave do chat é a mesma do rodapé.
+        let before = app.config.announce;
+        let chat = switch_position(&mut app, "Avisar no chat");
+        click_at(&mut app, chat);
+        assert_eq!(app.config.announce, !before);
+
+        // Com tudo desligado, o link continua valendo.
+        app.config.announce = false;
+        app.config.list_me = false;
+        app.config.discord_status = false;
+        assert!(shows(
+            &mut app,
+            "Quem receber o link pode entrar, mesmo com os avisos desligados."
+        ));
+
+        // A lista só muda em repouso.
+        on_air(&mut app);
+        assert!(!switch_enabled(&mut app, "Aparecer na lista de lives"));
+        app.stream = Stream::Idle;
+
+        // E dá acesso à mesma revisão.
+        click(&mut app, "Conferir o que vai ao ar");
+        assert_eq!(app.screen, Screen::Stream);
+        assert!(shows(&mut app, "O QUE VAI AO AR?"));
+    }
+
+    #[test]
+    fn ux_review_fits_the_window_sizes_and_scales() {
+        for scale in [0.9, 1.0, 1.25, 1.5] {
+            for size in
+                [egui::vec2(440.0, 560.0), egui::vec2(440.0, 723.0), egui::vec2(500.0, 760.0)]
+            {
+                let mut app = ready();
+                // Servidor sem foto e nome extenso.
+                app.account.as_mut().unwrap().user.name =
+                    "Um nome de usuário muito comprido demais".into();
+                // O tamanho da interface muda os pixels por ponto; a janela, em pontos, nunca
+                // fica menor que o mínimo.
+                app.mailbox.context.set_zoom_factor(scale);
+                let points = size;
+                let at = rects_at(&mut app, "Conferir", points);
+                assert_eq!(at.len(), 1, "{scale} {size:?}");
+                assert!(at[0].right() <= points.x, "{scale} {size:?}: {at:?}");
+                app.open_review();
+                for label in ["Tela", "Som", "Divulgação", "Voltar", "Avisar no chat", START] {
+                    let rects = rects_at(&mut app, label, points);
+                    assert_eq!(rects.len(), 1, "{label} {scale} {size:?}");
+                    let rect = rects[0];
+                    assert!(
+                        rect.left() >= 0.0 && rect.right() <= points.x + 0.5,
+                        "{label} {scale} {size:?}: {rect:?}"
+                    );
+                }
+                // O rodapé segue inteiro: o botão principal embaixo, abaixo de Voltar e da chave.
+                let start = rects_at(&mut app, START, points)[0];
+                let back = rects_at(&mut app, "Voltar", points)[0];
+                let chat = rects_at(&mut app, "Avisar no chat", points)[0];
+                assert!(start.bottom() <= points.y + 0.5, "{scale} {size:?}");
+                assert!(start.top() > back.bottom() && start.top() > chat.bottom());
+            }
+        }
     }
 
     #[test]
@@ -719,7 +1446,8 @@ mod controls {
         app.vps_room_password = "teste".to_owned();
         app.vps_check_pending = true;
         app.config.guild_id = Some("1".to_owned());
-        app.mailbox.post(Event::VpsAvailability(Some(true)));
+        let generation = app.vps_check_generation;
+        app.mailbox.post(Event::VpsAvailability(generation, Some(true)));
         app.receive(&egui::Context::default());
         assert!(!app.vps_mode);
         assert!(app.vps_room_password.is_empty());
@@ -871,6 +1599,12 @@ mod controls {
         let mut except = ready();
         except.config.audio.mode = AudioMode::SystemExcept;
 
+        let mut draft = ready();
+        let exe = format!("{}.exe", "aplicativo".repeat(8));
+        draft.apps = vec![app_entry(&exe, true)];
+        draft.config.audio.apps.insert(exe.clone());
+        draft.audio_draft = Some(crate::ui::ExclusionDraft { target: Some(exe) });
+
         let mut live = ready();
         on_air(&mut live);
 
@@ -888,6 +1622,7 @@ mod controls {
         vec![
             ("transmiss\u{e3}o", stream),
             ("tudo menos um", except),
+            ("troca de áudio", draft),
             ("ao vivo", live),
             ("entrada", app_with_recorded_tasks()),
             ("dono", owner),
@@ -994,7 +1729,7 @@ mod controls {
         let name = position(&mut app, "Prévia");
         let chip = position(&mut app, "Avisar no chat");
         assert!((name.y - chip.y).abs() < 2.0, "{name:?} {chip:?}");
-        assert!(position(&mut app, "EM ESPERA").y > name.y);
+        assert!(has_button(&mut app, "Conferir"));
         assert!(position(&mut app, "Iniciar transmissão (Ctrl+Shift+F9)").y > chip.y);
     }
 
@@ -1066,7 +1801,7 @@ mod controls {
         let mut app = ready();
         let server = position(&mut app, "Servidor A").y;
         let screen = position(&mut app, "TELA, MONITOR").y;
-        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps").y;
+        let quality = position(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps").y;
         let audio = position(&mut app, "ÁUDIO, WASAPI").y;
         assert!(server < screen && screen < quality && quality < audio);
         assert!(!shows(&mut app, "MESA DE ÁUDIO, WASAPI"));
@@ -1158,7 +1893,7 @@ mod controls {
     fn live_quality_waits_for_apply_and_persists_only_the_accepted_format() {
         let mut app = ready();
         app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
-        click(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps");
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps");
         click(&mut app, "720p");
         click(&mut app, "30 fps");
         let quality = |app: &KeepApp| match &app.stream {
@@ -1826,6 +2561,340 @@ mod controls {
     }
 
     #[test]
+    fn ux_exclusion_start_checks_all_paths() {
+        let reason = keep::config::EXCEPT_REQUIRED;
+        for except in [None, Some(""), Some("   ")] {
+            // Botão: a seleção salva sem alvo desabilita o início e diz por quê.
+            let mut app = ready();
+            app.config.audio.mode = AudioMode::SystemExcept;
+            app.config.audio.except = except.map(str::to_owned);
+            assert!(!is_enabled(&mut app, START), "{except:?}");
+            assert!(shows(&mut app, reason), "{except:?}");
+            assert!(started().is_empty());
+
+            // Bandeja e atalho: o mesmo pedido recusa com o mesmo texto.
+            from_the_tray(&mut app);
+            assert_eq!(app.error.as_deref(), Some(reason), "{except:?}");
+            assert!(matches!(app.stream, Stream::Idle));
+            assert!(started().is_empty(), "{except:?}");
+
+            // Qualquer chamada direta a start_stream também recusa.
+            app.error = None;
+            app.start_stream();
+            assert_eq!(app.error.as_deref(), Some(reason), "{except:?}");
+            assert!(matches!(app.stream, Stream::Idle));
+            assert!(started().is_empty(), "{except:?}");
+        }
+
+        // A configuração válida ainda inicia, pelo botão e pela bandeja.
+        let mut app = ready();
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = Some("discord.exe".to_owned());
+        assert!(is_enabled(&mut app, START));
+        assert!(!shows(&mut app, reason));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+        assert!(matches!(app.stream, Stream::Starting));
+
+        // Durante a live, Parar segue disponível mesmo com a seleção inválida.
+        let mut app = ready();
+        on_air(&mut app);
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = None;
+        assert!(is_enabled(&mut app, STOP));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["stop"]);
+        assert!(matches!(app.stream, Stream::Stopping));
+    }
+
+    /// A seleção que o motor lê, copiada com a trava já solta.
+    fn shared_selection(app: &KeepApp) -> keep::config::AudioSelection {
+        app.selection.lock().unwrap().clone()
+    }
+
+    /// Escolhe uma opção numa lista suspensa: abre pelo valor à vista e clica no item.
+    fn pick(app: &mut KeepApp, shown: &str, option: &str) {
+        click(app, shown);
+        let at = button_position(app, option);
+        click_at(app, at);
+    }
+
+    /// Abre a escolha provisória pela lista de modos.
+    fn open_exclusion(app: &mut KeepApp, shown: &str) {
+        pick(app, shown, "Tudo, menos um app");
+    }
+
+    /// Desliga o som dos programas e liga o microfone pela barra lateral, fechando o
+    /// balão com Esc: o primeiro Esc é da lista aberta, não do rascunho.
+    fn mute_and_turn_on_the_microphone(app: &mut KeepApp) {
+        let audio = &app.config.audio;
+        let speaker = format!("Som dos programas: ligado, {}%", audio.volume);
+        let microphone = format!("Microfone: desligado, {}%", audio.microphone_volume);
+        click(app, &speaker);
+        click(app, "Enviar som dos programas");
+        click(app, &microphone);
+        click(app, "Incluir meu microfone");
+        press(app, Key::Escape, Modifiers::NONE);
+    }
+
+    fn with_apps(app: &mut KeepApp) {
+        app.apps = ["farol.exe", "discord.exe", "spotify.exe"]
+            .into_iter()
+            .map(|exe| app_entry(exe, true))
+            .collect();
+    }
+
+    #[test]
+    fn ux_exclusion_draft_preserves_current_selection() {
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::Apps;
+        app.config.audio.apps.insert("farol.exe".to_owned());
+        app.persist(false);
+
+        open_exclusion(&mut app, "Só os apps marcados");
+        app.persist(false);
+        assert_eq!(app.config.audio.mode, AudioMode::Apps, "abrir não troca o modo");
+        assert_eq!(shared_selection(&app).mode, AudioMode::Apps);
+        assert!(shows(&mut app, "Em uso · Farol"));
+
+        pick(&mut app, "Escolha o app", "Discord");
+        app.persist(false);
+        assert_eq!(app.config.audio.mode, AudioMode::Apps, "escolher não aplica");
+        assert_eq!(app.config.audio.except, None);
+        assert!(shows(&mut app, "Ao aplicar, entra o som do PC, exceto Discord."));
+
+        mute_and_turn_on_the_microphone(&mut app);
+        app.persist(false);
+        assert!(has_button(&mut app, "Aplicar"), "o Esc fechou o balão, não o rascunho");
+        let shared = shared_selection(&app);
+        assert_eq!(shared.mode, AudioMode::Apps);
+        assert!(shared.programs_muted && shared.microphone, "mudo e mic valem na hora");
+
+        click(&mut app, "Cancelar");
+        app.persist(false);
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+        assert_eq!(app.config.audio.except, None);
+        assert!(app.config.audio.programs_muted);
+        assert!(app.config.audio.microphone);
+        assert!(!has_button(&mut app, "Aplicar"));
+        let shared = shared_selection(&app);
+        assert_eq!(shared, app.config.audio);
+    }
+
+    #[test]
+    fn ux_exclusion_only_apply_publishes_the_new_mode_and_target() {
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::Apps;
+        app.config.audio.apps.insert("farol.exe".to_owned());
+        app.config.audio.except = Some("discord.exe".to_owned());
+        app.config.audio.volume = 140;
+        app.persist(false);
+
+        // O alvo lembrado é só uma sugestão.
+        open_exclusion(&mut app, "Só os apps marcados");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+
+        pick(&mut app, "Discord", "Spotify");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+
+        mute_and_turn_on_the_microphone(&mut app);
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+        assert!(shared.programs_muted && shared.microphone);
+
+        click(&mut app, "Cancelar");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!((shared.mode, shared.except.as_deref()), (AudioMode::Apps, Some("discord.exe")));
+        assert!(shared.apps.contains("farol.exe"));
+        assert!(shared.programs_muted && shared.microphone);
+
+        // Reabrir parte de novo do que está gravado, não do rascunho descartado.
+        open_exclusion(&mut app, "Só os apps marcados");
+        app.persist(false);
+        pick(&mut app, "Discord", "Spotify");
+        app.persist(false);
+        assert_eq!(shared_selection(&app).mode, AudioMode::Apps);
+        click(&mut app, "Aplicar");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!(shared.mode, AudioMode::SystemExcept);
+        assert_eq!(shared.except.as_deref(), Some("spotify.exe"));
+        assert!(shared.apps.contains("farol.exe"));
+        assert!(shared.programs_muted && shared.microphone);
+        assert_eq!(shared.volume, 140);
+        assert_eq!(shared, app.config.audio);
+        assert!(!has_button(&mut app, "Aplicar"));
+
+        // Trocar o app de fora avisa quem volta à transmissão, e só aplica no clique.
+        pick(&mut app, "Spotify", "Discord");
+        app.persist(false);
+        assert!(shows(&mut app, "Ao aplicar, Spotify volta à transmissão e Discord fica de fora."));
+        assert_eq!(shared_selection(&app).except.as_deref(), Some("spotify.exe"));
+        click(&mut app, "Aplicar");
+        app.persist(false);
+        let shared = shared_selection(&app);
+        assert_eq!(
+            (shared.mode, shared.except.as_deref()),
+            (AudioMode::SystemExcept, Some("discord.exe"))
+        );
+    }
+
+    #[test]
+    fn ux_exclusion_pending_draft_blocks_start_until_cancel() {
+        let pending = "Aplique ou cancele a escolha do app que fica de fora antes de transmitir.";
+        // Antes válido: a edição bloqueia; Cancelar devolve o início.
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        assert!(!is_enabled(&mut app, START));
+        assert!(shows(&mut app, pending));
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(pending));
+        assert!(matches!(app.stream, Stream::Idle));
+        assert!(started().is_empty());
+        click(&mut app, "Cancelar");
+        app.error = None;
+        assert!(is_enabled(&mut app, START));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+
+        // Antes inválido: Cancelar volta ao bloqueio de antes, até uma escolha válida.
+        let required = keep::config::EXCEPT_REQUIRED;
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::SystemExcept;
+        open_exclusion(&mut app, "Tudo, menos um app");
+        assert!(!is_enabled(&mut app, "Aplicar"), "sem alvo");
+        assert!(shows(&mut app, "Escolha qual app fica de fora para aplicar."));
+        assert_eq!(
+            app.apply_exclusion(),
+            Err("Escolha qual app fica de fora para aplicar.".into())
+        );
+        click(&mut app, "Cancelar");
+        assert!(!is_enabled(&mut app, START));
+        assert!(shows(&mut app, required));
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(required));
+        pick(&mut app, "Escolha o app", "Discord");
+        assert_eq!(app.config.audio.except, None, "a lista só abre o rascunho");
+        click(&mut app, "Aplicar");
+        assert_eq!(app.config.audio.except.as_deref(), Some("discord.exe"));
+        app.error = None;
+        assert!(is_enabled(&mut app, START));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn ux_exclusion_target_is_checked_again_when_applying() {
+        let mut app = ready();
+        with_apps(&mut app);
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = Some("discord.exe".to_owned());
+        app.persist(false);
+
+        // O mesmo app já gravado não tem o que aplicar.
+        open_exclusion(&mut app, "Tudo, menos um app");
+        assert!(shows(&mut app, "Discord já fica de fora. Escolha outro app ou cancele."));
+        assert!(!is_enabled(&mut app, "Aplicar"));
+
+        // O app escolhido fechou antes do clique: nada é gravado e pede outra escolha.
+        pick(&mut app, "Discord", "Spotify");
+        assert!(is_enabled(&mut app, "Aplicar"));
+        app.apps.retain(|entry| entry.exe != "spotify.exe");
+        assert_eq!(
+            app.apply_exclusion(),
+            Err("Spotify não está mais na lista. Escolha outro app.".into())
+        );
+        assert!(shows(&mut app, "Spotify não está mais na lista. Escolha outro app."));
+        assert!(!is_enabled(&mut app, "Aplicar"));
+        app.persist(false);
+        assert_eq!(shared_selection(&app).except.as_deref(), Some("discord.exe"));
+
+        // Sem separação por app neste Windows, também não aplica.
+        with_apps(&mut app);
+        app.per_app = false;
+        assert!(app.apply_exclusion().is_err());
+        assert_eq!(app.config.audio.except.as_deref(), Some("discord.exe"));
+    }
+
+    #[test]
+    fn ux_exclusion_escape_closes_the_list_then_the_draft() {
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        pick(&mut app, "Escolha o app", "Discord");
+        click(&mut app, "Discord");
+        assert!(has_button(&mut app, "Spotify"), "a lista abriu");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!has_button(&mut app, "Spotify"), "o primeiro Esc fecha a lista");
+        assert!(has_button(&mut app, "Aplicar"), "o rascunho continua");
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!has_button(&mut app, "Aplicar"));
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+        assert_eq!(app.screen, Screen::Stream);
+    }
+
+    #[test]
+    fn ux_exclusion_draft_is_dropped_on_server_account_screen_and_exit() {
+        // Troca de servidor.
+        let mut app = two_servers();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        click(&mut app, "Servidor A");
+        assert!(app.audio_draft.is_some(), "abrir a lista não troca o servidor");
+        click(&mut app, "Servidor B");
+        assert!(app.audio_draft.is_none());
+        assert!(is_enabled(&mut app, START));
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+
+        // Saída da tela.
+        open_exclusion(&mut app, "Só os apps marcados");
+        click(&mut app, "Configurações");
+        assert!(app.audio_draft.is_none());
+
+        // Troca de conta: sair e a sessão restaurada.
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        assert!(app.log_out());
+        assert!(app.audio_draft.is_none());
+        app.audio_draft = Some(crate::ui::ExclusionDraft::default());
+        app.restore_account();
+        assert!(app.audio_draft.is_none());
+
+        // Encerramento.
+        let mut app = ready();
+        with_apps(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        eframe::App::on_exit(&mut app, None);
+        assert!(app.audio_draft.is_none());
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+    }
+
+    #[test]
+    fn ux_exclusion_stop_works_during_the_edit() {
+        let mut app = ready();
+        with_apps(&mut app);
+        on_air(&mut app);
+        open_exclusion(&mut app, "Só os apps marcados");
+        assert!(has_button(&mut app, "Aplicar"));
+        assert!(is_enabled(&mut app, STOP));
+        from_the_tray(&mut app);
+        assert_eq!(started(), ["stop"]);
+        assert!(matches!(app.stream, Stream::Stopping));
+        assert_eq!(app.config.audio.mode, AudioMode::Apps);
+    }
+
+    #[test]
     fn the_tray_and_the_shortcut_say_why_they_cannot_start() {
         // Ninguém entrou: o aviso do Windows aparece, porque a janela não está à vista.
         let mut app = app_with_recorded_tasks();
@@ -2156,7 +3225,7 @@ mod controls {
         assert_eq!(
             receiver.try_recv().unwrap(),
             Activity {
-                viewers: 0,
+                viewers: Some(0),
                 started: 0,
                 link: Some("https://keep.invalid/s/teste?v=1".to_owned())
             }
@@ -2164,6 +3233,34 @@ mod controls {
         app.config.discord_status = false;
         app.receive(&context);
         assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn ux_presence_on_the_vps_has_no_audience_count() {
+        thread_local! {
+            static ACTIVITIES: RefCell<Option<mpsc::Receiver<Activity>>> = const { RefCell::new(None) };
+        }
+        let mut app = ready();
+        app.system.start_presence = |_| {
+            let (sender, receiver) = mpsc::channel();
+            ACTIVITIES.set(Some(receiver));
+            Presence::inert(sender)
+        };
+        app.config.discord_status = true;
+        app.config.discord_watch_button = true;
+        // A sala da VPS não conta quem assiste: a ausência não vira "ninguém".
+        let mut session = Session::inert(SourceId::Monitor(1), Phase::Live);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        app.stream = Stream::Live(Box::new(session));
+        let context = app.mailbox.context.clone();
+        started();
+        app.receive(&context);
+        let receiver = ACTIVITIES.take().expect("status foi iniciado");
+        let activity = receiver.try_recv().unwrap();
+        assert_eq!(activity.viewers, None);
+        assert_eq!(activity.link.as_deref(), Some("https://keep.invalid/s/teste?v=1"));
+        // Só o aviso no chat que já existia; o status não pede nada à rede.
+        assert_eq!(started(), ["vps-announce"]);
     }
 
     /// Com a janela "Jogo" escolhida e aberta, no estado dado.
@@ -2263,14 +3360,15 @@ mod controls {
             assert!(groups.contains(&expected), "{expected:?} em {groups:?}");
         }
         click(&mut app, "Original");
-        assert!(shows(&mut app, "Qualidade: Original · 60 fps · até 8 Mbps"));
+        assert!(shows(&mut app, "Qualidade: Original · 60 fps · até 11 Mbps"));
 
         click(&mut app, "Configurações");
         let groups = radio_groups(&mut app);
         let sizes = keep::config::UI_SCALES.map(|scale| format!("{scale}%"));
         let sizes: Vec<&str> = sizes.iter().map(String::as_str).collect();
-        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups.len(), 3, "{groups:?}");
         for expected in [
+            group("Som do microfone", &["Pixel", "Voz", "Sem som"]),
             group("Tamanho da interface", &sizes),
             group("Captura do monitor", &["Automático", "Padrão", "Compatibilidade"]),
         ] {
@@ -3723,6 +4821,27 @@ mod controls {
                 if sounds { &[Sound::Opened, Sound::Closed, Sound::Failed] } else { &[] };
             assert_eq!(played(), expected);
         }
+    }
+
+    #[test]
+    fn caramelo_social_switch_is_accessible_in_settings() {
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        let switch = switch_position(&mut app, "Som de entrada de espectadores");
+        click_at(&mut app, switch);
+        assert!(!app.config.join_sound);
+        assert!(app.config.sounds);
+    }
+
+    #[test]
+    fn caramelo_subordinate_controls_ignore_clicks_while_sounds_are_off() {
+        let mut app = ready();
+        app.screen = Screen::Settings;
+        app.config.sounds = false;
+        let switch = switch_position(&mut app, "Som de entrada de espectadores");
+        click_at(&mut app, switch);
+        assert!(app.config.join_sound, "desabilitado não muda");
+        assert!(!app.config.sounds);
     }
 
     #[test]

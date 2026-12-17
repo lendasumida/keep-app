@@ -338,6 +338,32 @@ pub(super) fn is_enabled(app: &mut KeepApp, label: &str) -> bool {
     !node.is_disabled()
 }
 
+/// Se a única chave liga e desliga chamada `label` aceita cliques.
+pub(super) fn switch_enabled(app: &mut KeepApp, label: &str) -> bool {
+    let nodes = nodes(app);
+    let found: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.role() == accesskit::Role::CheckBox && node.label() == Some(label))
+        .collect();
+    let [node] = found.as_slice() else {
+        panic!("esperava uma chave “{label}”, há {}", found.len());
+    };
+    !node.is_disabled()
+}
+
+/// Se a única chave chamada `label` está ligada.
+pub(super) fn switch_on(app: &mut KeepApp, label: &str) -> bool {
+    let nodes = nodes(app);
+    let found: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.role() == accesskit::Role::CheckBox && node.label() == Some(label))
+        .collect();
+    let [node] = found.as_slice() else {
+        panic!("esperava uma chave “{label}”, há {}", found.len());
+    };
+    node.toggled() == Some(accesskit::Toggled::True)
+}
+
 /// Onde está o único campo desse tipo.
 fn field(app: &mut KeepApp, role: accesskit::Role) -> egui::Pos2 {
     position_of(app, "campo de texto", |node| node.role() == role)

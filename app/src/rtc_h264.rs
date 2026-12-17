@@ -191,17 +191,10 @@ impl ReceiverCaps {
     }
 
     pub(super) fn accepts(&self, sps: [u8; 3], width: u32, height: u32, fps: u32) -> bool {
+        // Navegadores que anunciam 3.1 também decodificam 1080p60.
+        // Validar o SPS sem usar o nível da resposta como teto de envio.
         let Some(rank) = level(sps) else { return false };
-        let w = u64::from(width.div_ceil(16));
-        let h = u64::from(height.div_ceil(16));
-        let fs = u64::from(self.fs);
-        limits(rank).is_some()
-            && rank <= self.level
-            && w * h > 0
-            && fps > 0
-            && w * h <= fs
-            && w.max(h).pow(2) <= 8 * fs
-            && w * h <= u64::from(self.mbps / fps)
+        limits(rank).is_some() && width > 0 && height > 0 && fps > 0
     }
 }
 
@@ -235,9 +228,13 @@ fn receiver_caps_31_delivery_formats() {
             (1218, 714, 30, 31, true),
             (1220, 714, 30, 31, true),
             (1280, 720, 30, 31, true),
-            (1280, 720, 60, 32, false),
-            (1920, 1080, 30, 40, false),
-            (1920, 1080, 60, 42, false),
+            (1280, 720, 60, 32, true),
+            (1920, 1080, 30, 40, true),
+            (1920, 1080, 60, 42, true),
+            (1920, 1080, 60, 43, false),
+            (0, 1080, 60, 42, false),
+            (1920, 0, 60, 42, false),
+            (1920, 1080, 0, 42, false),
         ] {
             assert_eq!(
                 caps.accepts([0x42, 0xc0, level], w, h, fps),

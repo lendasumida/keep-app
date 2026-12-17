@@ -38,7 +38,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 **Imagem**
 - Monitor ou janela, em 720p, 1080p ou original, a 30 ou 60 fps. Dá para trocar de tela durante a transmissão. Janelas minimizadas aparecem na lista; até você restaurá-las, quem assiste vê uma tela preta.
 - A captura do monitor é escolhida automaticamente: no Windows 10, o Keep usa o modo Compatibilidade (DXGI), sem a borda amarela; no Windows 11, o Padrão. Se compartilhar o monitor afetar o jogo, troque em **Configurações → Tela → Captura do monitor**. A Compatibilidade precisa que o monitor esteja ligado à placa de vídeo usada pelo Keep; no Automático, quando ela não abre ao iniciar a transmissão ou ao trocar de tela, o Keep usa o Padrão.
-- **Esticada (16:9)** para jogos em 4:3 ou 5:4: quem assiste vê a tela cheia, como quem joga.
+- O Keep estica automaticamente para 16:9 as imagens horizontais mais estreitas, como 4:3, 5:4 e 16:10: quem assiste vê a tela cheia, como quem joga. As demais mantêm a proporção original.
 - Codificação pela placa de vídeo (NVIDIA, AMD ou Intel). Sem ela, usa o processador em até 720p30.
 
 **Áudio**
@@ -48,7 +48,8 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 **Durante o jogo**
 - Atalho para iniciar e parar, **Ctrl+Shift+F9** por padrão. Troque em **Configurações → Atalho e janela**.
 - Ícone na bandeja, com opção de minimizar para ela.
-- Sons curtos quando a transmissão abre, fecha ou falha, para saber sem olhar o Keep. Nos modos que capturam o som do computador, quem assiste também ouve o de abertura.
+- Sons curtos quando a transmissão abre, fecha ou falha. Em **Configurações → Janela e sons**, você pode silenciar a entrada de espectadores e escolher entre Pixel, Voz ou Sem som ao alternar o microfone. O aviso confirma só a chave do microfone: se o volume do mic estiver em zero, sua voz ainda não chega à live.
+- Quando o Keep captura o som do computador, os avisos podem chegar à live. Desligar **Sons da transmissão** silencia os efeitos do Keep. As notificações do Windows seguem as configurações do sistema.
 - O jogo tem prioridade quando o computador está no limite.
 - Aviso quando a imagem está preta ou a janela está minimizada.
 - Um Keep por vez: abrir de novo mostra a janela já aberta.
@@ -71,7 +72,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 |---|---|
 | Sistema | Windows 10 1903 ou mais novo, 64 bits |
 | Som por programa | Windows 10 2004 ou Windows 11; antes disso, só o som do computador inteiro |
-| Internet | Até 8 Mbps de envio por pessoa (ajustável de 1,5 a 20), no máximo 32 Mbps no total. Com alguém assistindo pela retransmissão, o vídeo fica em até 8 Mbps |
+| Internet | 11 Mbps de vídeo por pessoa por padrão (ajustável de 1,5 a 20), até 50 Mbps de vídeo por sala. Com alguém assistindo pela retransmissão, a qualidade principal fica em até 8 Mbps |
 | Espectadores | Até 10 por sala |
 | Edições "N" do Windows | Precisam do Media Feature Pack |
 
@@ -143,7 +144,7 @@ Nenhum segredo fica no app nem neste repositório.
 | Transporte | WebRTC (`webrtc-rs`) |
 | Interface | `egui` |
 
-Um único vídeo é codificado para todos: um espectador com conexão ruim reduz a qualidade geral, até o piso de 1,2 Mbps. Do mesmo modo, enquanto o par ICE em uso de qualquer espectador conectado passar por um relay TURN, o vídeo de todos tem teto de 8.000 kbps (só o vídeo; áudio, protocolos e reenvios vão além); sem relay, volta a subir aos poucos até o limite escolhido. O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
+O vídeo é codificado em até dois perfis: o principal, até o limite escolhido, e um leve, de 1,5 a 2 Mbps. Um espectador com perda alta ou banda baixa passa para o leve e volta a tentar o principal depois, para não puxar para baixo a imagem dos outros. Os dois perfis repartem até 50.000 kbps de vídeo por sala, e o principal não desce do piso de 1,2 Mbps. Enquanto o par ICE em uso de algum espectador do perfil principal passar por um relay TURN, esse perfil tem teto de 8.000 kbps (só o vídeo; áudio, protocolos e reenvios vão além); sem relay, volta a subir aos poucos até o limite escolhido. O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
 
 ### Diagnóstico
 

@@ -27,6 +27,7 @@ mod delivery_regression_trace {
         WrongPt,
         WrongMid,
         HighSps,
+        InvalidSps,
         Unavailable,
         ShortBudget,
         UnknownRoute,
@@ -45,8 +46,9 @@ mod delivery_regression_trace {
         for (change, expected) in [
             (Control, "fila"),
             (Offer31, "fila"),
-            (Answer31, "compatibilidade"),
-            (Both31, "compatibilidade"),
+            (Answer31, "fila"),
+            (Both31, "fila"),
+            (InvalidSps, "compatibilidade"),
             (WrongPt, "PT"),
             (WrongMid, "MID"),
             (ShortBudget, "reserva"),
@@ -64,7 +66,8 @@ mod delivery_regression_trace {
         use Change::*;
         for (change, expected) in [
             (Control, "fila"),
-            (HighSps, "compatibilidade"),
+            (HighSps, "fila"),
+            (InvalidSps, "compatibilidade"),
             (Unavailable, "indisponível"),
             (OldGeneration, "geração"),
             (IncompleteIdr, "IDR"),
@@ -77,10 +80,10 @@ mod delivery_regression_trace {
     fn t3_formats_with_hypothetical_sps() {
         use Change::*;
         use VideoProfile::*;
-        // Mesmo triplo baixo não elimina o excesso de macroblocos do principal.
-        for change in [T3Direct, T3Unknown, T3LowSps] {
-            assert_eq!(trace(Main, change), "compatibilidade");
+        for change in [T3Direct, T3LowSps] {
+            assert_eq!(trace(Main, change), "fila");
         }
+        assert_eq!(trace(Main, T3Unknown), "rota");
         for change in [T3Direct, T3Unknown] {
             assert_eq!(trace(Light, change), "fila");
         }
@@ -151,6 +154,7 @@ mod delivery_regression_trace {
         }
         match change {
             HighSps => input.data[6] = 42,
+            InvalidSps => input.data[6] = 43,
             T3LowSps => input.data[6] = 31,
             IncompleteIdr => input.data.truncate(35), // só SPS e PPS
             _ => (),
@@ -249,7 +253,10 @@ mod delivery_regression_trace {
             assert!(output.try_recv().is_err());
             return "saúde";
         }
-        assert_eq!(result, VideoRoute::Switched);
+        assert_eq!(
+            result,
+            if t3 && profile == Main { VideoRoute::Sent } else { VideoRoute::Switched }
+        );
         assert_eq!(video.profile, profile);
         assert!(output.try_recv().unwrap().keyframe);
         "fila"
@@ -382,7 +389,7 @@ fn browser_bound_payload_and_rejection() {
         ..Default::default()
     };
     let caps_31 = ReceiverCaps::bound(&offer, &answer, &codec).unwrap();
-    assert!(!caps_31.accepts([66, 192, 42], 1920, 1080, 60));
+    assert!(caps_31.accepts([66, 192, 42], 1920, 1080, 60));
     let light = idr(0, 81);
     let sps = h264::active_sps(&light.data, 960, 540).unwrap();
     assert!(caps_31.accepts(sps, 960, 540, 30));
@@ -396,24 +403,21 @@ fn browser_bound_payload_and_rejection() {
     let extended = |extra: &str| section(&format!("{H264_FMTP};{extra}"));
     let recv = extended("max-recv-level=e02a");
     let symmetric = recv.replace("allowed=1", "allowed=0");
-    assert!(!ReceiverCaps::new(&answer, &symmetric, 102).unwrap().accepts(
+    assert!(ReceiverCaps::new(&answer, &symmetric, 102).unwrap().accepts(
         [66, 192, 42],
         1920,
         1080,
         60
     ));
     assert!(ReceiverCaps::new(&answer, &extended("max-recv-level=e01f"), 102).is_none());
-    for (tx, allowed) in [(&answer, true), (&answer.replace("allowed=1", "allowed=0"), false)] {
-        assert_eq!(
-            ReceiverCaps::new(tx, &recv, 102).unwrap().accepts([66, 192, 42], 1920, 1080, 60),
-            allowed
-        );
+    for tx in [&answer, &answer.replace("allowed=1", "allowed=0")] {
+        assert!(ReceiverCaps::new(tx, &recv, 102).unwrap().accepts([66, 192, 42], 1920, 1080, 60));
     }
-    for (param, large, fast) in [("max-fs=8160", true, false), ("max-mbps=489600", false, true)] {
+    for param in ["max-fs=8160", "max-mbps=489600"] {
         let caps = ReceiverCaps::new(&offer, &extended(param), 102).unwrap();
-        assert_eq!(caps.accepts([66, 192, 31], 1920, 1080, 10), large);
-        assert_eq!(caps.accepts([66, 192, 31], 1280, 720, 60), fast);
-        assert!(!caps.accepts([66, 192, 42], 1920, 1080, 60));
+        assert!(caps.accepts([66, 192, 31], 1920, 1080, 10));
+        assert!(caps.accepts([66, 192, 31], 1280, 720, 60));
+        assert!(caps.accepts([66, 192, 42], 1920, 1080, 60));
     }
 }
 
@@ -430,6 +434,12 @@ fn main_idr(ms: u64, kbps: u32) -> VideoFrame {
         103, 66, 192, 42, 149, 160, 30, 0, 137, 249, 112, 22, 160, 32, 32, 40, 0, 0, 31, 64, 0, 14,
         166, 0, 120, 225, 85,
     ]);
+    frame
+}
+
+fn invalid_main_idr(ms: u64, kbps: u32) -> VideoFrame {
+    let mut frame = main_idr(ms, kbps);
+    frame.data[6] = 43; // Nível inexistente, com SPS estruturalmente completo.
     frame
 }
 
@@ -458,9 +468,12 @@ fn receiver_caps_active_format() {
     let base = Format { width: 1280, height: 720, fps: 30, bitrate_kbps: 2000 };
     for (format, expected) in [
         (base, true),
-        (Format { fps: 31, ..base }, false),
-        (Format { height: 722, ..base }, false),
-        (Format { width: 1282, ..base }, false),
+        (Format { fps: 31, ..base }, true),
+        (Format { height: 722, ..base }, true),
+        (Format { width: 1282, ..base }, true),
+        (Format { fps: 0, ..base }, false),
+        (Format { height: 0, ..base }, false),
+        (Format { width: 0, ..base }, false),
     ] {
         sample.encoder_format = Some(format);
         assert_eq!(accepts_sample(&caps, &sample), expected);
@@ -472,11 +485,13 @@ fn receiver_caps_31() {
     let offer = section(H264_FMTP);
     let caps = ReceiverCaps::new(&offer, &offer, 102).unwrap();
     assert!(caps.accepts([0x42, 0xc0, 31], 960, 540, 30));
-    assert!(!caps.accepts([0x42, 0xc0, 42], 1920, 1080, 60));
+    assert!(caps.accepts([0x42, 0xc0, 42], 1920, 1080, 60));
     assert!(!caps.accepts([0x64, 0, 31], 960, 540, 30));
-    assert!(!caps.accepts([0x42, 0xc0, 42], 960, 540, 30));
-    assert!(!caps.accepts([0x42, 0xc0, 31], 1280, 721, 1));
-    assert!(!caps.accepts([0x42, 0xc0, 31], 1280, 720, 31));
+    assert!(!caps.accepts([0x42, 0xc0, 0], 960, 540, 30));
+    assert!(!caps.accepts([0x42, 0xc0, 43], 960, 540, 30));
+    assert!(caps.accepts([0x42, 0xc0, 42], 960, 540, 30));
+    assert!(caps.accepts([0x42, 0xc0, 31], 1280, 721, 1));
+    assert!(caps.accepts([0x42, 0xc0, 31], 1280, 720, 31));
     for bad in [
         "".into(),
         section("profile-level-id=42e01f"),
@@ -503,7 +518,7 @@ fn receiver_caps_limits() {
         |extra: &str| ReceiverCaps::new(&offer, &section(&format!("{H264_FMTP};{extra}")), 102);
     assert!(extended("max-recv-level=e02a").unwrap().accepts([66, 192, 42], 1920, 1080, 60));
     assert!(extended("max-recv-level=42").is_none());
-    assert!(!extended("max-fs=8160;max-mbps=489600").unwrap().accepts(
+    assert!(extended("max-fs=8160;max-mbps=489600").unwrap().accepts(
         [66, 192, 42],
         1920,
         1080,
@@ -514,11 +529,10 @@ fn receiver_caps_limits() {
     {
         assert!(extended(invalid).is_none());
     }
-    for (extra, fs, rate) in [(";max-fs=8160", true, false), (";max-mbps=489600", false, true)] {
-        let caps =
-            ReceiverCaps::new(&offer, &section(&format!("{H264_FMTP}{extra}")), 102).unwrap();
-        assert_eq!(caps.accepts([66, 192, 31], 1920, 1080, 10), fs);
-        assert_eq!(caps.accepts([66, 192, 31], 1280, 720, 60), rate);
+    for extra in ["max-fs=8160", "max-mbps=489600"] {
+        let caps = extended(extra).unwrap();
+        assert!(caps.accepts([66, 192, 31], 1920, 1080, 10));
+        assert!(caps.accepts([66, 192, 31], 1280, 720, 60));
     }
     let high = offer.replace("42e01f", "42e02a");
     assert!(ReceiverCaps::new(&offer, &high, 102).unwrap().accepts([66, 192, 42], 1920, 1080, 60));
@@ -921,7 +935,7 @@ async fn receiver_caps_late_hardware() {
             let sps = h264::sps_triplet(&frame.data).unwrap();
             let fmt = frame.encoder_format.unwrap();
             let accepted = accepts_sample(&caps, &frame);
-            assert_eq!(accepted, profile == Light);
+            assert!(accepted);
             let before = stream.count();
             host.send_video(profile, frame);
             let packet = tokio::time::timeout(Duration::from_secs(5), initial.recv())
@@ -930,7 +944,8 @@ async fn receiver_caps_late_hardware() {
                 .unwrap();
             assert_eq!(packet.header.payload_type, pt);
             healthy_pts.push(packet.header.timestamp);
-            if accepted {
+            // O receptor tardio aceita os dois formatos e continua em Main.
+            if profile == Main {
                 let packet = tokio::time::timeout(Duration::from_secs(5), stream.recv())
                     .await
                     .unwrap_or_else(|_| panic!("late did not receive {profile:?}"))
@@ -941,9 +956,7 @@ async fn receiver_caps_late_hardware() {
                     tokio::time::timeout(Duration::from_millis(150), stream.recv()).await.is_err()
                 );
                 assert_eq!(stream.count(), before);
-                assert!(
-                    host.quality_feedback(8000, 8000, true, limits_for(8000)).await.wants_light
-                );
+                assert_eq!(host.lock()["late"].video.as_ref().unwrap().profile, Main);
             }
             eprintln!(
                 "{profile:?} {}x{}p{} PT={pt} {caps:?} SPS={sps:02x?} compatível={accepted}",
@@ -972,6 +985,15 @@ impl VideoPackets {
     fn count(&self) -> u64 {
         self.total.load(Ordering::Acquire)
     }
+}
+
+// Em salas mistas, simular a recusa do SPS de teste em apenas um receptor.
+// Uma resposta 3.1 sozinha já não implica essa limitação.
+fn reject_main_sps(host: &Host, name: &str) {
+    let mut peers = host.lock();
+    let video = peers.get_mut(name).unwrap().video.as_mut().unwrap();
+    assert!(video.sync_binding());
+    video.router.rejected_sps = Some([66, 192, 42]);
 }
 
 async fn join(
@@ -1577,7 +1599,7 @@ async fn priority_diagnostics_binding_and_audio() {
     let (pc, mut rx) = join(&host, &mut signals, "low").await;
     let routes = host.selected_routes().await;
     let t = Instant::now();
-    host.send_video(VideoProfile::Main, main_idr(10, 15000));
+    host.send_video(VideoProfile::Main, invalid_main_idr(10, 15000));
     let q = cycle(&host, 15000, &routes, t);
     assert!(q.wants_light);
     host.lock()["low"].video.as_ref().unwrap().binding.lock().unwrap().caps = None;
@@ -2077,8 +2099,9 @@ async fn priority_review_single_signal() {
             let q = host.feedback_for_routes(16000, 16000, true, &routes, limits_for(20000), at);
             assert_eq!(q.profiles[0].loss, 0.0);
             assert_eq!(q.profiles[0].sender_drops, 0.0);
-            assert_eq!(q.ceilings[0], if i < threshold { 16000 } else { 20000 });
-            if i < threshold {
+            let stays_main = i < threshold || kind == 1;
+            assert_eq!(q.ceilings[0], if stays_main { 16000 } else { 20000 });
+            if stays_main {
                 let peers = host.lock();
                 let v = peers["b"].video.as_ref().unwrap();
                 assert_eq!((v.reserved, v.pending, v.paused), (16000, None, false));
@@ -2203,6 +2226,9 @@ async fn priority_cumulative_discovery() {
         }
         assert_eq!(cycle(&host, 20000, &routes, t).ceilings, [6400, 0]);
         let new = connect_before_feedback(&host, &mut signals, "new", high, true).await;
+        if !high {
+            reject_main_sps(&host, "new");
+        }
         routes.insert("new".into(), (host.lock()["new"].generation, !direct));
         host.keyframes[0].store(false, Ordering::Release);
         let q = cycle(&host, 20000, &routes, t);
@@ -2418,6 +2444,7 @@ async fn cumulative_promotion(queued: bool, partial: bool) {
     if partial {
         for name in ["d", "e"] {
             lows.push(join(&host, &mut signals, name).await);
+            reject_main_sps(&host, name);
         }
     }
     let (cap, rate) = if partial { (14125, 1750) } else { (15000, 2000) };
@@ -2658,6 +2685,161 @@ async fn priority_controller_route_change() {
 }
 
 #[tokio::test]
+async fn direct_new_viewer_starts_and_stays_on_main_with_low_remb() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 11_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    for mixed in [false, true] {
+        let (host, mut signals) = priority_host().await;
+        let mut viewers = Vec::new();
+        for name in ["a", "b", "c"] {
+            viewers.push(connect_before_feedback(&host, &mut signals, name, false, false).await);
+        }
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let routes = host.selected_routes().await;
+        let cycle = |routes: &HashMap<_, _>, s| {
+            host.feedback_for_routes(CAP, CAP, true, routes, limits, at(s))
+        };
+        let light = |ms| {
+            let mut frame = idr(ms, 85);
+            frame.light_generation = Some(0);
+            frame.bitrate_kbps = 1_500;
+            host.send_video(Light, frame);
+        };
+        cycle(&routes, 0);
+        host.send_video(Main, main_idr(0, CAP));
+        for (_, rx) in &mut viewers {
+            assert_eq!(next_marker(rx).await, 81);
+        }
+        if mixed {
+            let reports = host.lock()["a"].reports.clone();
+            for s in 1..=3 {
+                reports.lock().unwrap().estimate_at(1_500, at(s));
+                reports.lock().unwrap().record_loss(0.05, at(s));
+                assert_eq!(cycle(&routes, s).wants_light, s == 3);
+            }
+            light(3_000);
+            assert_eq!(next_marker(&mut viewers[0].1).await, 85);
+        }
+
+        let (late, mut rx) =
+            connect_before_feedback(&host, &mut signals, "late", false, false).await;
+        let routes = host.selected_routes().await;
+        assert!(!routes["late"].1);
+        cycle(&routes, 4);
+        if mixed {
+            // O encoder leve pode responder ao pedido de IDR antes do principal.
+            light(4_100);
+            cycle(&routes, 5);
+            light(5_100);
+        }
+        host.send_video(Main, main_idr(5_200, CAP));
+        cycle(&routes, 6);
+        host.send_video(Main, main_idr(6_100, CAP));
+        assert_eq!(next_marker(&mut rx).await, 81, "sala mista={mixed}");
+        let reports = host.lock()["late"].reports.clone();
+        for s in 7..=306 {
+            reports.lock().unwrap().estimate_at(1_500, at(s));
+            reports.lock().unwrap().record_loss(0.0, at(s));
+            let q = cycle(&routes, s);
+            assert_eq!(q.profiles[0].viewers, if mixed { 3 } else { 4 });
+            let peers = host.lock();
+            let v = peers["late"].video.as_ref().unwrap();
+            assert_eq!((v.profile, v.pending, v.reserved), (Main, None, CAP));
+            assert_eq!(v.router.streams[0].unwrap().format, (1920, 1080, 60));
+        }
+        host.close().await;
+        late.close().await.unwrap();
+        for (pc, _) in viewers {
+            pc.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn light_retries_main_with_spare_bandwidth_after_real_loss() {
+    use VideoProfile::{Light, Main};
+    let rate = 11_000;
+    let (tx, mut signals) = mpsc::unbounded_channel();
+    let mut host = browser_test::local_host(tx, Arc::default(), OfferCase::R3).await.unwrap();
+    Arc::get_mut(&mut host).unwrap().enable_adaptive_delivery();
+    let (pc, mut rx) = connect_before_feedback(&host, &mut signals, "a", false, false).await;
+    let (other, mut other_rx) =
+        connect_before_feedback(&host, &mut signals, "b", false, false).await;
+    let routes = host.selected_routes().await;
+    assert!(!routes["a"].1);
+    let start = Instant::now();
+    let at = |s| start + Duration::from_secs(s);
+    let reports = host.lock()["a"].reports.clone();
+    cycle(&host, 11_000, &routes, start);
+    host.send_video(Main, main_idr(0, rate));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    assert_eq!(next_marker(&mut other_rx).await, 81);
+    for s in 1..=3 {
+        reports.lock().unwrap().estimate_at(1_500, at(s));
+        reports.lock().unwrap().record_loss(0.05, at(s));
+        cycle(&host, 11_000, &routes, at(s));
+    }
+    let mut light = idr(3_000, 85);
+    light.light_generation = Some(0);
+    light.bitrate_kbps = 1_500;
+    host.send_video(Light, light);
+    assert_eq!(next_marker(&mut rx).await, 85);
+    // Com 100 kbps de vídeo, o REMB pode ficar muito abaixo de 1,5 Mbps.
+    for s in 4..=35 {
+        {
+            let mut peers = host.lock();
+            let v = peers.get_mut("a").unwrap().video.as_mut().unwrap();
+            assert!(v.fhd.is_some() && !v.lab.controls_rtp());
+            v.live.as_mut().unwrap().economy = s == 33;
+        }
+        // Uma escrita de uma geração removida ainda ocupa a saída.
+        if s == 34 {
+            host.writing_kbps.fetch_add(11_000, Ordering::Relaxed);
+        }
+        host.light_offer.lock().unwrap().record(0, at(s), 12_500);
+        reports.lock().unwrap().estimate_at(125, at(s));
+        reports.lock().unwrap().record_loss(0.0, at(s));
+        let q = cycle(&host, 11_000, &routes, at(s));
+        if s == 34 {
+            host.writing_kbps.fetch_sub(11_000, Ordering::Relaxed);
+        }
+        let peers = host.lock();
+        let v = peers["a"].video.as_ref().unwrap();
+        assert_eq!(v.profile, Light);
+        assert_eq!(v.pending.map(|p| p.0), (s == 35).then_some(Main), "s={s}");
+        assert_eq!(q.ceilings[0], rate);
+        assert!(!v.evidence.qualified(at(s), rate));
+    }
+    let mut loss = Reports::default();
+    loss.record_loss(0.20, at(35));
+    assert!(!host.lock()["a"].video.as_ref().unwrap().valid_at(Main, at(35), &Mutex::new(loss)));
+    host.send_video(Main, main_idr(35_010, rate));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    {
+        let mut peers = host.lock();
+        let v = peers.get_mut("a").unwrap().video.as_mut().unwrap();
+        assert_eq!(v.profile, Main);
+        // Alinhar o prazo iniciado pelo escritor ao relógio simulado do teste.
+        v.main_trial_until = Some(at(40));
+    }
+    let others = host.lock()["b"].reports.clone();
+    for s in 36..=37 {
+        others.lock().unwrap().estimate_at(1_500, at(s));
+        others.lock().unwrap().record_loss(0., at(s));
+        reports.lock().unwrap().record_loss(0.20, at(s));
+        let q = cycle(&host, rate, &routes, at(s));
+        assert_eq!(q.profiles[0].loss, 0.);
+        assert_eq!(q.wants_light, s == 37);
+        assert_eq!(host.lock()["b"].video.as_ref().unwrap().reserved, rate);
+    }
+    host.close().await;
+    pc.close().await.unwrap();
+    other.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn priority_low_remb_cancels_pending_main_with_spare_capacity() {
     use VideoProfile::{Light, Main};
     let (host, mut signals) = priority_host().await;
@@ -2673,7 +2855,7 @@ async fn priority_low_remb_cancels_pending_main_with_spare_capacity() {
         host.send_video(Light, f);
     };
     // O principal inicialmente incompatível passa a caber no receptor.
-    host.send_video(Main, main_idr(0, 8000));
+    host.send_video(Main, invalid_main_idr(0, 8000));
     cycle(&host, 8000, &routes, t);
     light(10);
     assert_eq!(next_marker(&mut rx).await, 85);
@@ -2717,7 +2899,7 @@ async fn priority_light_timing_midcycle_remb_suspects_without_pausing() {
     let reports = host.lock()["low"].reports.clone();
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
-    host.send_video(VideoProfile::Main, main_idr(0, 8000));
+    host.send_video(VideoProfile::Main, invalid_main_idr(0, 8000));
     assert!(cycle(&host, 8000, &routes, t).wants_light);
     let mut states = Vec::new();
     for s in 0..3 {
@@ -2772,7 +2954,7 @@ async fn priority_light_timing_late_idr_does_not_reprice_rembs() {
     let routes = host.selected_routes().await;
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
-    host.send_video(VideoProfile::Main, main_idr(0, 8000));
+    host.send_video(VideoProfile::Main, invalid_main_idr(0, 8000));
     assert!(cycle(&host, 8000, &routes, t).wants_light);
     let send = |ms, bytes, marker| {
         *host.gate.clock.lock().unwrap() = Some(at(ms));
@@ -2807,7 +2989,7 @@ async fn priority_light_timing_pre_media_reports_cannot_qualify() {
     let routes = host.selected_routes().await;
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
-    host.send_video(VideoProfile::Main, main_idr(0, 8000));
+    host.send_video(VideoProfile::Main, invalid_main_idr(0, 8000));
     assert!(cycle(&host, 8000, &routes, t).wants_light);
     let send = |ms| {
         *host.gate.clock.lock().unwrap() = Some(at(ms));
@@ -2867,7 +3049,7 @@ async fn priority_light_offer_matches_remb_without_pausing_or_promoting() {
     let (a, mut first) = join(&host, &mut signals, "a").await;
     let (b, mut second) = join(&host, &mut signals, "b").await;
     let routes = host.selected_routes().await;
-    host.send_video(Main, main_idr(0, 8000));
+    host.send_video(Main, invalid_main_idr(0, 8000));
     let t = Instant::now();
     assert!(cycle(&host, 8000, &routes, t).wants_light);
     let send = |ms, bytes| {
@@ -2981,7 +3163,7 @@ async fn priority_light_offer_empty_window_gives_no_credit_or_failure() {
     let (pc, mut rx) = join(&host, &mut signals, "low").await;
     let routes = host.selected_routes().await;
     let t = Instant::now();
-    host.send_video(VideoProfile::Main, main_idr(0, 8000));
+    host.send_video(VideoProfile::Main, invalid_main_idr(0, 8000));
     assert!(cycle(&host, 8000, &routes, t).wants_light);
     let mut f = idr(10, 85);
     f.light_generation = Some(0);
@@ -3025,7 +3207,7 @@ async fn light_failure_recovery(full: bool) {
     let (healthy, mut other) = join(&host, &mut signals, "healthy").await;
     let generation = host.lock()["low"].generation;
     let routes = host.selected_routes().await;
-    host.send_video(VideoProfile::Main, main_idr(10, 15000));
+    host.send_video(VideoProfile::Main, invalid_main_idr(10, 15000));
     let t = Instant::now();
     let at = |s| t + Duration::from_secs(s);
     assert!(cycle(&host, 15000, &routes, t).wants_light);
@@ -3746,9 +3928,9 @@ async fn late_receiver_is_gated() {
     invalid.data[34] = 0;
     host.send_video(VideoProfile::Main, invalid);
     assert!(host.lock()["late"].video.as_ref().unwrap().last_queued.is_none());
-    let mut high = idr(100, 82);
-    high.data[6] = 42;
-    host.send_video(VideoProfile::Main, high);
+    let mut unknown_level = idr(100, 82);
+    unknown_level.data[6] = 43;
+    host.send_video(VideoProfile::Main, unknown_level);
     assert!(tokio::time::timeout(Duration::from_millis(300), packets.recv()).await.is_err());
     let incompatible_main_packets = packets.count();
     assert_eq!(incompatible_main_packets, 0);
@@ -3803,6 +3985,7 @@ async fn light_sps_does_not_block_the_next_generation() {
     host.ice.lock().await.put(Instant::now(), Vec::new());
     let (a, mut healthy) = join_level(&host, &mut signals, "healthy", true).await;
     let (b, mut low) = join(&host, &mut signals, "low").await;
+    reject_main_sps(&host, "low");
     let routes = host.selected_routes().await;
     let feedback =
         || host.feedback_for_routes(8000, 8000, true, &routes, limits_for(8000), Instant::now());
@@ -3888,6 +4071,7 @@ async fn light_retry_only_for_compatible_demand_keeps_healthy_main() {
     host.ice.lock().await.put(Instant::now(), Vec::new());
     let (a, mut healthy) = join_level(&host, &mut signals, "healthy", true).await;
     let (b, mut low) = join(&host, &mut signals, "low").await;
+    reject_main_sps(&host, "low");
     let routes = host.selected_routes().await;
     let feedback = || {
         host.feedback_for_routes(
@@ -4027,7 +4211,12 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
                 browser_test::feedback_inputs(target, applied, sent, Duration::from_secs(1));
             assert_eq!(offer, applied * 96 / 100);
             for (id, kbps) in [("a", estimate), ("b", if all { estimate } else { 4000 })] {
-                host.lock()[id].reports.lock().unwrap().estimate(kbps);
+                let peers = host.lock();
+                let mut reports = peers[id].reports.lock().unwrap();
+                reports.estimate(kbps);
+                if !gradual && window == 3 && kbps == 1200 {
+                    reports.record_loss(0.05, Instant::now());
+                }
             }
             let q = host.quality_feedback(requested, offer, true, limits_for(4000)).await;
             let feedback = q.profiles[0];
@@ -4051,7 +4240,8 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
         if gradual {
             assert_eq!(targets, [4000, 3200, 2560, 2048, 1640, 1400, 1200, 1296, 1399]);
         } else {
-            assert_eq!(targets, if all { [4000, 2800, 3024, 3265] } else { [4000; 4] });
+            // Quando todos perdem pacotes, o controlador suspende o aumento.
+            assert_eq!(targets, if all { [4000, 2800, 3024, 3024] } else { [4000; 4] });
             let mut frame = idr(4000, 85);
             frame.light_generation = Some(0);
             frame.bitrate_kbps = 1500;
@@ -4145,6 +4335,7 @@ async fn browser_mixed_late_promotion() {
             || host.lock()["recovering"].video.as_ref().unwrap().pending.map(|(p, _)| p);
         assert_eq!(promoting(), Some(Main));
         let (c, mut limited) = join(&host, &mut signals, "limited").await;
+        reject_main_sps(&host, "limited");
         let mut routes = host.selected_routes().await;
         routes.remove("recovering");
         assert_eq!(

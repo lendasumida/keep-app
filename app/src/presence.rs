@@ -29,7 +29,9 @@ const REPOSITORY: Option<&str> = option_env!("KEEP_GITHUB_REPOSITORY");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Activity {
-    pub viewers: usize,
+    /// Quantos assistem; `None` quando a sala não conta (como a da VPS): o status não diz
+    /// um número.
+    pub viewers: Option<usize>,
     /// Início da transmissão, em segundos desde 1970.
     pub started: u64,
     /// Link do botão "Assistir"; sem ele não há botão.
@@ -142,17 +144,19 @@ fn connect(client_id: &str) -> Result<Connection<File>> {
 }
 
 fn payload(activity: &Activity, image: Option<&str>) -> Value {
-    let state = match activity.viewers {
-        0 => "Ninguém assistindo".to_owned(),
-        1 => "1 pessoa assistindo".to_owned(),
-        n => format!("{n} pessoas assistindo"),
-    };
     let mut payload = json!({
         "details": "Transmitindo a tela",
-        "state": state,
         "timestamps": { "start": activity.started },
         "instance": false,
     });
+    // Zero só quando foi medido; sem contagem, o status fica sem a linha de quem assiste.
+    if let Some(viewers) = activity.viewers {
+        payload["state"] = json!(match viewers {
+            0 => "Ninguém assistindo".to_owned(),
+            1 => "1 pessoa assistindo".to_owned(),
+            n => format!("{n} pessoas assistindo"),
+        });
+    }
     if let Some(image) = image {
         payload["assets"] = json!({ "large_image": image, "large_text": "Keep" });
     }
@@ -282,7 +286,7 @@ mod tests {
     }
 
     fn activity() -> Activity {
-        Activity { viewers: 3, started: 1_800_000_000, link: None }
+        Activity { viewers: Some(3), started: 1_800_000_000, link: None }
     }
 
     #[test]
@@ -303,12 +307,24 @@ mod tests {
         assert_eq!(plain["state"], "3 pessoas assistindo");
         assert_eq!(plain["timestamps"]["start"], 1_800_000_000u64);
         assert!(plain.get("buttons").is_none() && plain.get("assets").is_none());
-        let linked =
-            Activity { viewers: 1, link: Some("https://keep.example/r".into()), ..activity() };
+        let linked = Activity {
+            viewers: Some(1),
+            link: Some("https://keep.example/r".into()),
+            ..activity()
+        };
         let full = payload(&linked, Some("https://example/icon.png"));
         assert_eq!(full["state"], "1 pessoa assistindo");
         assert_eq!(full["buttons"][0]["url"], "https://keep.example/r");
         assert_eq!(full["assets"]["large_image"], "https://example/icon.png");
+    }
+
+    #[test]
+    fn an_unknown_audience_is_not_said_to_be_nobody() {
+        let unknown = payload(&Activity { viewers: None, ..activity() }, None);
+        assert!(unknown.get("state").is_none(), "{unknown}");
+        assert_eq!(unknown["details"], "Transmitindo a tela");
+        let measured = payload(&Activity { viewers: Some(0), ..activity() }, None);
+        assert_eq!(measured["state"], "Ninguém assistindo");
     }
 
     #[test]

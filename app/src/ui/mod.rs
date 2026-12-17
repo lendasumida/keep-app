@@ -10,6 +10,7 @@ mod guilds;
 mod owner;
 #[cfg(debug_assertions)]
 mod preview;
+mod review;
 mod server_bar;
 mod settings;
 mod sidebar;
@@ -54,7 +55,7 @@ use eframe::egui;
 use keep::{
     account::{Account, Restored},
     audio::{capture::process_loopback_supported, engine::SharedSelection, sessions},
-    config::{self, Config},
+    config::{self, Config, MicrophoneSound},
     hotkey::Hotkey,
     instance::Instance,
     lives,
@@ -99,6 +100,9 @@ const TASK_FAILED: &str = "O Windows não conseguiu iniciar a tarefa. Tente de n
 const CLOSE_LIMIT: Duration = Duration::from_secs(10);
 /// Quanto a janela fica parada num tamanho antes de ele ser lembrado.
 const WINDOW_SETTLE: Duration = Duration::from_secs(1);
+/// Por que não iniciar com a troca de áudio em edição: o que vai ao ar precisa estar decidido.
+const EXCLUSION_PENDING: &str =
+    "Aplique ou cancele a escolha do app que fica de fora antes de transmitir.";
 
 /// O estado do Keep, para o texto e a cor que o mostram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +138,13 @@ enum Photo {
     Loading,
     Ready(egui::TextureHandle),
     RetryAt(Instant),
+}
+
+/// Uma troca para "Tudo, menos um app" ainda não aplicada. Só Aplicar a grava.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExclusionDraft {
+    /// O executável escolhido, como em `AudioSelection::except`; nunca a posição na lista.
+    target: Option<String>,
 }
 
 enum Stream {
@@ -255,6 +266,8 @@ pub struct KeepApp {
     vps_availability: Option<bool>,
     vps_checked_at: Option<Instant>,
     vps_check_pending: bool,
+    /// A consulta da vaga em vigor; respostas de outra são descartadas.
+    vps_check_generation: u64,
     /// A sessão salva era antiga demais: a tela de entrada explica por quê.
     relogin_notice: bool,
     avatar: Option<egui::TextureHandle>,
@@ -273,6 +286,14 @@ pub struct KeepApp {
     pinned: Option<SourceId>,
     /// Ajustes ainda não enviados ao vídeo da live.
     quality_draft: Option<VideoQuality>,
+    /// A escolha do app que fica de fora, enquanto não é aplicada nem cancelada.
+    audio_draft: Option<ExclusionDraft>,
+    /// Conferir está aberto no corpo da tela de transmissão, no lugar dos controles.
+    review_open: bool,
+    /// A linha da revisão de onde a pessoa saiu: o foco volta a ela.
+    review_focus: Option<review::ReviewRow>,
+    /// A seção que a revisão mandou mostrar, uma vez.
+    review_jump: Option<review::ReviewRow>,
     /// Escolhas feitas durante a live, ainda por confirmar pela captura.
     source_choices: Vec<(Source, keep::config::SavedSource)>,
     /// Quantas trocas que falharam a tela já acompanhou.
@@ -379,6 +400,21 @@ impl KeepApp {
             return;
         }
         let from = std::mem::replace(&mut self.screen, screen);
+        // A troca de áudio em edição e a revisão não sobrevivem à saída da tela.
+        if from == Screen::Stream {
+            self.cancel_exclusion();
+            self.review_open = false;
+        }
+        // Quem foi da revisão às Configurações volta para ela; ir a outra tela desiste.
+        if !matches!(screen, Screen::Settings | Screen::Stream) {
+            self.review_focus = None;
+        }
+        if screen == Screen::Stream
+            && self.account.is_some()
+            && self.review_focus == Some(review::ReviewRow::Disclosure)
+        {
+            self.review_open = true;
+        }
         if self.animations {
             // O que a tela do servidor mostrava já foi apagado: começa pela metade, com
             // os blocos cobrindo tudo, para não aparecer vazia.
@@ -505,6 +541,7 @@ impl KeepApp {
             vps_availability: None,
             vps_checked_at: None,
             vps_check_pending: false,
+            vps_check_generation: 0,
             relogin_notice: false,
             avatar: None,
             assets,
@@ -515,6 +552,10 @@ impl KeepApp {
             shown_source: None,
             pinned: None,
             quality_draft: None,
+            audio_draft: None,
+            review_open: false,
+            review_focus: None,
+            review_jump: None,
             source_choices: Vec::new(),
             rejected_seen: 0,
             apps: Vec::new(),
@@ -800,7 +841,13 @@ impl KeepApp {
     fn set_microphone(&mut self, enabled: bool) {
         if self.config.audio.microphone != enabled {
             self.config.audio.microphone = enabled;
-            let sound = if enabled { Sound::MicrophoneUnmuted } else { Sound::MicrophoneMuted };
+            let sound = match (self.config.microphone_sound, enabled) {
+                (MicrophoneSound::Off, _) => return,
+                (MicrophoneSound::Voice, true) => Sound::VoiceUnmuted,
+                (MicrophoneSound::Voice, false) => Sound::VoiceMuted,
+                (MicrophoneSound::Pixel, true) => Sound::MicrophoneUnmuted,
+                (MicrophoneSound::Pixel, false) => Sound::MicrophoneMuted,
+            };
             self.play(sound);
         }
     }
@@ -873,7 +920,10 @@ impl KeepApp {
             }
         }
         let previous = std::mem::replace(&mut self.audience_growth, growth);
-        let eligible = count.is_some() && self.config.sounds && self.closing.is_none();
+        let eligible = count.is_some()
+            && self.config.sounds
+            && self.config.join_sound
+            && self.closing.is_none();
         let mut arrived = eligible && growth > previous;
         if opened {
             self.last_join_sound = None;
@@ -980,11 +1030,24 @@ impl KeepApp {
         self.account.is_some() && self.start_guild().as_deref() == Some(keep::whip::GUILD_ID)
     }
 
+    /// Esquece a vaga consultada: a resposta da consulta em andamento passa a ser
+    /// descartada, e a próxima consulta sai já, para o servidor, a conta e a sessão de agora.
+    fn forget_vps_check(&mut self) {
+        self.vps_check_generation = self.vps_check_generation.wrapping_add(1);
+        self.vps_check_pending = false;
+        self.vps_availability = None;
+        self.vps_checked_at = None;
+    }
+
     fn check_vps_availability(&mut self, context: &egui::Context) {
         let selected = self.vps_selected();
         if !selected || !matches!(self.stream, Stream::Idle) {
-            self.vps_availability = None;
-            self.vps_checked_at = None;
+            if self.vps_check_pending
+                || self.vps_availability.is_some()
+                || self.vps_checked_at.is_some()
+            {
+                self.forget_vps_check();
+            }
             if !selected {
                 self.vps_mode = false;
                 self.vps_room_password.clear();
@@ -995,17 +1058,34 @@ impl KeepApp {
             && self.vps_checked_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(8))
         {
             self.vps_checked_at = Some(Instant::now());
-            self.vps_check_pending = self.mailbox.spawn("vps-status", |mailbox| {
-                mailbox.post(Event::VpsAvailability(keep::whip::VpsRoom::available().ok()));
+            let generation = self.vps_check_generation;
+            self.vps_check_pending = self.mailbox.spawn("vps-status", move |mailbox| {
+                let available = keep::whip::VpsRoom::available().ok();
+                mailbox.post(Event::VpsAvailability(generation, available));
             });
         }
         context.request_repaint_after(Duration::from_secs(8));
+    }
+
+    /// Por que o áudio não pode ir ao ar: uma troca ainda em edição, ou "tudo, menos um
+    /// app" salvo sem o app. A única fonte dessa regra para o botão, a bandeja e o atalho.
+    fn audio_start_error(&self) -> Option<&'static str> {
+        if self.audio_draft.is_some() {
+            return Some(EXCLUSION_PENDING);
+        }
+        let audio = &self.config.audio;
+        (audio.mode == config::AudioMode::SystemExcept && audio.valid_exception().is_none())
+            .then_some(config::EXCEPT_REQUIRED)
     }
 
     fn start_stream(&mut self) {
         let (Some(mut account), Some(source)) = (self.account.clone(), self.source) else {
             return;
         };
+        if let Some(reason) = self.audio_start_error() {
+            self.fail_stream(reason.into());
+            return;
+        }
         let server = match self.server() {
             Ok(server) => server,
             Err(error) => {
@@ -1034,6 +1114,10 @@ impl KeepApp {
         self.source_choices.clear();
         self.quality_draft = None;
         self.stream = Stream::Starting;
+        // O corpo volta ao normal: a revisão não fica aberta durante a transmissão.
+        self.review_open = false;
+        // A vaga conferida acima vale para este início; a da próxima vem de nova consulta.
+        self.forget_vps_check();
         let (listed, announce) = (self.config.list_me, self.config.announce);
         let options = Options {
             server: server.clone(),
@@ -1248,7 +1332,10 @@ impl KeepApp {
     fn receive(&mut self, context: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::VpsAvailability(available) => {
+                // Uma consulta de outro servidor, conta ou sessão não decide nada.
+                Event::VpsAvailability(generation, _)
+                    if generation != self.vps_check_generation => {}
+                Event::VpsAvailability(_, available) => {
                     self.vps_check_pending = false;
                     if self.vps_selected() && matches!(self.stream, Stream::Idle) {
                         self.vps_availability = available;
@@ -1363,6 +1450,10 @@ impl KeepApp {
                     match finish_login(&mut self.login, &attempt, result, save) {
                         Some(Ok(account)) => {
                             self.relogin_notice = false;
+                            self.cancel_exclusion();
+                            self.review_open = false;
+                            self.review_jump = None;
+                            self.forget_vps_check();
                             self.account = Some(account);
                             self.fetch_avatar();
                             self.refresh_sources();
@@ -1521,7 +1612,8 @@ impl KeepApp {
             Stream::Live(session) if self.config.discord_status => {
                 let status = session.status();
                 matches!(status.phase, Phase::Live | Phase::Reconnecting).then(|| Activity {
-                    viewers: status.viewers.len(),
+                    // A sala da VPS não informa quem assiste: sem número, nunca "ninguém".
+                    viewers: session.vps_room.is_none().then_some(status.viewers.len()),
                     started: session.started,
                     link: self.config.discord_watch_button.then(|| session.link.clone()),
                 })
@@ -1710,6 +1802,7 @@ impl eframe::App for KeepApp {
         self.cancel_login();
         self.cancel_usage();
         self.forget_guilds();
+        self.cancel_exclusion();
         self.presence = None;
         self.live_list = sidebar::LiveList::default();
         self.tray = None;

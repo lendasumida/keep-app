@@ -16,12 +16,13 @@ use eframe::egui::{
 use keep::{
     audio::sessions::AudioApp,
     config::{AudioMode, AudioSelection, Config, Resolution},
-    session::{Phase, Status, VPS_CEILING_KBPS},
+    session::{Phase, Status, VPS_CEILING_KBPS, upload_limit_kbps},
 };
 
 use super::{
-    KeepApp, Screen, StartWarning, Stream,
-    assets::PixelIcon,
+    ExclusionDraft, KeepApp, Mood, Screen, StartWarning, Stream,
+    assets::{PixelAssets, PixelIcon},
+    review::ReviewRow,
     screen_notice,
     sidebar::PHOTO,
     status_color,
@@ -32,7 +33,7 @@ use super::{
         SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text,
         broadcast_button, cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box,
         paint_sprite, pixel_avatar, pixel_button, pixel_font, pixel_icon_button, pixel_segmented,
-        pixel_text, section, segmented_vu_meter, toggle_chip, watching,
+        pixel_text, section, segmented_vu_meter, toggle_chip_size, toggle_chip_sized, watching,
     },
     window_label,
 };
@@ -42,6 +43,9 @@ const APPS_MIN_HEIGHT: f32 = 120.0;
 /// Folga abaixo da lista, para o recorte da rolagem.
 const AUDIO_BOTTOM: f32 = 4.0;
 const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
+/// As duas chaves do rodapé, em coluna.
+const CHAT_CHIP: &str = "Avisar no chat";
+const VPS_CHIP: &str = "Modo VPS";
 
 /// Escala inteira da logo: até 2 pixels físicos por pixel da textura, reduzindo só quando
 /// a largura disponível não comporta; nunca menos que 1.
@@ -144,7 +148,20 @@ impl KeepApp {
         // o que ela não comporta), o que aparece (com a qualidade, que quase ninguém precisa
         // mexer) e o que se ouve.
         self.guild_panel(ui);
+        // Conferir é opcional e ocupa o corpo; o servidor, a lateral e o rodapé ficam.
+        if self.review_open {
+            self.review_panel(ui);
+            return;
+        }
+        // Vindo de uma linha da revisão, a seção dela aparece no topo.
+        let jump = self.review_jump.take();
+        if jump == Some(ReviewRow::Screen) {
+            ui.scroll_to_cursor(Some(Align::TOP));
+        }
         self.source_section(ui);
+        if jump == Some(ReviewRow::Sound) {
+            ui.scroll_to_cursor(Some(Align::TOP));
+        }
         self.audio_section(ui);
     }
 
@@ -260,14 +277,12 @@ impl KeepApp {
         });
     }
 
-    /// Uma linha com o resumo, dentro da fonte de vídeo; clicar mostra as opções.
-    pub(super) fn quality_section(&mut self, ui: &mut Ui) {
-        let id = ui.make_persistent_id("quality");
-        let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        // No ar, o resumo dá lugar ao que está sendo enviado.
+    /// O resumo da qualidade: no ar, o que está sendo enviado; antes, o limite que a sessão
+    /// vai aplicar no modo escolhido.
+    pub(super) fn quality_description(&self) -> String {
         let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
         let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
-        let description = match &self.stream {
+        match &self.stream {
             Stream::Live(session) if vps => {
                 let active = session.quality().1;
                 let format = sent.as_ref().map_or_else(
@@ -276,8 +291,21 @@ impl KeepApp {
                 );
                 format!("{format} · até {}", megabits(active.max_bitrate_kbps as f32 / 1000.))
             }
-            _ => sent.as_ref().map_or_else(|| summary(&self.config), live_summary),
-        };
+            // Antes de entrar no ar, o limite que a sessão vai aplicar no modo escolhido.
+            _ => {
+                let vps = self.vps_mode && self.vps_selected();
+                sent.as_ref().map_or_else(|| summary(&self.config, vps), live_summary)
+            }
+        }
+    }
+
+    /// Uma linha com o resumo, dentro da fonte de vídeo; clicar mostra as opções.
+    pub(super) fn quality_section(&mut self, ui: &mut Ui) {
+        let id = ui.make_persistent_id("quality");
+        let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
+        let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
+        let description = self.quality_description();
         ui.add_space(2.0);
         ui.scope(|ui| {
             let row = ui
@@ -389,13 +417,20 @@ impl KeepApp {
                     }
                 });
                 let tip = if vps {
-                    "O limite de envio para a VPS vale só para esta transmissão."
+                    "O limite de envio para a VPS vale só para esta transmissão.".to_owned()
+                } else if idle && self.vps_mode && self.vps_selected() {
+                    format!(
+                        "O máximo de envio na conexão direta. No modo VPS, o envio fica em até \
+                         {}, sem mudar este valor.",
+                        megabits(VPS_CEILING_KBPS as f32 / 1000.0)
+                    )
                 } else {
                     "O máximo de envio do vídeo para cada pessoa. Diminua se o ping do jogo \
                      subir durante a transmissão. O perfil que usa retransmissão (TURN) \
                      fica limitado a 8 Mbps."
+                        .to_owned()
                 };
-                help(ui, tip);
+                help(ui, &tip);
             });
             ui.end_row();
         });
@@ -444,7 +479,12 @@ impl KeepApp {
         let per_app = self.per_app;
         let apps = &self.apps;
         let audio = &mut self.config.audio;
-        let mode_icon = match audio.mode {
+        let draft = &mut self.audio_draft;
+        // Com a troca em edição, a lista mostra a escolha pendente; a gravada fica igual.
+        let shown_mode = if draft.is_some() { AudioMode::SystemExcept } else { audio.mode };
+        let mut chosen_mode = None;
+        let (mut apply, mut cancel) = (false, false);
+        let mode_icon = match shown_mode {
             AudioMode::Apps => PixelIcon::AudioApps,
             AudioMode::SystemExcept => PixelIcon::AudioExcept,
             AudioMode::System => PixelIcon::AudioSystem,
@@ -460,7 +500,7 @@ impl KeepApp {
                     ComboBox::from_id_salt("audio-mode")
                         .width(width)
                         .truncate()
-                        .selected_text(mode_label(audio.mode))
+                        .selected_text(mode_label(shown_mode))
                         .show_ui(ui, |ui| {
                             for mode in [
                                 AudioMode::Apps,
@@ -471,13 +511,29 @@ impl KeepApp {
                                 let separate =
                                     matches!(mode, AudioMode::Apps | AudioMode::SystemExcept);
                                 ui.add_enabled_ui(per_app || !separate, |ui| {
-                                    ui.selectable_value(&mut audio.mode, mode, mode_label(mode));
+                                    let item =
+                                        ui.selectable_label(shown_mode == mode, mode_label(mode));
+                                    if item.clicked() {
+                                        chosen_mode = Some(mode);
+                                    }
                                 });
                             }
                         });
                 });
-                help(ui, mode_help(audio.mode));
+                help(ui, mode_help(shown_mode));
             });
+            match chosen_mode {
+                // Abrir sempre começa um rascunho; o alvo gravado é só a sugestão.
+                Some(AudioMode::SystemExcept) if draft.is_none() => {
+                    let target = audio.valid_exception().map(str::to_owned);
+                    *draft = Some(ExclusionDraft { target });
+                }
+                Some(AudioMode::SystemExcept) | None => {}
+                Some(mode) => {
+                    *draft = None;
+                    audio.mode = mode;
+                }
+            }
             if !per_app {
                 ui.colored_label(
                     YELLOW,
@@ -488,6 +544,12 @@ impl KeepApp {
 
             if audio.programs_muted && audio.mode != AudioMode::Off {
                 ui.colored_label(YELLOW, "O som dos programas está desligado na barra lateral.");
+            }
+
+            if let Some(draft) = draft {
+                let problem = exclusion_problem(audio, apps, per_app, draft.target.as_deref());
+                (apply, cancel) = exclusion_editor(ui, &self.assets, apps, audio, draft, problem);
+                return;
             }
 
             match audio.mode {
@@ -505,27 +567,13 @@ impl KeepApp {
                     let size = vec2(ui.available_width(), 26.0);
                     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                         ui.label(body_text("Deixar de fora", 13.0, TEXT_SECONDARY));
-                        let selected = audio
-                            .except
-                            .as_deref()
-                            .map_or_else(|| "Escolha o app".to_owned(), AudioApp::display_name);
-                        ui.scope(|ui| {
-                            ui.set_max_width(ui.available_width());
-                            ComboBox::from_id_salt("except")
-                                .truncate()
-                                .selected_text(&selected)
-                                .show_ui(ui, |ui| {
-                                    for app in apps {
-                                        ui.selectable_value(
-                                            &mut audio.except,
-                                            Some(app.exe.clone()),
-                                            AudioApp::display_name(&app.exe),
-                                        );
-                                    }
-                                })
-                                .response
-                                .on_hover_text(selected);
-                        });
+                        // Escolher outro app abre o rascunho; a exceção gravada só muda em
+                        // Aplicar.
+                        let mut target = audio.except.clone();
+                        except_picker(ui, "except", apps, &mut target);
+                        if target != audio.except {
+                            *draft = Some(ExclusionDraft { target });
+                        }
                     });
                 }
                 AudioMode::System => {
@@ -544,6 +592,37 @@ impl KeepApp {
                 );
             }
         });
+        if cancel {
+            self.cancel_exclusion();
+        } else if apply && let Err(problem) = self.apply_exclusion() {
+            // O rascunho fica aberto e o mesmo motivo aparece no próximo quadro.
+            log::info!("troca de áudio não aplicada: {problem}");
+        }
+    }
+
+    /// Grava "tudo, menos um app" e o alvo juntos, conferindo de novo o app no clique.
+    /// Ganhos, mudo e microfone ficam como estão.
+    pub(super) fn apply_exclusion(&mut self) -> Result<(), String> {
+        let Some(draft) = &self.audio_draft else {
+            return Err(EXCLUSION_TARGET.to_owned());
+        };
+        let target = draft.target.clone();
+        if let Some(problem) =
+            exclusion_problem(&self.config.audio, &self.apps, self.per_app, target.as_deref())
+        {
+            return Err(problem);
+        }
+        let audio = &mut self.config.audio;
+        audio.mode = AudioMode::SystemExcept;
+        audio.except = target;
+        self.audio_draft = None;
+        Ok(())
+    }
+
+    /// Descarta só a escolha pendente: o que está gravado e o que mudou nos volumes,
+    /// no mudo e no microfone continua.
+    pub(super) fn cancel_exclusion(&mut self) {
+        self.audio_draft = None;
     }
 
     pub(super) fn controls(&mut self, ui: &mut Ui) {
@@ -577,7 +656,7 @@ impl KeepApp {
         }
         match self.stream {
             Stream::Starting | Stream::Stopping => {
-                self.account_row(ui);
+                self.account_row(ui, false);
                 ui.vertical_centered(|ui| {
                     ui.spinner();
                     let msg = if matches!(self.stream, Stream::Starting) && self.closing.is_none() {
@@ -589,35 +668,30 @@ impl KeepApp {
                 });
             }
             _ => {
-                self.account_row(ui);
+                let vps = self.vps_selected();
+                self.account_row(ui, vps);
                 let warning = self.selected_window_warning();
                 let blocked = matches!(warning, Some(StartWarning::Blocked(_)));
-                let ready = self.source.is_some() && !blocked && self.start_guild().is_some();
+                let audio_error = self.audio_start_error();
+                let ready = self.source.is_some()
+                    && !blocked
+                    && self.start_guild().is_some()
+                    && audio_error.is_none();
                 if let Some(StartWarning::Blocked(text) | StartWarning::NoPictureYet(text)) =
                     warning
                 {
                     ui.colored_label(YELLOW, text);
                 }
-                if self.vps_selected() {
+                if let Some(reason) = audio_error {
+                    ui.colored_label(YELLOW, reason);
+                }
+                // Os avisos críticos vêm antes da linha da VPS.
+                if vps {
+                    self.vps_line(ui);
+                }
+                if vps && self.vps_mode {
                     let free = self.vps_availability == Some(true);
-                    ui.horizontal(|ui| {
-                        // Uma VPS ocupada bloqueia a ativação, mas permite voltar ao P2P.
-                        ui.add_enabled_ui(free || self.vps_mode, |ui| {
-                            toggle_chip(ui, &mut self.vps_mode, "Modo VPS");
-                        });
-                        let status = match self.vps_availability {
-                            Some(true) => None,
-                            Some(false) => Some("VPS em uso"),
-                            None if self.vps_check_pending => Some("Consultando a VPS…"),
-                            None => Some("VPS indisponível"),
-                        };
-                        if let Some(status) = status {
-                            ui.label(body_text(status, 12.5, TEXT_MUTED));
-                        }
-                    });
-                    if self.vps_mode {
-                        ui.add_enabled_ui(free, |ui| self.vps_password_field(ui));
-                    }
+                    ui.add_enabled_ui(free, |ui| self.vps_password_field(ui));
                 }
                 let ready = ready && (!self.vps_mode || self.vps_availability == Some(true));
                 ui.add_space(2.0);
@@ -682,31 +756,98 @@ impl KeepApp {
         }
     }
 
-    /// Quem está conectado, o aviso no chat e o estado do Keep.
-    fn account_row(&mut self, ui: &mut Ui) {
+    /// Quem está conectado e o estado do Keep à esquerda; à direita, numa coluna, o aviso
+    /// no chat e, com `vps` (ocioso, no servidor da VPS), o modo VPS logo abaixo.
+    fn account_row(&mut self, ui: &mut Ui, vps: bool) {
         let Some(name) = self.account.as_ref().map(|account| account.user.name.clone()) else {
             return;
         };
         let (mood, state) = self.status();
         let color = status_color(mood);
+        // As duas chaves com a largura da maior legenda, para as bordas se alinharem.
+        let width = toggle_chip_size(ui, CHAT_CHIP).x.max(toggle_chip_size(ui, VPS_CHIP).x);
+        let chip = vec2(width, 24.0);
         ui.horizontal_top(|ui| {
             self.account_photo(ui, false);
+            let left = (ui.available_width() - chip.x - ui.spacing().item_spacing.x).max(0.0);
             ui.vertical(|ui| {
+                ui.set_width(left);
                 ui.spacing_mut().item_spacing.y = 5.0;
-                let line = vec2(ui.available_width(), 22.0);
-                ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
-                    toggle_chip(ui, &mut self.config.announce, "Avisar no chat");
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let name = body_text(&name, 16.0, TEXT_PRIMARY);
-                        ui.add(egui::Label::new(name).truncate().selectable(false));
-                    });
+                let line = vec2(left, 22.0);
+                ui.allocate_ui_with_layout(line, Layout::left_to_right(Align::Center), |ui| {
+                    let name = body_text(&name, 16.0, TEXT_PRIMARY);
+                    ui.add(egui::Label::new(name).truncate().selectable(false));
                 });
                 ui.horizontal(|ui| {
+                    // Em espera, o lugar do estado leva a Conferir (ou de volta); erros,
+                    // atualização, preparação e o fim da live continuam à vista.
+                    if matches!(mood, Mood::Idle | Mood::Empty) {
+                        let review = if self.review_open { "Voltar" } else { "Conferir" };
+                        if review_link(ui, review).clicked() {
+                            if self.review_open {
+                                self.close_review();
+                            } else {
+                                self.open_review();
+                            }
+                        }
+                        return;
+                    }
                     let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
                     ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
-                    ui.add(egui::Label::new(pixel_text(state, 10.0, color)).selectable(false));
+                    let state = pixel_text(state, 10.0, color);
+                    ui.add(egui::Label::new(state).truncate().selectable(false));
                 });
             });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                toggle_chip_sized(ui, &mut self.config.announce, CHAT_CHIP, chip);
+                if vps {
+                    let free = self.vps_availability == Some(true);
+                    let status = self.vps_status();
+                    // Uma VPS ocupada bloqueia a ativação, mas permite voltar ao P2P.
+                    ui.add_enabled_ui(free || self.vps_mode, |ui| {
+                        let toggle = toggle_chip_sized(ui, &mut self.vps_mode, VPS_CHIP, chip);
+                        // O leitor de tela diz, já no nome, por que a VPS não está disponível;
+                        // a legenda à vista continua "Modo VPS".
+                        if let Some(status) = status {
+                            let name = vps_toggle_name(Some(status));
+                            ui.ctx().accesskit_node_builder(toggle.id, |node| {
+                                node.set_label(name);
+                            });
+                            toggle.on_hover_text(status);
+                        }
+                    });
+                }
+            });
+        });
+    }
+
+    /// Por que a VPS não pode ser usada agora; `None` com a vaga livre.
+    fn vps_status(&self) -> Option<&'static str> {
+        match self.vps_availability {
+            Some(true) => None,
+            Some(false) => Some("VPS em uso"),
+            None if self.vps_check_pending => Some("Consultando a VPS…"),
+            None => Some("VPS indisponível"),
+        }
+    }
+
+    /// Sob as chaves: o estado da vaga ou, com o modo ligado, o limite de envio que a
+    /// sessão vai aplicar e se a live terá senha.
+    fn vps_line(&self, ui: &mut Ui) {
+        let text = match self.vps_status() {
+            Some(status) => status.to_owned(),
+            None if self.vps_mode => {
+                let limit = upload_limit_kbps(self.config.max_bitrate_kbps, true);
+                let password =
+                    if self.vps_room_password.is_empty() { "Sem senha" } else { "Com senha" };
+                format!("Até {} · {password}", megabits(limit as f32 / 1000.0))
+            }
+            None => return,
+        };
+        let line = vec2(ui.available_width(), 16.0);
+        ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(body_text(text, 12.5, TEXT_MUTED)).truncate());
         });
     }
 
@@ -822,6 +963,23 @@ impl KeepApp {
     }
 }
 
+/// "Conferir" ou "Voltar", sublinhado, com a seta ao lado; o mesmo lugar nos dois, para o
+/// foco ficar nele.
+fn review_link(ui: &mut Ui, text: &str) -> egui::Response {
+    let label = RichText::new(text).font(body_font(13.0)).color(ACCENT_GLOW).underline();
+    let link = ui.add(egui::Button::new(label).frame(false).min_size(vec2(0.0, 18.0)));
+    let (area, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+    let center = area.center();
+    let arrow = [vec2(-2.0, -4.0), vec2(2.0, 0.0), vec2(-2.0, 4.0)];
+    ui.painter().add(egui::Shape::convex_polygon(
+        arrow.map(|offset| center + offset).to_vec(),
+        ACCENT_GLOW,
+        egui::Stroke::NONE,
+    ));
+    focus_ring(ui, &link, link.rect, CornerRadius::same(PIXEL_RADIUS));
+    link.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// O fundo da faixa ao vivo: vermelho-escuro pontilhado, com um filete em cima.
 fn live_strip(rect: Rect) -> Shape {
     let mut mesh = egui::Mesh::default();
@@ -854,7 +1012,7 @@ pub(super) enum AppGroup {
 impl AppGroup {
     fn title(&self) -> &'static str {
         match self {
-            Self::Playing => "TOCANDO AGORA",
+            Self::Playing => "TOCANDO NO PC",
             Self::Marked => "MARCADOS",
             Self::Others => "OUTROS",
         }
@@ -1094,6 +1252,133 @@ fn preview_live_status() -> Status {
     status
 }
 
+/// Sem alvo, Aplicar fica desativado e a seção diz o que falta.
+const EXCLUSION_TARGET: &str = "Escolha qual app fica de fora para aplicar.";
+
+/// A lista dos apps que podem ficar de fora. Guarda o executável, nunca a posição.
+fn except_picker(ui: &mut Ui, id: &str, apps: &[AudioApp], target: &mut Option<String>) {
+    let selected =
+        target.as_deref().map_or_else(|| "Escolha o app".to_owned(), AudioApp::display_name);
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width());
+        ComboBox::from_id_salt(id)
+            .truncate()
+            .selected_text(&selected)
+            .show_ui(ui, |ui| {
+                for app in apps {
+                    ui.selectable_value(
+                        target,
+                        Some(app.exe.clone()),
+                        AudioApp::display_name(&app.exe),
+                    );
+                }
+            })
+            .response
+            .on_hover_text(selected);
+    });
+}
+
+/// A troca pendente: o que vale agora, o app escolhido, o efeito de aplicar e os
+/// botões. Devolve se Aplicar e se Cancelar foram clicados.
+fn exclusion_editor(
+    ui: &mut Ui,
+    assets: &PixelAssets,
+    apps: &[AudioApp],
+    audio: &AudioSelection,
+    draft: &mut ExclusionDraft,
+    problem: Option<String>,
+) -> (bool, bool) {
+    ui.add(egui::Label::new(body_text(in_use(audio), 13.0, GREEN)).truncate());
+    ui.label(body_text("Qual app fica de fora?", 13.0, TEXT_SECONDARY));
+    ui.scope(|ui| {
+        // A escolha ainda não aplicada aparece destacada, como na prévia aprovada.
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.bg_stroke.color = YELLOW;
+        }
+        ui.set_width(ui.available_width());
+        except_picker(ui, "except-draft", apps, &mut draft.target);
+    });
+    let text = match (&problem, draft.target.as_deref()) {
+        (Some(problem), _) => problem.clone(),
+        (None, Some(target)) => exclusion_effect(audio, target),
+        (None, None) => EXCLUSION_TARGET.to_owned(),
+    };
+    ui.label(body_text(&text, 12.5, YELLOW));
+    ui.add_space(2.0);
+    let size = vec2(88.0, 28.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let apply = ui
+            .add_enabled_ui(problem.is_none(), |ui| {
+                pixel_button(ui, assets, None, "Aplicar", ACCENT, ACCENT_DARK, size).clicked()
+            })
+            .inner;
+        let cancel = cancel_button(ui, assets, size).clicked();
+        (apply, cancel)
+    })
+    .inner
+}
+
+/// Por que a escolha pendente ainda não pode ser aplicada: sem separação por app, sem
+/// alvo, o mesmo app já gravado ou um app que saiu da lista.
+fn exclusion_problem(
+    audio: &AudioSelection,
+    apps: &[AudioApp],
+    per_app: bool,
+    target: Option<&str>,
+) -> Option<String> {
+    if !per_app {
+        return Some("Este Windows não separa o som por app. Escolha outro modo.".to_owned());
+    }
+    let Some(target) = target.filter(|target| !target.trim().is_empty()) else {
+        return Some(EXCLUSION_TARGET.to_owned());
+    };
+    let name = AudioApp::display_name(target);
+    let saved = audio.valid_exception().filter(|_| audio.mode == AudioMode::SystemExcept);
+    if saved.is_some_and(|saved| saved.eq_ignore_ascii_case(target)) {
+        return Some(format!("{name} já fica de fora. Escolha outro app ou cancele."));
+    }
+    if !apps.iter().any(|app| app.exe.eq_ignore_ascii_case(target)) {
+        return Some(format!("{name} não está mais na lista. Escolha outro app."));
+    }
+    None
+}
+
+/// O que muda ao aplicar. Trocando o app de fora, o anterior volta à transmissão.
+fn exclusion_effect(audio: &AudioSelection, target: &str) -> String {
+    let name = AudioApp::display_name(target);
+    match audio.valid_exception() {
+        Some(saved) if audio.mode == AudioMode::SystemExcept => format!(
+            "Ao aplicar, {} volta à transmissão e {name} fica de fora.",
+            AudioApp::display_name(saved)
+        ),
+        _ => format!("Ao aplicar, entra o som do PC, exceto {name}."),
+    }
+}
+
+/// O áudio que vale agora, gravado e publicado.
+fn in_use(audio: &AudioSelection) -> String {
+    format!("Em uso · {}", selection_text(audio))
+}
+
+/// O que a seleção gravada põe na live, em minúsculas: a única descrição, usada pela seção
+/// de áudio e pela revisão.
+pub(super) fn selection_text(audio: &AudioSelection) -> String {
+    match audio.mode {
+        AudioMode::Apps if audio.apps.is_empty() => "nenhum app".to_owned(),
+        AudioMode::Apps => {
+            let names: Vec<_> = audio.apps.iter().map(|exe| AudioApp::display_name(exe)).collect();
+            names.join(", ")
+        }
+        AudioMode::SystemExcept => audio.valid_exception().map_or_else(
+            || "falta escolher o app de fora".to_owned(),
+            |exe| format!("tudo, menos {}", AudioApp::display_name(exe)),
+        ),
+        AudioMode::System => "todo o som do computador".to_owned(),
+        AudioMode::Off => "nenhum som de apps".to_owned(),
+    }
+}
+
 fn mode_label(mode: AudioMode) -> &'static str {
     match mode {
         AudioMode::Apps => "Só os apps marcados",
@@ -1207,13 +1492,19 @@ fn parse_megabits(text: &str) -> Option<f64> {
     number.replace(',', ".").parse().ok()
 }
 
-/// O que a linha "Qualidade" mostra fechada.
-fn summary(config: &Config) -> String {
+/// O nome da chave da VPS no leitor de tela: com o motivo quando ela não está disponível.
+fn vps_toggle_name(status: Option<&str>) -> String {
+    status.map_or_else(|| VPS_CHIP.to_owned(), |status| format!("{VPS_CHIP}: {status}"))
+}
+
+/// O que a linha "Qualidade" mostra fechada, com o limite que a sessão aplica (`vps`: no
+/// modo VPS). A preferência guardada continua a da conexão direta.
+fn summary(config: &Config, vps: bool) -> String {
     format!(
         "{} · {} fps · até {}",
         config.resolution.label(),
         config.fps,
-        megabits(config.max_bitrate_kbps as f32 / 1000.0)
+        megabits(upload_limit_kbps(config.max_bitrate_kbps, vps) as f32 / 1000.0)
     )
 }
 
@@ -1420,7 +1711,7 @@ mod tests {
         let focused = frame(&context, &[], |ui| app.quality_section(ui));
         assert!(has_ring(&focused));
         let names = labels(&focused);
-        let name = "Qualidade: 1080p · 60 fps · até 8 Mbps".to_owned();
+        let name = "Qualidade: 1080p · 60 fps · até 11 Mbps".to_owned();
         assert!(names.contains(&name), "{names:?}");
         assert!(!names.contains(&"Resolução".to_owned()), "já estava aberta");
 
@@ -1568,11 +1859,15 @@ mod tests {
 
     #[test]
     fn summarizes_the_quality() {
-        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 8 Mbps");
-        let config = toml::from_str(
+        assert_eq!(summary(&Config::default(), false), "1080p · 60 fps · até 11 Mbps");
+        assert_eq!(summary(&Config::default(), true), "1080p · 60 fps · até 11 Mbps");
+        let mut config: Config = toml::from_str(
             "stretch = true\nresolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500",
         )
         .unwrap();
-        assert_eq!(summary(&config), "Original · 30 fps · até 7,5 Mbps");
+        assert_eq!(summary(&config, false), "Original · 30 fps · até 7,5 Mbps");
+        config.max_bitrate_kbps = 20_000;
+        assert_eq!(summary(&config, true), "Original · 30 fps · até 15 Mbps");
+        assert_eq!(summary(&config, false), "Original · 30 fps · até 20 Mbps");
     }
 }
