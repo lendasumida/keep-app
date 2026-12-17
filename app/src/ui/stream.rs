@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use keep::{
     audio::sessions::AudioApp,
-    config::{AudioMode, AudioSelection, Config, Resolution},
+    config::{AudioMode, AudioSelection, Config, MAX_BITRATE_KBPS, Resolution},
     session::{Phase, Status, VPS_CEILING_KBPS, upload_limit_kbps},
 };
 
@@ -407,7 +407,7 @@ impl KeepApp {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(editable, |ui| {
                     let mut mbps = quality.max_bitrate_kbps as f32 / 1000.0;
-                    let max = if vps { VPS_CEILING_KBPS as f32 / 1000.0 } else { 20.0 };
+                    let max = if vps { VPS_CEILING_KBPS } else { MAX_BITRATE_KBPS } as f32 / 1000.0;
                     let slider = egui::Slider::new(&mut mbps, 1.5..=max)
                         .step_by(0.5)
                         .custom_formatter(|value, _| megabits(value as f32))

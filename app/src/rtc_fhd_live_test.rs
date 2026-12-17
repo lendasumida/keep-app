@@ -1170,7 +1170,7 @@ async fn indirect_during_drain(route: Option<bool>, count: u32) {
         route.is_some()
     });
     let now = Instant::now();
-    let opening = if count == 1 { 8000 } else { 3500 };
+    let opening = if count == 1 { crate::bitrate::RELAY_CEILING_KBPS } else { 3500 };
     assert_eq!(cycle(&host, opening, &routes, now).ceilings, [opening, 2000]);
     host.send_video(Main, main_idr(300, opening));
     select_others(&host, Some(false));

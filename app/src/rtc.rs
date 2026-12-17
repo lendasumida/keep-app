@@ -3570,7 +3570,7 @@ mod tests {
         video.pending = Some((Main, now + Duration::from_secs(5)));
         video.pending_relay = true;
         let mut main = frame(100, true);
-        main.bitrate_kbps = 9_000;
+        main.bitrate_kbps = RELAY_CEILING_KBPS + 1_000;
         assert_eq!(video.route(Main, &main, now), VideoRoute::Recover);
         assert_eq!(video.profile, Light);
         main.bitrate_kbps = RELAY_CEILING_KBPS;

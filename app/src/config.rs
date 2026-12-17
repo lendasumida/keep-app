@@ -74,6 +74,8 @@ pub enum AudioMode {
 }
 
 pub const MAX_VOLUME: u32 = 300;
+/// O maior limite de vídeo por espectador que se pode escolher, também o padrão.
+pub const MAX_BITRATE_KBPS: u32 = 11_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredAudioSelection")]
@@ -239,7 +241,7 @@ impl Default for Config {
             fps: 60,
             monitor_capture: MonitorCapture::default(),
             legacy_capture: None,
-            max_bitrate_kbps: 11_000,
+            max_bitrate_kbps: MAX_BITRATE_KBPS,
             audio: AudioSelection::default(),
             discord_status: true,
             discord_watch_button: false,
@@ -304,7 +306,7 @@ impl Config {
             self.monitor_capture = MonitorCapture::Compatibility;
         }
         self.fps = if self.fps <= 30 { 30 } else { 60 };
-        self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, 20_000);
+        self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, MAX_BITRATE_KBPS);
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
         self.audio.microphone_volume = self.audio.microphone_volume.min(MAX_VOLUME);
         self.ui_scale =
@@ -720,6 +722,10 @@ mod tests {
         config.sanitize();
         assert_eq!(config.fps, 60);
         assert_eq!(config.max_bitrate_kbps, 1_500);
+        let mut above: Config = toml::from_str("max_bitrate_kbps = 20000").unwrap();
+        above.sanitize();
+        assert_eq!(above.max_bitrate_kbps, MAX_BITRATE_KBPS);
+        assert_eq!(above.max_bitrate_kbps, 11_000);
         assert_eq!(config.resolution, Resolution::P1080);
         assert_eq!(config.monitor_capture, MonitorCapture::Auto);
         assert_eq!(config.audio.volume, 100);

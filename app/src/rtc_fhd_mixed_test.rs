@@ -222,7 +222,8 @@ async fn fhd_mixed_single_copy_ceiling_uncertain_and_simulated_turn() {
     tokio::time::timeout(TIMEOUT, async {
         // Uma cópia 4.2 por sala: o orçamento de 32.000 comporta a demanda
         // integral de 20.000, como confirma o controle direto.
-        for (route, ceiling) in [(Some(false), 20000), (None, 8000), (Some(true), 8000)] {
+        let turn = crate::bitrate::RELAY_CEILING_KBPS;
+        for (route, ceiling) in [(Some(false), 20000), (None, turn), (Some(true), turn)] {
             let (host, mut signals) = local_room(true).await;
             let omit = route != Some(false);
             let (pc, mut rx) = connect_before_feedback(&host, &mut signals, "a", true, omit).await;
@@ -233,7 +234,7 @@ async fn fhd_mixed_single_copy_ceiling_uncertain_and_simulated_turn() {
             assert_eq!(q.ceilings[0], ceiling);
             assert_eq!(host.charged_kbps(&host.lock()), ceiling);
             if omit {
-                let mut excess = main_idr(100, 8001);
+                let mut excess = main_idr(100, turn + 1);
                 *excess.data.last_mut().unwrap() = 82;
                 host.send_video(Main, excess);
                 let peers = host.lock();
@@ -242,8 +243,8 @@ async fn fhd_mixed_single_copy_ceiling_uncertain_and_simulated_turn() {
                 assert!(v.can_request(Main));
                 assert_eq!(v.queue.capacity(), v.queue.max_capacity());
                 // A concessão continua cobrada, sem ativar o IDR excedente.
-                assert_eq!((v.reserved, v.charged_kbps()), (0, 8000));
-                assert_eq!(host.charged_kbps(&peers), 8000);
+                assert_eq!((v.reserved, v.charged_kbps()), (0, turn));
+                assert_eq!(host.charged_kbps(&peers), turn);
             }
             host.send_video(Main, main_idr(200, ceiling));
             assert_eq!(next_marker(&mut rx).await, 81);
