@@ -71,7 +71,7 @@ impl KeepApp {
             // Logotipo completo em pixel art, em escala inteira de pixels físicos: cada pixel
             // da textura cobre n×n pixels da tela, então a imagem fica nítida em qualquer zoom.
             let ppp = ui.ctx().pixels_per_point();
-            let texture_size = self.assets.logo.size_vec2();
+            let texture_size = self.assets.logo.resolution_vec2();
             let scale = logo_scale(texture_size.x, ui.available_width(), ppp);
             let size = texture_size * scale as f32 / ppp;
             let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
