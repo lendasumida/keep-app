@@ -426,8 +426,7 @@ impl KeepApp {
                     )
                 } else {
                     "O máximo de envio do vídeo para cada pessoa. Diminua se o ping do jogo \
-                     subir durante a transmissão. O perfil que usa retransmissão (TURN) \
-                     fica limitado a 8 Mbps."
+                     subir durante a transmissão."
                         .to_owned()
                 };
                 help(ui, &tip);
