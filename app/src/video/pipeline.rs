@@ -942,7 +942,7 @@ impl Stage {
             bounds,
             latest,
             black_on_air: opened_minimized,
-            black: BlackWatch::new(gpu)
+            black: BlackWatch::new(gpu, (format.width, format.height))
                 .inspect_err(|error| log::warn!("sem aviso de tela preta: {error:#}"))
                 .ok(),
             opened_minimized,
@@ -981,7 +981,7 @@ impl Stage {
             return Some(if self.black_on_air { WAITING } else { MINIMIZED });
         }
         let image = self.latest.as_ref()?;
-        self.black.as_mut()?.check(now, image, self.size).then_some(BLACK)
+        self.black.as_mut()?.check(now, image).then_some(BLACK)
     }
 
     /// A fonte cresceu (como ao sair de um jogo em 4:3) ou mudou de proporção, e o vídeo
