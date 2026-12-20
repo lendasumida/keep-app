@@ -9,6 +9,28 @@ pub const FLOOR_KBPS: u32 = 1_200;
 pub const RELAY_CEILING_KBPS: u32 = 11_000;
 pub(crate) const LIGHT_START_KBPS: u32 = 1_500;
 pub(crate) const LIGHT_CEILING_KBPS: u32 = 2_000;
+/// Perda numa janela de RTCP que o reenvio já não esconde.
+const BAD_LOSS: f32 = 0.05;
+/// Com a tela parada chegam poucos pacotes por relatório, e um só perdido passaria
+/// de `BAD_LOSS`. Uma janela medida só conta com pelo menos este número de perdas.
+pub(crate) const MIN_LOST_PACKETS: u32 = 10;
+/// O principal só cai quando a perda se repete: uma rajada isolada (pico do encoder,
+/// oscilação do Wi-Fi, queda de ~3 s) não prova que a internet de quem assiste é ruim,
+/// e o REMB sobe devagar demais para servir de prova.
+const BAD_WINDOWS: usize = 4;
+/// Idade máxima de uma janela ruim no ciclo em que é avaliada (hora de chegada do RR,
+/// limite incluído). Três intervalos de IDR (4 s) mais um ciclo de folga: um link que
+/// só perde nos picos de cada IDR também conta.
+const BAD_SPAN: std::time::Duration = std::time::Duration::from_secs(13);
+
+/// Janela de RTCP que contou contra o principal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LossWindow {
+    pub(crate) at: std::time::Instant,
+    pub(crate) loss: f32,
+    /// Pacotes perdidos no ciclo pelo contador acumulado do RR; `None` sem medição.
+    pub(crate) lost: Option<u32>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum VideoProfile {
@@ -26,7 +48,7 @@ impl VideoProfile {
     }
 }
 
-/// Controle hist?rico para os testes de compara??o.
+/// Controle histórico para os testes de comparação.
 #[cfg(test)]
 pub(crate) fn profile_ceilings(main: u32, light: u32) -> [u32; 2] {
     let fair = UPLOAD_BUDGET_KBPS / main.saturating_add(light).max(1);
@@ -44,14 +66,31 @@ pub(crate) struct ProfileHealth {
     last_estimate: Option<std::time::Instant>,
     last_loss: Option<(std::time::Instant, f32)>,
     light_estimate: Option<u32>,
+    /// Últimas janelas ruins, das mais antigas às novas.
+    bad_windows: [Option<LossWindow>; BAD_WINDOWS],
 }
 
 impl ProfileHealth {
+    /// Relatório sem contagem de pacotes: a fração decide sozinha.
+    #[cfg(test)]
     pub(crate) fn report(
         &mut self,
         profile: VideoProfile,
         estimate: Option<u32>,
         loss: Option<f32>,
+        offer_kbps: u32,
+        now: std::time::Instant,
+    ) -> Option<VideoProfile> {
+        self.report_window(profile, estimate, loss, None, offer_kbps, now)
+    }
+
+    /// `lost` são os pacotes perdidos no ciclo da amostra de perda, quando medidos.
+    pub(crate) fn report_window(
+        &mut self,
+        profile: VideoProfile,
+        estimate: Option<u32>,
+        loss: Option<f32>,
+        lost: Option<u32>,
         offer_kbps: u32,
         now: std::time::Instant,
     ) -> Option<VideoProfile> {
@@ -76,8 +115,15 @@ impl ProfileHealth {
         if estimate.is_some() {
             self.last_estimate = Some(now);
         }
+        for slot in &mut self.bad_windows {
+            *slot = slot.filter(|w| now.saturating_duration_since(w.at) <= BAD_SPAN);
+        }
         if let Some(value) = loss {
             self.last_loss = Some((now, value));
+            if value >= BAD_LOSS && lost.is_none_or(|n| n >= MIN_LOST_PACKETS) {
+                self.bad_windows.rotate_left(1);
+                self.bad_windows[BAD_WINDOWS - 1] = Some(LossWindow { at: now, loss: value, lost });
+            }
         }
         let reference = match profile {
             VideoProfile::Main => offer_kbps,
@@ -102,22 +148,22 @@ impl ProfileHealth {
             self.healthy = if loss < 0.02 { self.healthy.saturating_add(1) } else { 0 };
         }
         match profile {
-            VideoProfile::Main => self.failed(profile, false).then_some(VideoProfile::Light),
+            VideoProfile::Main => self.failed(profile).then_some(VideoProfile::Light),
             VideoProfile::Light => self.can_try_main(now).then_some(VideoProfile::Main),
         }
+    }
+
+    pub(crate) fn bad_windows(&self) -> impl Iterator<Item = &LossWindow> {
+        self.bad_windows.iter().flatten()
     }
 
     pub(crate) fn degraded(&self) -> bool {
         self.low_rate != 0 || self.high_loss != 0
     }
 
-    pub(crate) fn failed(&self, profile: VideoProfile, sender_drop: bool) -> bool {
+    pub(crate) fn failed(&self, profile: VideoProfile) -> bool {
         match profile {
-            VideoProfile::Main => {
-                // REMB e perda podem chegar separados na mesma janela de RTCP.
-                let loss = self.last_loss.is_some_and(|(_, value)| value >= HOLD_LOSS);
-                self.high_loss >= 2 || self.low_rate >= 3 && (loss || sender_drop)
-            }
+            VideoProfile::Main => self.bad_windows.iter().all(Option::is_some),
             // No leve, a taxa baixa impede a promoção, mas não pausa o envio.
             VideoProfile::Light => self.high_loss >= 3,
         }
@@ -324,43 +370,165 @@ mod tests {
     }
 
     #[test]
-    fn main_low_remb_with_five_percent_loss_switches_on_third_report() {
+    fn main_persistent_loss_switches_on_the_fourth_bad_window() {
         use std::time::{Duration, Instant};
         let mut health = ProfileHealth::default();
         let start = Instant::now();
-        for second in 1..=3 {
+        for second in 1..=4 {
             let at = start + Duration::from_secs(second);
             let target = health.report(VideoProfile::Main, Some(1_500), Some(0.05), 11_000, at);
-            assert_eq!(target, (second == 3).then_some(VideoProfile::Light));
+            assert_eq!(target, (second == 4).then_some(VideoProfile::Light));
         }
     }
 
     #[test]
-    fn main_high_loss_alone_switches_on_second_report_above_ten_percent() {
+    fn main_measured_windows_need_ten_lost_packets() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        // (pacotes perdidos em cada janela, cai na quarta)
+        for (lost, fails) in [(Some(9), false), (Some(10), true), (None, true), (Some(0), false)] {
+            let mut health = ProfileHealth::default();
+            for second in 1..=4 {
+                // Tela parada: 1 pacote perdido em 12 já dá 8%.
+                let target = health.report_window(
+                    VideoProfile::Main,
+                    None,
+                    Some(0.08),
+                    lost,
+                    11_000,
+                    at(second),
+                );
+                assert_eq!(
+                    target,
+                    (fails && second == 4).then_some(VideoProfile::Light),
+                    "{lost:?}"
+                );
+            }
+            let windows: Vec<_> = health.bad_windows().copied().collect();
+            assert_eq!(windows.len(), if fails { 4 } else { 0 });
+            assert!(windows.iter().all(|w| w.lost == lost && w.loss == 0.08));
+        }
+    }
+
+    #[test]
+    fn main_loss_on_every_idr_switches() {
+        use std::time::{Duration, Instant};
+        // A média cabe no link, mas o pico de cada IDR (a cada 4 s) não.
+        let mut health = ProfileHealth::default();
+        let start = Instant::now();
+        for second in 0..=12 {
+            let loss = if second % 4 == 0 { 0.2 } else { 0.0 };
+            let at = start + Duration::from_secs(second);
+            let target =
+                health.report_window(VideoProfile::Main, None, Some(loss), Some(200), 11_000, at);
+            assert_eq!(target, (second == 12).then_some(VideoProfile::Light), "segundo {second}");
+        }
+    }
+
+    #[test]
+    fn main_three_second_outage_keeps_main() {
+        use std::time::{Duration, Instant};
+        // Live de 17/12, 168–170 s e 610–613 s: ~3 s de perda alta que continuou
+        // mesmo no 540p. O leve não ajudaria.
+        let mut health = ProfileHealth::default();
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        for (second, loss) in [(0, 0.45), (1, 0.79), (2, 0.46), (3, 0.0), (4, 0.0)] {
+            assert_eq!(
+                health.report_window(
+                    VideoProfile::Main,
+                    None,
+                    Some(loss),
+                    Some(400),
+                    11_000,
+                    at(second)
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn main_bad_windows_need_not_be_consecutive_within_the_span() {
         use std::time::{Duration, Instant};
         let mut health = ProfileHealth::default();
         let start = Instant::now();
-        for (second, loss) in [0.10, 0.11, 0.11].into_iter().enumerate() {
-            let at = start + Duration::from_secs(second as u64);
-            let target = health.report(VideoProfile::Main, None, Some(loss), 11_000, at);
-            assert_eq!(target, (second == 2).then_some(VideoProfile::Light));
+        let at = |second| start + Duration::from_secs(second);
+        for (second, loss) in [(0, 0.3), (1, 0.0), (4, 0.2), (5, 0.0), (6, 0.06), (8, 0.0)] {
+            assert_eq!(
+                health.report(VideoProfile::Main, None, Some(loss), 11_000, at(second)),
+                None
+            );
+        }
+        assert_eq!(
+            health.report(VideoProfile::Main, None, Some(0.08), 11_000, at(9)),
+            Some(VideoProfile::Light)
+        );
+    }
+
+    #[test]
+    fn main_isolated_bursts_keep_main() {
+        use std::time::{Duration, Instant};
+        // Live de 17/12: cada queda para 540p veio de uma só janela com perda
+        // (2,7%, 45%, 39%) enquanto o REMB ainda subia.
+        let mut health = ProfileHealth::default();
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        for second in 0..120 {
+            let loss = match second {
+                10 => 0.453,
+                // Uma rajada pode cair em dois relatórios seguidos.
+                40 | 41 => 0.39,
+                70 => 0.027,
+                100 => 1.0,
+                _ => 0.0,
+            };
+            let remb = 800 + 80 * second as u32;
+            assert_eq!(
+                health.report(VideoProfile::Main, Some(remb), Some(loss), 11_000, at(second)),
+                None,
+                "segundo {second}"
+            );
         }
     }
 
     #[test]
-    fn a_poor_viewer_needs_fresh_reports_to_leave_the_main_profile() {
+    fn main_small_or_old_loss_keeps_main() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        // Abaixo de 5% o reenvio ainda recupera a imagem.
+        for second in 0..20 {
+            assert_eq!(
+                health.report(VideoProfile::Main, Some(1_000), Some(0.049), 11_000, at(second)),
+                None
+            );
+        }
+        // Rajadas a cada 6 s: nunca quatro dentro de 13 s.
+        for second in [20, 26, 32, 38] {
+            assert_eq!(
+                health.report(VideoProfile::Main, None, Some(0.5), 11_000, at(second)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn main_low_remb_alone_never_leaves_main() {
         use std::time::{Duration, Instant};
         let mut health = ProfileHealth::default();
         let now = Instant::now();
         let at = |second| now + Duration::from_secs(second);
         assert_eq!(health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(0)), None);
         assert_eq!(health.report(VideoProfile::Main, None, Some(HOLD_LOSS), 8_000, at(1)), None);
-        assert_eq!(health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(2)), None);
-        assert_eq!(
-            health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(3)),
-            Some(VideoProfile::Light)
-        );
-        assert_eq!(health.report(VideoProfile::Main, None, None, 8_000, at(10)), None);
+        for second in 2..10 {
+            assert_eq!(
+                health.report(VideoProfile::Main, Some(1_000), None, 8_000, at(second)),
+                None
+            );
+        }
     }
 
     #[test]

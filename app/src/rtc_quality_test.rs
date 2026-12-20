@@ -619,7 +619,7 @@ async fn video_rate_late_join_and_restricted_copy() {
         assert!(!q.profiles[0].relayed);
         assert_eq!(q.copies.iter().filter(|c| c.relay == Some(true)).count(), 1);
         assert_eq!(q.ceilings[0], 8000);
-        for _ in 0..2 {
+        for _ in 0..4 {
             host.lock()["late"].reports.lock().unwrap().record_loss(0.30, Instant::now());
             assert_eq!(
                 host.quality_feedback(8000, 8000, true, limits_for(8000)).await.profiles[0].loss,
@@ -2087,7 +2087,8 @@ async fn priority_review_single_signal() {
         let t = Instant::now();
         cycle(&host, 20000, &routes, t);
         host.send_video(VideoProfile::Main, main_idr(20, 16000));
-        let threshold = if kind == 1 { 3 } else { 2 };
+        // Perda precisa de quatro janelas; a fila cheia, de dois ciclos; o REMB nunca basta.
+        let threshold = if kind == 2 { 2 } else { 4 };
         for i in 1..=threshold {
             let at = t + Duration::from_secs(i);
             match kind {
@@ -2158,7 +2159,7 @@ async fn priority_review_expired_promotion() {
         let routes = host.selected_routes().await;
         host.send_video(VideoProfile::Main, main_idr(0, 8000));
         rx.recv().await.unwrap();
-        for _ in 0..2 {
+        for _ in 0..4 {
             host.lock()["a"].reports.lock().unwrap().record_loss(0.3, Instant::now());
             cycle(&host, 8000, &routes, Instant::now());
         }
@@ -2305,13 +2306,15 @@ async fn priority_turn_loss_discovers_light_without_spare() {
         assert!(peers.values().all(|p| p.video.as_ref().unwrap().charged_kbps() <= 8000));
         q
     };
+    // A primeira das quatro janelas com perda que derrubam o principal.
+    host.lock()["e"].reports.lock().unwrap().record_loss(0.3, at(0));
     assert_eq!(tick(0).ceilings, [6400, 0]);
-    for s in 1..=2 {
+    for s in 1..=3 {
         host.lock()["e"].reports.lock().unwrap().record_loss(0.3, at(s));
         host.keyframes[1].store(false, Ordering::Release);
         let q = tick(s);
         assert_eq!(q.profiles[0].loss, 0.0);
-        if s == 1 {
+        if s < 3 {
             assert_eq!(q.ceilings, [6400, 0]);
             assert_eq!(q.audience.len(), 5);
             continue;
@@ -2328,11 +2331,11 @@ async fn priority_turn_loss_discovers_light_without_spare() {
     }
     // Sem novos relatórios. A pressão da fonte veta a descoberta só enquanto durar.
     host.source_pressure.lock().unwrap()[0] = 0.1;
-    let pressure = tick(3);
+    let pressure = tick(4);
     assert_eq!(pressure.profiles[0].sender_drops, 0.1);
     assert!(!pressure.light_demand);
     assert_eq!(pressure.ceilings, [8000, 0]);
-    let discovery = tick(4);
+    let discovery = tick(5);
     assert!(discovery.light_demand && discovery.wants_light);
     assert_eq!(discovery.ceilings, [8000, 1500]);
     host.send_video(Main, main_idr(20, 8000));
@@ -2349,10 +2352,10 @@ async fn priority_turn_loss_discovers_light_without_spare() {
     };
     light(30, 85);
     assert_eq!(host.lock()["e"].video.as_ref().unwrap().charged_kbps(), 0);
-    assert_eq!(tick(5).ceilings, [7625, 1500]);
+    assert_eq!(tick(6).ceilings, [7625, 1500]);
     host.send_video(Main, main_idr(40, 7625));
     light(50, 86);
-    let resumed = tick(6);
+    let resumed = tick(7);
     assert_eq!(resumed.ceilings, [7625, 1500]);
     assert_eq!(resumed.audience.len(), 5);
     {
@@ -2394,15 +2397,18 @@ async fn priority_cumulative_main_retry() {
         };
         host.send_video(VideoProfile::Main, main_idr(0, 8000));
         next_marker(&mut rx).await;
-        for (start, delay) in [(1, 5), (23, if sustained { 5 } else { 10 })] {
-            assert!(!tick(start, Some(0.3)));
-            assert!(tick(start + 1, Some(0.3)));
-            assert!(tick(start + delay, None));
-            assert!(!tick(start + delay + 1, None), "sustained={sustained}, t={start}");
+        for (start, delay) in [(1, 5), (24, if sustained { 5 } else { 10 })] {
+            for s in start..start + 3 {
+                assert!(!tick(s, Some(0.3)));
+            }
+            assert!(tick(start + 3, Some(0.3)));
+            assert!(tick(start + 2 + delay, None));
+            assert!(!tick(start + 3 + delay, None), "sustained={sustained}, t={start}");
             host.send_video(VideoProfile::Main, main_idr(start * 100, 8000));
             assert_eq!(next_marker(&mut rx).await, 81);
             if start == 1 {
-                for s in 8..=22 {
+                // Quinze janelas sem perda; a primeira coincide com o fim da espera.
+                for s in 9..=23 {
                     assert!(!tick(s, sustained.then_some(0.)));
                 }
                 assert!(
@@ -2411,7 +2417,7 @@ async fn priority_cumulative_main_retry() {
                         .as_ref()
                         .unwrap()
                         .evidence
-                        .can_promote(t + Duration::from_secs(22))
+                        .can_promote(t + Duration::from_secs(23))
                 );
             }
         }
@@ -2628,7 +2634,7 @@ async fn priority_controller_isolates_without_light_and_keeps_common_pressure() 
     let now = Instant::now();
     cycle(&host, 15000, &routes, now);
     host.send_video(VideoProfile::Main, main_idr(0, 15000));
-    for s in 1..=2 {
+    for s in 1..=4 {
         let at = now + Duration::from_secs(s);
         host.lock()["b"].reports.lock().unwrap().record_loss(0.3, at);
         let q = host.feedback_for_routes(15000, 15000, false, &routes, limits_for(15000), at);
@@ -2637,7 +2643,7 @@ async fn priority_controller_isolates_without_light_and_keeps_common_pressure() 
         assert!(!q.wants_light);
     }
     assert!(host.lock()["b"].video.as_ref().unwrap().paused);
-    let at = now + Duration::from_secs(3);
+    let at = now + Duration::from_secs(5);
     host.lock()["a"].reports.lock().unwrap().record_loss(0.3, at);
     let q = host.feedback_for_routes(15000, 15000, false, &routes, limits_for(15000), at);
     assert_eq!(q.profiles[0].loss, 0.3);
@@ -2715,6 +2721,10 @@ async fn direct_new_viewer_starts_and_stays_on_main_with_low_remb() {
         }
         if mixed {
             let reports = host.lock()["a"].reports.clone();
+            // A primeira das quatro janelas com perda, entre dois ciclos inteiros.
+            let half = at(0) + Duration::from_millis(500);
+            reports.lock().unwrap().record_loss(0.05, half);
+            host.feedback_for_routes(CAP, CAP, true, &routes, limits, half);
             for s in 1..=3 {
                 reports.lock().unwrap().estimate_at(1_500, at(s));
                 reports.lock().unwrap().record_loss(0.05, at(s));
@@ -2777,6 +2787,10 @@ async fn light_retries_main_with_spare_bandwidth_after_real_loss() {
     host.send_video(Main, main_idr(0, rate));
     assert_eq!(next_marker(&mut rx).await, 81);
     assert_eq!(next_marker(&mut other_rx).await, 81);
+    // A primeira das quatro janelas com perda, entre dois ciclos inteiros.
+    let half = start + Duration::from_millis(500);
+    reports.lock().unwrap().record_loss(0.05, half);
+    cycle(&host, 11_000, &routes, half);
     for s in 1..=3 {
         reports.lock().unwrap().estimate_at(1_500, at(s));
         reports.lock().unwrap().record_loss(0.05, at(s));
@@ -2826,13 +2840,13 @@ async fn light_retries_main_with_spare_bandwidth_after_real_loss() {
         v.main_trial_until = Some(at(40));
     }
     let others = host.lock()["b"].reports.clone();
-    for s in 36..=37 {
+    for s in 36..=39 {
         others.lock().unwrap().estimate_at(1_500, at(s));
         others.lock().unwrap().record_loss(0., at(s));
         reports.lock().unwrap().record_loss(0.20, at(s));
         let q = cycle(&host, rate, &routes, at(s));
         assert_eq!(q.profiles[0].loss, 0.);
-        assert_eq!(q.wants_light, s == 37);
+        assert_eq!(q.wants_light, s == 39);
         assert_eq!(host.lock()["b"].video.as_ref().unwrap().reserved, rate);
     }
     host.close().await;
@@ -4215,7 +4229,8 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
                 let peers = host.lock();
                 let mut reports = peers[id].reports.lock().unwrap();
                 reports.estimate(kbps);
-                if !gradual && window == 3 && kbps == 1200 {
+                // Só a perda repetida (quatro janelas em 13 s) derruba o principal.
+                if !gradual && (kbps == 1200 || window == 0 && (id == "a" || all)) {
                     reports.record_loss(0.05, Instant::now());
                 }
             }
@@ -4242,7 +4257,7 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
             assert_eq!(targets, [4000, 3200, 2560, 2048, 1640, 1400, 1200, 1296, 1399]);
         } else {
             // Quando todos perdem pacotes, o controlador suspende o aumento.
-            assert_eq!(targets, if all { [4000, 2800, 3024, 3024] } else { [4000; 4] });
+            assert_eq!(targets, if all { [4000, 2800, 2800, 2800] } else { [4000; 4] });
             let mut frame = idr(4000, 85);
             frame.light_generation = Some(0);
             frame.bitrate_kbps = 1500;
@@ -4324,7 +4339,7 @@ async fn browser_mixed_late_promotion() {
         main(0, 8000);
         let first = healthy.recv().await.unwrap().header.timestamp;
         recovering.recv().await.unwrap();
-        for _ in 0..2 {
+        for _ in 0..4 {
             host.lock()["recovering"].reports.lock().unwrap().record_loss(0.30, Instant::now());
             host.quality_feedback(8000, 8000, true, limits_for(8000)).await;
         }

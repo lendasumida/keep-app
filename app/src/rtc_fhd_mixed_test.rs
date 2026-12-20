@@ -152,7 +152,8 @@ async fn fhd_mixed_loss_isolated_until_common_pressure() {
         let audio = pulse(&host, &mut healthy).await;
         let low_audio = opus(&mut other).await;
         let mut controller = warmed_controller();
-        for ms in [120, 140] {
+        // Quatro janelas com perda: o principal de b só cai na última.
+        for ms in [120, 125, 130, 140] {
             host.lock()["b"].reports.lock().unwrap().record_loss(0.30, Instant::now());
             let q = feedback().await;
             assert_eq!(q.profiles[0].loss, 0.0);
@@ -163,7 +164,7 @@ async fn fhd_mixed_loss_isolated_until_common_pressure() {
                 healthy.recv().await.unwrap().header.timestamp.wrapping_sub(first),
                 (ms - 100) as u32 * 90
             );
-            if ms == 120 {
+            if ms < 140 {
                 assert_eq!(next_marker(&mut other).await, 86);
             }
         }

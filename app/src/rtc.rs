@@ -125,6 +125,20 @@ struct Reports {
     light_drop: Option<(u32, Instant)>,
     light_recovery: Option<(u32, Instant)>,
     fresh_loss: Option<(f32, Instant)>,
+    /// Contador acumulado de perdas de cada SSRC, lido dos RRs.
+    loss_counters: HashMap<u32, LossCounter>,
+}
+
+/// Um navegador relata poucas SSRCs; o limite só impede um RR forjado de crescer o mapa.
+const MAX_LOSS_COUNTERS: usize = 8;
+
+struct LossCounter {
+    /// Contador no fim do ciclo anterior.
+    start: u32,
+    last: u32,
+    highest: u32,
+    /// Houve RR desta SSRC desde o último ciclo.
+    fresh: bool,
 }
 
 impl Reports {
@@ -151,6 +165,42 @@ impl Reports {
         if loss >= crate::bitrate::HOLD_LOSS {
             self.last_high_loss = Some(now);
         }
+    }
+
+    /// Guarda o contador de um RR. O primeiro de cada SSRC só marca a base.
+    fn count_lost(&mut self, ssrc: u32, total_lost: u32, sequence: u32) {
+        let base =
+            LossCounter { start: total_lost, last: total_lost, highest: sequence, fresh: false };
+        if !self.loss_counters.contains_key(&ssrc) {
+            if self.loss_counters.len() < MAX_LOSS_COUNTERS {
+                self.loss_counters.insert(ssrc, base);
+            }
+            return;
+        }
+        let counter = self.loss_counters.get_mut(&ssrc).unwrap();
+        // A sequência estendida só cresce; se voltar, é outro fluxo e a base recomeça.
+        if sequence < counter.highest {
+            *counter = base;
+            return;
+        }
+        counter.last = total_lost;
+        counter.highest = sequence;
+        counter.fresh = true;
+    }
+
+    /// Pacotes perdidos no ciclo, ou `None` sem RR medido. Vale a diferença líquida:
+    /// sem RTX, o reenvio por NACK que chega no mesmo ciclo desconta do contador.
+    fn take_lost_packets(&mut self) -> Option<u32> {
+        let mut total = None;
+        for c in self.loss_counters.values_mut().filter(|c| c.fresh) {
+            // O contador tem 24 bits com sinal: duplicatas podem fazê-lo diminuir.
+            let delta = c.last.wrapping_sub(c.start) & 0xFF_FFFF;
+            let delta = if delta > 0x7F_FFFF { 0 } else { delta };
+            total = Some(total.unwrap_or(0u32).saturating_add(delta));
+            c.start = c.last;
+            c.fresh = false;
+        }
+        total
     }
 
     /// A estimativa nunca passa muito do que o navegador recebe: com a tela parada ela é
@@ -2453,6 +2503,12 @@ impl Host {
                 v.evidence.promotion_failed(now);
             } else if v.profile == Main && v.evidence.failed() {
                 if !v.prefer_light {
+                    log::info!(
+                        "espectador {}: 1080p falhou por {}; REMB={} kbps, oferta={main_offer} kbps",
+                        peer.generation,
+                        v.evidence.describe_failure(now),
+                        reports.estimate_kbps.map_or("?".into(), |kbps| kbps.to_string()),
+                    );
                     v.evidence.defer_trial(now);
                 }
                 v.prefer_light = true;
@@ -3366,6 +3422,9 @@ fn handle_feedback(
         } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
             && let Some(worst) = report.reports.iter().map(|r| r.fraction_lost).max()
         {
+            for r in &report.reports {
+                reports.count_lost(r.ssrc, r.total_lost, r.last_sequence_number);
+            }
             let loss = f32::from(worst) / 256.0;
             reports.record_loss(loss, Instant::now());
         }
@@ -3822,6 +3881,40 @@ mod tests {
         assert!(keyframe.load(Ordering::Acquire));
         handle_feedback(&[loss(32)], &reports, audio.as_ref(), None);
         assert_eq!(feedback().loss, 0.375);
+    }
+
+    #[test]
+    fn receiver_reports_count_new_losses_per_ssrc() {
+        let mut r = Reports::default();
+        r.count_lost(1, 50, 1_000);
+        r.count_lost(2, 0xFF_FFF0, 10);
+        assert_eq!(r.take_lost_packets(), None, "a primeira leitura só marca a base");
+        r.count_lost(1, 62, 1_100);
+        // O contador de 24 bits dá a volta.
+        r.count_lost(2, 0x00_0005, 20);
+        assert_eq!(r.take_lost_packets(), Some(12 + 21));
+        assert_eq!(r.take_lost_packets(), None, "sem RR novo, sem medição");
+        // Duplicatas fazem o contador cair: não é perda.
+        r.count_lost(1, 60, 1_200);
+        assert_eq!(r.take_lost_packets(), Some(0));
+        r.count_lost(1, 70, 1_300);
+        assert_eq!(r.take_lost_packets(), Some(10));
+        // O reenvio por NACK que chega no mesmo ciclo desconta a perda.
+        r.count_lost(1, 82, 1_400);
+        r.count_lost(1, 71, 1_450);
+        assert_eq!(r.take_lost_packets(), Some(1));
+        // Sequência que volta é outro fluxo: só refaz a base.
+        r.count_lost(1, 5, 10);
+        assert_eq!(r.take_lost_packets(), None);
+        r.count_lost(1, 8, 20);
+        assert_eq!(r.take_lost_packets(), Some(3));
+        // SSRCs além do limite são ignoradas.
+        for ssrc in 3..20 {
+            r.count_lost(ssrc, 0, 0);
+            r.count_lost(ssrc, 1, 1);
+        }
+        assert_eq!(r.loss_counters.len(), MAX_LOSS_COUNTERS);
+        assert_eq!(r.take_lost_packets(), Some((MAX_LOSS_COUNTERS - 2) as u32));
     }
 
     #[test]

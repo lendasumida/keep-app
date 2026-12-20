@@ -35,11 +35,18 @@ impl Evidence {
         full: bool,
         offer: u32,
     ) {
-        self.sample(now, estimate, loss, offer);
+        self.sample(now, estimate, loss, None, offer);
         self.full_cycles = if full { self.full_cycles.saturating_add(1) } else { 0 };
     }
 
-    fn sample(&mut self, at: Instant, estimate: Option<u32>, loss: Option<f32>, offer: u32) {
+    fn sample(
+        &mut self,
+        at: Instant,
+        estimate: Option<u32>,
+        loss: Option<f32>,
+        lost: Option<u32>,
+        offer: u32,
+    ) {
         let estimate = estimate.filter(|_| self.last_rate.is_none_or(|last| at > last));
         let loss = loss.filter(|_| self.last_loss.is_none_or(|last| at > last));
         if let Some(rate) = estimate {
@@ -53,7 +60,7 @@ impl Evidence {
         if loss.is_some() {
             self.last_loss = Some(at);
         }
-        self.health.report(self.profile, estimate, loss, offer, at);
+        self.health.report_window(self.profile, estimate, loss, lost, offer, at);
     }
 
     /// Consumidor único de RTCP. Intercala a pior perda da janela por hora de chegada;
@@ -69,6 +76,8 @@ impl Evidence {
             now - at <= FEEDBACK_TTL && self.last_loss.is_none_or(|last| at > last)
         });
         let window_loss = loss.map(|(value, _)| value);
+        // A contagem do ciclo acompanha a única amostra de perda dele.
+        let lost = reports.take_lost_packets();
         let light_sample = loss
             .filter(|_| self.profile == VideoProfile::Light)
             .map(|(value, at)| value < crate::bitrate::HOLD_LOSS && offer(at) > 0);
@@ -92,15 +101,15 @@ impl Evidence {
                 if loss.is_some_and(|(_, time)| time < at)
                     && let Some((value, time)) = loss.take()
                 {
-                    self.sample(time, None, Some(value), offer(time));
+                    self.sample(time, None, Some(value), lost, offer(time));
                 }
-                self.sample(at, Some(rate), None, offer(at));
+                self.sample(at, Some(rate), None, None, offer(at));
                 shortfall |= self.health.degraded();
                 latest = Some(rate);
             }
         }
         if let Some((value, at)) = loss {
-            self.sample(at, None, Some(value), offer(at));
+            self.sample(at, None, Some(value), lost, offer(at));
         }
         let offered = offer(now);
         self.observe(now, None, None, full, offered);
@@ -158,12 +167,29 @@ impl Evidence {
         self.full_cycles > 0 || self.health.degraded()
     }
 
+    /// Motivo legível da falha do principal, para o log.
+    pub(super) fn describe_failure(&self, now: Instant) -> String {
+        if self.full_cycles >= 2 {
+            return format!("fila de envio cheia em {} ciclos", self.full_cycles);
+        }
+        let windows: Vec<String> = self
+            .health
+            .bad_windows()
+            .map(|w| {
+                let lost = w.lost.map(|n| format!(", {n} pacotes")).unwrap_or_default();
+                let age = now.saturating_duration_since(w.at).as_millis();
+                format!("-{age} ms {:.1}%{lost}", w.loss * 100.0)
+            })
+            .collect();
+        format!("perda em {} janelas [{}]", windows.len(), windows.join("; "))
+    }
+
     pub(super) fn light_failed(&self) -> bool {
         self.profile == VideoProfile::Light && self.failed()
     }
 
     pub(super) fn failed(&self) -> bool {
-        self.full_cycles >= 2 || self.health.failed(self.profile, self.full_cycles > 0)
+        self.full_cycles >= 2 || self.health.failed(self.profile)
     }
 }
 
@@ -1535,24 +1561,63 @@ mod tests {
     }
 
     #[test]
-    fn main_low_remb_needs_recent_loss_or_a_sender_drop() {
+    fn main_needs_persistent_loss_or_a_full_queue() {
         let start = Instant::now();
-        for (age, loss, full, failed) in [
-            (1, 0.019, false, false),
-            (1, 0.02, false, true),
-            (6, 0.05, false, false),
-            (1, 0.0, true, true),
+        // (segundos das janelas anteriores com perda, perda da última janela, fila cheia, cai)
+        for (earlier, loss, full, failed) in [
+            (&[][..], 0.45, false, false),
+            (&[3, 4][..], 0.39, false, false),
+            (&[2, 3, 4][..], 0.049, false, false),
+            (&[2, 3, 4][..], 0.05, false, true),
+            (&[0, 3, 4][..], 0.05, false, false),
+            (&[][..], 0.0, true, true),
         ] {
             let mut e = Evidence::new(Main);
-            e.observe(start, None, Some(loss), false, 11_000);
-            let now = start + Duration::from_secs(age);
+            e.observe(start, None, Some(0.0), full, 11_000);
+            for &second in earlier {
+                e.observe(start + Duration::from_secs(second), None, Some(0.3), false, 11_000);
+            }
+            let now = start + Duration::from_secs(14);
             let mut reports = Reports::default();
+            reports.record_loss(loss, now - Duration::from_millis(400));
+            // O REMB baixo da rampa inicial não conta como prova.
             for ms in [300, 200, 100] {
                 reports.estimate_at(1_500, now - Duration::from_millis(ms));
             }
             e.consume(&mut reports, now, full, |_| 11_000);
-            assert_eq!(e.failed(), failed, "idade={age}, perda={loss}, fila={full}");
+            assert_eq!(e.failed(), failed, "antes={earlier:?}, perda={loss}, fila={full}");
         }
+    }
+
+    #[test]
+    fn main_counts_lost_packets_from_receiver_reports() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (per_cycle, failed) in [(9, false), (10, true)] {
+            let mut e = Evidence::new(Main);
+            let mut reports = Reports::default();
+            // O primeiro RR só marca a base do contador acumulado.
+            reports.count_lost(7, 100, 1_000);
+            for s in 1..=4u32 {
+                let now = at(u64::from(s));
+                reports.count_lost(7, 100 + per_cycle * s, 1_000 + 120 * s);
+                reports.record_loss(0.08, now - Duration::from_millis(500));
+                e.consume(&mut reports, now, false, |_| 11_000);
+            }
+            assert_eq!(e.failed(), failed, "{per_cycle} pacotes por ciclo");
+            let reason = e.describe_failure(at(4));
+            if failed {
+                assert_eq!(
+                    reason,
+                    "perda em 4 janelas [-3500 ms 8.0%, 10 pacotes; -2500 ms 8.0%, 10 pacotes; \
+                     -1500 ms 8.0%, 10 pacotes; -500 ms 8.0%, 10 pacotes]"
+                );
+            }
+        }
+        let mut e = Evidence::new(Main);
+        e.observe(start, None, None, true, 11_000);
+        e.observe(at(1), None, None, true, 11_000);
+        assert_eq!(e.describe_failure(at(1)), "fila de envio cheia em 2 ciclos");
     }
 
     #[test]
@@ -1562,20 +1627,21 @@ mod tests {
         for (profile, boundary) in [(Light, 1050), (Main, 7000)] {
             for (estimate, loss, full, n) in [
                 (Some(boundary - 1), None, false, 3),
-                (None, Some(0.101), false, if profile == Light { 3 } else { 2 }),
+                (None, Some(0.101), false, 3),
                 (None, None, true, 2),
             ] {
                 let mut e = Evidence::new(profile);
-                e.observe(start, Some(boundary), Some(0.10), false, 10000);
+                e.observe(start, Some(boundary), Some(0.04), false, 10000);
                 assert!(!e.suspect());
                 e.observe(at(1), estimate, loss, full, 10000);
                 assert!(e.suspect() && !e.failed());
-                e.observe(at(2), Some(boundary), Some(0.10), false, 10000);
+                e.observe(at(2), Some(boundary), Some(0.04), false, 10000);
                 assert!(!e.suspect());
                 for s in 1..=n {
                     e.observe(at(2 + s), estimate, loss, full, 10000);
                     assert!(e.suspect());
-                    let failure = s == n && (profile == Main || estimate.is_none());
+                    // O REMB baixo sozinho não derruba nenhum perfil.
+                    let failure = s == n && estimate.is_none();
                     assert_eq!(e.failed(), failure);
                     assert_eq!(e.light_failed(), failure && profile == Light);
                 }
