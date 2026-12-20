@@ -2653,6 +2653,47 @@ async fn priority_controller_isolates_without_light_and_keeps_common_pressure() 
 }
 
 #[tokio::test]
+async fn priority_controller_isolates_a_direct_loss_behind_a_clean_relay() {
+    // Live de 19/12: o celular (direto) perdia pacotes e cortava o encoder
+    // compartilhado, enquanto o amigo pelo relay estava limpo.
+    let (host, mut signals) = priority_host().await;
+    let mut a = join_level(&host, &mut signals, "a", true).await;
+    let mut b = join_level(&host, &mut signals, "b", true).await;
+    let mut routes = host.selected_routes().await;
+    let now = Instant::now();
+    let at = |s| now + Duration::from_secs(s);
+    cycle(&host, 11_000, &routes, now);
+    host.send_video(VideoProfile::Main, main_idr(0, 11_000));
+    assert_eq!(next_marker(&mut a.1).await, 81);
+    assert_eq!(next_marker(&mut b.1).await, 81);
+    // b passa a assistir pelo relay depois de receber o principal.
+    routes.get_mut("b").unwrap().1 = true;
+    host.lock().get_mut("b").unwrap().video.as_mut().unwrap().selected = Some(true);
+    for s in 1..=2 {
+        host.lock()["a"].reports.lock().unwrap().record_loss(0.3, at(s));
+        host.lock()["b"].reports.lock().unwrap().record_loss(0.0, at(s));
+        let q = cycle(&host, 11_000, &routes, at(s));
+        assert_eq!(q.profiles[0].loss, 0.0, "s={s}: a perda só do direto não corta o encoder");
+        assert!(!q.profiles[0].hold_increase);
+        let peers = host.lock();
+        for id in ["a", "b"] {
+            assert_eq!(peers[id].video.as_ref().unwrap().profile, VideoProfile::Main, "{id}");
+        }
+    }
+    // Um relay sem relatório há mais de 5 s não prova nada: a perda volta a cortar.
+    host.lock()["a"].reports.lock().unwrap().record_loss(0.3, at(9));
+    assert_eq!(cycle(&host, 11_000, &routes, at(9)).profiles[0].loss, 0.3);
+    // Quando os dois perdem juntos, o problema é de quem transmite: corta.
+    host.lock()["a"].reports.lock().unwrap().record_loss(0.3, at(20));
+    host.lock()["b"].reports.lock().unwrap().record_loss(0.3, at(20));
+    let q = cycle(&host, 11_000, &routes, at(20));
+    assert_eq!(q.profiles[0].loss, 0.3);
+    host.close().await;
+    a.0.close().await.unwrap();
+    b.0.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn priority_controller_route_change() {
     use crate::bitrate::{Controller, FrameRate};
     let (host, mut signals) = priority_host().await;
@@ -3873,11 +3914,13 @@ async fn one_loss_report_causes_one_cut() {
     reports.lock().unwrap().record_loss(0.0, Instant::now());
     let clean = host.quality_feedback(8_000, 8_000, false, limits_for(8_000)).await.profiles[0];
     assert!(!clean.hold_increase);
-    assert!(c.update(clean) > after_first);
+    // Sem perda, volta depressa à taxa de antes do corte.
+    let recovered = c.update(clean);
+    assert_eq!(recovered, 4_000);
     inject();
     assert!(
         c.update(host.quality_feedback(8_000, 8_000, false, limits_for(8_000)).await.profiles[0])
-            < after_first
+            < recovered
     );
     {
         let mut r = reports.lock().unwrap();

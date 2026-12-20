@@ -2611,11 +2611,20 @@ impl Host {
                 |c: &rtc_priority::Candidate| !peers[&c.id].video.as_ref().unwrap().spare_trial;
             let isolate = profile == Main && members.clone().any(established);
             let members = members.filter(|c| !isolate || established(c));
+            // Uma cópia saudável por qualquer rota prova que a perda dos outros é
+            // só deles. O controle continua vindo dos diretos, se houver.
+            let everyone = members.clone();
             let direct = profile == Main && members.clone().any(|c| c.direct);
             let members = members.filter(|c| !direct || c.direct);
-            let clean = members.clone().any(|c| {
+            let clean = everyone.clone().any(|c| {
                 let (_, loss, backoff, hold, _, suspect) = signals[&c.generation];
-                !suspect
+                // Quem fica fora do controle só serve de prova com relatório recente:
+                // um relay em silêncio pode estar caindo.
+                let heard = !direct
+                    || c.direct
+                    || peers[&c.id].video.as_ref().unwrap().evidence.heard_loss(now);
+                heard
+                    && !suspect
                     && !hold
                     && loss.unwrap_or_default() < crate::bitrate::HOLD_LOSS
                     && backoff.is_none_or(|k| k >= main_target)

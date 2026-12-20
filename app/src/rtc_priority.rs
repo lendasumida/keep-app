@@ -158,6 +158,11 @@ impl Evidence {
         self.profile == VideoProfile::Light && self.recovered(now)
     }
 
+    /// Chegou relatório de perda há pouco, mesmo que sem perda.
+    pub(super) fn heard_loss(&self, now: Instant) -> bool {
+        self.last_loss.is_some_and(|at| now.saturating_duration_since(at) <= FEEDBACK_TTL)
+    }
+
     pub(super) fn recovered(&self, now: Instant) -> bool {
         !self.suspect() && self.health.stable(now)
     }
