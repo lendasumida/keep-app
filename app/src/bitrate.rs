@@ -10,7 +10,7 @@ pub const RELAY_CEILING_KBPS: u32 = 11_000;
 pub(crate) const LIGHT_START_KBPS: u32 = 1_500;
 pub(crate) const LIGHT_CEILING_KBPS: u32 = 2_000;
 /// Perda numa janela de RTCP que o reenvio já não esconde.
-const BAD_LOSS: f32 = 0.05;
+pub(crate) const BAD_LOSS: f32 = 0.05;
 /// Com a tela parada chegam poucos pacotes por relatório, e um só perdido passaria
 /// de `BAD_LOSS`. Uma janela medida só conta com pelo menos este número de perdas.
 pub(crate) const MIN_LOST_PACKETS: u32 = 10;
@@ -287,7 +287,13 @@ impl Controller {
         let cut = loss_cut.max(drop_cut);
         if cut > 0.0 {
             // Uma perda durante a volta mostra que a taxa anterior era alta demais.
-            let before = self.recover_to.map_or(self.current, |to| to.min(self.current));
+            // O descarte local não: um IDR grande enche a fila até na taxa baixa,
+            // e baixar a meta por ele trocaria a volta rápida pela subida normal.
+            let before = match self.recover_to {
+                Some(to) if loss_cut > 0.0 => to.min(self.current),
+                Some(to) => to,
+                None => self.current,
+            };
             self.recover_to = Some(before);
             self.current *= 1.0 - cut;
         } else if !feedback.hold_increase && feedback.loss < HOLD_LOSS && limit.is_none() {
@@ -750,6 +756,21 @@ mod tests {
         assert_eq!(c.update(Feedback { loss: 0.2, ..clean }), 9_281);
         assert_eq!(c.update(clean), 10_312, "volta rápido só até a taxa da segunda perda");
         assert_eq!(c.update(clean), 11_000, "depois, passo normal até o teto");
+    }
+
+    #[test]
+    fn a_local_drop_during_the_recovery_keeps_the_target() {
+        let clean = Feedback { viewers: 1, ..DIRECT };
+        let mut c = Controller::new(11_000);
+        run(&mut c, clean, 30);
+        // Como na live naebm37fha: perda e, na volta, a fila cheia por um IDR.
+        assert_eq!(c.update(Feedback { loss: 0.5, ..clean }), 8_250);
+        assert_eq!(c.update(Feedback { sender_drops: 0.025, ..clean }), 8_167);
+        let climb: Vec<u32> = (0..2).map(|_| c.update(clean)).collect();
+        assert_eq!(climb, [10_209, 11_000], "o descarte não baixa a meta");
+        // No topo, o descarte ainda cria a meta de antes do corte.
+        assert_eq!(c.update(Feedback { sender_drops: 0.025, ..clean }), 10_890);
+        assert_eq!(c.update(clean), 11_000);
     }
 
     #[test]

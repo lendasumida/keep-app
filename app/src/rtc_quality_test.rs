@@ -2694,6 +2694,46 @@ async fn priority_controller_isolates_a_direct_loss_behind_a_clean_relay() {
 }
 
 #[tokio::test]
+async fn queue_full_with_loss_shared_by_another_viewer_keeps_main() {
+    // Live naebm37fha, 447–448 s: um pico do encoder encheu a fila do celular
+    // (direto) e o amigo pelo relay perdeu 64% no mesmo segundo. A perda de uma
+    // tentativa de 1080p é só de quem tenta e não conta como simultânea.
+    for (b_loss, b_trial, demoted) in [(0.64, false, false), (0.0, false, true), (0.64, true, true)]
+    {
+        let (host, mut signals) = priority_host().await;
+        let mut a = join_level(&host, &mut signals, "a", true).await;
+        let mut b = join_level(&host, &mut signals, "b", true).await;
+        let mut routes = host.selected_routes().await;
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        cycle(&host, 11_000, &routes, now);
+        host.send_video(VideoProfile::Main, main_idr(0, 11_000));
+        assert_eq!(next_marker(&mut a.1).await, 81);
+        assert_eq!(next_marker(&mut b.1).await, 81);
+        routes.get_mut("b").unwrap().1 = true;
+        host.lock().get_mut("b").unwrap().video.as_mut().unwrap().selected = Some(true);
+        host.lock()["a"].reports.lock().unwrap().record_loss(0.109, at(1));
+        host.lock()["b"].reports.lock().unwrap().record_loss(b_loss, at(1));
+        if b_trial {
+            host.lock().get_mut("b").unwrap().video.as_mut().unwrap().main_trial_until =
+                Some(at(30));
+        }
+        for s in 1..=2 {
+            host.lock().get_mut("a").unwrap().video.as_mut().unwrap().full_in_window = true;
+            let q = cycle(&host, 11_000, &routes, at(s));
+            let peers = host.lock();
+            let v = peers["a"].video.as_ref().unwrap();
+            let case = format!("b_loss={b_loss} b_trial={b_trial} s={s}");
+            assert_eq!(v.prefer_light, demoted && s == 2, "{case}");
+            assert_eq!(q.wants_light, demoted && s == 2, "{case}");
+        }
+        host.close().await;
+        a.0.close().await.unwrap();
+        b.0.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn priority_controller_route_change() {
     use crate::bitrate::{Controller, FrameRate};
     let (host, mut signals) = priority_host().await;
