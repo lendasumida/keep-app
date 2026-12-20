@@ -38,6 +38,9 @@ use crate::{
 
 /// Quadros prontos que podem esperar pela rede.
 pub(crate) const VIDEO_QUEUE: usize = 4;
+/// Na VPS, o envio espaçado de um IDR pode passar de 120 ms. Reservar até
+/// 200 ms a 60 fps para os quadros dependentes, sem esperar a fila encher.
+const VPS_VIDEO_QUEUE: usize = 12;
 const AUDIO_QUEUE: usize = 25;
 pub const VPS_CEILING_KBPS: u32 = 15_000;
 
@@ -124,6 +127,13 @@ fn video_counters() -> VideoCounters {
 
 fn take_video_bytes(counters: &VideoCounters) -> [Option<u64>; 2] {
     counters.each_ref().map(|n| n.as_ref().map(|v| v.swap(0, Ordering::Relaxed)))
+}
+
+pub(crate) fn vps_video_queue(
+    full_drops: Arc<AtomicU64>,
+) -> (impl FnMut(VideoFrame) -> bool, mpsc::Receiver<VideoFrame>) {
+    let (tx, rx) = mpsc::channel(VPS_VIDEO_QUEUE);
+    (video_sink(tx, full_drops, None), rx)
 }
 
 pub(crate) fn video_sink(
@@ -538,15 +548,15 @@ impl Session {
     ) -> Result<Self> {
         let runtime = runtime()?;
         let ceiling = upload_limit_kbps(options.max_bitrate_kbps, true);
-        let (video_tx, video_rx) = mpsc::channel(VIDEO_QUEUE);
         let video_full_drops = Arc::new(AtomicU64::new(0));
+        let (sink, video_rx) = vps_video_queue(video_full_drops.clone());
         let video = VideoPipeline::start_verified(
             options.video,
             options.source,
             options.expected_source,
             Controller::new(ceiling).update(Default::default()),
             ceiling,
-            video_sink(video_tx, video_full_drops.clone(), None),
+            sink,
         )
         .context("não foi possível iniciar o vídeo")?;
         let audio = AudioCapture::start(options.audio)?;
@@ -765,6 +775,7 @@ impl VpsDriver {
                         disconnected = None;
                         if !connected {
                             connected = true;
+                            log::info!("VPS conectada: envio H.264 espaçado, renovação de IDR em 1 s");
                             control.keyframe_wanted.store(true, Ordering::Release);
                         }
                         if !ready {
@@ -798,8 +809,8 @@ impl VpsDriver {
                     let encoded = video.frames.saturating_sub(frames);
                     frames = video.frames;
                     let mut feedback = peer.media.feedback();
-                    feedback.sender_drops =
-                        drops.sample(encoded, video_full_drops.swap(0, Ordering::Relaxed));
+                    let full = video_full_drops.swap(0, Ordering::Relaxed);
+                    feedback.sender_drops = drops.sample(encoded, full);
                     let (_, active) = control.quality();
                     controller.set_max_kbps(active.max_bitrate_kbps);
                     let target = controller.update(feedback);
@@ -809,6 +820,9 @@ impl VpsDriver {
                     }
                     let limit = frame_rate.limit(target, video.width, video.height, active.fps);
                     control.fps_limit.store(limit, Ordering::Relaxed);
+                    log::debug!(target: "keep::video_diagnostics",
+                        "VPS codificados={encoded} perdidos_fila={full} perda_rtcp={} alvo={target} encoder={} fps={}",
+                        feedback.loss, video.bitrate_kbps, video.fps);
                 }
                 _ = meter.tick() => {
                     let video = control.status();

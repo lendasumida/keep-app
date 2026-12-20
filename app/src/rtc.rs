@@ -141,6 +141,12 @@ struct LossCounter {
     fresh: bool,
 }
 
+// O contador RTCP tem 24 bits com sinal. Duplicatas podem fazê-lo diminuir.
+fn new_losses(previous: u32, current: u32) -> u32 {
+    let delta = current.wrapping_sub(previous) & 0xFF_FFFF;
+    if delta > 0x7F_FFFF { 0 } else { delta }
+}
+
 impl Reports {
     /// A publicação tem um único receptor. A perda corta a taxa uma vez;
     /// nas leituras seguintes só impede a subida enquanto ainda for recente.
@@ -167,25 +173,27 @@ impl Reports {
         }
     }
 
-    /// Guarda o contador de um RR. O primeiro de cada SSRC só marca a base.
-    fn count_lost(&mut self, ssrc: u32, total_lost: u32, sequence: u32) {
+    /// Indica perda nova desde o RR anterior. O primeiro de cada SSRC só marca a base.
+    fn count_lost(&mut self, ssrc: u32, total_lost: u32, sequence: u32) -> bool {
         let base =
             LossCounter { start: total_lost, last: total_lost, highest: sequence, fresh: false };
         if !self.loss_counters.contains_key(&ssrc) {
             if self.loss_counters.len() < MAX_LOSS_COUNTERS {
                 self.loss_counters.insert(ssrc, base);
             }
-            return;
+            return false;
         }
         let counter = self.loss_counters.get_mut(&ssrc).unwrap();
         // A sequência estendida só cresce; se voltar, é outro fluxo e a base recomeça.
         if sequence < counter.highest {
             *counter = base;
-            return;
+            return false;
         }
+        let lost = sequence > counter.highest && new_losses(counter.last, total_lost) > 0;
         counter.last = total_lost;
         counter.highest = sequence;
         counter.fresh = true;
+        lost
     }
 
     /// Pacotes perdidos no ciclo, ou `None` sem RR medido. Vale a diferença líquida:
@@ -194,10 +202,7 @@ impl Reports {
     fn lost_packets(&self) -> Option<u32> {
         let mut total = None;
         for c in self.loss_counters.values().filter(|c| c.fresh) {
-            // O contador tem 24 bits com sinal: duplicatas podem fazê-lo diminuir.
-            let delta = c.last.wrapping_sub(c.start) & 0xFF_FFFF;
-            let delta = if delta > 0x7F_FFFF { 0 } else { delta };
-            total = Some(total.unwrap_or(0u32).saturating_add(delta));
+            total = Some(total.unwrap_or(0u32).saturating_add(new_losses(c.start, c.last)));
         }
         total
     }
@@ -1450,7 +1455,7 @@ async fn send_only(
 /// Uma publicação WHIP usa apenas o vídeo principal e o áudio do mixer.
 /// Não há espectadores individuais, negociação de perfis ou canais de dados.
 pub(crate) struct WhipMedia {
-    video: Arc<TrackLocalStaticSample>,
+    video: Arc<TrackLocalStaticRTP>,
     audio: Arc<AudioTrack>,
     keyframe: Arc<AtomicBool>,
     reports: Arc<Mutex<Reports>>,
@@ -1464,7 +1469,7 @@ impl WhipMedia {
         let api =
             APIBuilder::new().with_media_engine(media).with_interceptor_registry(registry).build();
         let tracks = Self {
-            video: media_track(codec, "video"),
+            video: Arc::new(TrackLocalStaticRTP::new(codec, "video".into(), "keep".into())),
             audio: Arc::new(AudioTrack::new(None)),
             keyframe,
             reports: Arc::default(),
@@ -1489,33 +1494,16 @@ impl WhipMedia {
 
     pub(crate) fn publish(
         &mut self,
-        mut video_rx: mpsc::Receiver<VideoFrame>,
+        video_rx: mpsc::Receiver<VideoFrame>,
         mut audio_rx: mpsc::Receiver<(Vec<u8>, Duration, Instant)>,
         probe: Option<Arc<AudioProbe>>,
         faults: Arc<AudioFaults>,
     ) {
-        let video = self.video.clone();
-        let keyframe = self.keyframe.clone();
-        self.tasks.0.push(tokio::spawn(async move {
-            let mut clock = VideoClock::default();
-            let mut needs_keyframe = true;
-            while let Some(frame) = video_rx.recv().await {
-                if frame.keyframe {
-                    needs_keyframe = keyframe_sps(&frame).is_none();
-                    if needs_keyframe {
-                        keyframe.store(true, Ordering::Release);
-                    }
-                }
-                if needs_keyframe {
-                    continue;
-                }
-                clock.align(&video, frame.time).await;
-                if !send(&video, Bytes::from(frame.data), Duration::ZERO).await {
-                    needs_keyframe = true;
-                    keyframe.store(true, Ordering::Release);
-                }
-            }
-        }));
+        self.tasks.0.push(tokio::spawn(rtc_whip::publish_video(
+            self.video.clone(),
+            self.keyframe.clone(),
+            video_rx,
+        )));
         let audio = PeerAudio::new(self.audio.clone(), probe.clone(), faults);
         self.tasks.0.push(tokio::spawn(async move {
             while let Some((data, at, queued)) = audio_rx.recv().await {
@@ -3463,7 +3451,13 @@ fn handle_feedback(
             && let Some(worst) = report.reports.iter().map(|r| r.fraction_lost).max()
         {
             for r in &report.reports {
-                reports.count_lost(r.ssrc, r.total_lost, r.last_sequence_number);
+                let lost = reports.count_lost(r.ssrc, r.total_lost, r.last_sequence_number);
+                // Nem toda VPS emite PLI por fragmento perdido. O contador também
+                // detecta perdas pequenas demais para aparecerem em fraction_lost.
+                if lost && matches!(target, FeedbackTarget::WhipVideo(_)) {
+                    log::debug!(target: "keep::video_diagnostics", "VPS pedido_idr=perda_rtcp");
+                    target.request();
+                }
             }
             let loss = f32::from(worst) / 256.0;
             reports.record_loss(loss, Instant::now());
@@ -3500,6 +3494,8 @@ fn h264_capability_for(fmtp: &str) -> RTCRtpCodecCapability {
 mod rtc_h264;
 #[path = "rtc_priority.rs"]
 mod rtc_priority;
+#[path = "rtc_whip.rs"]
+mod rtc_whip;
 
 #[cfg(test)]
 #[path = "rtc_browser_test.rs"]
