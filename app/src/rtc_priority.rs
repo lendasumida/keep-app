@@ -1,8 +1,12 @@
 use super::{FEEDBACK_TTL, ProfileHealth, Reports, VideoProfile};
 use crate::bitrate::{
-    BAD_SPAN, BAD_WINDOWS, FLOOR_KBPS, LIGHT_CEILING_KBPS, LIGHT_START_KBPS, UPLOAD_BUDGET_KBPS,
+    BAD_LOSS, BAD_SPAN, BAD_WINDOWS, FLOOR_KBPS, LIGHT_CEILING_KBPS, LIGHT_START_KBPS,
+    MIN_LOST_PACKETS, UPLOAD_BUDGET_KBPS,
 };
 use std::time::{Duration, Instant};
+
+/// Perdas de duas cópias principais com até esta distância contam como simultâneas.
+const SHARED_LOSS_SPAN: Duration = Duration::from_secs(2);
 
 /// Uma instância por geração e perfil efetivo. Não transferir amostras entre perfis.
 pub(super) struct Evidence {
@@ -16,6 +20,8 @@ pub(super) struct Evidence {
     /// pode encher a fila de quem tem boa conexão por um ou dois ciclos.
     full_windows: [Option<Instant>; BAD_WINDOWS],
     healthy_with_spare: u8,
+    /// Outra cópia principal perdeu junto neste ciclo.
+    shared_loss: bool,
 }
 
 impl Evidence {
@@ -29,6 +35,7 @@ impl Evidence {
             full_cycles: 0,
             full_windows: [None; BAD_WINDOWS],
             healthy_with_spare: 0,
+            shared_loss: false,
         }
     }
 
@@ -158,6 +165,39 @@ impl Evidence {
         self.profile == VideoProfile::Light && self.recovered(now)
     }
 
+    /// Teve há pouco uma janela de perda que conta para a queda (5% e 10 pacotes),
+    /// incluindo o relatório que ainda não foi consumido neste ciclo.
+    pub(super) fn losing(&self, reports: &Reports, now: Instant) -> bool {
+        let recent = |at: Instant| now.saturating_duration_since(at) <= SHARED_LOSS_SPAN;
+        self.health.bad_windows().any(|w| recent(w.at))
+            || reports.fresh_loss.is_some_and(|(loss, at)| {
+                loss >= BAD_LOSS
+                    && recent(at)
+                    && reports.lost_packets().is_none_or(|n| n >= MIN_LOST_PACKETS)
+            })
+    }
+
+    /// Outra cópia principal perdeu ao mesmo tempo: a perda veio de um pico de
+    /// quem transmite, e a fila cheia com uma janela de perda não prova nada.
+    pub(super) fn set_shared_loss(&mut self, shared: bool) {
+        self.shared_loss = shared;
+    }
+
+    /// A fila cheia com perda derrubaria o principal agora, se a perda não fosse
+    /// simultânea com outra cópia. Verdadeiro uma vez por episódio, para o log.
+    pub(super) fn spared_by_shared_loss(&self) -> bool {
+        self.profile == VideoProfile::Main
+            && self.shared_loss
+            && self.full_cycles == 2
+            && self.health.bad_windows().next().is_some()
+            && !self.failed()
+    }
+
+    /// Chegou relatório de perda há pouco, mesmo que sem perda.
+    pub(super) fn heard_loss(&self, now: Instant) -> bool {
+        self.last_loss.is_some_and(|at| now.saturating_duration_since(at) <= FEEDBACK_TTL)
+    }
+
     pub(super) fn recovered(&self, now: Instant) -> bool {
         !self.suspect() && self.health.stable(now)
     }
@@ -222,11 +262,13 @@ impl Evidence {
     pub(super) fn failed(&self) -> bool {
         match self.profile {
             // A fila cheia sozinha só derruba o principal se repetir como a perda;
-            // em dois ciclos seguidos, só com perda real na rede junto.
+            // em dois ciclos seguidos, só com perda real na rede junto e só dele.
             VideoProfile::Main => {
                 self.health.failed(VideoProfile::Main)
                     || self.queue_repeated()
-                    || self.full_cycles >= 2 && self.health.bad_windows().next().is_some()
+                    || self.full_cycles >= 2
+                        && !self.shared_loss
+                        && self.health.bad_windows().next().is_some()
             }
             VideoProfile::Light => self.full_cycles >= 2 || self.health.failed(VideoProfile::Light),
         }
@@ -1655,6 +1697,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn main_queue_full_with_loss_shared_by_another_copy_keeps_main() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Live naebm37fha, 447–448 s: um pico do encoder encheu a fila do celular
+        // e o relay perdeu 64% no mesmo segundo.
+        let mut e = Evidence::new(Main);
+        e.observe(at(0), None, Some(0.109), true, 11_000);
+        e.set_shared_loss(true);
+        e.observe(at(1_000), None, None, true, 11_000);
+        assert!(e.suspect() && !e.failed() && e.spared_by_shared_loss());
+        // Perda só dele: os mesmos dois ciclos rebaixam.
+        e.set_shared_loss(false);
+        assert!(e.failed());
+        // As regras fortes continuam valendo com perda simultânea.
+        let mut e = Evidence::new(Main);
+        e.set_shared_loss(true);
+        for s in 0..4 {
+            e.observe(at(s * 1_000), None, Some(0.3), false, 11_000);
+        }
+        assert!(e.failed());
+        let mut e = Evidence::new(Main);
+        e.set_shared_loss(true);
+        for s in 0..4 {
+            e.observe(at(s * 1_000), None, None, true, 11_000);
+        }
+        assert!(e.failed());
+    }
+
+    #[test]
+    fn losing_counts_recent_and_pending_loss() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut e = Evidence::new(Main);
+        let mut reports = Reports::default();
+        e.observe(at(0), None, Some(0.04), false, 11_000);
+        assert!(!e.losing(&reports, at(0)), "abaixo de 5%");
+        e.observe(at(1_000), None, Some(0.05), false, 11_000);
+        assert!(e.losing(&reports, at(3_000)));
+        assert!(!e.losing(&reports, at(3_001)), "mais de 2 s atrás");
+        // O relatório deste ciclo ainda não consumido também conta, se perdeu
+        // pelo menos 10 pacotes, como na regra de queda.
+        reports.record_loss(0.6, at(4_000));
+        assert!(e.losing(&reports, at(4_500)), "sem contagem, vale a fração");
+        reports.count_lost(1, 100, 1_000);
+        reports.count_lost(1, 109, 1_020);
+        assert!(!e.losing(&reports, at(4_500)), "9 pacotes");
+        reports.count_lost(1, 110, 1_040);
+        assert!(e.losing(&reports, at(4_500)), "10 pacotes");
+        // Uma janela consumida com poucos pacotes não conta.
+        let mut e = Evidence::new(Main);
+        let mut reports = Reports::default();
+        reports.count_lost(1, 100, 1_000);
+        reports.record_loss(0.5, at(5_000));
+        reports.count_lost(1, 102, 1_004);
+        e.consume(&mut reports, at(5_000), false, |_| 11_000);
+        assert!(!e.losing(&reports, at(5_500)));
     }
 
     #[test]

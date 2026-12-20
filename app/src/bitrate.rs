@@ -10,7 +10,7 @@ pub const RELAY_CEILING_KBPS: u32 = 11_000;
 pub(crate) const LIGHT_START_KBPS: u32 = 1_500;
 pub(crate) const LIGHT_CEILING_KBPS: u32 = 2_000;
 /// Perda numa janela de RTCP que o reenvio já não esconde.
-const BAD_LOSS: f32 = 0.05;
+pub(crate) const BAD_LOSS: f32 = 0.05;
 /// Com a tela parada chegam poucos pacotes por relatório, e um só perdido passaria
 /// de `BAD_LOSS`. Uma janela medida só conta com pelo menos este número de perdas.
 pub(crate) const MIN_LOST_PACKETS: u32 = 10;
@@ -232,6 +232,11 @@ const MAX_STEP_DOWN: f32 = 0.7;
 const DROP_STEP: f32 = 0.4;
 const MIN_DROP_STEP: f32 = 0.01;
 const MAX_DROP_STEP: f32 = 0.10;
+/// Subida normal por segundo.
+const CLIMB_STEP: f32 = 1.08;
+/// Depois de um corte por perda ou descarte, a taxa anterior já se provou: voltar a
+/// ela mais depressa. Um recuo do REMB mantém a subida normal.
+const RECOVER_STEP: f32 = 1.25;
 
 pub struct Controller {
     /// O limite escolhido por quem transmite; os tetos temporários não o alteram.
@@ -240,6 +245,8 @@ pub struct Controller {
     ceiling: u32,
     current: f32,
     upload_ceiling: u32,
+    /// Taxa de antes do último corte por perda, enquanto não for alcançada de novo.
+    recover_to: Option<f32>,
 }
 
 impl Controller {
@@ -249,6 +256,7 @@ impl Controller {
             ceiling: max_kbps,
             current: max_kbps.min(START_KBPS) as f32,
             upload_ceiling: u32::MAX,
+            recover_to: None,
         }
     }
 
@@ -267,6 +275,8 @@ impl Controller {
         let floor = FLOOR_KBPS.min(self.max_kbps).min(self.upload_ceiling);
         self.ceiling = ceiling.max(floor).min(self.upload_ceiling);
         let ceiling = self.ceiling as f32;
+        // Um teto mais baixo que a taxa de antes do corte torna a meta inútil.
+        self.recover_to = self.recover_to.filter(|&to| to <= ceiling);
 
         let limit = feedback.backoff_kbps.map(|kbps| kbps as f32).filter(|&l| l < self.current);
         let drops = feedback.sender_drops.clamp(0.0, 1.0);
@@ -276,12 +286,29 @@ impl Controller {
         // Os dois sinais descrevem o mesmo congestionamento: vale o corte maior, uma vez.
         let cut = loss_cut.max(drop_cut);
         if cut > 0.0 {
+            // Uma perda durante a volta mostra que a taxa anterior era alta demais.
+            // O descarte local não: um IDR grande enche a fila até na taxa baixa,
+            // e baixar a meta por ele trocaria a volta rápida pela subida normal.
+            let before = match self.recover_to {
+                Some(to) if loss_cut > 0.0 => to.min(self.current),
+                Some(to) => to,
+                None => self.current,
+            };
+            self.recover_to = Some(before);
             self.current *= 1.0 - cut;
         } else if !feedback.hold_increase && feedback.loss < HOLD_LOSS && limit.is_none() {
-            self.current *= 1.08;
+            match self.recover_to.filter(|&to| self.current < to) {
+                Some(to) => self.current = (self.current * RECOVER_STEP).min(to),
+                None => self.current *= CLIMB_STEP,
+            }
+            if self.recover_to.is_some_and(|to| self.current >= to) {
+                self.recover_to = None;
+            }
         }
         if let Some(limit) = limit {
             self.current = self.current.min(limit.max(self.current * MAX_STEP_DOWN));
+            // O navegador avisou congestionamento: a taxa anterior não vale mais.
+            self.recover_to = None;
         }
         self.current = self.current.clamp(floor as f32, ceiling);
         self.current as u32
@@ -687,6 +714,74 @@ mod tests {
         // E volta a subir quando o aviso para.
         assert!(c.update(clean) > 5_600);
         assert_eq!(run(&mut c, clean, 30), 8_000);
+    }
+
+    #[test]
+    fn returns_quickly_to_the_rate_before_an_isolated_loss() {
+        let clean = Feedback { viewers: 1, ..DIRECT };
+        let mut c = Controller::new(11_000);
+        assert_eq!(run(&mut c, clean, 30), 11_000);
+        // Uma rajada isolada de 50% corta 25%.
+        assert_eq!(c.update(Feedback { loss: 0.5, ..clean }), 8_250);
+        let climb: Vec<u32> = (0..3).map(|_| c.update(clean)).collect();
+        assert_eq!(climb, [10_312, 11_000, 11_000], "+25%/s até a taxa anterior");
+        // Acima dela, a subida volta ao passo normal.
+        let mut c = Controller::new(20_000);
+        run(&mut c, clean, 40);
+        assert_eq!(c.update(Feedback { loss: 0.5, ..clean }), 15_000);
+        c.set_max_kbps(40_000);
+        let climb: Vec<u32> = (0..3).map(|_| c.update(clean)).collect();
+        assert_eq!(climb, [18_750, 20_000, 21_600]);
+    }
+
+    #[test]
+    fn a_lower_ceiling_drops_the_recovery_target() {
+        let clean = Feedback { viewers: 1, ..DIRECT };
+        let mut c = Controller::new(20_000);
+        run(&mut c, clean, 40);
+        c.update(Feedback { loss: 0.5, ..clean });
+        // Um relay entra: o teto cai para 11 Mbps e a meta de 20 Mbps deixa de valer.
+        assert_eq!(c.update(Feedback { relayed: true, ..clean }), RELAY_CEILING_KBPS);
+        assert_eq!(c.update(clean), 11_880, "sem relay, sobe no passo normal");
+    }
+
+    #[test]
+    fn repeated_loss_lowers_the_recovery_target() {
+        let clean = Feedback { viewers: 1, ..DIRECT };
+        let mut c = Controller::new(11_000);
+        run(&mut c, clean, 30);
+        c.update(Feedback { loss: 0.5, ..clean });
+        assert_eq!(c.update(clean), 10_312);
+        // Nova perda no meio da volta: a meta passa a ser a taxa daquele momento.
+        assert_eq!(c.update(Feedback { loss: 0.2, ..clean }), 9_281);
+        assert_eq!(c.update(clean), 10_312, "volta rápido só até a taxa da segunda perda");
+        assert_eq!(c.update(clean), 11_000, "depois, passo normal até o teto");
+    }
+
+    #[test]
+    fn a_local_drop_during_the_recovery_keeps_the_target() {
+        let clean = Feedback { viewers: 1, ..DIRECT };
+        let mut c = Controller::new(11_000);
+        run(&mut c, clean, 30);
+        // Como na live naebm37fha: perda e, na volta, a fila cheia por um IDR.
+        assert_eq!(c.update(Feedback { loss: 0.5, ..clean }), 8_250);
+        assert_eq!(c.update(Feedback { sender_drops: 0.025, ..clean }), 8_167);
+        let climb: Vec<u32> = (0..2).map(|_| c.update(clean)).collect();
+        assert_eq!(climb, [10_209, 11_000], "o descarte não baixa a meta");
+        // No topo, o descarte ainda cria a meta de antes do corte.
+        assert_eq!(c.update(Feedback { sender_drops: 0.025, ..clean }), 10_890);
+        assert_eq!(c.update(clean), 11_000);
+    }
+
+    #[test]
+    fn a_browser_backoff_keeps_the_normal_climb() {
+        let clean = Feedback { viewers: 1, ..DIRECT };
+        let mut c = Controller::new(11_000);
+        run(&mut c, clean, 30);
+        c.update(Feedback { loss: 0.5, ..clean });
+        // O REMB caiu durante a volta: sem atalho até a taxa de antes.
+        assert_eq!(c.update(Feedback { backoff_kbps: Some(5_000), ..clean }), 5_775);
+        assert_eq!(c.update(clean), 6_237);
     }
 
     #[test]

@@ -190,13 +190,21 @@ impl Reports {
 
     /// Pacotes perdidos no ciclo, ou `None` sem RR medido. Vale a diferença líquida:
     /// sem RTX, o reenvio por NACK que chega no mesmo ciclo desconta do contador.
-    fn take_lost_packets(&mut self) -> Option<u32> {
+    /// Pacotes perdidos no ciclo atual, sem consumir a contagem.
+    fn lost_packets(&self) -> Option<u32> {
         let mut total = None;
-        for c in self.loss_counters.values_mut().filter(|c| c.fresh) {
+        for c in self.loss_counters.values().filter(|c| c.fresh) {
             // O contador tem 24 bits com sinal: duplicatas podem fazê-lo diminuir.
             let delta = c.last.wrapping_sub(c.start) & 0xFF_FFFF;
             let delta = if delta > 0x7F_FFFF { 0 } else { delta };
             total = Some(total.unwrap_or(0u32).saturating_add(delta));
+        }
+        total
+    }
+
+    fn take_lost_packets(&mut self) -> Option<u32> {
+        let total = self.lost_packets();
+        for c in self.loss_counters.values_mut().filter(|c| c.fresh) {
             c.start = c.last;
             c.fresh = false;
         }
@@ -2414,6 +2422,23 @@ impl Host {
         let mut copies = Vec::new();
         let generation = self.light_generation.load(Ordering::Acquire);
         let light_offer = self.light_offer.lock().unwrap().take_window(generation, now);
+        // Perda ao mesmo tempo em mais de uma cópia principal aponta para um pico de
+        // quem transmite, não para a rede de um espectador. Lido antes de consumir.
+        let losing: Vec<u64> = peers
+            .values()
+            .filter_map(|peer| {
+                let v = peer.video.as_ref()?;
+                let reports = peer.reports.lock().unwrap_or_else(|e| e.into_inner());
+                // A perda de uma tentativa de 1080p é do próprio espectador.
+                let trial = v.spare_trial || v.main_trial_until.is_some_and(|end| now < end);
+                (peer.connected()
+                    && !v.paused
+                    && !trial
+                    && v.profile == Main
+                    && v.evidence.losing(&reports, now))
+                .then_some(peer.generation)
+            })
+            .collect();
         for (id, peer) in peers.iter_mut() {
             let connected = peer.connected();
             let Some(v) = &mut peer.video else { continue };
@@ -2487,6 +2512,7 @@ impl Host {
                 }
                 Light => 0,
             };
+            v.evidence.set_shared_loss(losing.iter().any(|&g| g != peer.generation));
             let (estimate, loss) = v.evidence.consume(&mut reports, now, full, offer);
             let hold = reports.last_high_loss.is_some_and(|at| now - at < FEEDBACK_TTL);
             let backoff = reports.backoff.take().and_then(|(rate, at)| {
@@ -2501,6 +2527,11 @@ impl Host {
                 v.prefer_light = true;
                 v.pause_video();
                 v.evidence.promotion_failed(now);
+            } else if v.profile == Main && v.evidence.spared_by_shared_loss() {
+                log::info!(
+                    "espectador {}: 1080p mantido; fila cheia com perda, mas outra cópia perdeu junto",
+                    peer.generation,
+                );
             } else if v.profile == Main && v.evidence.failed() {
                 if !v.prefer_light {
                     log::info!(
@@ -2611,11 +2642,20 @@ impl Host {
                 |c: &rtc_priority::Candidate| !peers[&c.id].video.as_ref().unwrap().spare_trial;
             let isolate = profile == Main && members.clone().any(established);
             let members = members.filter(|c| !isolate || established(c));
+            // Uma cópia saudável por qualquer rota prova que a perda dos outros é
+            // só deles. O controle continua vindo dos diretos, se houver.
+            let everyone = members.clone();
             let direct = profile == Main && members.clone().any(|c| c.direct);
             let members = members.filter(|c| !direct || c.direct);
-            let clean = members.clone().any(|c| {
+            let clean = everyone.clone().any(|c| {
                 let (_, loss, backoff, hold, _, suspect) = signals[&c.generation];
-                !suspect
+                // Quem fica fora do controle só serve de prova com relatório recente:
+                // um relay em silêncio pode estar caindo.
+                let heard = !direct
+                    || c.direct
+                    || peers[&c.id].video.as_ref().unwrap().evidence.heard_loss(now);
+                heard
+                    && !suspect
                     && !hold
                     && loss.unwrap_or_default() < crate::bitrate::HOLD_LOSS
                     && backoff.is_none_or(|k| k >= main_target)

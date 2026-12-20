@@ -3,10 +3,16 @@
 //! ```text
 //! cargo run --release --example video_bench -- still   # janela de teste parada
 //! cargo run --release --example video_bench -- moving  # janela de teste animada
+//! cargo run --release --example video_bench -- busy    # ruído em movimento (pior caso)
+//! cargo run --release --example video_bench -- soft    # gradiente com pouco ruído
+//! cargo run --release --example video_bench -- cuts    # tela parada com trocas completas
 //! cargo run --release --example video_bench -- test    # padrão gerado pelo app
 //! cargo run --release --example video_bench -- resize  # janela que muda de tamanho
 //! cargo run --release --example video_bench -- --paint=pulse  # só a janela de teste
 //! opções: --seconds=15 --software --fps=60 --limit=30 --bitrate=8000 --audio
+//!         --idr-every=1000 (pede um quadro completo a cada N ms, como um PLI)
+//!         --swing=7700 (alterna o alvo entre 7700 e --bitrate a cada segundo)
+//!         --peaks (taxa máxima em 1 s e em 250 ms, e tamanho dos quadros completos)
 //!         --threads (custo de cada thread)
 //!         --restarts=40 (troca de fonte repetidas vezes, para achar vazamentos)
 //! `-- watch --pid=1234` mostra o custo das threads de um processo já aberto.
@@ -88,6 +94,9 @@ fn main() -> Result<()> {
     let bytes = Arc::new(AtomicU64::new(0));
     let frames = Arc::new(AtomicU64::new(0));
     let (sink_bytes, sink_frames) = (bytes.clone(), frames.clone());
+    // (instante do quadro, bytes, completo), para medir os picos de saída.
+    let samples = Arc::new(Mutex::new(Vec::<(Duration, usize, bool)>::new()));
+    let sink_samples = samples.clone();
     let settings = VideoSettings {
         resolution: Resolution::P1080,
         fps,
@@ -99,6 +108,7 @@ fn main() -> Result<()> {
     let video = VideoPipeline::start(settings, source, bitrate, move |frame| {
         sink_bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
         sink_frames.fetch_add(1, Ordering::Relaxed);
+        sink_samples.lock().unwrap().push((frame.time, frame.data.len(), frame.keyframe));
         true
     })?;
     let limit: u32 = option("--limit=").map_or(Ok(0), str::parse)?;
@@ -114,6 +124,29 @@ fn main() -> Result<()> {
     };
 
     std::thread::sleep(Duration::from_secs(3));
+    samples.lock().unwrap().clear();
+    let idr_every: Option<u64> = option("--idr-every=").map(str::parse).transpose()?;
+    let keyframes = idr_every.map(|ms| {
+        let wanted = video.control.keyframe_wanted.clone();
+        std::thread::spawn(move || {
+            for _ in 0..(seconds * 1000 / ms.max(1)) {
+                std::thread::sleep(Duration::from_millis(ms));
+                wanted.store(true, Ordering::Release);
+            }
+        })
+    });
+    // Alterna o alvo a cada segundo, como o controlador cortando e voltando.
+    let swing: Option<u32> = option("--swing=").map(str::parse).transpose()?;
+    let swinging = swing.map(|low| {
+        let control = video.control.clone();
+        std::thread::spawn(move || {
+            for turn in 0..seconds {
+                std::thread::sleep(Duration::from_secs(1));
+                let kbps = if turn % 2 == 0 { low } else { bitrate };
+                control.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            }
+        })
+    });
     let (cycles_before, bytes_before, frames_before, started) =
         (cycles(), bytes.load(Ordering::Relaxed), frames.load(Ordering::Relaxed), Instant::now());
     let threads_before = thread_cycles(std::process::id());
@@ -143,6 +176,11 @@ fn main() -> Result<()> {
     }
     let elapsed = started.elapsed().as_secs_f64();
     let status = video.control.status();
+    if args.iter().any(|a| a == "--peaks") {
+        print_peaks(&samples.lock().unwrap(), bitrate);
+    }
+    drop(keyframes);
+    drop(swinging);
     println!(
         "resultado cpu={:.0}Mciclos/s fps={:.1} kbps={:.0} saida={}x{} encoder=\"{}\" falha={:?}",
         (cycles() - cycles_before) as f64 / elapsed / 1e6,
@@ -217,6 +255,33 @@ fn thread_cycles(pid: u32) -> Threads {
     threads
 }
 
+/// Maior taxa em janelas deslizantes de 1 s e 250 ms, pelo instante dos quadros.
+fn print_peaks(samples: &[(Duration, usize, bool)], target_kbps: u32) {
+    let window_peak = |window: Duration| {
+        let (mut start, mut sum, mut peak) = (0, 0usize, 0usize);
+        for &(time, size, _) in samples {
+            sum += size;
+            while time.saturating_sub(samples[start].0) >= window {
+                sum -= samples[start].1;
+                start += 1;
+            }
+            peak = peak.max(sum);
+        }
+        peak as f64 * 8.0 / 1000.0 / window.as_secs_f64()
+    };
+    let keys: Vec<usize> = samples.iter().filter(|s| s.2).map(|s| s.1).collect();
+    let key_max = keys.iter().max().copied().unwrap_or(0);
+    let key_avg = keys.iter().sum::<usize>().checked_div(keys.len()).unwrap_or(0);
+    println!(
+        "picos alvo={target_kbps} kbps max_1s={:.0} kbps max_250ms={:.0} kbps completos={}          completo_medio={} KB completo_max={} KB",
+        window_peak(Duration::from_secs(1)),
+        window_peak(Duration::from_millis(250)),
+        keys.len(),
+        key_avg / 1024,
+        key_max / 1024,
+    );
+}
+
 fn private_megabytes() -> usize {
     let mut counters = PROCESS_MEMORY_COUNTERS::default();
     let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
@@ -271,12 +336,69 @@ unsafe fn draw(context: HDC, frame: i32) {
     }
 }
 
+/// Ruído colorido deslocado e renovado em parte a cada quadro: o encoder não consegue
+/// representar tudo na taxa pedida, como num jogo com muito movimento.
+unsafe fn draw_busy(context: HDC, frame: i32, noise: &mut [u32], seed: &mut u32, soft: bool) {
+    const W: i32 = 480;
+    const H: i32 = 270;
+    let part = noise.len() / 8;
+    let start = (frame as usize % 8) * part;
+    for (index, pixel) in noise[start..start + part].iter_mut().enumerate() {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *pixel = if soft {
+            // Gradiente com pouco ruído: o encoder ainda tem o que economizar.
+            let base = (((start + index) % W as usize) * 255 / W as usize) as u32;
+            (base | (base << 8) | ((255 - base) << 16)) ^ ((*seed >> 8) & 0x0F_0F0F)
+        } else {
+            *seed >> 8
+        };
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: W,
+            biHeight: -H,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let shift = (frame * 12) % WIDTH;
+    for left in [-shift, WIDTH - shift] {
+        unsafe {
+            StretchDIBits(
+                context,
+                left,
+                0,
+                WIDTH,
+                HEIGHT,
+                0,
+                0,
+                W,
+                H,
+                Some(noise.as_ptr().cast()),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
+    }
+}
+
 /// Processo da janela de teste. Não rouba o foco; a animada fica atrás das outras.
 fn paint(kind: &str) -> Result<()> {
     // "pulse" alterna 4 s animada e 4 s parada.
     let pulse = kind == "pulse";
     let resize = kind == "resize";
-    let moving = pulse || resize || kind == "moving";
+    let cuts = kind == "cuts";
+    let soft = cuts || kind == "soft";
+    let busy = soft || kind == "busy";
+    let moving = pulse || resize || busy || kind == "moving";
+    let mut noise = vec![0u32; 480 * 270];
+    let mut last_cut = u128::MAX;
+    let mut seed = 1u32;
     let mut size = 0;
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -332,7 +454,21 @@ fn paint(kind: &str) -> Result<()> {
             if moving && !(pulse && started.elapsed().as_secs() % 8 >= 4) {
                 frame += 1;
                 let context = GetDC(Some(window));
-                draw(context, frame);
+                if cuts {
+                    // Tela quase parada com uma troca completa a cada 2 s, como
+                    // mudar de janela ou um corte de cena.
+                    let index = started.elapsed().as_millis() / 2000;
+                    if index != last_cut {
+                        last_cut = index;
+                        for step in 0..8 {
+                            draw_busy(context, step, &mut noise, &mut seed, true);
+                        }
+                    }
+                } else if busy {
+                    draw_busy(context, frame, &mut noise, &mut seed, soft);
+                } else {
+                    draw(context, frame);
+                }
                 ReleaseDC(Some(window), context);
                 std::thread::sleep(Duration::from_millis(3));
             } else {
