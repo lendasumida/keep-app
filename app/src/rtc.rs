@@ -110,6 +110,7 @@ const VIDEO_PAYLOAD_TYPE: u8 = 102;
 
 #[derive(Default)]
 struct Reports {
+    whip_requests: WhipRequests,
     // Só o RTCP de vídeo deste espectador pode reforçar a recuperação do leve.
     last_nack: Option<Instant>,
     /// Última estimativa de banda (REMB) deste navegador.
@@ -1459,7 +1460,15 @@ pub(crate) struct WhipMedia {
     audio: Arc<AudioTrack>,
     keyframe: Arc<AtomicBool>,
     reports: Arc<Mutex<Reports>>,
+    max_send_ms: Arc<AtomicU64>,
     tasks: FeedbackTasks,
+}
+
+#[derive(Default)]
+struct WhipRequests {
+    pli: u32,
+    fir: u32,
+    loss: u32,
 }
 
 impl WhipMedia {
@@ -1473,6 +1482,7 @@ impl WhipMedia {
             audio: Arc::new(AudioTrack::new(None)),
             keyframe,
             reports: Arc::default(),
+            max_send_ms: Arc::default(),
             tasks: FeedbackTasks(Vec::with_capacity(4)),
         };
         Ok((api, tracks))
@@ -1482,10 +1492,13 @@ impl WhipMedia {
         let video = self.video.clone() as Arc<dyn TrackLocal + Send + Sync>;
         for (track, is_video) in [(video, true), (self.audio.rtp.clone(), false)] {
             let sender = send_only(pc, track).await?;
+            let params = sender.get_parameters().await;
+            let encoding =
+                params.encodings.first().ok_or_else(|| anyhow::anyhow!("trilha WHIP sem SSRC"))?;
             self.tasks.0.push(tokio::spawn(read_feedback(
                 sender,
                 self.reports.clone(),
-                FeedbackTarget::whip(is_video, &self.keyframe),
+                FeedbackTarget::whip(is_video, &self.keyframe, encoding.ssrc),
                 None,
             )));
         }
@@ -1503,6 +1516,7 @@ impl WhipMedia {
             self.video.clone(),
             self.keyframe.clone(),
             video_rx,
+            self.max_send_ms.clone(),
         )));
         let audio = PeerAudio::new(self.audio.clone(), probe.clone(), faults);
         self.tasks.0.push(tokio::spawn(async move {
@@ -1520,6 +1534,17 @@ impl WhipMedia {
 
     pub(crate) fn feedback(&self) -> Feedback {
         self.reports.lock().unwrap_or_else(|e| e.into_inner()).whip_feedback(Instant::now())
+    }
+
+    /// Contagem local, sem endereço da sala, identificadores ou conteúdo da captura.
+    pub(crate) fn log_window(&self, drops: u64, kbps: u32, fps: u32) {
+        let WhipRequests { pli, fir, loss } = std::mem::take(
+            &mut self.reports.lock().unwrap_or_else(|e| e.into_inner()).whip_requests,
+        );
+        let peak = self.max_send_ms.swap(0, Ordering::Relaxed);
+        log::info!(
+            "VPS kbps={kbps} fps={fps} envio_max_ms={peak} descartes={drops} pli_recebidos={pli} fir_recebidos={fir} pedidos_por_perda_rr={loss}"
+        );
     }
 }
 
@@ -3384,20 +3409,20 @@ fn close_later(pc: Option<Arc<RTCPeerConnection>>) {
 
 enum FeedbackTarget {
     Viewer(std::sync::Weak<Host>, String, u64),
-    WhipVideo(Arc<AtomicBool>),
-    WhipAudio,
+    WhipVideo(u32, Arc<AtomicBool>),
+    WhipAudio(u32),
 }
 
 impl FeedbackTarget {
-    fn whip(is_video: bool, keyframe: &Arc<AtomicBool>) -> Option<Self> {
+    fn whip(is_video: bool, keyframe: &Arc<AtomicBool>, ssrc: u32) -> Option<Self> {
         // As duas trilhas da publicação compartilham a estimativa de perda.
-        Some(if is_video { Self::WhipVideo(keyframe.clone()) } else { Self::WhipAudio })
+        Some(if is_video { Self::WhipVideo(ssrc, keyframe.clone()) } else { Self::WhipAudio(ssrc) })
     }
 
     fn request(&self) {
         match self {
-            Self::WhipAudio => {}
-            Self::WhipVideo(wanted) => wanted.store(true, Ordering::Release),
+            Self::WhipAudio(_) => {}
+            Self::WhipVideo(_, wanted) => wanted.store(true, Ordering::Release),
             Self::Viewer(host, id, generation) => {
                 let Some(host) = host.upgrade() else { return };
                 let peers = host.lock();
@@ -3431,15 +3456,31 @@ fn handle_feedback(
     metrics: Option<&CopyMetrics>,
 ) {
     let Some(target) = target else { return };
+    // Um RTCP composto chega inteiro a cada leitor citado. Na publicação WHIP
+    // só a trilha correspondente pode consumir o contador de sua SSRC.
+    let own = match target {
+        FeedbackTarget::WhipAudio(ssrc) | FeedbackTarget::WhipVideo(ssrc, _) => Some(*ssrc),
+        FeedbackTarget::Viewer(..) => None,
+    };
+    let accepts = |ssrc| own.is_none_or(|id| id == ssrc);
     if let Some(m) = metrics {
         m.rtcp.fetch_add(packets.len() as u64, Ordering::Relaxed);
     }
     for packet in packets {
         let packet = packet.as_any();
-        if packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>() {
+        let pli =
+            packet.downcast_ref::<PictureLossIndication>().is_some_and(|p| accepts(p.media_ssrc));
+        let fir = packet
+            .downcast_ref::<FullIntraRequest>()
+            .is_some_and(|p| own.is_none() || p.fir.iter().any(|entry| accepts(entry.ssrc)));
+        if pli || fir {
             target.request();
         }
         let mut reports = reports.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(target, FeedbackTarget::WhipVideo(..)) {
+            reports.whip_requests.pli += u32::from(pli);
+            reports.whip_requests.fir += u32::from(fir);
+        }
         use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
         if matches!(target, FeedbackTarget::Viewer(..))
             && packet.downcast_ref::<TransportLayerNack>().is_some_and(|n| !n.nacks.is_empty())
@@ -3447,14 +3488,15 @@ fn handle_feedback(
             reports.last_nack = Some(Instant::now());
         } else if let Some(remb) = packet.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
             reports.estimate((remb.bitrate / 1000.0) as u32);
-        } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
-            && let Some(worst) = report.reports.iter().map(|r| r.fraction_lost).max()
-        {
-            for r in &report.reports {
+        } else if let Some(report) = packet.downcast_ref::<ReceiverReport>() {
+            let blocks = report.reports.iter().filter(|r| accepts(r.ssrc));
+            let Some(worst) = blocks.clone().map(|r| r.fraction_lost).max() else { continue };
+            for r in blocks {
                 let lost = reports.count_lost(r.ssrc, r.total_lost, r.last_sequence_number);
                 // Nem toda VPS emite PLI por fragmento perdido. O contador também
                 // detecta perdas pequenas demais para aparecerem em fraction_lost.
-                if lost && matches!(target, FeedbackTarget::WhipVideo(_)) {
+                if lost && matches!(target, FeedbackTarget::WhipVideo(..)) {
+                    reports.whip_requests.loss += 1;
                     log::debug!(target: "keep::video_diagnostics", "VPS pedido_idr=perda_rtcp");
                     target.request();
                 }
@@ -3871,7 +3913,7 @@ mod tests {
         };
         let reports = Mutex::new(Reports::default());
         let keyframe = Arc::new(AtomicBool::new(false));
-        let whip = FeedbackTarget::whip(true, &keyframe);
+        let whip = FeedbackTarget::whip(true, &keyframe, 0);
         let target = FeedbackTarget::Viewer(std::sync::Weak::new(), "test".into(), 1);
         let nack =
             || Box::new(TransportLayerNack { nacks: vec![NackPair::new(1)], ..Default::default() });
@@ -3891,8 +3933,8 @@ mod tests {
 
         let reports = Mutex::new(Reports::default());
         let keyframe = Arc::new(AtomicBool::new(false));
-        let audio = FeedbackTarget::whip(false, &keyframe);
-        let video = FeedbackTarget::whip(true, &keyframe);
+        let audio = FeedbackTarget::whip(false, &keyframe, 0);
+        let video = FeedbackTarget::whip(true, &keyframe, 0);
         let loss = |fraction_lost| {
             Box::new(ReceiverReport {
                 reports: vec![ReceptionReport { fraction_lost, ..Default::default() }],

@@ -3,6 +3,37 @@ use crate::session::vps_video_queue;
 use tokio::time::{sleep, timeout};
 
 #[test]
+fn whip_mixed_reports_repair_only_video_in_either_read_order() {
+    use webrtc::rtcp::reception_report::ReceptionReport;
+    for audio_first in [true, false] {
+        let wanted = Arc::new(AtomicBool::new(false));
+        let reports = Mutex::new(Reports::default());
+        let report = |sequence, video_lost, audio_lost| {
+            let block = |ssrc, total_lost| ReceptionReport {
+                ssrc,
+                total_lost,
+                last_sequence_number: sequence,
+                ..Default::default()
+            };
+            // O mesmo datagrama composto chega aos dois leitores RTCP.
+            let rr = ReceiverReport {
+                reports: vec![block(1, video_lost), block(2, audio_lost)],
+                ..Default::default()
+            };
+            for video in [!audio_first, audio_first] {
+                let target = FeedbackTarget::whip(video, &wanted, if video { 1 } else { 2 });
+                handle_feedback(&[Box::new(rr.clone())], &reports, target.as_ref(), None);
+            }
+            wanted.swap(false, Ordering::AcqRel)
+        };
+        assert!(!report(100, 0, 0));
+        assert!(report(200, 1, 0), "perda de vídeo consumida pelo áudio");
+        assert!(!report(300, 1, 1), "perda de áudio pediu IDR de vídeo");
+        assert_eq!(reports.lock().unwrap().whip_requests.loss, 1);
+    }
+}
+
+#[test]
 fn whip_asks_for_repair_on_new_video_loss_even_without_a_pli() {
     use webrtc::rtcp::reception_report::ReceptionReport;
 
@@ -18,7 +49,7 @@ fn whip_asks_for_repair_on_new_video_loss_even_without_a_pli() {
             }],
             ..Default::default()
         };
-        let target = FeedbackTarget::whip(video, &wanted);
+        let target = FeedbackTarget::whip(video, &wanted, if video { 1 } else { 2 });
         handle_feedback(&[Box::new(rr)], &reports, target.as_ref(), None);
         wanted.swap(false, Ordering::AcqRel)
     };
@@ -30,6 +61,29 @@ fn whip_asks_for_repair_on_new_video_loss_even_without_a_pli() {
     assert!(!report(true, 1_200, 6));
     assert!(!report(true, 1_300, 5));
     assert!(!report(true, 10, 42), "reinício do contador");
+    use webrtc::rtcp::payload_feedbacks::full_intra_request::FirEntry;
+    let video = FeedbackTarget::whip(true, &wanted, 1);
+    let audio = FeedbackTarget::whip(false, &wanted, 2);
+    for ssrc in [2, 1] {
+        let pli = PictureLossIndication { media_ssrc: ssrc, ..Default::default() };
+        let fir = FullIntraRequest {
+            fir: vec![FirEntry { ssrc, sequence_number: 1 }],
+            ..Default::default()
+        };
+        for target in [audio.as_ref(), video.as_ref()] {
+            handle_feedback(
+                &[Box::new(pli.clone()), Box::new(fir.clone())],
+                &reports,
+                target,
+                None,
+            );
+        }
+        assert_eq!(wanted.swap(false, Ordering::AcqRel), ssrc == 1);
+    }
+    let mut reports = reports.lock().unwrap();
+    let window = std::mem::take(&mut reports.whip_requests);
+    assert_eq!((window.pli, window.fir, window.loss), (1, 1, 1));
+    assert_eq!(reports.whip_requests.pli, 0);
 }
 
 #[tokio::test]
@@ -101,6 +155,14 @@ impl LocalWhip {
         }));
         media.attach(&sender).await?;
         negotiate(&sender, &receiver).await?;
+        // O teste de carga começa pelo IDR e não responde a pedidos de reparo.
+        // Só iniciar o relógio quando houver um vínculo RTP capaz de enviá-lo.
+        timeout(Duration::from_secs(2), async {
+            while media.video.all_binding_paused().await || !gate.bound.load(Ordering::Acquire) {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await?;
         media.publish(rx, mpsc::channel(1).1, None, Arc::default());
         Ok(Self { media, sender, receiver, gate, received })
     }
@@ -264,7 +326,8 @@ async fn whip_15mbps_60fps() {
             peak = peak.max(i + 1 - sent);
         }
         while sent < N - refused {
-            let Some(p) = session.received.recv().await else { break };
+            // Relatar a contagem real em caso de perda, antes do prazo externo.
+            let Ok(Some(p)) = timeout(Duration::from_secs(2), session.received.recv()).await else { break };
             sent += observe(p);
         }
         eprintln!(
@@ -276,6 +339,110 @@ async fn whip_15mbps_60fps() {
         assert_eq!(sent, N);
         Ok::<_, anyhow::Error>(())
     }).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "transição brusca no encoder de hardware e transporte WebRTC local"]
+async fn whip_motion_after_still() -> Result<()> {
+    // Também passar de 11 para 15 sem reabrir o encoder na mesma transmissão.
+    for (ceiling, target) in
+        [(11_000, 11_000), (15_000, 15_000), (11_000, 15_000), (11_000, 4_000), (15_000, 3_000)]
+    {
+        let (sink, rx) = vps_video_queue(Arc::default());
+        let mut session =
+            timeout(Duration::from_secs(8), LocalWhip::start(Arc::default(), rx)).await??;
+        let count = encode_transition(ceiling, target, sink)?;
+        timeout(Duration::from_secs(3), async {
+            let mut last = None::<u16>;
+            let mut received = 0;
+            while received < count {
+                let packet = session.received.recv().await.unwrap();
+                if let Some(seq) = last {
+                    assert_eq!(packet.header.sequence_number, seq.wrapping_add(1));
+                }
+                last = Some(packet.header.sequence_number);
+                received += usize::from(packet.header.marker);
+            }
+        })
+        .await?;
+        let peak = session.media.max_send_ms.load(Ordering::Relaxed);
+        eprintln!("abertura={ceiling} alvo={target} envio_max_ms={peak}");
+        anyhow::ensure!(peak < 120, "a transição reteve o envio por {peak} ms");
+        session.close().await?;
+    }
+    Ok(())
+}
+
+fn encode_transition(
+    ceiling: u32,
+    target: u32,
+    mut enqueue: impl FnMut(VideoFrame) -> bool,
+) -> Result<usize> {
+    use crate::video::{
+        encoder::{self, Encoder, Format},
+        gpu::Gpu,
+    };
+    use windows::Win32::Graphics::{
+        Direct3D11::D3D11_USAGE_DEFAULT, Dxgi::Common::DXGI_FORMAT_NV12,
+    };
+    let _com = crate::com::ComGuard::new()?;
+    encoder::startup()?;
+    let gpu = Gpu::new_hardware()?;
+    gpu.yield_to_games();
+    let format = Format { width: 1920, height: 1080, fps: 60, bitrate_kbps: 4_000 };
+    let mut enc = Encoder::hardware_for_output(&gpu, format, Some(ceiling))?;
+    let mut pixels = vec![128u8; 1920 * 1080 * 3 / 2];
+    let mut state = 1u32;
+    let mut count = 0;
+    let mut peak = 0;
+    let start = Instant::now();
+    for i in 0..130 {
+        // Após um segundo parado, mudar tudo por 20 quadros. Com a banda
+        // reduzida, simular uma troca de aba seguida de tela parada.
+        if i == 60 || (target >= 11_000 && (61..80).contains(&i)) {
+            for row in pixels[..1920 * 1080].as_chunks_mut::<{ 1920 * 4 }>().0 {
+                for block in row[..1920].as_chunks_mut::<4>().0 {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    block.fill(16 + (state >> 25) as u8);
+                }
+                for n in 1..4 {
+                    row.copy_within(0..1920, n * 1920);
+                }
+            }
+        }
+        let texture = gpu.texture(1920, 1080, DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, 0, 0)?;
+        unsafe {
+            gpu.context.UpdateSubresource(&texture, 0, None, pixels.as_ptr().cast(), 1920, 0);
+        }
+        let pts = Duration::from_secs(i) / 60;
+        std::thread::sleep(pts.saturating_sub(start.elapsed()));
+        if i == 15 {
+            enc.set_bitrate(ceiling)?;
+        }
+        if i == 40 && target != ceiling {
+            enc.set_bitrate(target)?;
+        }
+        if i % 60 == 0 {
+            enc.force_keyframe();
+        }
+        for packet in enc.encode(&texture, pts)? {
+            let bitrate_kbps = enc.bitrate_kbps();
+            peak = peak.max(packet.data.len());
+            let accepted = enqueue(VideoFrame {
+                data: packet.data,
+                time: packet.time,
+                keyframe: packet.keyframe,
+                encoder_format: Some(Format { bitrate_kbps, ..format }),
+                light_generation: None,
+                bitrate_kbps,
+            });
+            anyhow::ensure!(accepted, "fila da VPS cheia no quadro {count} a {bitrate_kbps} kbps");
+            count += 1;
+        }
+    }
+    eprintln!("{} a {target} kbps: {count} quadros, maior={peak} bytes", enc.name);
+    anyhow::ensure!(count >= 125);
+    Ok(count)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -292,7 +459,7 @@ async fn whip_hardware_round_trip() {
 
     timeout(Duration::from_secs(20), async {
         let (sink, rx) = vps_video_queue(Arc::default());
-        let video = VideoPipeline::start(
+        let video = VideoPipeline::start_vps(
             VideoSettings {
                 resolution: Resolution::P1080,
                 fps: 60,
@@ -301,6 +468,8 @@ async fn whip_hardware_round_trip() {
                 force_software: false,
             },
             SourceId::FhdPattern,
+            None,
+            15_000,
             15_000,
             sink,
         )?;
@@ -342,6 +511,7 @@ async fn whip_hardware_round_trip() {
             status.dropped_frames
         );
         drop(video);
+        assert!(session.media.reports.lock().unwrap().whip_requests.pli >= 1);
         session.close().await?;
         assert!(status.hardware && status.failure.is_none());
         assert_eq!(status.dropped_frames, 0);

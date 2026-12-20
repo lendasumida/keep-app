@@ -550,7 +550,7 @@ impl Session {
         let ceiling = upload_limit_kbps(options.max_bitrate_kbps, true);
         let video_full_drops = Arc::new(AtomicU64::new(0));
         let (sink, video_rx) = vps_video_queue(video_full_drops.clone());
-        let video = VideoPipeline::start_verified(
+        let video = VideoPipeline::start_vps(
             options.video,
             options.source,
             options.expected_source,
@@ -747,7 +747,10 @@ impl VpsDriver {
         peer.media.publish(video_rx, audio_rx, audio_probe, audio_faults.clone());
 
         // A fila pode ter enchido durante a negociação, antes do primeiro envio.
-        let mut frames = control.status().frames;
+        let initial = control.status();
+        let mut frames = initial.frames;
+        let mut last_drops = initial.dropped_frames;
+        let mut window = Instant::now();
         video_full_drops.store(0, Ordering::Relaxed);
         let mut drops = DropMeter::default();
         let mut frame_rate = FrameRate::default();
@@ -810,6 +813,11 @@ impl VpsDriver {
                     frames = video.frames;
                     let mut feedback = peer.media.feedback();
                     let full = video_full_drops.swap(0, Ordering::Relaxed);
+                    if window.elapsed() >= Duration::from_secs(30) {
+                        peer.media.log_window(video.dropped_frames.saturating_sub(last_drops), video.bitrate_kbps, video.fps);
+                        last_drops = video.dropped_frames;
+                        window = Instant::now();
+                    }
                     feedback.sender_drops = drops.sample(encoded, full);
                     let (_, active) = control.quality();
                     controller.set_max_kbps(active.max_bitrate_kbps);
@@ -835,6 +843,12 @@ impl VpsDriver {
                 }
             }
         };
+        let last = control.status();
+        peer.media.log_window(
+            last.dropped_frames.saturating_sub(last_drops),
+            last.bitrate_kbps,
+            last.fps,
+        );
         peer.close().await;
         let _ = tokio::task::spawn_blocking(move || {
             drop((video, audio));

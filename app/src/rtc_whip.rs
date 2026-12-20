@@ -4,7 +4,7 @@ use bytes::Bytes;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -35,7 +35,18 @@ impl Pacer {
         // para não despejar na rede o IDR inteiro quando a tela volta a mudar.
         const BATCH: Duration = Duration::from_millis(2);
         if self.next.saturating_duration_since(Instant::now()) >= BATCH {
-            sleep_until(self.next).await;
+            // No Windows, o relógio assíncrono chegou a esperar 15 ms por lote
+            // de 2 ms. Usar a espera de alta resolução fora dos workers de rede.
+            // Só há uma espera por vez e o tempo na fila já conta para o prazo.
+            let due = self.next.into_std();
+            let wait = tokio::task::spawn_blocking(move || {
+                if let Some(delay) = due.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::sleep(delay);
+                }
+            });
+            if wait.await.is_err() {
+                sleep_until(self.next).await;
+            }
         }
         // O encoder controla a média. Permitir o dobro no pico deixa espaço para
         // escoar um quadro grande enquanto o encoder produz os próximos.
@@ -49,6 +60,7 @@ pub(super) async fn publish_video(
     track: Arc<TrackLocalStaticRTP>,
     wanted: Arc<AtomicBool>,
     mut frames: mpsc::Receiver<VideoFrame>,
+    max_send_ms: Arc<AtomicU64>,
 ) {
     let mut writer = Writer {
         track,
@@ -79,6 +91,8 @@ pub(super) async fn publish_video(
         let started = Instant::now();
         let bytes = frame.data.len();
         let sent = writer.send(frame).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        max_send_ms.fetch_max(elapsed_ms, Ordering::Relaxed);
         needs_idr = !sent;
         if !sent {
             wanted.store(true, Ordering::Release);
@@ -87,7 +101,7 @@ pub(super) async fn publish_video(
         }
         if idr || !sent {
             log::debug!(target: "keep::video_diagnostics",
-                "VPS idr={idr} completo={sent} bytes={bytes} envio_ms={}", started.elapsed().as_millis());
+                "VPS idr={idr} completo={sent} bytes={bytes} envio_ms={elapsed_ms}");
         }
     }
 }
