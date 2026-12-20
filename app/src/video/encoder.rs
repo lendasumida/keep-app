@@ -115,6 +115,22 @@ pub fn startup() -> Result<()> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE).context("o Media Foundation não iniciou") }
 }
 
+fn vps_buffer_bytes(ceiling_kbps: u32, fps: u32) -> u32 {
+    // Até 100 ms no teto escolhido, sem depender da taxa temporária de partida.
+    // O driver pode manter o buffer ao baixar o bitrate. A 60 fps, limitar a
+    // 90 kB (120 ms de envio a 2 × 3 Mbps). A 30 fps a mesma fila dura o dobro.
+    let max_bytes = if fps > 30 { 90_000 } else { 180_000 };
+    (ceiling_kbps.saturating_mul(100) / 8).min(max_bytes)
+}
+
+#[test]
+fn whip_buffer_limits_bursts_even_after_a_bitrate_drop() {
+    assert_eq!(vps_buffer_bytes(3_000, 60), 37_500);
+    assert_eq!(vps_buffer_bytes(11_000, 60), 90_000);
+    assert_eq!(vps_buffer_bytes(15_000, 60), 90_000);
+    assert_eq!(vps_buffer_bytes(15_000, 30), 180_000);
+}
+
 impl Encoder {
     pub fn is_hardware(&self) -> bool {
         matches!(self.input, Input::Gpu { .. })
@@ -122,17 +138,30 @@ impl Encoder {
 
     /// Primeiro encoder da placa de vídeo em uso que aceitar o formato.
     pub fn hardware(gpu: &Gpu, format: Format) -> Result<Self> {
+        Self::hardware_for_output(gpu, format, None)
+    }
+
+    pub(crate) fn hardware_for_output(
+        gpu: &Gpu,
+        format: Format,
+        vps_ceiling: Option<u32>,
+    ) -> Result<Self> {
+        let buffer_bytes = vps_ceiling.map(|kbps| vps_buffer_bytes(kbps, format.fps));
         let mut failure = anyhow!("nenhum encoder de vídeo na placa");
         for activate in hardware_encoders(gpu)? {
             let name = friendly_name(&activate).unwrap_or_else(|| "Placa de vídeo".to_owned());
-            match Self::open_hardware(gpu, &activate, &name, format) {
-                Ok(encoder) => return Ok(encoder),
-                Err(error) => {
-                    log::warn!("encoder {name} recusado: {error:#}");
-                    unsafe {
-                        let _ = activate.ShutdownObject();
+            // Um driver pode aceitar a propriedade e depois recusar o formato.
+            // Nesse caso, tentar a mesma placa com o buffer padrão antes de desistir.
+            for buffer in buffer_bytes.into_iter().map(Some).chain([None]) {
+                match Self::open_hardware(gpu, &activate, &name, format, buffer) {
+                    Ok(encoder) => return Ok(encoder),
+                    Err(error) => {
+                        log::warn!("encoder {name} recusado: {error:#}");
+                        unsafe {
+                            let _ = activate.ShutdownObject();
+                        }
+                        failure = error;
                     }
-                    failure = error;
                 }
             }
         }
@@ -144,6 +173,7 @@ impl Encoder {
         activate: &IMFActivate,
         name: &str,
         format: Format,
+        buffer_bytes: Option<u32>,
     ) -> Result<Self> {
         unsafe {
             let transform: IMFTransform = activate.ActivateObject()?;
@@ -165,7 +195,7 @@ impl Encoder {
             source.BeginGetEvent(&pump, None)?;
             let input =
                 Input::Gpu { events, wanted: 0, _manager: manager, activate: activate.clone() };
-            Self::configure(transform, input, name.to_owned(), format)
+            Self::configure(transform, input, name.to_owned(), format, buffer_bytes)
         }
     }
 
@@ -184,7 +214,7 @@ impl Encoder {
                 D3D11_CPU_ACCESS_READ.0 as u32,
             )?;
             let input = Input::Memory { staging, context: gpu.context.clone() };
-            Self::configure(transform, input, "Software (processador)".to_owned(), format)
+            Self::configure(transform, input, "Software (processador)".to_owned(), format, None)
         }
     }
 
@@ -193,6 +223,7 @@ impl Encoder {
         input: Input,
         name: String,
         format: Format,
+        buffer_bytes: Option<u32>,
     ) -> Result<Self> {
         unsafe {
             let mut inputs = [0u32];
@@ -217,6 +248,18 @@ impl Encoder {
             for (key, value) in &optional {
                 if let Err(error) = codec.SetValue(*key, value) {
                     log::debug!("{name}: opção {key:?} não aceita: {error}");
+                }
+            }
+            if let Some(bytes) = buffer_bytes {
+                // No H.264 do Media Foundation, o tamanho HRD é em bytes. Alguns
+                // drivers aceitam uma mudança após a abertura mas mantêm o valor inicial.
+                let key = &CODECAPI_AVEncCommonBufferSize;
+                match codec.SetValue(key, &VARIANT::from(bytes)) {
+                    Ok(()) => {
+                        let read = codec.GetValue(key).and_then(|v| u32::try_from(&v)).ok();
+                        log::info!("VPS H.264 buffer_pedido_bytes={bytes} leitura={read:?}");
+                    }
+                    Err(_) => log::warn!("VPS H.264 com o buffer padrão da placa"),
                 }
             }
 

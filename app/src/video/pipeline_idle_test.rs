@@ -33,7 +33,7 @@ impl Rig {
         };
         let source = SourceId::TestPattern;
         let grabber = Grabber::open(&gpu, source)?;
-        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 8000)?;
+        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 8000, None)?;
         assert!(stage.encoder.is_hardware());
         assert_eq!(stage.fps, 60);
         let start = Instant::now();

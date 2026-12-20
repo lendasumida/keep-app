@@ -388,6 +388,12 @@ pub struct VideoPipeline {
     thread: Option<JoinHandle<()>>,
 }
 
+enum Outputs {
+    Main,
+    WithLight(Arc<LightControl>, LightSink),
+    Vps,
+}
+
 impl VideoPipeline {
     /// Só retorna depois que captura e encoder estão prontos. `sink` devolve `false`
     /// quando precisou descartar o quadro.
@@ -408,7 +414,34 @@ impl VideoPipeline {
         max_bitrate_kbps: u32,
         sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
     ) -> Result<Self> {
-        Self::start_outputs(settings, source, expected, bitrate_kbps, max_bitrate_kbps, sink, None)
+        Self::start_outputs(
+            settings,
+            source,
+            expected,
+            bitrate_kbps,
+            max_bitrate_kbps,
+            sink,
+            Outputs::Main,
+        )
+    }
+
+    pub(crate) fn start_vps(
+        settings: VideoSettings,
+        source: SourceId,
+        expected: Option<Source>,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+        sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_outputs(
+            settings,
+            source,
+            expected,
+            bitrate_kbps,
+            max_bitrate_kbps,
+            sink,
+            Outputs::Vps,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -429,7 +462,7 @@ impl VideoPipeline {
             bitrate_kbps,
             max_bitrate_kbps,
             sink,
-            Some((light, Box::new(light_sink))),
+            Outputs::WithLight(light, Box::new(light_sink)),
         )
     }
 
@@ -440,7 +473,7 @@ impl VideoPipeline {
         bitrate_kbps: u32,
         max_bitrate_kbps: u32,
         sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
-        light: Option<(Arc<LightControl>, LightSink)>,
+        outputs: Outputs,
     ) -> Result<Self> {
         let quality =
             VideoQuality { resolution: settings.resolution, fps: settings.fps, max_bitrate_kbps };
@@ -459,7 +492,7 @@ impl VideoPipeline {
         let thread = {
             let (control, stop) = (control.clone(), stop.clone());
             std::thread::Builder::new().name("video".into()).spawn(move || {
-                if let Err(error) = run(settings, &control, &stop, sink, light, &ready_tx) {
+                if let Err(error) = run(settings, &control, &stop, sink, outputs, &ready_tx) {
                     log::error!("vídeo interrompido: {error:#}");
                     lock(&control.status).failure = Some(format!("{error:#}"));
                     let _ = ready_tx.send(Err(error));
@@ -878,6 +911,7 @@ impl Stage {
         settings: VideoSettings,
         software: bool,
         bitrate_kbps: u32,
+        vps_ceiling: Option<u32>,
     ) -> Result<Self> {
         let opened_minimized = source.is_minimized();
         let format = |bounds: (u32, u32), fps| {
@@ -900,7 +934,7 @@ impl Stage {
         let hardware = (!software && !settings.force_software)
             .then(|| {
                 let format = format(settings.resolution.bounds(), settings.fps);
-                Encoder::hardware(gpu, format)
+                Encoder::hardware_for_output(gpu, format, vps_ceiling)
                     .map(|encoder| (encoder, format, settings.resolution.bounds()))
             })
             .and_then(|result| {
@@ -1153,7 +1187,7 @@ fn run(
     control: &VideoControl,
     stop: &AtomicBool,
     mut sink: impl FnMut(VideoFrame) -> bool,
-    light: Option<(Arc<LightControl>, LightSink)>,
+    outputs: Outputs,
     ready: &mpsc::Sender<Result<()>>,
 ) -> Result<()> {
     let _com = ComGuard::new()?;
@@ -1163,6 +1197,22 @@ fn run(
     yield_processor_to_games();
     let mut bitrate = control.bitrate_kbps.load(Ordering::Relaxed);
     let mut on_air = lock(&control.choice).clone();
+    let vps = matches!(outputs, Outputs::Vps);
+    let open_stage = |gpu: &Gpu, choice: &CaptureChoice, grabber, settings, software, rate| {
+        Stage::new(
+            gpu,
+            choice.source,
+            grabber,
+            settings,
+            software,
+            rate,
+            vps.then_some(choice.quality.max_bitrate_kbps),
+        )
+    };
+    let light = match outputs {
+        Outputs::WithLight(control, sink) => Some((control, sink)),
+        Outputs::Main | Outputs::Vps => None,
+    };
     let mut recovery = Recovery::default();
     let mut device_recovery = DeviceRecovery::default();
     let open = Grabber::open_verified;
@@ -1174,7 +1224,7 @@ fn run(
         None => open(gpu, source, expected, method),
     };
     let grabber = open(&gpu, on_air.source, on_air.expected.as_ref(), settings.monitor_capture)?;
-    let stage = Stage::new(&gpu, on_air.source, grabber, settings, recovery.software, bitrate)?;
+    let stage = open_stage(&gpu, &on_air, grabber, settings, recovery.software, bitrate)?;
     lock(&control.active).closed_signal = stage.grabber.closed_signal();
     stage.report_format(control);
     if ready.send(Ok(())).is_err() {
@@ -1219,14 +1269,8 @@ fn run(
                     on_air.expected.as_ref(),
                     rebuild_method(settings.monitor_capture, lost_desktop),
                 )?;
-                let new_stage = Stage::new(
-                    &fresh,
-                    on_air.source,
-                    grabber,
-                    settings,
-                    recovery.software,
-                    bitrate,
-                )?;
+                let new_stage =
+                    open_stage(&fresh, &on_air, grabber, settings, recovery.software, bitrate)?;
                 Ok((fresh, new_stage))
             })?;
             if let Some((fresh, new_stage)) = rebuilt {
@@ -1304,9 +1348,9 @@ fn run(
                         ..settings
                     };
                     let closed = grabber.closed_signal();
-                    let mut stage = Stage::new(
+                    let mut stage = open_stage(
                         &gpu,
-                        wanted.source,
+                        wanted,
                         grabber,
                         settings,
                         recovery.software,
@@ -1367,8 +1411,7 @@ fn run(
             let source_size = stage.grabber.size();
             let reopened = reopen_stage(stage, light.as_ref(), |stage| {
                 let grabber = stage.grabber.reopen(&gpu)?;
-                let new =
-                    Stage::new(&gpu, stage.source, grabber, settings, recovery.software, bitrate)?;
+                let new = open_stage(&gpu, &on_air, grabber, settings, recovery.software, bitrate)?;
                 anyhow::ensure!(
                     !loses_card(stage.encoder.is_hardware(), new.encoder.is_hardware()),
                     "o encoder da placa não abriu no novo tamanho"
@@ -1497,7 +1540,7 @@ fn run(
                 }
                 if recovery.retry(stage, error, light.as_ref(), |stage, software| {
                     let grabber = stage.grabber.reopen(&gpu)?;
-                    Stage::new(&gpu, stage.source, grabber, settings, software, bitrate)
+                    open_stage(&gpu, &on_air, grabber, settings, software, bitrate)
                 })? {
                     stage.report_format(control);
                     if let Some(light) = &mut light {
@@ -1992,7 +2035,7 @@ mod tests {
         };
         let source = SourceId::TestPattern;
         let grabber = Grabber::open(&gpu, source).unwrap();
-        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 4_000).unwrap();
+        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 4_000, None).unwrap();
         if !stage.encoder.is_hardware() {
             return super::super::skipped(
                 "light_demand_can_start_on_a_cached_picture",
@@ -2599,7 +2642,7 @@ mod tests {
             force_software: false,
         };
         let grabber = Grabber::open_verified(&gpu, source, None, settings.monitor_capture).unwrap();
-        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 6_000).unwrap();
+        let mut stage = Stage::new(&gpu, source, grabber, settings, false, 6_000, None).unwrap();
         let wanted = AtomicBool::new(false);
         let mut gate = KeyframeGate::default();
         stage.step(Duration::ZERO, &mut gate, &wanted, false).unwrap();
@@ -2631,7 +2674,8 @@ mod tests {
             };
             let grabber =
                 Grabber::open_verified(&gpu, source, None, settings.monitor_capture).unwrap();
-            let mut stage = Stage::new(&gpu, source, grabber, settings, false, 6_000).unwrap();
+            let mut stage =
+                Stage::new(&gpu, source, grabber, settings, false, 6_000, None).unwrap();
             assert_eq!(stage.fps, fps, "a prova precisa do encoder na taxa solicitada");
             let set_paused = |stage: &mut Stage, paused| {
                 let Grabber::Test(pattern) = &mut stage.grabber else { unreachable!() };

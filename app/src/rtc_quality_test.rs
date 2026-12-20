@@ -14,6 +14,8 @@ mod fhd_edge_test;
 mod fhd_live_test;
 #[path = "rtc_fhd_switch_test.rs"]
 mod fhd_switch_test;
+#[path = "rtc_whip_test.rs"]
+mod whip_test;
 
 mod delivery_regression_trace {
     use super::*;

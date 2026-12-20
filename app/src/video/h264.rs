@@ -23,10 +23,12 @@ pub fn has_parameter_sets(data: &[u8]) -> bool {
     sets == 3
 }
 
+/// webrtc 0.17: MTU 1200 menos o cabeçalho RTP, também usado no envio WHIP.
+pub(crate) const RTP_PAYLOAD: usize = 1188;
+
 /// O payloader agrega SPS/PPS em um STAP-A; um cabeçalho grande demais é omitido.
 pub(crate) fn can_start_track(data: &[u8]) -> bool {
     const STAP_OVERHEAD: usize = 5;
-    const RTP_PAYLOAD: usize = 1188; // webrtc 0.17: MTU 1200 menos cabeçalho RTP.
     let mut starts = data
         .windows(3)
         .enumerate()
