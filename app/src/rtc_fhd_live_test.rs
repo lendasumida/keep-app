@@ -132,7 +132,7 @@ impl Viewer {
 
     async fn text(&mut self) -> Value {
         let msg = self.messages.recv().await.unwrap();
-        assert!(msg.is_string);
+        assert!(msg.is_string, "recebi vídeo enquanto aguardava uma mensagem de controle");
         serde_json::from_slice(&msg.data).unwrap()
     }
 
@@ -173,6 +173,23 @@ impl Viewer {
         hello["type"] = json!("ready");
         self.send(hello.clone()).await;
         hello["epoch"].clone()
+    }
+
+    async fn stop(&mut self) -> Value {
+        // Uma verificação de rota pode chegar antes do stop. Usar um único prazo
+        // menor que a validade da rota (1,5 s) para não aceitar um stop por expiração.
+        timeout(Duration::from_millis(750), async {
+            loop {
+                let msg = self.text().await;
+                if msg["type"] == "route_check" {
+                    continue;
+                }
+                assert_eq!(msg["type"], "stop");
+                return msg;
+            }
+        })
+        .await
+        .expect("a cópia deveria encerrar antes de a rota expirar")
     }
 
     async fn packet(&mut self) -> Bytes {
@@ -925,8 +942,8 @@ async fn fhd_switch_overlap_rejects_stale_first_ack() {
         viewer.send(json!({"type":"presented","epoch":epoch,"seq":0,"ptsUs":200000})).await;
         // A pausa de envio precede o esvaziamento do SCTP. O delta do
         // leve deve prosseguir sem aguardar essa liberação.
-        let stop = viewer.text().await;
-        assert_eq!(stop["type"], "stop");
+        let stop = viewer.stop().await;
+        assert_eq!(stop["epoch"], epoch);
         assert_eq!(stop["reason"], "lag");
         assert!(!host.lock()[FIRST].video.as_ref().unwrap().lab.cut);
         light_delta(&host, 233);
@@ -1062,7 +1079,7 @@ async fn fhd_live_aborts_a_backlogged_retry_without_waiting_for_two_late_rounds(
         let mut viewer = Viewer::connect(&host, &mut signals, FIRST, false).await;
         let epoch = start(&host, &mut viewer).await;
         viewer.send(json!({"type":"reject","epoch":epoch})).await;
-        assert_eq!(viewer.text().await["type"], "stop");
+        assert_eq!(viewer.stop().await["epoch"], epoch);
         wait_for(|| host.charged_kbps(&host.lock()) == 2000).await;
         light(&host, 200);
         assert_eq!(next_marker(&mut viewer.rtp).await, 84);
@@ -1078,9 +1095,7 @@ async fn fhd_live_aborts_a_backlogged_retry_without_waiting_for_two_late_rounds(
         }
         clock(200);
         host.send_video(Main, main_idr(500, 12000));
-        let msg = viewer.messages.recv().await.unwrap();
-        assert!(msg.is_string, "não enfileirar mais vídeo em uma tentativa já congestionada");
-        let stop: Value = serde_json::from_slice(&msg.data).unwrap();
+        let stop = viewer.stop().await;
         assert_eq!(stop, json!({"type":"stop","epoch":retry,"reason":"lag"}));
         host.gate.data_buffer.store(0, Ordering::Release);
         wait_for(|| host.charged_kbps(&host.lock()) == 2000).await;
@@ -1101,7 +1116,7 @@ async fn fhd_live_returns_to_light_while_still_charging_an_undrained_writer() {
         viewer.packet().await;
         host.gate.data_buffer.store(262144, Ordering::Release);
         viewer.send(json!({"type":"reject","epoch":epoch})).await;
-        assert_eq!(viewer.text().await["type"], "stop");
+        assert_eq!(viewer.stop().await["epoch"], epoch);
         timeout(
             Duration::from_millis(150),
             wait_for(|| !host.lock()[FIRST].video.as_ref().unwrap().lab.cut),
@@ -1412,6 +1427,7 @@ async fn fhd_live_review_hello_growth_without_spare_keeps_both_rtp_copies() {
         let initial = host.lock()[FIRST].video.as_ref().unwrap().epoch.load(Ordering::Acquire);
         host.quality_feedback(12000, 12000, true, limits_for(20000)).await;
         answer["type"] = json!("ready");
+        let epoch = answer["epoch"].clone();
         viewer.send(answer).await;
         wait_for(|| {
             host.data_kbps.load(Ordering::Relaxed) > 0
@@ -1424,7 +1440,7 @@ async fn fhd_live_review_hello_growth_without_spare_keeps_both_rtp_copies() {
             host.lock()[FIRST].video.as_ref().unwrap().epoch.load(Ordering::Acquire),
             initial
         );
-        assert_eq!(viewer.text().await["type"], "stop");
+        assert_eq!(viewer.stop().await["epoch"], epoch);
         host.send_video(Main, main_idr(200, 20000));
         light(&host, 250);
         assert_eq!(next_marker(&mut rtp).await, 81);
@@ -1518,9 +1534,7 @@ async fn fhd_live_auto_main_feedback_stop_and_retry_over_real_channels() {
         assert!(host.send_audio(vec![0xf8, 0xff, 0xfe], FRAME_DURATION).await);
         viewer.rtp.audio.recv().await.unwrap();
         viewer.answer_check(false, "light", false).await;
-        let stop = viewer.text().await;
-        assert_eq!(stop["type"], "stop");
-        assert_eq!(stop["epoch"], epoch);
+        assert_eq!(viewer.stop().await["epoch"], epoch);
         wait_for(|| host.charged_kbps(&host.lock()) == 2000).await;
         light(&host, 300);
         assert_eq!(next_marker(&mut viewer.rtp).await, 84);
@@ -1645,9 +1659,7 @@ async fn fhd_live_negative_proof_before_ready_preserves_light() {
         viewer.answer_check(true, "auto", false).await;
         hello["type"] = json!("ready");
         viewer.send(hello.clone()).await;
-        let stop = viewer.text().await;
-        assert_eq!(stop["type"], "stop");
-        assert_eq!(stop["epoch"], hello["epoch"]);
+        assert_eq!(viewer.stop().await["epoch"], hello["epoch"]);
         assert_eq!(host.data_kbps.load(Ordering::Relaxed), 0);
         host.send_video(Main, main_idr(200, 12000));
         light(&host, 250);
@@ -1691,8 +1703,7 @@ async fn fhd_live_route_and_lag_still_abort_resident_key_and_charge_drain() {
             wait_for(|| host.retiring_data(&host.lock()) == 15000).await;
             host.gate.data_buffer.store(262144, Ordering::Release);
             host.gate.data_release.notify_one();
-            let stop = viewer.text().await;
-            assert_eq!(stop["type"], "stop");
+            let stop = viewer.stop().await;
             assert_eq!(stop["epoch"], epoch);
             if lag {
                 assert_eq!(stop["reason"], "lag");
@@ -1740,7 +1751,7 @@ async fn fhd_live_four_data_copies_share_the_full_upload_budget() {
         // libera só a reserva deste espectador.
         host.gate.data_buffer.store(262144, Ordering::Release);
         viewers[0].send(json!({"type":"reject","epoch":epoch})).await;
-        assert_eq!(viewers[0].text().await["type"], "stop");
+        assert_eq!(viewers[0].stop().await["epoch"], epoch);
         assert!(host.lock()["a"].video.as_ref().unwrap().lab.cut);
         assert_eq!(host.charged_kbps(&host.lock()), 50000);
         host.gate.data_buffer.store(0, Ordering::Release);
@@ -1768,12 +1779,14 @@ async fn fhd_live_two_data_copies_budget_cut_keeps_earlier_viewer_and_recovers_r
         light(&host, 100);
         assert_eq!(next_marker(&mut a.rtp).await, 84);
         assert_eq!(next_marker(&mut b.rtp).await, 84);
-        let (first, _) = tokio::join!(a.ready(), b.ready());
+        let (first, second) = tokio::join!(a.ready(), b.ready());
         wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 30000).await;
         host.send_video(Main, main_idr(200, 12000));
         assert_eq!(a.packet().await[1], 1);
         assert_eq!(b.packet().await[1], 1);
         a.send(json!({"type":"presented","epoch": first, "seq":0,"ptsUs":200000})).await;
+        // Deixar uma verificação periódica da rota na fila de B antes do corte.
+        wait_for(|| !b.messages.is_empty()).await;
         let mut limits = limits_for(15000);
         let q = host.quality_feedback(12000, 12000, true, limits).await;
         assert_eq!((q.profiles[0].viewers, q.charged_kbps, q.ceilings[0]), (2, 30000, 15000));
@@ -1782,7 +1795,11 @@ async fn fhd_live_two_data_copies_budget_cut_keeps_earlier_viewer_and_recovers_r
         let q = host.quality_feedback(12000, 12000, true, limits).await;
         assert_eq!((q.profiles[0].viewers, q.ceilings[0]), (1, 15000));
         assert!(q.charged_kbps <= 32000);
-        assert_eq!(b.text().await["type"], "stop");
+        assert_eq!(b.stop().await["epoch"], second);
+        assert_eq!(
+            host.lock()[SECOND].video.as_ref().unwrap().lab.snapshot(Instant::now())["reason"],
+            "budget"
+        );
         wait_for(|| host.charged_kbps(&host.lock()) == 17000).await;
         light(&host, 300);
         assert_eq!(next_marker(&mut b.rtp).await, 84);
@@ -1861,7 +1878,7 @@ async fn fhd_live_reject_revokes_permission_while_a_fragment_is_resident() {
         assert!(!host.lock()[FIRST].permits_data(&pair));
         assert_eq!(host.charged_kbps(&host.lock()), 15000);
         host.gate.data_release.notify_one();
-        assert_eq!(viewer.text().await["type"], "stop");
+        assert_eq!(viewer.stop().await["epoch"], epoch);
         wait_for(|| host.charged_kbps(&host.lock()) == 2000).await;
         light(&host, 350);
         assert_eq!(next_marker(&mut viewer.rtp).await, 84);
@@ -1904,9 +1921,7 @@ async fn fhd_live_changed_source_updates_sps_while_rtp_is_cut() {
         host.send_video(Main, main_idr(200, 12000));
         assert_eq!(viewer.packet().await[1], 1);
         host.send_video(Main, idr(300, 81));
-        let stop = viewer.text().await;
-        assert_eq!(stop["type"], "stop");
-        assert_eq!(stop["epoch"], epoch);
+        assert_eq!(viewer.stop().await["epoch"], epoch);
         wait_for(|| host.charged_kbps(&host.lock()) == 2000).await;
         {
             let peers = host.lock();
@@ -2100,13 +2115,7 @@ async fn fhd_switch_overlap_blocked_media_reports_delivery_lag_and_never_queues_
         host.gate.data_hold.store(true, Ordering::Release);
         host.send_video(Main, main_idr(200, 12000));
         host.gate.data_entered.notified().await;
-        let stop = loop {
-            let msg = viewer.text().await;
-            if msg["type"] == "stop" {
-                break msg;
-            }
-            assert_eq!(msg["type"], "route_check");
-        };
+        let stop = viewer.stop().await;
         assert_eq!(stop["epoch"], epoch);
         assert_eq!(stop["reason"], "lag");
         host.gate.data_release.notify_one();
@@ -2167,10 +2176,9 @@ async fn fhd_live_legacy_writer_releases_unsent_data_on_revocation() {
                     ))
                     .await;
             }
-            let stop = timeout(Duration::from_millis(175), viewer.text())
+            let stop = timeout(Duration::from_millis(175), viewer.stop())
                 .await
                 .expect("o cancelamento deve acordar a escrita antes do prazo de 250 ms");
-            assert_eq!(stop["type"], "stop");
             assert_eq!(stop["epoch"], epoch);
             host.gate.data_release.notify_one();
             wait_for(|| host.data_kbps.load(Ordering::Relaxed) == 0).await;
