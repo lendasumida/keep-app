@@ -17,11 +17,11 @@ pub(crate) const MIN_LOST_PACKETS: u32 = 10;
 /// O principal só cai quando a perda se repete: uma rajada isolada (pico do encoder,
 /// oscilação do Wi-Fi, queda de ~3 s) não prova que a internet de quem assiste é ruim,
 /// e o REMB sobe devagar demais para servir de prova.
-const BAD_WINDOWS: usize = 4;
+pub(crate) const BAD_WINDOWS: usize = 4;
 /// Idade máxima de uma janela ruim no ciclo em que é avaliada (hora de chegada do RR,
 /// limite incluído). Três intervalos de IDR (4 s) mais um ciclo de folga: um link que
 /// só perde nos picos de cada IDR também conta.
-const BAD_SPAN: std::time::Duration = std::time::Duration::from_secs(13);
+pub(crate) const BAD_SPAN: std::time::Duration = std::time::Duration::from_secs(13);
 
 /// Janela de RTCP que contou contra o principal.
 #[derive(Clone, Copy, Debug, PartialEq)]

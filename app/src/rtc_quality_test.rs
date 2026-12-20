@@ -2087,8 +2087,8 @@ async fn priority_review_single_signal() {
         let t = Instant::now();
         cycle(&host, 20000, &routes, t);
         host.send_video(VideoProfile::Main, main_idr(20, 16000));
-        // Perda precisa de quatro janelas; a fila cheia, de dois ciclos; o REMB nunca basta.
-        let threshold = if kind == 2 { 2 } else { 4 };
+        // Perda ou fila cheia precisam de quatro ciclos em 13 s; o REMB nunca basta.
+        let threshold = 4;
         for i in 1..=threshold {
             let at = t + Duration::from_secs(i);
             match kind {
@@ -4581,9 +4581,14 @@ async fn a_poor_viewer_switches_on_the_same_rtp_track_without_lowering_the_main_
         let start_main = main.recv().await.unwrap().header;
         let start_other = other.recv().await.unwrap().header;
 
-        for (weak_full, normal_full, switch) in
-            [(true, true, false), (false, false, false), (true, false, false), (true, false, true)]
-        {
+        // Sem perda, a fila cheia do fraco precisa repetir em quatro ciclos em 13 s.
+        for (weak_full, normal_full, switch) in [
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
             for (id, full) in [("weak", weak_full), ("normal", normal_full)] {
                 host.lock().get_mut(id).unwrap().video.as_mut().unwrap().full_in_window = full;
             }
@@ -4593,7 +4598,10 @@ async fn a_poor_viewer_switches_on_the_same_rtp_track_without_lowering_the_main_
         }
         host.lock().get_mut("weak").unwrap().video.as_mut().unwrap().pending =
             Some((Light, Instant::now()));
-        for (all_full, retry) in [(true, false), (false, false), (false, true)] {
+        // A troca expirada recomeça a evidência: de novo quatro ciclos de fila cheia.
+        for (all_full, retry) in
+            [(true, false), (false, false), (false, false), (false, false), (false, true)]
+        {
             for (id, full) in [("weak", true), ("normal", all_full)] {
                 host.lock().get_mut(id).unwrap().video.as_mut().unwrap().full_in_window = full;
             }

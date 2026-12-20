@@ -1,5 +1,7 @@
 use super::{FEEDBACK_TTL, ProfileHealth, Reports, VideoProfile};
-use crate::bitrate::{FLOOR_KBPS, LIGHT_CEILING_KBPS, LIGHT_START_KBPS, UPLOAD_BUDGET_KBPS};
+use crate::bitrate::{
+    BAD_SPAN, BAD_WINDOWS, FLOOR_KBPS, LIGHT_CEILING_KBPS, LIGHT_START_KBPS, UPLOAD_BUDGET_KBPS,
+};
 use std::time::{Duration, Instant};
 
 /// Uma instância por geração e perfil efetivo. Não transferir amostras entre perfis.
@@ -10,6 +12,9 @@ pub(super) struct Evidence {
     last_rate: Option<Instant>,
     last_loss: Option<Instant>,
     full_cycles: u8,
+    /// Ciclos com a fila de envio cheia, como as janelas de perda: um IDR grande
+    /// pode encher a fila de quem tem boa conexão por um ou dois ciclos.
+    full_windows: [Option<Instant>; BAD_WINDOWS],
     healthy_with_spare: u8,
 }
 
@@ -22,6 +27,7 @@ impl Evidence {
             last_rate: None,
             last_loss: None,
             full_cycles: 0,
+            full_windows: [None; BAD_WINDOWS],
             healthy_with_spare: 0,
         }
     }
@@ -37,6 +43,13 @@ impl Evidence {
     ) {
         self.sample(now, estimate, loss, None, offer);
         self.full_cycles = if full { self.full_cycles.saturating_add(1) } else { 0 };
+        for slot in &mut self.full_windows {
+            *slot = slot.filter(|&at| now.saturating_duration_since(at) <= BAD_SPAN);
+        }
+        if full {
+            self.full_windows.rotate_left(1);
+            self.full_windows[BAD_WINDOWS - 1] = Some(now);
+        }
     }
 
     fn sample(
@@ -169,9 +182,23 @@ impl Evidence {
 
     /// Motivo legível da falha do principal, para o log.
     pub(super) fn describe_failure(&self, now: Instant) -> String {
-        if self.full_cycles >= 2 {
-            return format!("fila de envio cheia em {} ciclos", self.full_cycles);
+        let losses = self.loss_windows(now);
+        if self.health.failed(VideoProfile::Main) {
+            format!("perda em {losses}")
+        } else if self.queue_repeated() {
+            format!(
+                "fila de envio cheia em {BAD_WINDOWS} ciclos dentro de {} s",
+                BAD_SPAN.as_secs()
+            )
+        } else {
+            format!(
+                "fila de envio cheia em {} ciclos seguidos, com perda em {losses}",
+                self.full_cycles
+            )
         }
+    }
+
+    fn loss_windows(&self, now: Instant) -> String {
         let windows: Vec<String> = self
             .health
             .bad_windows()
@@ -181,7 +208,11 @@ impl Evidence {
                 format!("-{age} ms {:.1}%{lost}", w.loss * 100.0)
             })
             .collect();
-        format!("perda em {} janelas [{}]", windows.len(), windows.join("; "))
+        format!("{} janelas [{}]", windows.len(), windows.join("; "))
+    }
+
+    fn queue_repeated(&self) -> bool {
+        self.full_windows.iter().all(Option::is_some)
     }
 
     pub(super) fn light_failed(&self) -> bool {
@@ -189,7 +220,16 @@ impl Evidence {
     }
 
     pub(super) fn failed(&self) -> bool {
-        self.full_cycles >= 2 || self.health.failed(self.profile)
+        match self.profile {
+            // A fila cheia sozinha só derruba o principal se repetir como a perda;
+            // em dois ciclos seguidos, só com perda real na rede junto.
+            VideoProfile::Main => {
+                self.health.failed(VideoProfile::Main)
+                    || self.queue_repeated()
+                    || self.full_cycles >= 2 && self.health.bad_windows().next().is_some()
+            }
+            VideoProfile::Light => self.full_cycles >= 2 || self.health.failed(VideoProfile::Light),
+        }
     }
 }
 
@@ -1561,7 +1601,7 @@ mod tests {
     }
 
     #[test]
-    fn main_needs_persistent_loss_or_a_full_queue() {
+    fn main_needs_persistent_loss() {
         let start = Instant::now();
         // (segundos das janelas anteriores com perda, perda da última janela, fila cheia, cai)
         for (earlier, loss, full, failed) in [
@@ -1570,7 +1610,8 @@ mod tests {
             (&[2, 3, 4][..], 0.049, false, false),
             (&[2, 3, 4][..], 0.05, false, true),
             (&[0, 3, 4][..], 0.05, false, false),
-            (&[][..], 0.0, true, true),
+            // Fila cheia em dois ciclos seguidos, sem perda: não basta.
+            (&[][..], 0.0, true, false),
         ] {
             let mut e = Evidence::new(Main);
             e.observe(start, None, Some(0.0), full, 11_000);
@@ -1614,10 +1655,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn main_queue_full_needs_repetition_or_real_loss() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        // Live de 19/12, 1458–1459 s: um IDR grande encheu a fila por dois ciclos
+        // com 0% de perda e REMB de 14,9 Mbps.
         let mut e = Evidence::new(Main);
-        e.observe(start, None, None, true, 11_000);
+        e.observe(at(1), Some(14_865), Some(0.0), true, 11_000);
+        e.observe(at(2), Some(14_865), Some(0.0), true, 11_000);
+        assert!(e.suspect() && !e.failed());
+
+        // Com uma janela de perda real, dois ciclos seguidos bastam.
+        let mut e = Evidence::new(Main);
+        e.observe(at(0), None, Some(0.3), false, 11_000);
         e.observe(at(1), None, None, true, 11_000);
-        assert_eq!(e.describe_failure(at(1)), "fila de envio cheia em 2 ciclos");
+        assert!(!e.failed());
+        e.observe(at(2), None, None, true, 11_000);
+        assert!(e.failed());
+        assert_eq!(
+            e.describe_failure(at(2)),
+            "fila de envio cheia em 2 ciclos seguidos, com perda em 1 janelas [-2000 ms 30.0%]"
+        );
+
+        // Sem perda, a fila precisa encher em quatro ciclos dentro de 13 s.
+        for (seconds, fails) in
+            [([0, 4, 8, 12], true), ([0, 4, 8, 13], true), ([0, 5, 10, 15], false)]
+        {
+            let mut e = Evidence::new(Main);
+            for (i, second) in seconds.into_iter().enumerate() {
+                e.observe(at(second), None, Some(0.0), false, 11_000);
+                e.observe(at(second) + Duration::from_millis(500), None, None, true, 11_000);
+                assert_eq!(e.failed(), fails && i == 3, "{seconds:?}");
+            }
+            if fails {
+                assert_eq!(
+                    e.describe_failure(at(13)),
+                    "fila de envio cheia em 4 ciclos dentro de 13 s"
+                );
+            }
+        }
+
+        // No leve, dois ciclos seguidos continuam pausando o envio.
+        let mut e = Evidence::new(Light);
+        e.observe(at(1), None, None, true, 1_500);
+        e.observe(at(2), None, None, true, 1_500);
+        assert!(e.light_failed());
     }
 
     #[test]
@@ -1628,7 +1713,8 @@ mod tests {
             for (estimate, loss, full, n) in [
                 (Some(boundary - 1), None, false, 3),
                 (None, Some(0.101), false, 3),
-                (None, None, true, 2),
+                // O principal pede quatro ciclos de fila cheia em 13 s, contando o de at(1).
+                (None, None, true, if profile == Light { 2 } else { 3 }),
             ] {
                 let mut e = Evidence::new(profile);
                 e.observe(start, Some(boundary), Some(0.04), false, 10000);
