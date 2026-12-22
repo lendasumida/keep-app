@@ -260,7 +260,10 @@ impl KeepApp {
         let rejected = session.rejected_switches();
         let (_, quality) = session.quality();
         self.config.resolution = quality.resolution;
-        self.config.fps = quality.fps;
+        // Em 4K, a preferência de 60 fps continua guardada.
+        if quality.fps != self.config.sent_fps() {
+            self.config.fps = quality.fps;
+        }
         // O teto de publicação da VPS vale só nesta live, inclusive ao cancelar a conexão.
         if session.vps_room.is_none() {
             self.config.max_bitrate_kbps = quality.max_bitrate_kbps;

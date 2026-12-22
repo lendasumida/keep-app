@@ -171,7 +171,7 @@ fn stream_video_uses_automatic_stretch_with_new_and_legacy_settings() {
         app.config = toml::from_str(&format!("{field}\n{settings}")).unwrap();
         let video = app.video_settings();
         assert!(video.stretch, "{field}");
-        assert_eq!((video.resolution, video.fps), (Resolution::Source, 30));
+        assert_eq!((video.resolution, video.fps), (Resolution::P1440, 30));
         assert_eq!(video.monitor_capture, MonitorCapture::Compatibility);
         assert!(!video.force_software);
     }
@@ -890,31 +890,74 @@ mod controls {
 
     #[test]
     fn ux_footer_shows_the_effective_upload_limit() {
+        use keep::config::MAX_BITRATE_KBPS;
+
         let mut app = vps_ready();
-        app.config.max_bitrate_kbps = 20_000;
-        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 20 Mbps"));
         click(&mut app, "Modo VPS");
         assert!(app.vps_mode);
-        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps"));
-        assert!(shows(&mut app, "Até 15 Mbps · Sem senha"));
+        assert!(shows(&mut app, "Até 11 Mbps · Sem senha"));
         app.vps_room_password = "segredo".to_owned();
-        assert!(shows(&mut app, "Até 15 Mbps · Com senha"));
-        // Confirmar outra resolução com a VPS escolhida não grava o teto dela.
-        click(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps");
-        click(&mut app, "720p");
-        assert!(shows(&mut app, "Qualidade: 720p · 60 fps · até 15 Mbps"));
-        assert_eq!(app.config.max_bitrate_kbps, 20_000);
+        assert!(shows(&mut app, "Até 11 Mbps · Com senha"));
+        // A mesma escala da conexão direta, seguindo a qualidade escolhida.
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps");
+        for (option, limit) in [("720p", "6"), ("1440p", "18"), ("4K", "22")] {
+            click(&mut app, option);
+            assert!(shows(&mut app, &format!("Até {limit} Mbps · Com senha")), "{option}");
+            assert_eq!(app.config.max_bitrate_kbps, MAX_BITRATE_KBPS);
+        }
         click(&mut app, "Modo VPS");
         assert!(!app.vps_mode);
-        assert!(shows(&mut app, "Qualidade: 720p · 60 fps · até 20 Mbps"));
-        assert!(!shows(&mut app, "Até 15 Mbps · Com senha"));
-        assert_eq!(app.config.max_bitrate_kbps, 20_000);
+        assert!(shows(&mut app, "Qualidade: 4K · 30 fps · até 22 Mbps"));
 
-        // Abaixo do teto, a VPS usa o limite da conexão direta.
-        app.config.max_bitrate_kbps = 10_500;
+        // Um limite pessoal menor vale nos dois modos.
+        app.config.max_bitrate_kbps = 5_500;
         click(&mut app, "Modo VPS");
-        assert!(shows(&mut app, "Até 10,5 Mbps · Com senha"));
-        assert_eq!(app.config.max_bitrate_kbps, 10_500);
+        assert!(shows(&mut app, "Até 5,5 Mbps · Com senha"));
+        assert_eq!(app.config.max_bitrate_kbps, 5_500);
+    }
+
+    #[test]
+    fn four_k_disables_60_fps_and_leaving_it_brings_the_preference_back() {
+        let mut app = ready();
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps");
+        click(&mut app, "4K");
+        assert!(shows(&mut app, "Qualidade: 4K · 30 fps · até 22 Mbps"));
+        assert!(shows(&mut app, "4K vai só até 30 fps."));
+        click(&mut app, "60 fps");
+        assert!(shows(&mut app, "Qualidade: 4K · 30 fps · até 22 Mbps"), "60 fps indisponível");
+        assert_eq!(app.video_settings().fps, 30);
+        click(&mut app, "1440p");
+        assert!(shows(&mut app, "Qualidade: 1440p · 60 fps · até 18 Mbps"));
+        assert!(!shows(&mut app, "4K vai só até 30 fps."));
+    }
+
+    #[test]
+    fn a_low_limit_says_which_resolution_will_be_sent() {
+        let mut app = ready();
+        app.config.resolution = keep::config::Resolution::P1440;
+        app.config.max_bitrate_kbps = 8_000;
+        click(&mut app, "Qualidade: 1440p · 60 fps · até 8 Mbps");
+        let notice = "Com este limite, o envio fica em até 1080p, para não perder nitidez.";
+        assert!(shows(&mut app, notice));
+        app.config.max_bitrate_kbps = 12_000;
+        assert!(!shows(&mut app, notice));
+    }
+
+    #[test]
+    fn four_k_on_air_keeps_the_saved_60_fps_preference() {
+        use keep::config::Resolution;
+
+        let mut app = ready();
+        let session = Session::inert(SourceId::Monitor(1), Phase::Live);
+        let mut quality = session.quality().0;
+        quality.resolution = Resolution::P2160;
+        session.set_quality(quality);
+        assert_eq!(session.quality().0.fps, 30, "a sessão nunca pede 4K a 60 fps");
+        session.finish_inert_switch(true);
+        app.config.resolution = Resolution::P2160;
+        app.stream = Stream::Live(Box::new(session));
+        app.sync_choice();
+        assert_eq!((app.config.resolution, app.config.fps), (Resolution::P2160, 60));
     }
 
     #[test]
@@ -927,11 +970,11 @@ mod controls {
         click(&mut app, "Qualidade: 1080p · 60 fps · até 8 Mbps");
         let Stream::Live(session) = &app.stream else { unreachable!() };
         let mut quality = session.quality().0;
-        quality.max_bitrate_kbps = 12_500;
+        quality.max_bitrate_kbps = 9_000;
         session.set_quality(quality);
         session.finish_inert_switch(true);
         app.sync_choice();
-        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 12,5 Mbps"));
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 9 Mbps"));
         assert_eq!(app.config.max_bitrate_kbps, 10_500);
         app.stop_stream();
         app.stream = Stream::Idle;
@@ -1839,16 +1882,16 @@ mod controls {
         assert!(shows(&mut app, "Som dos programas: ligado, 100%"));
     }
 
-    fn vps_at_the_limit(phase: Phase) -> KeepApp {
+    fn vps_with_a_lower_limit(phase: Phase) -> KeepApp {
         let mut app = ready();
         app.config.max_bitrate_kbps = 20_000;
         let mut session = Session::inert(SourceId::Monitor(1), phase);
         session.vps_room = Some(Arc::new(keep::whip::inert_room()));
         let mut quality = session.quality().0;
-        quality.max_bitrate_kbps = app.config.max_bitrate_kbps;
+        // Diminuído durante a live: só vale para ela.
+        quality.max_bitrate_kbps = 9_000;
         session.set_quality(quality);
         session.finish_inert_switch(true);
-        assert_eq!(session.quality().1.max_bitrate_kbps, 15_000);
         app.stream = Stream::Live(Box::new(session));
         app
     }
@@ -1856,7 +1899,7 @@ mod controls {
     #[test]
     fn vps_does_not_replace_the_next_p2p_limit_even_when_stopped_while_connecting() {
         for phase in [Phase::Connecting, Phase::Live] {
-            let mut app = vps_at_the_limit(phase);
+            let mut app = vps_with_a_lower_limit(phase);
             app.sync_choice();
             app.stop_stream();
             assert_eq!(app.config.max_bitrate_kbps, 20_000);
@@ -1879,12 +1922,12 @@ mod controls {
 
     #[test]
     fn vps_quality_control_offers_only_publishable_rates() {
-        let mut app = vps_at_the_limit(Phase::Live);
+        let mut app = vps_with_a_lower_limit(Phase::Live);
         app.sync_choice();
-        click(&mut app, "Qualidade: 1080p · 60 fps · até 15 Mbps");
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 9 Mbps");
         let nodes = nodes_at_width(&mut app, SIZE.x);
         let slider = nodes.iter().find(|n| n.role() == egui::accesskit::Role::Slider).unwrap();
-        assert_eq!(slider.max_numeric_value(), Some(15.0));
+        assert_eq!(slider.max_numeric_value(), Some(11.0));
         assert!(shows(&mut app, "Limite da VPS"));
         assert!(!shows(&mut app, "Aguardando métricas de vídeo…"));
     }
@@ -3354,13 +3397,13 @@ mod controls {
         let groups = radio_groups(&mut app);
         assert_eq!(groups.len(), 2, "{groups:?}");
         for expected in [
-            group("Resolução", &["720p", "1080p", "Original"]),
+            group("Resolução", &["720p", "1080p", "1440p", "4K"]),
             group("Fluidez", &["30 fps", "60 fps"]),
         ] {
             assert!(groups.contains(&expected), "{expected:?} em {groups:?}");
         }
-        click(&mut app, "Original");
-        assert!(shows(&mut app, "Qualidade: Original · 60 fps · até 11 Mbps"));
+        click(&mut app, "1440p");
+        assert!(shows(&mut app, "Qualidade: 1440p · 60 fps · até 18 Mbps"));
 
         click(&mut app, "Configurações");
         let groups = radio_groups(&mut app);

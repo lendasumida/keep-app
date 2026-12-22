@@ -34,17 +34,21 @@ pub enum Resolution {
     P720,
     #[default]
     P1080,
-    Source,
+    /// A antiga opção "Original" vira esta: mantém os 60 fps de quem a usava.
+    #[serde(alias = "source")]
+    P1440,
+    P2160,
 }
 
 impl Resolution {
-    pub const ALL: [Self; 3] = [Self::P720, Self::P1080, Self::Source];
+    pub const ALL: [Self; 4] = [Self::P720, Self::P1080, Self::P1440, Self::P2160];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::P720 => "720p",
             Self::P1080 => "1080p",
-            Self::Source => "Original",
+            Self::P1440 => "1440p",
+            Self::P2160 => "4K",
         }
     }
 
@@ -53,9 +57,46 @@ impl Resolution {
         match self {
             Self::P720 => (1280, 720),
             Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
             // Limite do H.264 aceito pelos navegadores.
-            Self::Source => (3840, 2160),
+            Self::P2160 => (3840, 2160),
         }
+    }
+
+    /// Em 4K, 60 fps pediria mais banda por pessoa do que a sala comporta.
+    pub fn max_fps(self) -> u32 {
+        if self == Self::P2160 { 30 } else { 60 }
+    }
+
+    /// Teto automático do vídeo: a banda em que a imagem continua nítida em movimento.
+    pub fn ceiling_kbps(self, fps: u32) -> u32 {
+        match (self, fps > 30) {
+            (Self::P720, false) => 3_500,
+            (Self::P720, true) => 6_000,
+            (Self::P1080, false) => 7_000,
+            (Self::P1080, true) | (Self::P1440, false) => STEP_KBPS,
+            (Self::P1440, true) => 18_000,
+            (Self::P2160, _) => MAX_BITRATE_KBPS,
+        }
+    }
+
+    /// A menor opção que comporta um vídeo deste tamanho, em pé ou deitado.
+    pub fn containing(width: u32, height: u32) -> Self {
+        let fits = |option: &Self| {
+            let (w, h) = option.bounds();
+            u64::from(width) * u64::from(height) <= u64::from(w) * u64::from(h)
+        };
+        Self::ALL.into_iter().find(fits).unwrap_or(Self::P2160)
+    }
+
+    /// O que enviar com `kbps` disponíveis. As opções acima de [`STEP_KBPS`] descem um
+    /// degrau, na mesma fluidez, quando a banda não passa dele: 1440p60 vira 1080p60 e
+    /// 4K30 vira 1440p30.
+    pub fn fitting(self, fps: u32, kbps: u32) -> Self {
+        if kbps > STEP_KBPS || self.ceiling_kbps(fps) <= STEP_KBPS {
+            return self;
+        }
+        if self == Self::P2160 { Self::P1440 } else { Self::P1080 }
     }
 }
 
@@ -74,8 +115,14 @@ pub enum AudioMode {
 }
 
 pub const MAX_VOLUME: u32 = 300;
-/// O maior limite de vídeo por espectador que se pode escolher, também o padrão.
-pub const MAX_BITRATE_KBPS: u32 = 11_000;
+/// O maior limite de vídeo por espectador. Como preferência, é o padrão e quer dizer que só
+/// vale o teto automático da qualidade escolhida.
+pub const MAX_BITRATE_KBPS: u32 = 22_000;
+/// Até aqui o vídeo cabe na retransmissão. As qualidades acima descem um degrau quando a
+/// sala ou o limite não as comporta.
+pub const STEP_KBPS: u32 = crate::bitrate::RELAY_CEILING_KBPS;
+/// O limite padrão das versões anteriores, gravado mesmo sem escolha.
+const LEGACY_LIMIT_KBPS: u32 = 11_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "StoredAudioSelection")]
@@ -181,14 +228,19 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guild_id: Option<String>,
     pub resolution: Resolution,
+    /// A fluidez preferida; a enviada é [`Config::sent_fps`].
     pub fps: u32,
     #[serde(rename = "capture_method")]
     pub monitor_capture: MonitorCapture,
     /// A chave das versões anteriores: só é lida, e some em [`Config::sanitize`].
     #[serde(rename = "monitor_capture", skip_serializing)]
     pub legacy_capture: Option<MonitorCapture>,
-    /// Teto do vídeo por espectador.
+    /// Limite pessoal do vídeo por espectador, abaixo do teto automático da qualidade.
+    #[serde(rename = "video_limit_kbps")]
     pub max_bitrate_kbps: u32,
+    /// A chave das versões anteriores: só é lida, e some em [`Config::sanitize`].
+    #[serde(rename = "max_bitrate_kbps", skip_serializing)]
+    pub legacy_limit: Option<u32>,
     pub audio: AudioSelection,
     /// Mostra a transmissão no perfil do Discord aberto neste computador.
     pub discord_status: bool,
@@ -242,6 +294,7 @@ impl Default for Config {
             monitor_capture: MonitorCapture::default(),
             legacy_capture: None,
             max_bitrate_kbps: MAX_BITRATE_KBPS,
+            legacy_limit: None,
             audio: AudioSelection::default(),
             discord_status: true,
             discord_watch_button: false,
@@ -298,6 +351,17 @@ impl Config {
             .with_context(|| format!("não foi possível salvar {}", path.display()))
     }
 
+    /// A fluidez que a resolução escolhida permite. A preferência fica guardada para quando
+    /// a pessoa sair do 4K.
+    pub fn sent_fps(&self) -> u32 {
+        self.fps.min(self.resolution.max_fps())
+    }
+
+    /// O teto do vídeo com a qualidade escolhida.
+    pub fn sent_limit_kbps(&self) -> u32 {
+        self.max_bitrate_kbps.min(self.resolution.ceiling_kbps(self.sent_fps()))
+    }
+
     fn sanitize(&mut self) {
         // O "standard" antigo era gravado mesmo sem escolha; só a Compatibilidade foi pedida.
         if self.legacy_capture.take() == Some(MonitorCapture::Compatibility)
@@ -306,6 +370,13 @@ impl Config {
             self.monitor_capture = MonitorCapture::Compatibility;
         }
         self.fps = if self.fps <= 30 { 30 } else { 60 };
+        // O padrão antigo era gravado sem escolha; só um limite menor foi pedido.
+        if let Some(limit) = self.legacy_limit.take()
+            && limit < LEGACY_LIMIT_KBPS
+            && self.max_bitrate_kbps == MAX_BITRATE_KBPS
+        {
+            self.max_bitrate_kbps = limit;
+        }
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, MAX_BITRATE_KBPS);
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
         self.audio.microphone_volume = self.audio.microphone_volume.min(MAX_VOLUME);
@@ -623,7 +694,7 @@ mod tests {
             let config = Config::load_from(&path);
             assert!(!root.join(INVALID_NAME).exists());
             let _ = fs::remove_dir_all(&root);
-            assert_eq!((config.resolution, config.fps), (Resolution::Source, 30));
+            assert_eq!((config.resolution, config.fps), (Resolution::P1440, 30));
             assert_eq!((config.max_bitrate_kbps, config.audio.volume), (7_500, 175));
             let saved = toml::to_string_pretty(&config).unwrap();
             let fields: toml::Table = toml::from_str(&saved).unwrap();
@@ -725,7 +796,6 @@ mod tests {
         let mut above: Config = toml::from_str("max_bitrate_kbps = 20000").unwrap();
         above.sanitize();
         assert_eq!(above.max_bitrate_kbps, MAX_BITRATE_KBPS);
-        assert_eq!(above.max_bitrate_kbps, 11_000);
         assert_eq!(config.resolution, Resolution::P1080);
         assert_eq!(config.monitor_capture, MonitorCapture::Auto);
         assert_eq!(config.audio.volume, 100);
@@ -734,6 +804,75 @@ mod tests {
         let mut loud: Config = toml::from_str("[audio]\nvolume = 999").unwrap();
         loud.sanitize();
         assert_eq!(loud.audio.volume, MAX_VOLUME);
+    }
+
+    #[test]
+    fn each_quality_has_its_own_ceiling() {
+        use Resolution::*;
+        let scale = [
+            (P720, 30, 3_500),
+            (P720, 60, 6_000),
+            (P1080, 30, 7_000),
+            (P1080, 60, 11_000),
+            (P1440, 30, 11_000),
+            (P1440, 60, 18_000),
+            (P2160, 30, 22_000),
+        ];
+        for (resolution, fps, kbps) in scale {
+            assert_eq!(resolution.ceiling_kbps(fps), kbps, "{resolution:?} {fps}");
+            let (width, height) = resolution.bounds();
+            assert_eq!(Resolution::containing(width, height), resolution);
+            assert_eq!(Resolution::containing(height, width), resolution);
+        }
+        assert_eq!(Resolution::containing(640, 360), P720);
+        assert_eq!(Resolution::containing(2560, 1072), P1440);
+        assert_eq!(Resolution::containing(3440, 1440), P2160);
+    }
+
+    #[test]
+    fn only_the_heavy_qualities_step_down_and_always_to_the_same_rate() {
+        use Resolution::*;
+        assert_eq!(P1440.fitting(60, 11_000), P1080);
+        assert_eq!(P2160.fitting(30, 11_000), P1440);
+        assert_eq!(P1440.fitting(60, 11_500), P1440);
+        assert_eq!(P2160.fitting(30, 22_000), P2160);
+        for resolution in Resolution::ALL {
+            for fps in [30, resolution.max_fps()] {
+                let sent = resolution.fitting(fps, 1_500);
+                assert!(sent.ceiling_kbps(fps) <= STEP_KBPS, "{resolution:?} {fps}");
+                if resolution.ceiling_kbps(fps) <= STEP_KBPS {
+                    assert_eq!(sent, resolution);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_k_sends_30_fps_and_remembers_the_preference() {
+        let mut config = Config { resolution: Resolution::P2160, ..Default::default() };
+        assert_eq!((config.sent_fps(), config.fps), (30, 60));
+        assert_eq!(config.sent_limit_kbps(), 22_000);
+        config.resolution = Resolution::P1440;
+        assert_eq!((config.sent_fps(), config.sent_limit_kbps()), (60, 18_000));
+        config.max_bitrate_kbps = 5_000;
+        assert_eq!(config.sent_limit_kbps(), 5_000);
+    }
+
+    #[test]
+    fn the_old_default_limit_becomes_automatic_and_a_lower_one_is_kept() {
+        let load = |text: &str| {
+            let mut config: Config = toml::from_str(text).unwrap();
+            config.sanitize();
+            config
+        };
+        assert_eq!(load("max_bitrate_kbps = 11000").max_bitrate_kbps, MAX_BITRATE_KBPS);
+        let lower = load("max_bitrate_kbps = 7500");
+        assert_eq!(lower.max_bitrate_kbps, 7_500);
+        // 11 Mbps escolhidos nesta versão continuam valendo depois de reabrir.
+        let chosen = Config { max_bitrate_kbps: 11_000, ..Default::default() };
+        let text = toml::to_string_pretty(&chosen).unwrap();
+        assert_eq!(load(&text), chosen);
+        assert!(!toml::to_string_pretty(&lower).unwrap().contains("max_bitrate_kbps"));
     }
 
     #[test]
