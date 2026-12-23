@@ -23,13 +23,20 @@ pub(crate) const BAD_WINDOWS: usize = 4;
 /// só perde nos picos de cada IDR também conta.
 pub(crate) const BAD_SPAN: std::time::Duration = std::time::Duration::from_secs(13);
 
-/// Janela de RTCP que contou contra o principal.
+/// Janelas ruins, de qualquer causa, que derrubam o principal. As que chegam junto de um
+/// pico de quem transmite não contam em `BAD_WINDOWS`, mas perda sem trégua prejudica
+/// quem assiste do mesmo jeito.
+pub(crate) const ANY_BAD_WINDOWS: usize = 6;
+
+/// Janela de RTCP com perda que o reenvio não esconde.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LossWindow {
     pub(crate) at: std::time::Instant,
     pub(crate) loss: f32,
     /// Pacotes perdidos no ciclo pelo contador acumulado do RR; `None` sem medição.
     pub(crate) lost: Option<u32>,
+    /// Chegou junto de um pico do encoder acima do teto.
+    pub(crate) burst: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,8 +73,10 @@ pub(crate) struct ProfileHealth {
     last_estimate: Option<std::time::Instant>,
     last_loss: Option<(std::time::Instant, f32)>,
     light_estimate: Option<u32>,
+    /// A amostra de perda deste ciclo chegou junto de um pico de quem transmite.
+    burst: bool,
     /// Últimas janelas ruins, das mais antigas às novas.
-    bad_windows: [Option<LossWindow>; BAD_WINDOWS],
+    bad_windows: [Option<LossWindow>; ANY_BAD_WINDOWS],
 }
 
 impl ProfileHealth {
@@ -122,7 +131,8 @@ impl ProfileHealth {
             self.last_loss = Some((now, value));
             if value >= BAD_LOSS && lost.is_none_or(|n| n >= MIN_LOST_PACKETS) {
                 self.bad_windows.rotate_left(1);
-                self.bad_windows[BAD_WINDOWS - 1] = Some(LossWindow { at: now, loss: value, lost });
+                self.bad_windows[ANY_BAD_WINDOWS - 1] =
+                    Some(LossWindow { at: now, loss: value, lost, burst: self.burst });
             }
         }
         let reference = match profile {
@@ -153,8 +163,17 @@ impl ProfileHealth {
         }
     }
 
+    pub(crate) fn set_burst(&mut self, burst: bool) {
+        self.burst = burst;
+    }
+
     pub(crate) fn bad_windows(&self) -> impl Iterator<Item = &LossWindow> {
         self.bad_windows.iter().flatten()
+    }
+
+    /// Janelas ruins que não vieram de um pico de quem transmite.
+    pub(crate) fn viewer_losses(&self) -> usize {
+        self.bad_windows().filter(|w| !w.burst).count()
     }
 
     pub(crate) fn degraded(&self) -> bool {
@@ -163,7 +182,9 @@ impl ProfileHealth {
 
     pub(crate) fn failed(&self, profile: VideoProfile) -> bool {
         match profile {
-            VideoProfile::Main => self.bad_windows.iter().all(Option::is_some),
+            VideoProfile::Main => {
+                self.viewer_losses() >= BAD_WINDOWS || self.bad_windows().count() >= ANY_BAD_WINDOWS
+            }
             // No leve, a taxa baixa impede a promoção, mas não pausa o envio.
             VideoProfile::Light => self.high_loss >= 3,
         }

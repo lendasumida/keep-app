@@ -2736,6 +2736,35 @@ async fn queue_full_with_loss_shared_by_another_viewer_keeps_main() {
 }
 
 #[tokio::test]
+async fn loss_from_our_own_send_burst_keeps_main() {
+    // Live de 22/12: quase toda perda chegou no segundo em que o encoder passou de
+    // 13 Mbps com teto de 11. A mesma perda com o envio normal continua rebaixando.
+    for burst in [true, false] {
+        let (host, mut signals) = priority_host().await;
+        let mut a = join_level(&host, &mut signals, "a", true).await;
+        let routes = host.selected_routes().await;
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        cycle(&host, 11_000, &routes, now);
+        host.send_video(VideoProfile::Main, main_idr(0, 11_000));
+        assert_eq!(next_marker(&mut a.1).await, 81);
+        assert_eq!(host.main_offer.lock().unwrap().0.len(), 1, "o envio alimenta a medida");
+        for s in 1..=4 {
+            let megabits = if burst { 20 } else { 10 };
+            host.main_offer.lock().unwrap().record(at(s), megabits * 125_000);
+            host.lock()["a"].reports.lock().unwrap().record_loss(0.6, at(s));
+            let q = cycle(&host, 11_000, &routes, at(s));
+            let demoted = !burst && s == 4;
+            assert_eq!(q.wants_light, demoted, "pico={burst} s={s}");
+            let peers = host.lock();
+            assert_eq!(peers["a"].video.as_ref().unwrap().prefer_light, demoted);
+        }
+        host.close().await;
+        a.0.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn priority_controller_route_change() {
     use crate::bitrate::{Controller, FrameRate};
     let (host, mut signals) = priority_host().await;
@@ -4306,6 +4335,8 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
                     assert_eq!(stream.recv().await.unwrap().payload.last(), Some(&81));
                 }
             }
+            // O segundo sintético passa em milissegundos; no relógio real pareceria um pico.
+            host.main_offer.lock().unwrap().0.clear();
             let sent = host.take_media().bytes[0];
             let (requested, offer) =
                 browser_test::feedback_inputs(target, applied, sent, Duration::from_secs(1));

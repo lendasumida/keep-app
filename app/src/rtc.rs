@@ -1365,6 +1365,41 @@ impl LightOffer {
     }
 }
 
+/// Oferta recente do principal, para reconhecer um pico de quem transmite.
+#[derive(Default)]
+struct MainOffer(VecDeque<(Instant, u64)>);
+
+impl MainOffer {
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn record(&mut self, at: Instant, bytes: usize) {
+        // O RTCP pode ser avaliado até `FEEDBACK_TTL` depois de chegar.
+        let oldest = FEEDBACK_TTL + 2 * Self::SECOND;
+        while self.0.front().is_some_and(|&(t, _)| at.saturating_duration_since(t) > oldest) {
+            self.0.pop_front();
+        }
+        self.0.push_back((at, bytes as u64));
+    }
+
+    /// Algum segundo entre os dois que antecedem `at` passou de 1,2 vez o teto. Vale o
+    /// teto escolhido, não o alvo do momento: perder com a taxa já cortada é problema da
+    /// rede de quem assiste.
+    fn burst(&self, at: Instant, ceiling_kbps: u32) -> bool {
+        let limit = u64::from(ceiling_kbps) * 1_000 / 8 * 12 / 10;
+        let recent = |t: Instant| t <= at && at - t < 2 * Self::SECOND;
+        let frames: Vec<_> = self.0.iter().filter(|&&(t, _)| recent(t)).collect();
+        let (mut start, mut sum) = (0, 0);
+        frames.iter().any(|&&(t, bytes)| {
+            sum += bytes;
+            while t - frames[start].0 >= Self::SECOND {
+                sum -= frames[start].1;
+                start += 1;
+            }
+            sum > limit
+        })
+    }
+}
+
 pub struct Host {
     adaptive_delivery: bool,
     #[cfg(test)]
@@ -1380,6 +1415,7 @@ pub struct Host {
     retired_probe: AtomicBool,
     light_rate: AtomicU32,
     light_offer: Mutex<LightOffer>,
+    main_offer: Mutex<MainOffer>,
     pub(crate) source_pressure: Mutex<[f32; 2]>,
     metrics: Option<MediaTotals<AtomicU64>>,
     api: API,
@@ -1627,6 +1663,7 @@ impl Host {
             retired_probe: Default::default(),
             light_rate: AtomicU32::new(0),
             light_offer: Mutex::default(),
+            main_offer: Mutex::default(),
             source_pressure: Mutex::default(),
         }))
     }
@@ -1767,6 +1804,8 @@ impl Host {
             }
             offer.record(generation, self.video_now(), frame.data.len());
             self.light_rate.store(frame.bitrate_kbps, Ordering::Release);
+        } else {
+            self.main_offer.lock().unwrap().record(self.video_now(), frame.data.len());
         }
         if let Some(m) = &self.metrics {
             m.bytes[profile.index()].fetch_add(frame.data.len() as u64, Ordering::Relaxed);
@@ -2526,6 +2565,9 @@ impl Host {
                 Light => 0,
             };
             v.evidence.set_shared_loss(losing.iter().any(|&g| g != peer.generation));
+            v.evidence.set_burst(reports.fresh_loss.is_some_and(|(_, at)| {
+                self.main_offer.lock().unwrap().burst(at, limits.configured)
+            }));
             let (estimate, loss) = v.evidence.consume(&mut reports, now, full, offer);
             let hold = reports.last_high_loss.is_some_and(|at| now - at < FEEDBACK_TTL);
             let backoff = reports.backoff.take().and_then(|(rate, at)| {
@@ -3551,6 +3593,34 @@ mod quality_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_offer_recognizes_a_burst_above_the_ceiling() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // 60 quadros por segundo; `kbps` é a taxa de cada segundo.
+        let offer = |rates: &[u64]| {
+            let mut offer = MainOffer::default();
+            for (s, kbps) in rates.iter().enumerate() {
+                for i in 0..60 {
+                    let time = at(s as u64 * 1_000 + i * 1_000 / 60);
+                    offer.record(time, (kbps * 1_000 / 8 / 60) as usize);
+                }
+            }
+            offer
+        };
+        // Live de 22/12: cena calma e depois 20 Mbps com teto de 11.
+        let calm_then_action = offer(&[6_900, 6_700, 20_400, 6_000, 6_000]);
+        assert!(!calm_then_action.burst(at(1_990), 11_000));
+        assert!(calm_then_action.burst(at(2_990), 11_000));
+        assert!(calm_then_action.burst(at(3_900), 11_000), "relatório do segundo seguinte");
+        assert!(!calm_then_action.burst(at(4_990), 11_000), "o pico já passou");
+        // No teto, com a folga normal do encoder, não é pico.
+        assert!(!offer(&[11_000, 12_800, 11_000]).burst(at(2_990), 11_000));
+        // Em 4K, 20 Mbps cabem no teto.
+        assert!(!offer(&[20_400, 20_400]).burst(at(1_990), 22_000));
+        assert!(!MainOffer::default().burst(at(0), 11_000));
+    }
 
     #[test]
     fn an_answer_without_a_relay_is_reused_only_briefly() {

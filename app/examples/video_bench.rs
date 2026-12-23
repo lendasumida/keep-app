@@ -6,6 +6,7 @@
 //! cargo run --release --example video_bench -- busy    # ruído em movimento (pior caso)
 //! cargo run --release --example video_bench -- soft    # gradiente com pouco ruído
 //! cargo run --release --example video_bench -- cuts    # tela parada com trocas completas
+//! cargo run --release --example video_bench -- action  # 3 s calma e 1 s de ruído, como num jogo
 //! cargo run --release --example video_bench -- test    # padrão gerado pelo app
 //! cargo run --release --example video_bench -- resize  # janela que muda de tamanho
 //! cargo run --release --example video_bench -- --paint=pulse  # só a janela de teste
@@ -351,19 +352,27 @@ unsafe fn draw(context: HDC, frame: i32) {
     }
 }
 
+const LIGHT_GRAIN: u32 = 0x0F_0F0F;
+
 /// Ruído colorido deslocado e renovado em parte a cada quadro: o encoder não consegue
 /// representar tudo na taxa pedida, como num jogo com muito movimento.
-unsafe fn draw_busy(context: HDC, frame: i32, noise: &mut [u32], seed: &mut u32, soft: bool) {
+unsafe fn draw_busy(
+    context: HDC,
+    frame: i32,
+    noise: &mut [u32],
+    seed: &mut u32,
+    grain: Option<u32>,
+) {
     const W: i32 = 480;
     const H: i32 = 270;
     let part = noise.len() / 8;
     let start = (frame as usize % 8) * part;
     for (index, pixel) in noise[start..start + part].iter_mut().enumerate() {
         *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        *pixel = if soft {
+        *pixel = if let Some(grain) = grain {
             // Gradiente com pouco ruído: o encoder ainda tem o que economizar.
             let base = (((start + index) % W as usize) * 255 / W as usize) as u32;
-            (base | (base << 8) | ((255 - base) << 16)) ^ ((*seed >> 8) & 0x0F_0F0F)
+            (base | (base << 8) | ((255 - base) << 16)) ^ ((*seed >> 8) & grain)
         } else {
             *seed >> 8
         };
@@ -410,7 +419,10 @@ fn paint(kind: &str) -> Result<()> {
     let cuts = kind == "cuts";
     let soft = cuts || kind == "soft";
     let busy = soft || kind == "busy";
-    let moving = pulse || resize || busy || kind == "moving";
+    let action = kind == "action";
+    let moving = pulse || resize || busy || action || kind == "moving";
+    // Em "action", ruído bastante para o encoder querer passar do alvo, sem saturar.
+    let grain = if action { Some(0x3F_3F3F) } else { soft.then_some(LIGHT_GRAIN) };
     let mut noise = vec![0u32; 480 * 270];
     let mut last_cut = u128::MAX;
     let mut seed = 1u32;
@@ -476,11 +488,11 @@ fn paint(kind: &str) -> Result<()> {
                     if index != last_cut {
                         last_cut = index;
                         for step in 0..8 {
-                            draw_busy(context, step, &mut noise, &mut seed, true);
+                            draw_busy(context, step, &mut noise, &mut seed, Some(LIGHT_GRAIN));
                         }
                     }
-                } else if busy {
-                    draw_busy(context, frame, &mut noise, &mut seed, soft);
+                } else if busy || (action && started.elapsed().as_millis() % 4000 >= 3000) {
+                    draw_busy(context, frame, &mut noise, &mut seed, grain);
                 } else {
                     draw(context, frame);
                 }

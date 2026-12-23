@@ -938,7 +938,7 @@ impl Stage {
         settings: VideoSettings,
         software: bool,
         bitrate_kbps: u32,
-        vps_ceiling: Option<u32>,
+        buffer_bytes: Option<u32>,
     ) -> Result<Self> {
         let opened_minimized = source.is_minimized();
         let format = |bounds: (u32, u32), fps| {
@@ -961,7 +961,7 @@ impl Stage {
         let hardware = (!software && !settings.force_software)
             .then(|| {
                 let format = format(settings.resolution.bounds(), settings.fps);
-                Encoder::hardware_for_output(gpu, format, vps_ceiling)
+                Encoder::hardware_for_output(gpu, format, buffer_bytes)
                     .map(|encoder| (encoder, format, settings.resolution.bounds()))
             })
             .and_then(|result| {
@@ -1229,15 +1229,13 @@ fn run(
         let resolution = choice.sent_resolution();
         let settings = VideoSettings { resolution, ..settings };
         let VideoQuality { fps, max_bitrate_kbps, .. } = choice.quality;
-        Stage::new(
-            gpu,
-            choice.source,
-            grabber,
-            settings,
-            software,
-            rate,
-            vps.then_some(max_bitrate_kbps.min(resolution.ceiling_kbps(fps))),
-        )
+        let ceiling = max_bitrate_kbps.min(resolution.ceiling_kbps(fps));
+        let buffer_bytes = if vps {
+            encoder::vps_buffer_bytes(ceiling, fps)
+        } else {
+            encoder::direct_buffer_bytes(ceiling)
+        };
+        Stage::new(gpu, choice.source, grabber, settings, software, rate, Some(buffer_bytes))
     };
     let light = match outputs {
         Outputs::WithLight(control, sink) => Some((control, sink)),
