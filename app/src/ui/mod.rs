@@ -369,6 +369,8 @@ pub struct KeepApp {
     /// Uso da Cloudflare e quando foi consultado.
     usage: Option<(Instant, Result<RelayUsage, String>)>,
     usage_request: Option<Arc<AtomicBool>>,
+    /// A última falha da consulta de uso de quem é o dono: a seção dele fica, com o aviso.
+    usage_error: Option<String>,
     /// Os servidores da conta e quando foram consultados.
     guilds: Option<(Instant, Result<GuildList, String>)>,
     guilds_request: Option<Arc<AtomicBool>>,
@@ -604,6 +606,7 @@ impl KeepApp {
             audio_notice: None,
             usage: None,
             usage_request: None,
+            usage_error: None,
             guilds: None,
             guilds_request: None,
             guild_notice: None,
@@ -711,6 +714,32 @@ impl KeepApp {
         }) {
             self.usage_request = Some(request);
         }
+    }
+
+    /// Guarda a resposta da consulta de uso. Uma falha de quem já se mostrou dono nesta sessão
+    /// não apaga o último uso: a área do dono fica, com o erro e o botão para tentar de novo.
+    fn keep_usage(&mut self, result: Result<RelayUsage, String>) {
+        let known_owner = matches!(&self.usage, Some((_, Ok(usage))) if usage.owner);
+        match result {
+            Err(error) if known_owner => {
+                self.usage_error = Some(error);
+                if let Some((at, _)) = &mut self.usage {
+                    // Conta como consulta recente, como qualquer outra resposta.
+                    *at = Instant::now();
+                }
+            }
+            result => {
+                self.usage_error = None;
+                self.usage = Some((Instant::now(), result));
+            }
+        }
+    }
+
+    /// Esquece o que se sabe do uso: o dono de antes não pode aparecer para quem entra depois.
+    pub(super) fn forget_usage(&mut self) {
+        self.usage = None;
+        self.usage_error = None;
+        self.report = None;
     }
 
     fn cancel_usage(&mut self) {
@@ -1410,7 +1439,7 @@ impl KeepApp {
                             self.report = None;
                         }
                         let result = result.map_err(|error| capitalize(&format!("{error:#}")));
-                        self.usage = Some((Instant::now(), result));
+                        self.keep_usage(result);
                     }
                 }
                 Event::Report(request, result, account) => {
@@ -1454,6 +1483,7 @@ impl KeepApp {
                             self.review_open = false;
                             self.review_jump = None;
                             self.forget_vps_check();
+                            self.forget_usage();
                             self.account = Some(account);
                             self.fetch_avatar();
                             self.refresh_sources();

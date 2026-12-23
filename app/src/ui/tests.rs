@@ -6125,6 +6125,49 @@ mod controls {
         assert!(app.owner.request.is_none());
     }
 
+    /// A resposta da consulta de uso que está a caminho, entregue como veio do servidor.
+    fn usage_arrives(app: &mut KeepApp, result: anyhow::Result<RelayUsage>) {
+        let request = app.usage_request.clone().expect("a consulta de uso começou");
+        let account = Box::new(app.account.clone().unwrap());
+        deliver(app, Event::Usage(request, result, account));
+    }
+
+    #[test]
+    fn a_failed_usage_query_keeps_the_owner_area_and_shows_the_error() {
+        let mut app = settings_of(true);
+        app.refresh_usage(true);
+        usage_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, OWNER_PANEL), "a seção não some");
+        assert!(shows(&mut app, "Sem rede"));
+        assert!(has_button(&mut app, "Cloudflare TURN"));
+        assert!(app.usage.as_ref().is_some_and(|(_, usage)| usage.is_ok()));
+        assert!(app.usage_request.is_none());
+        click(&mut app, "Tentar de novo");
+        assert!(app.usage_request.is_some(), "a consulta recomeça");
+        usage_arrives(&mut app, Ok(owner_usage()));
+        assert!(shows(&mut app, OWNER_PANEL));
+        assert!(!shows(&mut app, "Sem rede"), "o erro some quando a consulta dá certo");
+    }
+
+    #[test]
+    fn signing_out_forgets_that_the_account_was_the_owner() {
+        let mut app = settings_of(true);
+        app.refresh_usage(true);
+        usage_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, OWNER_PANEL));
+        click(&mut app, "Sair da conta");
+        assert!(app.usage.is_none());
+        assert!(app.usage_error.is_none());
+        sign_in(&mut app);
+        app.screen = Screen::Settings;
+        assert!(!shows(&mut app, OWNER_PANEL), "nem por um instante");
+        app.refresh_usage(true);
+        usage_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(!shows(&mut app, OWNER_PANEL));
+        assert!(!shows(&mut app, "Sem rede"));
+        assert!(app.usage_error.is_none());
+    }
+
     #[test]
     fn the_owner_list_is_asked_once_each_time_the_settings_open() {
         let mut app = settings_of(true);

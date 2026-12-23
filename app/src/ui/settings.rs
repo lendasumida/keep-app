@@ -120,6 +120,23 @@ impl KeepApp {
         let block = egui::Frame::new().inner_margin(margin).show(ui, |ui| {
             let badge = Some(("SÓ VOCÊ VÊ", COPPER_LIGHT));
             section(ui, &assets, Some(PixelIcon::Cloud), "DONO DO KEEP", badge, |ui| {
+                if let Some(error) = &self.usage_error {
+                    ui.colored_label(YELLOW, error);
+                    let size = vec2(150.0, 28.0);
+                    if pixel_button(
+                        ui,
+                        &assets,
+                        None,
+                        "Tentar de novo",
+                        SURFACE_ELEVATED,
+                        INK,
+                        size,
+                    )
+                    .clicked()
+                    {
+                        self.refresh_usage(true);
+                    }
+                }
                 self.usage_settings(ui);
                 self.report_settings(ui);
                 self.owner_settings(ui);
