@@ -1705,8 +1705,20 @@ async fn busy_probe(case: ProofCase) {
     if measured || case == ProofCase::LateSample {
         Arc::get_mut(&mut host).unwrap().metrics = Some(Default::default());
     }
-    // O empréstimo só existe numa sala em que alguém ficou sem a vaga leve.
-    host.probe.lock().unwrap().no_reserve = true;
+    // A revalidação do IDR roda na regra real, com a vaga leve reservada. Só os casos do
+    // empréstimo a desligam: com ela, ele só é alcançável com formatos desconhecidos ou
+    // com reservas de dados.
+    let loan = !matches!(
+        case,
+        ProofCase::BeforeQueue
+            | ProofCase::Success
+            | ProofCase::Loss
+            | ProofCase::Generation
+            | ProofCase::Delta
+            | ProofCase::Deadline(Boundary::Evidence | Boundary::Switch, _)
+    );
+    host.probe.lock().unwrap().no_reserve = loan;
+    let shared = if loan { 16000 } else { 15250 };
     let mut a = join_level(&host, &mut signals, "a", true).await;
     let mut b = join_level(&host, &mut signals, "b", true).await;
     host.send_video(Main, main_idr(0, 8000));
@@ -1727,8 +1739,8 @@ async fn busy_probe(case: ProofCase) {
     set_time(t);
     let feedback = |s| cycle(&host, 20000, &routes, at(s));
     let generation = host.lock()["c"].generation;
-    assert_eq!(feedback(0).ceilings[0], 16000);
-    host.send_video(Main, main_idr(100, 16000));
+    assert_eq!(feedback(0).ceilings[0], shared);
+    host.send_video(Main, main_idr(100, shared));
     receive(&mut a.1).await;
     receive(&mut b.1).await;
     assert_eq!(host.lock()["c"].video.as_ref().unwrap().reserved, 0);
@@ -1741,41 +1753,45 @@ async fn busy_probe(case: ProofCase) {
         f.light_generation = Some(0);
         host.send_video(Light, f);
     };
-    light(110);
-    let mut source = crate::session::DropMeter::default();
-    source.publish(&host, 50, 5, 0);
-    let saturated = feedback(1);
-    assert_eq!(saturated.profiles[0].sender_drops, 0.1);
-    assert_eq!(saturated.ceilings[0], 16000);
-    assert_eq!(host.probe.lock().unwrap().owner(), None);
-    if measured {
-        let mut relay = routes.clone();
-        relay.get_mut("c").unwrap().1 = true;
-        assert_eq!(copy_for(&cycle(&host, 20000, &relay, at(1)), generation).reason, "route");
-        assert_eq!(copy_for(&saturated, generation).main_block, Some("pressure"));
-        assert_eq!(copy_for(&saturated, generation).probe_block, Some("pressure"));
-    }
-    let cut = feedback(2);
-    assert_eq!(cut.ceilings, [15250, 1500]);
-    if measured {
-        let copy = copy_for(&cut, generation);
-        assert_eq!((copy.main_block, copy.probe_block), (Some("proof"), None));
-        assert_eq!((copy.loan_kbps, copy.reserved_kbps, copy.reason), (1500, 0, "budget"));
-        assert_eq!(cut.copies.iter().map(|c| c.reserved_kbps).sum::<u32>(), 32000);
-    }
-    light(120);
-    assert_eq!(host.lock()["c"].video.as_ref().unwrap().reserved, 0);
-    host.send_video(Main, main_idr(130, 15250));
-    receive(&mut a.1).await;
-    receive(&mut b.1).await;
-    let admitted = feedback(3);
-    assert_eq!(admitted.ceilings, [15250, 1500]);
-    if measured {
-        let copy = copy_for(&admitted, generation);
-        assert_eq!(
-            (copy.reason, copy.reserved_kbps, copy.api_frame_kbps),
-            ("wait_idr", 1500, [0, 0])
-        );
+    if loan {
+        light(110);
+        let mut source = crate::session::DropMeter::default();
+        source.publish(&host, 50, 5, 0);
+        let saturated = feedback(1);
+        assert_eq!(saturated.profiles[0].sender_drops, 0.1);
+        assert_eq!(saturated.ceilings[0], 16000);
+        assert_eq!(host.probe.lock().unwrap().owner(), None);
+        if measured {
+            let mut relay = routes.clone();
+            relay.get_mut("c").unwrap().1 = true;
+            assert_eq!(copy_for(&cycle(&host, 20000, &relay, at(1)), generation).reason, "route");
+            assert_eq!(copy_for(&saturated, generation).main_block, Some("pressure"));
+            assert_eq!(copy_for(&saturated, generation).probe_block, Some("pressure"));
+        }
+        let cut = feedback(2);
+        assert_eq!(cut.ceilings, [15250, 1500]);
+        if measured {
+            let copy = copy_for(&cut, generation);
+            assert_eq!((copy.main_block, copy.probe_block), (Some("proof"), None));
+            assert_eq!((copy.loan_kbps, copy.reserved_kbps, copy.reason), (1500, 0, "budget"));
+            assert_eq!(cut.copies.iter().map(|c| c.reserved_kbps).sum::<u32>(), 32000);
+        }
+        light(120);
+        assert_eq!(host.lock()["c"].video.as_ref().unwrap().reserved, 0);
+        host.send_video(Main, main_idr(130, 15250));
+        receive(&mut a.1).await;
+        receive(&mut b.1).await;
+        let admitted = feedback(3);
+        assert_eq!(admitted.ceilings, [15250, 1500]);
+        if measured {
+            let copy = copy_for(&admitted, generation);
+            assert_eq!(
+                (copy.reason, copy.reserved_kbps, copy.api_frame_kbps),
+                ("wait_idr", 1500, [0, 0])
+            );
+        }
+    } else {
+        assert_eq!(feedback(3).ceilings, [15250, 1500]);
     }
     set_time(at(3));
     light(140);
@@ -2043,12 +2059,14 @@ async fn busy_probe(case: ProofCase) {
             set_time(write);
         }
         let denied = cycle(&host, 20000, &routes, write);
-        assert_eq!(denied.ceilings[0], 16000);
+        assert_eq!(denied.ceilings[0], shared);
         if case == ProofCase::LateSample {
             assert_eq!(copy_for(&denied, generation).probe, "cancelled");
             assert_eq!(copy_for(&feedback(24), generation).probe, "none");
         }
-        assert_eq!(host.lock()["c"].video.as_ref().unwrap().charged_kbps(), 0);
+        // Sem empréstimo, a promoção negada não tira a vaga leve.
+        let kept = if loan { 0 } else { 1500 };
+        assert_eq!(host.lock()["c"].video.as_ref().unwrap().charged_kbps(), kept);
     } else {
         receive(&mut c.1).await;
         if case == ProofCase::Delta {
@@ -2251,8 +2269,8 @@ async fn priority_cumulative_discovery() {
             host.send_video(Main, main_idr(30, 20000));
             assert_eq!(host.lock()["new"].video.as_ref().unwrap().reserved, 20000);
         } else {
-            assert_eq!(q.ceilings[0], 6400);
-            assert_eq!(q.audience.len(), 5);
+            // A vaga leve já está reservada antes de o formato dela ser conhecido.
+            assert_eq!(q.ceilings, [6100, 1500]);
             assert!(q.wants_light);
             let mut f = idr(30, 85);
             f.light_generation = Some(0);
@@ -2324,43 +2342,33 @@ async fn priority_turn_loss_discovers_light_without_spare() {
             assert_eq!(q.audience.len(), 5);
             continue;
         }
+        // A vaga leve é reservada já na queda, com o formato dela ainda desconhecido.
+        assert_eq!(q.ceilings, [7625, 1500]);
         assert_eq!(q.audience.len(), 4);
-        assert_eq!(q.ceilings[0], 8000);
         let peers = host.lock();
         let v = peers["e"].video.as_ref().unwrap();
-        assert!(v.paused && v.prefer_light && v.supports(Main));
+        assert!(!v.paused && v.prefer_light && v.supports(Main));
+        assert_eq!((v.pending.map(|p| p.0), v.charged_kbps()), (Some(Light), 1500));
         assert!(v.router.streams[1].is_none());
-        assert_eq!(v.charged_kbps(), 0);
-        assert!(q.light_demand, "TURN pausado por perda precisa descobrir Light sem sobra");
+        assert!(q.light_demand, "TURN em queda por perda precisa descobrir Light sem sobra");
         assert!(q.wants_light && host.keyframes[1].load(Ordering::Acquire));
     }
-    // Sem novos relatórios. A pressão da fonte veta a descoberta só enquanto durar.
+    // Sem novos relatórios. A pressão da fonte não tira a vaga já reservada.
     host.source_pressure.lock().unwrap()[0] = 0.1;
     let pressure = tick(4);
     assert_eq!(pressure.profiles[0].sender_drops, 0.1);
-    assert!(!pressure.light_demand);
-    assert_eq!(pressure.ceilings, [8000, 0]);
-    let discovery = tick(5);
-    assert!(discovery.light_demand && discovery.wants_light);
-    assert_eq!(discovery.ceilings, [8000, 1500]);
-    host.send_video(Main, main_idr(20, 8000));
-    relay(false);
-    for (_, rx) in &mut viewers[..4] {
-        assert_eq!(next_marker(rx).await, 81);
-    }
-    relay(true);
+    assert!(pressure.light_demand && pressure.wants_light);
+    assert_eq!(pressure.ceilings, [7625, 1500]);
+    host.send_video(Main, main_idr(20, 7625));
     let light = |ms, marker| {
         let mut f = idr(ms, marker);
         f.light_generation = Some(0);
         f.bitrate_kbps = 1500;
         host.send_video(Light, f);
     };
-    light(30, 85);
-    assert_eq!(host.lock()["e"].video.as_ref().unwrap().charged_kbps(), 0);
-    assert_eq!(tick(6).ceilings, [7625, 1500]);
-    host.send_video(Main, main_idr(40, 7625));
-    light(50, 86);
-    let resumed = tick(7);
+    // O primeiro IDR leve ensina o formato e já ocupa a vaga.
+    light(30, 86);
+    let resumed = tick(5);
     assert_eq!(resumed.ceilings, [7625, 1500]);
     assert_eq!(resumed.audience.len(), 5);
     {
@@ -2453,7 +2461,8 @@ async fn cumulative_promotion(queued: bool, partial: bool) {
     let mut a = join_level(&host, &mut signals, "a", true).await;
     let mut b = join_level(&host, &mut signals, "b", true).await;
     let mut lows = Vec::new();
-    // O empréstimo parcial só existe sem a vaga leve reservada.
+    // Só o empréstimo parcial desliga a reserva: com ela, ele só é alcançável com
+    // formatos desconhecidos ou com reservas de dados.
     host.probe.lock().unwrap().no_reserve = partial;
     if partial {
         for name in ["d", "e"] {

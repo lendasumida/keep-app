@@ -425,7 +425,8 @@ pub(super) struct RoomProbe {
     waiting: Vec<u64>,
     /// Sem encoder leve, reservar para ele só baixaria o principal à toa.
     pub(super) light_down: bool,
-    /// Volta à sala sem reserva, a única em que o empréstimo ainda é alcançável.
+    /// Desliga a reserva para testar só o empréstimo. Na regra real, esse caminho hoje só é
+    /// alcançável com formatos desconhecidos ou com reservas de dados.
     #[cfg(test)]
     pub(super) no_reserve: bool,
 }
@@ -709,7 +710,9 @@ impl RoomProbe {
             group.cap = post;
         }
         let mut spare = common - group.cap * group.main;
-        // Um direto novo que espera o SPS do principal não entra no leve.
+        // Com um principal via relay, um direto novo aguarda o SPS pedido pelo Host.
+        // Entrar no leve agora imporia a ele a espera de recuperação e, com a banda
+        // justa, tomaria a vaga reservada para outra pessoa.
         let awaits_main =
             |c: &Candidate| fallback_active && new_direct(c) && wants_main(c) && !c.known_main;
         let indirect_only = group.main == 0 && !has_data;
@@ -717,8 +720,12 @@ impl RoomProbe {
             // Sem principal direto ou de dados, os indiretos dividem o saldo.
             // Um direto vetado acima não pode voltar por esta alternativa.
             room.sort_by_key(|c| (c.light != Some(false), c.active != Some(Main), c.generation));
-            let reserve_light =
-                |c: &Candidate| c.light == Some(true) || (!protect && c.light.is_none());
+            // Sem formato leve conhecido, reservar para quem depende dele: os outros
+            // ainda podem ir ao principal assim que o SPS chegar.
+            let reserve_light = |c: &Candidate| match c.light {
+                Some(light) => light && !awaits_main(c),
+                None => !protect || !self.light_down && !wants_main(c),
+            };
             let mut lights = room.iter().filter(|c| reserve_light(c)).count() as u32;
             group.cap = cap.min(crate::bitrate::RELAY_CEILING_KBPS);
             for c in room.iter_mut().filter(|c| !c.direct && admit_main(c)) {
@@ -766,6 +773,7 @@ impl RoomProbe {
         let reserve = group.main > 0 && !indirect_only && !self.light_down;
         #[cfg(test)]
         let reserve = reserve && !self.no_reserve;
+        let mut light_cap = LIGHT_CEILING_KBPS;
         if reserve {
             let waiting = room
                 .iter()
@@ -774,12 +782,26 @@ impl RoomProbe {
             // Se o piso não deixar vaga para todos, reservar as que couberem: o leve
             // custa mais que o piso, então tirar alguém do principal não ajudaria.
             let slots = waiting.min((common - group.main * FLOOR_KBPS) / light_slot);
-            group.cap = group.cap.min((common - slots * light_slot) / group.main);
+            let reduced = (common - slots * light_slot) / group.main;
+            if reduced < group.cap {
+                group.cap = reduced;
+                // O resto da divisão muda com a sala: somado ao leve, a próxima entrada
+                // baixaria o teto dele e cortaria a imagem de quem já está lá.
+                light_cap = light_slot;
+            }
         }
         let base = allocate(group);
         spare = common - base.main_kbps * group.main;
         room.sort_by_key(|c| {
-            (self.owner() == Some(c.generation), !c.stable, c.active != Some(Light), c.generation)
+            // Quem ainda pode ir ao principal só usa a sobra de quem depende do leve.
+            let awaits_format = wants_main(c) && !c.known_main;
+            (
+                self.owner() == Some(c.generation),
+                awaits_format,
+                !c.stable,
+                c.active != Some(Light),
+                c.generation,
+            )
         });
         // Descobrir no encoder compartilhado antes de reduzir os leves ativos.
         let mut discovery = false;
@@ -787,9 +809,7 @@ impl RoomProbe {
             if spare < light_slot {
                 break;
             }
-            // Com um principal via relay, aguardar o SPS pedido pelo Host.
-            // Entrar no leve agora imporia a espera de recuperação ao novo direto.
-            if awaits_main(c) && spare >= cap {
+            if awaits_main(c) {
                 continue;
             }
             if light_active && c.light.is_none() {
@@ -805,7 +825,7 @@ impl RoomProbe {
         let rate = if group.light == 0 {
             0
         } else {
-            limits.light_rate.clamp(LIGHT_START_KBPS, ordinary.light_kbps)
+            limits.light_rate.clamp(LIGHT_START_KBPS, ordinary.light_kbps.min(light_cap))
         };
         spare = common - ordinary.main_kbps * group.main - rate * group.light;
         discovery |= fallback_active
@@ -868,7 +888,7 @@ impl RoomProbe {
         let light = if discovery && group.light == 0 && loan.is_none() {
             LIGHT_START_KBPS
         } else {
-            allocation.light_kbps
+            allocation.light_kbps.min(light_cap)
         };
         let main = if has_data && group.main == 0 { cap } else { allocation.main_kbps };
         Plan { ceilings: [main, light], discovery, loan }
@@ -1249,56 +1269,252 @@ mod tests {
 
     #[test]
     fn a_new_direct_viewer_waiting_for_the_main_format_does_not_enter_light() {
+        // Sem sobra, com sobra só para o leve, e numa sala só de relays.
+        for (configured, viewers, direct) in
+            [(10_000, 5, true), (11_000, 4, true), (10_000, 5, false)]
+        {
+            let limits = super::super::PolicyLimits {
+                configured,
+                common: UPLOAD_BUDGET_KBPS,
+                light_rate: LIGHT_START_KBPS,
+                min_main_for_fps: 2_000,
+            };
+            let mut room: Vec<_> = (0..viewers).map(|g| indirect(g, Main)).collect();
+            (room[0].direct, room[0].protected) = (direct, direct);
+            room.push(Candidate { known_main: false, ..newcomer(viewers, true) });
+            let plan =
+                RoomProbe::default()
+                    .decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+            assert_eq!(plan.ceilings[0], configured);
+            assert_eq!((count(&room, Some(Main)), count(&room, None)), (viewers as u32, 1));
+        }
+    }
+
+    /// Uma sala com o ritmo dos formatos: o SPS de cada perfil só aparece alguns ciclos
+    /// depois de o encoder ser pedido, e o do principal pode se mostrar incompatível.
+    #[derive(Default)]
+    struct FormatRoom {
+        probe: RoomProbe,
+        people: Vec<Candidate>,
+        /// Ciclos que faltam para o SPS do principal e do leve, e se o principal serve.
+        formats: std::collections::HashMap<u64, ([u32; 2], bool)>,
+        /// Quem já recebeu vídeo alguma vez.
+        served: std::collections::HashSet<u64>,
+        configured: u32,
+    }
+
+    impl FormatRoom {
+        fn enter(&mut self, generation: u64, direct: bool, waits: [u32; 2], main_fits: bool) {
+            let light = (waits[1] == 0).then_some(true);
+            let known_main = waits[0] == 0;
+            let main = main_fits || !known_main;
+            self.people.push(Candidate { known_main, light, main, ..newcomer(generation, direct) });
+            self.formats.insert(generation, (waits, main_fits));
+        }
+
+        fn falls(&mut self, generation: u64, fallen: bool) {
+            for c in self.people.iter_mut().filter(|c| c.generation == generation) {
+                (c.prefer_light, c.negative) = (fallen, fallen);
+                (c.protected, c.stable) = (c.protected && !fallen, !fallen);
+            }
+        }
+
+        fn cycle(&mut self, case: &str) {
+            let limits = super::super::PolicyLimits {
+                configured: self.configured,
+                common: UPLOAD_BUDGET_KBPS,
+                light_rate: LIGHT_CEILING_KBPS,
+                min_main_for_fps: 2_000,
+            };
+            for c in &mut self.people {
+                (c.target, c.proof) = (None, 0);
+            }
+            let light_active = self.people.iter().any(|c| c.active == Some(Light));
+            let now = Instant::now();
+            let plan = self.probe.decide(now, &mut self.people, limits, 0, false, |_, _| false);
+            // Com a vaga reservada, ninguém mais depende do empréstimo de 20 s.
+            assert!(plan.loan.is_none(), "{case}");
+            let on = |p| count(&self.people, Some(p)) * plan.ceilings[p.index()];
+            let used = on(Main) + on(Light);
+            assert!(used <= UPLOAD_BUDGET_KBPS, "{case}: {used}");
+            let light_on = plan.discovery || count(&self.people, Some(Light)) > 0;
+            // Um IDR leve, pedido ou o primeiro de uma cópia, ensina o formato à sala toda.
+            let light_idr = light_on
+                && self.people.iter().any(|c| match c.light {
+                    None => self.formats[&c.generation].0[1] <= 1,
+                    Some(_) => c.target == Some(Light) && c.active != Some(Light),
+                });
+            for c in &mut self.people {
+                // Só fica sem vaga quem acabou de chegar e ainda espera um formato, ou quem
+                // precisa aprender o de um encoder leve que já serve outra pessoa.
+                let newcomer = !self.served.contains(&c.generation);
+                let waits =
+                    newcomer && !c.known_main || c.light.is_none() && (newcomer || light_active);
+                assert!(c.target.is_some() || waits, "{case}: {} perdeu a vaga", c.generation);
+                let (wait, main_fits) = self.formats.get_mut(&c.generation).unwrap();
+                wait[0] = wait[0].saturating_sub(1);
+                wait[1] = wait[1].saturating_sub(u32::from(light_on));
+                if wait[0] == 0 {
+                    (c.known_main, c.main) = (true, *main_fits);
+                }
+                if light_idr {
+                    c.light = Some(true);
+                }
+                // Sem o formato novo, a volta ao principal espera no leve; a queda libera
+                // o principal na hora e espera o primeiro IDR leve.
+                match c.target {
+                    Some(Main) if !c.known_main || !c.main => {}
+                    Some(Light) if c.light.is_none() => c.active = None,
+                    target => c.active = target,
+                }
+                if c.active.is_some() {
+                    self.served.insert(c.generation);
+                }
+                c.protected = c.direct && c.active == Some(Main) && c.target == Some(Main);
+            }
+        }
+
+        /// O SPS chega `delay` ciclos depois; no seguinte, todos já têm destino.
+        fn settle(&mut self, delay: u32, case: &str) {
+            for _ in 0..=delay {
+                self.cycle(case);
+            }
+            for _ in 0..2 {
+                assert_eq!(count(&self.people, None), 0, "{case}");
+                self.cycle(case);
+            }
+        }
+    }
+
+    #[test]
+    fn no_viewer_is_left_without_video() {
+        // Dois ciclos cobrem o pedido do IDR e a chegada do primeiro quadro.
+        for (delay, at_once, light_only) in [
+            (0, false, false),
+            (2, false, false),
+            (2, false, true),
+            (2, true, false),
+            (2, true, true),
+        ] {
+            for viewers in 1..=10 {
+                let step = if delay == 0 { 500 } else { 1_500 };
+                for configured in (1_500..=22_000).step_by(step) {
+                    for relays in [0, viewers / 2, viewers] {
+                        // Quem usa o relay chega antes ou depois dos diretos.
+                        for relays_first in [false, true] {
+                            for leaver in 0..viewers {
+                                let case = format!(
+                                    "{viewers} pessoas, {relays} por relay (antes={relays_first}), \
+                                     limite {configured}, sai {leaver}, formato em {delay} ciclos, \
+                                     juntos={at_once}, só leve={light_only}"
+                                );
+                                let mut room = FormatRoom { configured, ..Default::default() };
+                                for g in 0..viewers {
+                                    let direct = if relays_first {
+                                        g >= relays
+                                    } else {
+                                        g < viewers - relays
+                                    };
+                                    // Cada pessoa descobre os formatos no seu ritmo, de 0 a `delay`.
+                                    let wait = |n| (n % (u64::from(delay) + 1)) as u32;
+                                    let waits = [wait(g + leaver), wait(g / 3 + leaver)];
+                                    room.enter(g, direct, waits, !light_only || g % 3 != 1);
+                                    if at_once {
+                                        room.cycle(&case);
+                                    } else {
+                                        room.settle(delay, &case);
+                                    }
+                                }
+                                room.settle(delay, &case);
+                                // Outra pessoa cai do principal, alguém sai, e ela volta.
+                                let fallen = (leaver + 1) % viewers;
+                                room.falls(fallen, true);
+                                room.settle(delay, &case);
+                                room.people.retain(|c| c.generation != leaver);
+                                room.settle(delay, &case);
+                                room.falls(fallen, false);
+                                room.settle(delay, &case);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_reserved_slot_does_not_go_to_who_still_waits_for_the_main_format() {
+        // Dois diretos e três relays no principal; entram um direto sem SPS e um relay.
+        let on_main = |g| Candidate { active: Some(Main), protected: g < 2, ..newcomer(g, g < 2) };
+        let mut room: Vec<_> = (0..5).map(on_main).collect();
+        room.push(Candidate { known_main: false, ..newcomer(5, true) });
+        room.push(newcomer(6, false));
         let limits = super::super::PolicyLimits {
             configured: 10_000,
             common: UPLOAD_BUDGET_KBPS,
             light_rate: LIGHT_START_KBPS,
             min_main_for_fps: 2_000,
         };
-        let direct = Candidate { protected: true, active: Some(Main), ..newcomer(0, true) };
-        let mut room: Vec<_> = (1..5).map(|g| indirect(g, Main)).chain([direct]).collect();
-        room.push(Candidate { known_main: false, light: None, ..newcomer(5, true) });
         let plan =
             RoomProbe::default().decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
-        assert_eq!(plan.ceilings[0], 10_000);
-        assert_eq!((count(&room, Some(Main)), count(&room, None)), (5, 1));
+        assert_eq!(plan.ceilings, [9_700, 1_500]);
+        let target = |g| room.iter().find(|c| c.generation == g).unwrap().target;
+        assert_eq!((target(5), target(6)), (None, Some(Light)));
     }
 
     #[test]
-    fn no_viewer_is_left_without_video() {
-        let check = |room: &[Candidate], ceilings: [u32; 2], case: &str| {
-            assert_eq!(count(room, None), 0, "{case}");
-            let used =
-                count(room, Some(Main)) * ceilings[0] + count(room, Some(Light)) * ceilings[1];
-            assert!(used <= UPLOAD_BUDGET_KBPS, "{case}: {used}");
-        };
-        for viewers in 1..=10 {
-            for configured in (1_500..=22_000).step_by(500) {
-                for relays in [0, viewers / 2, viewers] {
-                    // Quem usa o relay chega antes ou depois dos diretos.
-                    for relays_first in [false, true] {
-                        let enter = |g| {
-                            newcomer(
-                                g,
-                                if relays_first { g >= relays } else { g < viewers - relays },
-                            )
-                        };
-                        for leaver in 0..viewers {
-                            let case = format!(
-                                "{viewers} pessoas, {relays} por relay (antes={relays_first}), limite {configured}, sai {leaver}"
-                            );
-                            let mut probe = RoomProbe::default();
-                            let mut room = Vec::new();
-                            for g in 0..viewers {
-                                room.push(enter(g));
-                                let ceilings = settle(&mut probe, &mut room, configured);
-                                check(&room, ceilings, &case);
-                            }
-                            room.retain(|c| c.generation != leaver);
-                            let ceilings = settle(&mut probe, &mut room, configured);
-                            check(&room, ceilings, &case);
-                        }
-                    }
+    fn a_relay_room_reserves_the_first_light_copy_before_its_format_is_known() {
+        for (relays, configured, ceilings) in [
+            (5, 10_000, [10_000, 2_000]),
+            (6, 10_000, [9_700, 1_500]),
+            (10, 10_000, [5_388, 1_508]),
+        ] {
+            let mut room: Vec<_> = (1..=relays)
+                .map(|g| Candidate {
+                    light: None,
+                    prefer_light: g == 2,
+                    negative: g == 2,
+                    stable: g != 2,
+                    ..indirect(g, Main)
+                })
+                .collect();
+            // Quem ainda não tem formato algum não toma a vaga de quem já assistia.
+            room.push(Candidate { known_main: false, light: None, ..newcomer(0, false) });
+            let limits = super::super::PolicyLimits {
+                configured,
+                common: UPLOAD_BUDGET_KBPS,
+                light_rate: LIGHT_START_KBPS,
+                min_main_for_fps: 2_000,
+            };
+            for light_down in [false, true] {
+                room.iter_mut().for_each(|c| c.target = None);
+                let mut probe = RoomProbe { light_down, ..Default::default() };
+                let plan = probe.decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+                if light_down {
+                    // Sem encoder leve, baixar o principal não daria vídeo a ninguém.
+                    let main = 10_000.min(UPLOAD_BUDGET_KBPS / (relays as u32 - 1));
+                    assert_eq!(plan.ceilings[0], main, "{relays} relays");
+                    continue;
+                }
+                let fallen = room.iter().find(|c| c.prefer_light).unwrap();
+                assert_eq!(fallen.target, Some(Light), "{relays} relays");
+                assert_eq!(plan.ceilings, ceilings, "{relays} relays");
+            }
+        }
+    }
+
+    #[test]
+    fn the_light_ceiling_ignores_the_division_remainder() {
+        for configured in [7_000, 8_000, 10_000, 11_000] {
+            let mut probe = RoomProbe::default();
+            let mut room = Vec::new();
+            for g in 0..10 {
+                room.push(newcomer(g, true));
+                let [main, light] = settle(&mut probe, &mut room, configured);
+                let lights = count(&room, Some(Light));
+                // Com o principal reduzido, o leve fica com a vaga reservada e nada mais.
+                if lights > 0 && main < configured {
+                    assert_eq!(light, LIGHT_START_KBPS, "{} pessoas a {configured}", g + 1);
                 }
             }
         }
@@ -1444,6 +1660,7 @@ mod tests {
 
     #[test]
     fn priority_diagnostics_probe_queue() {
+        // Só o empréstimo: na regra real ele exige formatos desconhecidos ou reservas de dados.
         let mut probe = RoomProbe { no_reserve: true, ..Default::default() };
         let t = Instant::now();
         let limits = super::super::PolicyLimits {
@@ -1519,6 +1736,7 @@ mod tests {
                 proof: 0,
             })
             .collect();
+        // Só o empréstimo: na regra real ele exige formatos desconhecidos ou reservas de dados.
         let mut probe = RoomProbe { no_reserve: true, ..Default::default() };
         let t = Instant::now();
         let limits = super::super::PolicyLimits {
@@ -1553,7 +1771,7 @@ mod tests {
         // Os dois sem lugar no principal têm a vaga leve reservada.
         for (cap, n, high, low) in [
             (15000, 2, 14500, 1500),
-            (10000, 3, 9666, 1501),
+            (10000, 3, 9666, 1500),
             (20000, 2, 14500, 1500),
             (20000, 4, 7250, 1500),
         ] {
