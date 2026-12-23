@@ -393,6 +393,7 @@ fn except(
             .to_owned());
     };
     let mut roots = sessions::root_pids(processes, exe);
+    let copies = roots.clone();
     roots.extend(orphans);
     // Com o app fechado não há o que excluir.
     if roots.is_empty() {
@@ -400,12 +401,26 @@ fn except(
     }
     // O Windows deixa de fora uma única árvore de processos.
     sessions::covering_root(processes, &roots).map(CaptureKind::AllExcept).ok_or_else(|| {
-        format!(
-            "{} está aberto mais de uma vez, e o Windows só deixa uma cópia de fora. O som do \
-             computador não está sendo transmitido; ele volta quando só uma cópia ficar aberta: feche as \
-             outras ou reabra o app.",
-            AudioApp::display_name(exe)
-        )
+        let name = AudioApp::display_name(exe);
+        if copies.is_empty() {
+            format!(
+                "{name} fechou, mas deixou mais de um processo aberto, e o Windows só deixa um de \
+                 fora. O som do computador não está sendo transmitido; ele volta quando só um \
+                 ficar aberto: espere ou reinicie o computador."
+            )
+        } else if sessions::covering_root(processes, &copies).is_some() {
+            format!(
+                "{name} está aberto e ainda tem processo de uma cópia que fechou, e o Windows só \
+                 deixa um de fora. O som do computador não está sendo transmitido; ele volta \
+                 quando só um ficar aberto: feche o app e espere."
+            )
+        } else {
+            format!(
+                "{name} está aberto mais de uma vez, e o Windows só deixa uma cópia de fora. O \
+                 som do computador não está sendo transmitido; ele volta quando só uma cópia \
+                 ficar aberta: feche as outras ou reabra o app."
+            )
+        }
     })
 }
 
@@ -861,9 +876,41 @@ mod tests {
         let plan = scan(&mut excluded, &selection, Some(&without(&list, &[10])));
         assert!(plan.captures.is_empty(), "{plan:?}");
         let reason = plan.blocked.unwrap();
-        assert!(reason.starts_with("Whatsapp está aberto mais de uma vez"), "{reason}");
+        assert!(reason.starts_with("Whatsapp está aberto e ainda tem"), "{reason}");
         let plan = scan(&mut excluded, &selection, Some(&without(&list, &[10, 11, 12])));
         assert_eq!(plan.captures, HashSet::from([CaptureKind::AllExcept(50)]));
+    }
+
+    #[test]
+    fn the_reason_does_not_talk_about_copies_when_only_webviews_are_left() {
+        let selection = excluding("whatsapp.root.exe");
+        let mut excluded = ExcludedApp::default();
+        let mut list = webview_apps();
+        list.push(Process { pid: 13, parent: 10, exe: sessions::WEBVIEW_HOST.into() });
+        scan(&mut excluded, &selection, Some(&list));
+        // O app fechou e deixou dois WebView2, um ao lado do outro.
+        let closed = without(&list, &[10]);
+        let plan = scan(&mut excluded, &selection, Some(&closed));
+        assert!(plan.captures.is_empty(), "{plan:?}");
+        let left = plan.blocked.unwrap();
+        assert!(left.starts_with("Whatsapp fechou, mas deixou"), "{left}");
+        // Aberto uma vez só, com os dois ainda por perto.
+        let mut again = closed.clone();
+        again.push(Process { pid: 50, parent: 1, exe: "whatsapp.root.exe".into() });
+        let one = scan(&mut excluded, &selection, Some(&again)).blocked.unwrap();
+        assert!(one.starts_with("Whatsapp está aberto e ainda tem"), "{one}");
+        // Com duas cópias de verdade, o motivo é esse.
+        again.push(Process { pid: 60, parent: 1, exe: "whatsapp.root.exe".into() });
+        let two = scan(&mut excluded, &selection, Some(&again)).blocked.unwrap();
+        assert!(two.starts_with("Whatsapp está aberto mais de uma vez"), "{two}");
+        for reason in [left, one, two] {
+            assert!(reason.contains("O som do computador não está sendo transmitido"), "{reason}");
+            assert!(reason.contains("ele volta quando"), "{reason}");
+            assert!(reason.chars().count() + 30 < 255, "{reason}");
+        }
+        // Quando só um fica, o som volta sem ele.
+        let plan = scan(&mut excluded, &selection, Some(&without(&closed, &[13])));
+        assert_eq!(plan.captures, HashSet::from([CaptureKind::AllExcept(11)]));
     }
 
     #[test]
