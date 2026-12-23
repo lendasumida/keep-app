@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::hotkey::Hotkey;
+use crate::{audio::sessions::WEBVIEW_HOST, hotkey::Hotkey};
 
 /// Endereço do Worker, fixado na hora do build (`KEEP_SERVER_URL`).
 pub const BUILD_SERVER_URL: Option<&str> = option_env!("KEEP_SERVER_URL");
@@ -175,8 +175,13 @@ pub const EXCEPT_REQUIRED: &str = "Escolha qual app fica de fora. O som do compu
 
 impl AudioSelection {
     /// O app a deixar de fora, quando há um nome de verdade: ausente ou em branco não vale.
+    /// O nome comum do WebView2, gravado por versões anteriores, também não: ele não diz qual
+    /// app deve ficar de fora, e tratá-lo como um app fechado transmitiria tudo.
     pub fn valid_exception(&self) -> Option<&str> {
-        self.except.as_deref().filter(|s| !s.trim().is_empty())
+        self.except.as_deref().filter(|s| {
+            let name = s.trim();
+            !name.is_empty() && !name.eq_ignore_ascii_case(WEBVIEW_HOST)
+        })
     }
 }
 

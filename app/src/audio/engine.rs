@@ -707,6 +707,55 @@ mod tests {
         }
     }
 
+    /// WhatsApp e Epic abertos, cada um com o próprio WebView2.
+    fn webview_apps() -> Vec<Process> {
+        let p = |pid, parent, exe: &str| Process { pid, parent, exe: exe.into() };
+        vec![
+            p(10, 1, "whatsapp.root.exe"),
+            p(11, 10, sessions::WEBVIEW_HOST),
+            p(12, 11, sessions::WEBVIEW_HOST),
+            p(20, 1, "epicgameslauncher.exe"),
+            p(21, 20, sessions::WEBVIEW_HOST),
+        ]
+    }
+
+    #[test]
+    fn a_saved_webview_exclusion_never_requests_system_audio() {
+        // Gravado por uma versão que listava todos os apps WebView2 com esse nome.
+        let apps = webview_apps();
+        let mut orphan = processes();
+        orphan.push(Process { pid: 30, parent: 77, exe: sessions::WEBVIEW_HOST.into() });
+        let closed = processes();
+        for except in [sessions::WEBVIEW_HOST, "MSEdgeWebView2.exe", " msedgewebview2.exe "] {
+            for list in [Some(apps.as_slice()), Some(&orphan), Some(&closed), None] {
+                let selection = AudioSelection {
+                    mode: AudioMode::SystemExcept,
+                    except: Some(except.to_owned()),
+                    microphone: true,
+                    ..Default::default()
+                };
+                let plan = plan(&selection, list);
+                assert_eq!(plan.captures, HashSet::from([CaptureKind::Microphone]), "{except:?}");
+                assert_eq!(plan.blocked.as_deref(), Some(EXCEPT_REQUIRED), "{except:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_webview_app_is_captured_or_left_out_by_its_own_name() {
+        let list = webview_apps();
+        let mut selection =
+            AudioSelection { apps: ["whatsapp.root.exe".to_owned()].into(), ..Default::default() };
+        let captured = |selection: &AudioSelection| plan(selection, Some(&list)).captures;
+        assert_eq!(captured(&selection), HashSet::from([CaptureKind::Process(10)]));
+        // O nome comum, marcado antes, não leva ao ar o som de nenhum dos dois.
+        selection.apps = [sessions::WEBVIEW_HOST.to_owned()].into();
+        assert!(captured(&selection).is_empty());
+        selection.mode = AudioMode::SystemExcept;
+        selection.except = Some("whatsapp.root.exe".into());
+        assert_eq!(captured(&selection), HashSet::from([CaptureKind::AllExcept(10)]));
+    }
+
     #[test]
     fn each_blocked_reason_says_what_brings_the_computer_sound_back() {
         let selection = |except: Option<&str>| AudioSelection {

@@ -2252,6 +2252,18 @@ mod controls {
     }
 
     #[test]
+    fn a_webview_mark_from_an_older_version_can_be_removed() {
+        let mut app = ready();
+        app.apps = vec![app_entry("whatsapp.root.exe", true)];
+        app.config.audio.apps = ["msedgewebview2.exe".to_owned()].into();
+        assert!(shows(&mut app, "Whatsapp"));
+        assert!(shows(&mut app, "FECHADO"));
+        click(&mut app, "Msedgewebview2");
+        assert!(app.config.audio.apps.is_empty());
+        assert!(!shows(&mut app, "Msedgewebview2"));
+    }
+
+    #[test]
     fn the_start_button_starts_once_and_gives_way_to_the_wait() {
         let mut app = ready();
         let button = position(&mut app, START);
@@ -2834,6 +2846,37 @@ mod controls {
         assert!(is_enabled(&mut app, START));
         from_the_tray(&mut app);
         assert_eq!(started(), ["start"]);
+    }
+
+    #[test]
+    fn a_saved_webview_exclusion_asks_for_a_new_choice() {
+        let required = keep::config::EXCEPT_REQUIRED;
+        let webview = keep::audio::sessions::WEBVIEW_HOST;
+        let mut app = ready();
+        // O WebView2 sem dono ainda aparece com o nome comum.
+        app.apps = vec![app_entry(webview, true), app_entry("whatsapp.root.exe", true)];
+        app.config.audio.mode = AudioMode::SystemExcept;
+        app.config.audio.except = Some(webview.to_owned());
+        assert!(!is_enabled(&mut app, START));
+        assert!(shows(&mut app, required));
+        from_the_tray(&mut app);
+        assert_eq!(app.error.as_deref(), Some(required));
+        assert!(started().is_empty());
+        app.error = None;
+
+        // Escolher de novo o nome comum é recusado, com o motivo.
+        let refused = "Msedgewebview2 não pode ficar de fora: vários apps usam esse mesmo \
+                       processo. Escolha outro app.";
+        pick(&mut app, "Escolha o app", "Msedgewebview2");
+        assert!(shows(&mut app, refused));
+        assert!(!is_enabled(&mut app, "Aplicar"));
+        assert_eq!(app.apply_exclusion(), Err(refused.to_owned()));
+
+        pick(&mut app, "Msedgewebview2", "Whatsapp");
+        click(&mut app, "Aplicar");
+        assert_eq!(app.config.audio.except.as_deref(), Some("whatsapp.root.exe"));
+        assert!(!shows(&mut app, required));
+        assert!(is_enabled(&mut app, START));
     }
 
     #[test]

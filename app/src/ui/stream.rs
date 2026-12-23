@@ -14,7 +14,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 use keep::{
-    audio::sessions::AudioApp,
+    audio::sessions::{AudioApp, WEBVIEW_HOST},
     config::{AudioMode, AudioSelection, Config, MAX_BITRATE_KBPS, Resolution},
     session::{Phase, Status},
     video::pipeline::VideoQuality,
@@ -585,9 +585,10 @@ impl KeepApp {
                         ui.label(body_text("Deixar de fora", 13.0, TEXT_SECONDARY));
                         // Escolher outro app abre o rascunho; a exceção gravada só muda em
                         // Aplicar.
-                        let mut target = audio.except.clone();
+                        let saved = audio.valid_exception().map(str::to_owned);
+                        let mut target = saved.clone();
                         except_picker(ui, "except", apps, &mut target);
-                        if target != audio.except {
+                        if target != saved {
                             *draft = Some(ExclusionDraft { target });
                         }
                     });
@@ -1336,7 +1337,7 @@ fn exclusion_editor(
 }
 
 /// Por que a escolha pendente ainda não pode ser aplicada: sem separação por app, sem
-/// alvo, o mesmo app já gravado ou um app que saiu da lista.
+/// alvo, o nome comum do WebView2, o mesmo app já gravado ou um app que saiu da lista.
 fn exclusion_problem(
     audio: &AudioSelection,
     apps: &[AudioApp],
@@ -1350,6 +1351,11 @@ fn exclusion_problem(
         return Some(EXCLUSION_TARGET.to_owned());
     };
     let name = AudioApp::display_name(target);
+    if target.eq_ignore_ascii_case(WEBVIEW_HOST) {
+        return Some(format!(
+            "{name} não pode ficar de fora: vários apps usam esse mesmo processo. Escolha outro app."
+        ));
+    }
     let saved = audio.valid_exception().filter(|_| audio.mode == AudioMode::SystemExcept);
     if saved.is_some_and(|saved| saved.eq_ignore_ascii_case(target)) {
         return Some(format!("{name} já fica de fora. Escolha outro app ou cancele."));
