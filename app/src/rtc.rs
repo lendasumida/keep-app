@@ -537,6 +537,10 @@ struct PeerVideo {
     full_in_window: bool,
 
     main_trial_until: Option<Instant>,
+    /// Início da permanência atual no principal; uma troca ou pausa a recomeça.
+    main_since: Option<Instant>,
+    /// Início do tempo seguido no leve sem sinal ruim.
+    light_since: Option<Instant>,
     spare_trial: bool,
     write_failed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
@@ -597,6 +601,7 @@ impl PeerVideo {
         self.main_trial_until = None;
         self.spare_trial = false;
         self.awaiting_main_trial = false;
+        self.light_since = None;
 
         self.full_in_window = false;
     }
@@ -880,6 +885,8 @@ impl PeerVideo {
             full_in_window: false,
 
             main_trial_until: None,
+            main_since: None,
+            light_since: None,
             spare_trial: false,
             write_failed: Arc::default(),
             epoch: Arc::default(),
@@ -1045,6 +1052,7 @@ impl PeerVideo {
         // Garante uma janela limitada mesmo que o primeiro IDR não chegue ao socket.
         self.main_trial_until =
             (profile == VideoProfile::Main).then_some(now + Duration::from_secs(5));
+        self.main_since = (profile == VideoProfile::Main).then_some(now);
         self.queued_promotion = None;
     }
 
@@ -2476,21 +2484,24 @@ impl Host {
         let light_offer = self.light_offer.lock().unwrap().take_window(generation, now);
         // Perda ao mesmo tempo em mais de uma cópia principal aponta para um pico de
         // quem transmite, não para a rede de um espectador. Lido antes de consumir.
-        let losing: Vec<u64> = peers
+        // Cada cópia principal com relatório recente: geração, em tentativa, perdendo.
+        let heard: Vec<(u64, bool, bool)> = peers
             .values()
             .filter_map(|peer| {
                 let v = peer.video.as_ref()?;
                 let reports = peer.reports.lock().unwrap_or_else(|e| e.into_inner());
-                // A perda de uma tentativa de 1080p é do próprio espectador.
                 let trial = v.spare_trial || v.main_trial_until.is_some_and(|end| now < end);
-                (peer.connected()
-                    && !v.paused
-                    && !trial
-                    && v.profile == Main
-                    && v.evidence.losing(&reports, now))
-                .then_some(peer.generation)
+                let losing = v.evidence.losing(&reports, now);
+                let heard = losing || reports.fresh_loss.is_some() || v.evidence.heard_loss(now);
+                (peer.connected() && !v.paused && v.profile == Main && heard).then_some((
+                    peer.generation,
+                    trial,
+                    losing,
+                ))
             })
             .collect();
+        // Quem cai junto volta junto: aqui as tentativas também contam.
+        let all_losing = heard.len() >= 2 && heard.iter().all(|&(_, _, losing)| losing);
         for (id, peer) in peers.iter_mut() {
             let connected = peer.connected();
             let Some(v) = &mut peer.video else { continue };
@@ -2564,16 +2575,38 @@ impl Host {
                 }
                 Light => 0,
             };
-            v.evidence.set_shared_loss(losing.iter().any(|&g| g != peer.generation));
+            // A perda de uma tentativa de 1080p é do próprio espectador.
+            v.evidence.set_shared_loss(
+                heard.iter().any(|&(g, trial, losing)| losing && !trial && g != peer.generation),
+            );
             v.evidence.set_burst(reports.fresh_loss.is_some_and(|(_, at)| {
                 self.main_offer.lock().unwrap().burst(at, limits.configured)
             }));
             let (estimate, loss) = v.evidence.consume(&mut reports, now, full, offer);
+            if all_losing {
+                v.evidence.share_losses(now);
+            }
+            v.evidence.ceiling_now(now, limits.configured);
             let hold = reports.last_high_loss.is_some_and(|at| now - at < FEEDBACK_TTL);
             let backoff = reports.backoff.take().and_then(|(rate, at)| {
                 (estimate.is_some() && (v.profile == Main || offer(at) > 0)).then_some(rate)
             });
+            let main_for = if active == Some(Main) {
+                now.saturating_duration_since(*v.main_since.get_or_insert(now))
+            } else {
+                Duration::ZERO
+            };
+            // Já reprovado e à espera do leve, o tempo no principal não prova nada.
+            if !v.prefer_light {
+                v.evidence.main_held(main_for);
+            }
             let suspect = v.evidence.suspect();
+            if active == Some(Light) && !suspect {
+                let since = *v.light_since.get_or_insert(now);
+                v.evidence.light_held(now.saturating_duration_since(since));
+            } else {
+                v.light_since = None;
+            }
             if suspect {
                 v.negative_until = Some(now + Duration::from_secs(30));
             }
@@ -2595,7 +2628,7 @@ impl Host {
                         v.evidence.describe_failure(now),
                         reports.estimate_kbps.map_or("?".into(), |kbps| kbps.to_string()),
                     );
-                    v.evidence.defer_trial(now);
+                    v.evidence.main_failed(now, main_for, limits.configured);
                 }
                 v.prefer_light = true;
                 if !v.can_request(Light) && active.is_some() {
@@ -2610,6 +2643,7 @@ impl Host {
                 // A janela da troca expirada conta para a pressão coletiva,
                 // mas a próxima tentativa individual começa na janela seguinte.
                 v.evidence.clear_samples(Main);
+                v.main_since = Some(now);
             }
             let ready = v.retry.ready(now);
             let light_ok = v.supports(Light) && ready;
@@ -2772,6 +2806,7 @@ impl Host {
             .common
             .min(UPLOAD_BUDGET_KBPS.saturating_sub(retiring))
             .saturating_sub(return_kbps);
+        probe.light_down = !can_light;
         let mut plan = probe.decide(now, &mut room, planning, retiring, pressure, |id, share| {
             can_light && peers[id].video.as_ref().unwrap().evidence.qualified(now, share)
         });
@@ -2800,6 +2835,9 @@ impl Host {
         let mut wants_light = can_light && light_demand;
         let direct = room.iter().any(|c| c.direct && c.target == Some(Main));
         let mut requests = [room.iter().any(|c| c.main && !c.known_main), can_light && discover];
+        // Numa sala mista, a vaga do leve baixa o principal de quem já está nele. Só
+        // relays, ou com dados à espera do saldo, a cópia antiga ainda sai primeiro.
+        let keep_relays = direct && self.data_kbps.load(Ordering::Relaxed) == 0;
         // Liberar primeiro. Uma reserva antiga só sobrevive se couber durante
         // a troca; escritas que já começaram continuam cobradas por VideoWrite.
         for c in &room {
@@ -2844,7 +2882,9 @@ impl Host {
             };
             let ceiling = ceilings[target.index()];
             v.grant[target.index()] = ceiling;
-            if target == Main && v.protected && c.direct {
+            let keeps_copy = target == Main
+                && if c.direct { v.protected } else { keep_relays && v.profile == Main };
+            if keeps_copy {
                 // Manter a cópia antiga até o encoder confirmar o corte.
                 v.grant[0] = ceiling.max(v.reserved);
             }
@@ -2868,7 +2908,7 @@ impl Host {
             } else if target != v.profile && v.reserved > 0 {
                 v.invalidate();
             }
-            if v.profile == target && v.reserved > ceiling && !v.protected {
+            if v.profile == target && v.reserved > ceiling && !v.protected && !keeps_copy {
                 v.invalidate();
             }
             if target == Main && !direct && v.selected == Some(true) {
@@ -2910,6 +2950,7 @@ impl Host {
                     if v.paused {
                         *peer.reports.lock().unwrap_or_else(|e| e.into_inner()) =
                             Reports::default();
+                        v.main_since = (target == Main).then_some(now);
                     }
                     v.resume_video(target);
                     v.pending_relay = !c.direct;

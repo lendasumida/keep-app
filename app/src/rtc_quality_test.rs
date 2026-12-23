@@ -1566,7 +1566,8 @@ async fn priority_diagnostics_turn_without_spare() {
         8000,
         true,
         &routes,
-        PolicyLimits { common: 8000, ..limits_for(8000) },
+        // Nem com o principal no piso caberia uma cópia leve.
+        PolicyLimits { common: 2699, ..limits_for(8000) },
         Instant::now(),
     );
     let c = copy_for(&q, routes["b"].0);
@@ -1704,6 +1705,20 @@ async fn busy_probe(case: ProofCase) {
     if measured || case == ProofCase::LateSample {
         Arc::get_mut(&mut host).unwrap().metrics = Some(Default::default());
     }
+    // A revalidação do IDR roda na regra real, com a vaga leve reservada. Só os casos do
+    // empréstimo a desligam: com ela, ele só é alcançável com formatos desconhecidos ou
+    // com reservas de dados.
+    let loan = !matches!(
+        case,
+        ProofCase::BeforeQueue
+            | ProofCase::Success
+            | ProofCase::Loss
+            | ProofCase::Generation
+            | ProofCase::Delta
+            | ProofCase::Deadline(Boundary::Evidence | Boundary::Switch, _)
+    );
+    host.probe.lock().unwrap().no_reserve = loan;
+    let shared = if loan { 16000 } else { 15250 };
     let mut a = join_level(&host, &mut signals, "a", true).await;
     let mut b = join_level(&host, &mut signals, "b", true).await;
     host.send_video(Main, main_idr(0, 8000));
@@ -1724,8 +1739,8 @@ async fn busy_probe(case: ProofCase) {
     set_time(t);
     let feedback = |s| cycle(&host, 20000, &routes, at(s));
     let generation = host.lock()["c"].generation;
-    assert_eq!(feedback(0).ceilings[0], 16000);
-    host.send_video(Main, main_idr(100, 16000));
+    assert_eq!(feedback(0).ceilings[0], shared);
+    host.send_video(Main, main_idr(100, shared));
     receive(&mut a.1).await;
     receive(&mut b.1).await;
     assert_eq!(host.lock()["c"].video.as_ref().unwrap().reserved, 0);
@@ -1738,41 +1753,45 @@ async fn busy_probe(case: ProofCase) {
         f.light_generation = Some(0);
         host.send_video(Light, f);
     };
-    light(110);
-    let mut source = crate::session::DropMeter::default();
-    source.publish(&host, 50, 5, 0);
-    let saturated = feedback(1);
-    assert_eq!(saturated.profiles[0].sender_drops, 0.1);
-    assert_eq!(saturated.ceilings[0], 16000);
-    assert_eq!(host.probe.lock().unwrap().owner(), None);
-    if measured {
-        let mut relay = routes.clone();
-        relay.get_mut("c").unwrap().1 = true;
-        assert_eq!(copy_for(&cycle(&host, 20000, &relay, at(1)), generation).reason, "route");
-        assert_eq!(copy_for(&saturated, generation).main_block, Some("pressure"));
-        assert_eq!(copy_for(&saturated, generation).probe_block, Some("pressure"));
-    }
-    let cut = feedback(2);
-    assert_eq!(cut.ceilings, [15250, 1500]);
-    if measured {
-        let copy = copy_for(&cut, generation);
-        assert_eq!((copy.main_block, copy.probe_block), (Some("proof"), None));
-        assert_eq!((copy.loan_kbps, copy.reserved_kbps, copy.reason), (1500, 0, "budget"));
-        assert_eq!(cut.copies.iter().map(|c| c.reserved_kbps).sum::<u32>(), 32000);
-    }
-    light(120);
-    assert_eq!(host.lock()["c"].video.as_ref().unwrap().reserved, 0);
-    host.send_video(Main, main_idr(130, 15250));
-    receive(&mut a.1).await;
-    receive(&mut b.1).await;
-    let admitted = feedback(3);
-    assert_eq!(admitted.ceilings, [15250, 1500]);
-    if measured {
-        let copy = copy_for(&admitted, generation);
-        assert_eq!(
-            (copy.reason, copy.reserved_kbps, copy.api_frame_kbps),
-            ("wait_idr", 1500, [0, 0])
-        );
+    if loan {
+        light(110);
+        let mut source = crate::session::DropMeter::default();
+        source.publish(&host, 50, 5, 0);
+        let saturated = feedback(1);
+        assert_eq!(saturated.profiles[0].sender_drops, 0.1);
+        assert_eq!(saturated.ceilings[0], 16000);
+        assert_eq!(host.probe.lock().unwrap().owner(), None);
+        if measured {
+            let mut relay = routes.clone();
+            relay.get_mut("c").unwrap().1 = true;
+            assert_eq!(copy_for(&cycle(&host, 20000, &relay, at(1)), generation).reason, "route");
+            assert_eq!(copy_for(&saturated, generation).main_block, Some("pressure"));
+            assert_eq!(copy_for(&saturated, generation).probe_block, Some("pressure"));
+        }
+        let cut = feedback(2);
+        assert_eq!(cut.ceilings, [15250, 1500]);
+        if measured {
+            let copy = copy_for(&cut, generation);
+            assert_eq!((copy.main_block, copy.probe_block), (Some("proof"), None));
+            assert_eq!((copy.loan_kbps, copy.reserved_kbps, copy.reason), (1500, 0, "budget"));
+            assert_eq!(cut.copies.iter().map(|c| c.reserved_kbps).sum::<u32>(), 32000);
+        }
+        light(120);
+        assert_eq!(host.lock()["c"].video.as_ref().unwrap().reserved, 0);
+        host.send_video(Main, main_idr(130, 15250));
+        receive(&mut a.1).await;
+        receive(&mut b.1).await;
+        let admitted = feedback(3);
+        assert_eq!(admitted.ceilings, [15250, 1500]);
+        if measured {
+            let copy = copy_for(&admitted, generation);
+            assert_eq!(
+                (copy.reason, copy.reserved_kbps, copy.api_frame_kbps),
+                ("wait_idr", 1500, [0, 0])
+            );
+        }
+    } else {
+        assert_eq!(feedback(3).ceilings, [15250, 1500]);
     }
     set_time(at(3));
     light(140);
@@ -2040,12 +2059,14 @@ async fn busy_probe(case: ProofCase) {
             set_time(write);
         }
         let denied = cycle(&host, 20000, &routes, write);
-        assert_eq!(denied.ceilings[0], 16000);
+        assert_eq!(denied.ceilings[0], shared);
         if case == ProofCase::LateSample {
             assert_eq!(copy_for(&denied, generation).probe, "cancelled");
             assert_eq!(copy_for(&feedback(24), generation).probe, "none");
         }
-        assert_eq!(host.lock()["c"].video.as_ref().unwrap().charged_kbps(), 0);
+        // Sem empréstimo, a promoção negada não tira a vaga leve.
+        let kept = if loan { 0 } else { 1500 };
+        assert_eq!(host.lock()["c"].video.as_ref().unwrap().charged_kbps(), kept);
     } else {
         receive(&mut c.1).await;
         if case == ProofCase::Delta {
@@ -2248,8 +2269,8 @@ async fn priority_cumulative_discovery() {
             host.send_video(Main, main_idr(30, 20000));
             assert_eq!(host.lock()["new"].video.as_ref().unwrap().reserved, 20000);
         } else {
-            assert_eq!(q.ceilings[0], 6400);
-            assert_eq!(q.audience.len(), 5);
+            // A vaga leve já está reservada antes de o formato dela ser conhecido.
+            assert_eq!(q.ceilings, [6100, 1500]);
             assert!(q.wants_light);
             let mut f = idr(30, 85);
             f.light_generation = Some(0);
@@ -2321,43 +2342,33 @@ async fn priority_turn_loss_discovers_light_without_spare() {
             assert_eq!(q.audience.len(), 5);
             continue;
         }
+        // A vaga leve é reservada já na queda, com o formato dela ainda desconhecido.
+        assert_eq!(q.ceilings, [7625, 1500]);
         assert_eq!(q.audience.len(), 4);
-        assert_eq!(q.ceilings[0], 8000);
         let peers = host.lock();
         let v = peers["e"].video.as_ref().unwrap();
-        assert!(v.paused && v.prefer_light && v.supports(Main));
+        assert!(!v.paused && v.prefer_light && v.supports(Main));
+        assert_eq!((v.pending.map(|p| p.0), v.charged_kbps()), (Some(Light), 1500));
         assert!(v.router.streams[1].is_none());
-        assert_eq!(v.charged_kbps(), 0);
-        assert!(q.light_demand, "TURN pausado por perda precisa descobrir Light sem sobra");
+        assert!(q.light_demand, "TURN em queda por perda precisa descobrir Light sem sobra");
         assert!(q.wants_light && host.keyframes[1].load(Ordering::Acquire));
     }
-    // Sem novos relatórios. A pressão da fonte veta a descoberta só enquanto durar.
+    // Sem novos relatórios. A pressão da fonte não tira a vaga já reservada.
     host.source_pressure.lock().unwrap()[0] = 0.1;
     let pressure = tick(4);
     assert_eq!(pressure.profiles[0].sender_drops, 0.1);
-    assert!(!pressure.light_demand);
-    assert_eq!(pressure.ceilings, [8000, 0]);
-    let discovery = tick(5);
-    assert!(discovery.light_demand && discovery.wants_light);
-    assert_eq!(discovery.ceilings, [8000, 1500]);
-    host.send_video(Main, main_idr(20, 8000));
-    relay(false);
-    for (_, rx) in &mut viewers[..4] {
-        assert_eq!(next_marker(rx).await, 81);
-    }
-    relay(true);
+    assert!(pressure.light_demand && pressure.wants_light);
+    assert_eq!(pressure.ceilings, [7625, 1500]);
+    host.send_video(Main, main_idr(20, 7625));
     let light = |ms, marker| {
         let mut f = idr(ms, marker);
         f.light_generation = Some(0);
         f.bitrate_kbps = 1500;
         host.send_video(Light, f);
     };
-    light(30, 85);
-    assert_eq!(host.lock()["e"].video.as_ref().unwrap().charged_kbps(), 0);
-    assert_eq!(tick(6).ceilings, [7625, 1500]);
-    host.send_video(Main, main_idr(40, 7625));
-    light(50, 86);
-    let resumed = tick(7);
+    // O primeiro IDR leve ensina o formato e já ocupa a vaga.
+    light(30, 86);
+    let resumed = tick(5);
     assert_eq!(resumed.ceilings, [7625, 1500]);
     assert_eq!(resumed.audience.len(), 5);
     {
@@ -2406,6 +2417,11 @@ async fn priority_cumulative_main_retry() {
             assert!(tick(start + 3, Some(0.3)));
             assert!(tick(start + 2 + delay, None));
             assert!(!tick(start + 3 + delay, None), "sustained={sustained}, t={start}");
+            // A pausa não conta como tempo no principal.
+            assert_eq!(
+                host.lock()["a"].video.as_ref().unwrap().main_since,
+                Some(t + Duration::from_secs(start + 3 + delay))
+            );
             host.send_video(VideoProfile::Main, main_idr(start * 100, 8000));
             assert_eq!(next_marker(&mut rx).await, 81);
             if start == 1 {
@@ -2450,6 +2466,9 @@ async fn cumulative_promotion(queued: bool, partial: bool) {
     let mut a = join_level(&host, &mut signals, "a", true).await;
     let mut b = join_level(&host, &mut signals, "b", true).await;
     let mut lows = Vec::new();
+    // Só o empréstimo parcial desliga a reserva: com ela, ele só é alcançável com
+    // formatos desconhecidos ou com reservas de dados.
+    host.probe.lock().unwrap().no_reserve = partial;
     if partial {
         for name in ["d", "e"] {
             lows.push(join(&host, &mut signals, name).await);
@@ -2880,6 +2899,125 @@ async fn direct_new_viewer_starts_and_stays_on_main_with_low_remb() {
     }
 }
 
+/// Um quadro dependente do anterior: quem precisar de um IDR não o recebe.
+fn main_delta(ms: u64, kbps: u32) -> VideoFrame {
+    let mut frame = main_idr(ms, kbps);
+    frame.keyframe = false;
+    frame.data = vec![0, 0, 1, 0x41, 87];
+    frame
+}
+
+fn light_idr(ms: u64) -> VideoFrame {
+    let mut frame = idr(ms, 85);
+    frame.light_generation = Some(0);
+    frame.bitrate_kbps = 1_500;
+    frame
+}
+
+#[tokio::test]
+async fn a_full_room_lowers_the_main_copy_without_interrupting_it() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 11_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    let (host, mut signals) = priority_host().await;
+    let mut viewers = Vec::new();
+    let mut ms = 0;
+    let mut rate = CAP;
+    for n in 1..=10 {
+        let name = n.to_string();
+        viewers.push(connect_before_feedback(&host, &mut signals, &name, true, false).await);
+        let routes = host.selected_routes().await;
+        let cycle = || host.feedback_for_routes(CAP, CAP, true, &routes, limits, Instant::now());
+        let expected = [CAP, 10_625, 10_250][(n as usize).saturating_sub(8)];
+        assert_eq!(cycle().ceilings[0], expected, "{n} pessoas");
+        // O encoder ainda não confirmou o corte: a cópia de antes continua valendo.
+        ms += 10;
+        host.send_video(Main, if n <= 4 { main_idr(ms, rate) } else { main_delta(ms, rate) });
+        for (_, rx) in viewers.iter_mut().take(4) {
+            assert_eq!(next_marker(rx).await, if n <= 4 { 81 } else { 87 }, "{n} pessoas");
+        }
+        if n <= 4 {
+            continue;
+        }
+        // O corte confirmado passa sem IDR e abre a vaga de quem entrou.
+        rate = expected;
+        ms += 10;
+        host.send_video(Main, main_delta(ms, rate));
+        for (_, rx) in viewers.iter_mut().take(4) {
+            assert_eq!(next_marker(rx).await, 87, "{n} pessoas");
+        }
+        // O primeiro IDR leve só ensina o formato a quem acabou de chegar.
+        for _ in 0..2 {
+            cycle();
+            ms += 10;
+            host.send_video(Light, light_idr(ms));
+        }
+        for (_, rx) in viewers.iter_mut().skip(4) {
+            while next_marker(rx).await != 85 {}
+        }
+        let q = cycle();
+        assert_eq!(q.audience.len(), n as usize, "todos recebem vídeo");
+        assert_eq!((q.profiles[0].viewers, q.profiles[1].viewers), (4, n - 4));
+        assert!(q.charged_kbps <= UPLOAD_BUDGET_KBPS);
+        let peers = host.lock();
+        for n in 1..=4 {
+            let v = peers[&n.to_string()].video.as_ref().unwrap();
+            assert_eq!((v.profile, v.reserved, v.paused), (Main, rate, false));
+        }
+    }
+    host.close().await;
+    for (pc, _) in viewers {
+        pc.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_full_mixed_room_lowers_the_main_copy_of_relay_viewers_without_a_new_idr() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 10_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    let (host, mut signals) = priority_host().await;
+    let mut viewers = Vec::new();
+    for name in ["direct", "b", "c", "d", "e", "last"] {
+        viewers.push(connect_before_feedback(&host, &mut signals, name, true, false).await);
+    }
+    let mut routes = host.selected_routes().await;
+    for (name, (_, relay)) in &mut routes {
+        *relay = name != "direct";
+    }
+    let cycle = || host.feedback_for_routes(CAP, CAP, true, &routes, limits, Instant::now());
+    let binding = host.lock()["last"].video.as_ref().unwrap().binding.clone();
+    // Sem `await` daqui em diante: o escritor veria a rota local de verdade.
+    let caps = binding.lock().unwrap().caps.take();
+    assert_eq!(cycle().ceilings[0], CAP);
+    host.send_video(Main, main_idr(10, CAP));
+    let check = |ms, rate| {
+        let peers = host.lock();
+        for name in ["direct", "b", "c", "d", "e"] {
+            let v = peers[name].video.as_ref().unwrap();
+            assert_eq!(v.last_queued, Some(Duration::from_millis(ms)), "{name}");
+            assert_eq!((v.profile, v.reserved, v.needs_keyframe), (Main, rate, false), "{name}");
+        }
+    };
+    check(10, CAP);
+    // A sexta pessoa passa a contar.
+    binding.lock().unwrap().caps = caps;
+    assert_eq!(cycle().ceilings[0], 9_700);
+    host.send_video(Main, main_delta(20, CAP));
+    check(20, CAP);
+    host.send_video(Main, main_delta(30, 9_700));
+    check(30, 9_700);
+    cycle();
+    host.send_video(Light, light_idr(40));
+    let q = cycle();
+    assert_eq!(q.audience.len(), 6);
+    assert!(q.charged_kbps <= UPLOAD_BUDGET_KBPS);
+    host.close().await;
+    for (pc, _) in viewers {
+        pc.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn light_retries_main_with_spare_bandwidth_after_real_loss() {
     use VideoProfile::{Light, Main};
@@ -2964,6 +3102,295 @@ async fn light_retries_main_with_spare_bandwidth_after_real_loss() {
     host.close().await;
     pc.close().await.unwrap();
     other.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_weak_link_beside_a_clean_one_retries_main_less_and_less() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 11_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    let (host, mut signals) = priority_host().await;
+    let (weak, mut weak_rx) =
+        connect_before_feedback(&host, &mut signals, "weak", true, false).await;
+    let (clean, mut clean_rx) =
+        connect_before_feedback(&host, &mut signals, "clean", true, false).await;
+    let start = Instant::now();
+    let mut ms = 0;
+    // Um segundo de sala: o enlace fraco perde 45% no principal e nada no leve.
+    let mut second = |routes: &HashMap<_, _>, s: u64, improved: bool| {
+        let now = start + Duration::from_secs(s);
+        *host.gate.clock.lock().unwrap() = Some(now);
+        for (id, bad) in [("weak", !improved), ("clean", false)] {
+            let peers = host.lock();
+            let main = peers[id].video.as_ref().unwrap().profile == Main;
+            let mut r = peers[id].reports.lock().unwrap();
+            r.record_loss(if main && bad { 0.45 } else { 0.0 }, now);
+            r.estimate_at(if bad { 5_000 } else { CAP }, now);
+        }
+        host.feedback_for_routes(CAP, CAP, true, routes, limits, now);
+        ms += 20;
+        host.send_video(Main, main_idr(ms, CAP));
+        host.send_video(Light, light_idr(ms + 10));
+        offer_light_window(&host, now);
+        let peers = host.lock();
+        assert_eq!(peers["clean"].video.as_ref().unwrap().profile, Main);
+        peers["weak"].video.as_ref().unwrap().profile
+    };
+    let mut watch = async |rx: &mut VideoPackets, routes: &HashMap<_, _>, from, to, improved| {
+        let mut profile = host.lock()["weak"].video.as_ref().unwrap().profile;
+        let mut switches = Vec::new();
+        for s in from..to {
+            let after = second(routes, s, improved);
+            if after != profile {
+                switches.push((after, s));
+                profile = after;
+            }
+            // A fila comporta quatro quadros; deixar o escritor esvaziá-la.
+            next_marker(&mut clean_rx).await;
+            while host.lock().values().any(|p| {
+                let v = p.video.as_ref().unwrap();
+                v.queue.capacity() < v.queue.max_capacity() || v.in_flight > 0
+            }) {
+                tokio::task::yield_now().await;
+            }
+            while rx.markers.try_recv().is_ok() {}
+        }
+        switches
+    };
+    let routes = host.selected_routes().await;
+    let switches = watch(&mut weak_rx, &routes, 0, 600, false).await;
+    let falls: Vec<_> = switches.iter().filter(|(p, _)| *p == Light).map(|&(_, s)| s).collect();
+    let waits: Vec<_> =
+        switches.as_chunks().0.iter().map(|[(_, fall), (_, back)]| back - fall).collect();
+    assert!(falls.len() <= 5, "quedas em {falls:?}");
+    assert_eq!(waits, [30, 60, 120, 240], "{switches:?}");
+    // A rede melhorou: ele volta em até 300 s depois da última queda e fica.
+    let back = watch(&mut weak_rx, &routes, 600, 1_000, true).await;
+    let [(Main, returned)] = back[..] else { panic!("{back:?}") };
+    assert!(returned - falls.last().unwrap() <= 300, "{falls:?} {back:?}");
+    // O minuto estável já zerou a contagem, mesmo que uma pausa recomece a permanência.
+    host.lock().get_mut("weak").unwrap().video.as_mut().unwrap().main_since =
+        Some(start + Duration::from_secs(1_000));
+    let again = watch(&mut weak_rx, &routes, 1_000, 1_040, false).await;
+    assert!(matches!(again[..], [(Light, a), (Main, b), (Light, _)] if b - a == 30), "{again:?}");
+    // Quem reconecta começa do zero: sem isso, a terceira queda esperaria 120 s.
+    host.remove("weak");
+    weak.close().await.unwrap();
+    let (weak, mut weak_rx) =
+        connect_before_feedback(&host, &mut signals, "weak", true, false).await;
+    let routes = host.selected_routes().await;
+    let fresh = watch(&mut weak_rx, &routes, 1_040, 1_077, false).await;
+    assert!(matches!(fresh[..], [(Light, a), (Main, b)] if b - a == 30), "{fresh:?}");
+    host.close().await;
+    for pc in [weak, clean] {
+        pc.close().await.unwrap();
+    }
+}
+
+/// Sala com WebRTC local, perda e relógio simulados, um passo por segundo.
+struct LossRoom {
+    host: Arc<Host>,
+    members: Vec<(&'static str, RTCPeerConnection, VideoPackets)>,
+    routes: HashMap<String, (u64, bool)>,
+    start: Instant,
+    second: u64,
+    cap: u32,
+    /// O encoder leve entrega quadros.
+    light: bool,
+    /// Trocas de perfil de cada um: (nome, novo perfil, segundo).
+    switches: Vec<(&'static str, VideoProfile, u64)>,
+}
+
+impl LossRoom {
+    async fn new(names: &[&'static str], cap: u32) -> Self {
+        let (host, mut signals) = priority_host().await;
+        let mut members = Vec::new();
+        for &name in names {
+            let (pc, rx) = connect_before_feedback(&host, &mut signals, name, true, false).await;
+            members.push((name, pc, rx));
+        }
+        let routes = host.selected_routes().await;
+        let start = Instant::now();
+        let switches = Vec::new();
+        Self { host, members, routes, start, second: 0, cap, light: true, switches }
+    }
+
+    /// Avança até `end`. `loss` dá a perda por nome, perfil recebido e segundo.
+    async fn run(&mut self, end: u64, loss: impl Fn(&str, VideoProfile, u64) -> f32) {
+        use VideoProfile::{Light, Main};
+        let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(self.cap) };
+        while self.second < end {
+            let now = self.start + Duration::from_secs(self.second);
+            *self.host.gate.clock.lock().unwrap() = Some(now);
+            let mut before = Vec::new();
+            for (name, ..) in &self.members {
+                let peers = self.host.lock();
+                let profile = peers[*name].video.as_ref().unwrap().profile;
+                before.push(profile);
+                let lost = loss(name, profile, self.second);
+                let mut r = peers[*name].reports.lock().unwrap();
+                r.record_loss(lost, now);
+                r.estimate_at(if lost > 0.1 { 5_000 } else { self.cap }, now);
+            }
+            self.host.feedback_for_routes(self.cap, self.cap, true, &self.routes, limits, now);
+            let ms = (self.second + 1) * 20;
+            self.host.send_video(Main, main_idr(ms, self.cap));
+            if self.light {
+                self.host.send_video(Light, light_idr(ms + 10));
+                offer_light_window(&self.host, now);
+            }
+            // As filas comportam poucos quadros; deixar o escritor esvaziá-las.
+            for (name, _, rx) in &mut self.members {
+                let expected = {
+                    let peers = self.host.lock();
+                    let v = peers[*name].video.as_ref().unwrap();
+                    !v.paused && v.reserved > 0 && (v.profile == Main || self.light)
+                };
+                if expected {
+                    next_marker(rx).await;
+                }
+            }
+            while self.host.lock().values().any(|p| {
+                let v = p.video.as_ref().unwrap();
+                v.queue.capacity() < v.queue.max_capacity() || v.in_flight > 0
+            }) {
+                tokio::task::yield_now().await;
+            }
+            for ((name, _, rx), before) in self.members.iter_mut().zip(before) {
+                while rx.markers.try_recv().is_ok() {}
+                let mut peers = self.host.lock();
+                let v = peers.get_mut(*name).unwrap().video.as_mut().unwrap();
+                let after = v.profile;
+                if after != before {
+                    // Alinhar o prazo iniciado pelo escritor ao relógio simulado.
+                    v.main_trial_until = (after == Main).then_some(now + Duration::from_secs(5));
+                    self.switches.push((name, after, self.second));
+                }
+            }
+            self.second += 1;
+        }
+    }
+
+    /// Segundos entre cada queda e a volta seguinte ao principal.
+    fn waits(&self, name: &str) -> Vec<u64> {
+        let own: Vec<_> = self.switches.iter().filter(|s| s.0 == name).collect();
+        own.as_chunks().0.iter().map(|[fall, back]| back.2 - fall.2).collect()
+    }
+
+    fn last(&self, name: &str) -> (VideoProfile, u64) {
+        let &(_, profile, second) = self.switches.iter().rfind(|s| s.0 == name).unwrap();
+        (profile, second)
+    }
+
+    async fn close(self) {
+        self.host.close().await;
+        for (_, pc, _) in self.members {
+            pc.close().await.unwrap();
+        }
+    }
+}
+
+/// Perde no principal quem estiver em `names`; o leve chega inteiro.
+fn weak_on_main(names: &'static [&str]) -> impl Fn(&str, VideoProfile, u64) -> f32 {
+    move |name, profile, _| {
+        if profile == VideoProfile::Main && names.contains(&name) { 0.45 } else { 0.0 }
+    }
+}
+
+#[tokio::test]
+async fn loss_on_every_main_copy_keeps_the_shortest_wait() {
+    // Envio ocupado por outro programa: todos perdem, com 1 s entre os relatórios, e
+    // voltam quase juntos, cada um dentro da própria tentativa.
+    let mut room = LossRoom::new(&["a", "b"], 11_000).await;
+    let busy = weak_on_main(&["a", "b"]);
+    room.run(120, |name, p, s| if name == "b" && s == 0 { 0.0 } else { busy(name, p, s) }).await;
+    for name in ["a", "b"] {
+        assert_eq!(room.waits(name), [30, 30, 30], "{name}: {:?}", room.switches);
+    }
+    // O envio melhorou: em 30 s os dois voltam, e ficam.
+    room.run(120 + 31, |_, _, _| 0.0).await;
+    let settled = room.switches.len();
+    room.run(200, |_, _, _| 0.0).await;
+    for name in ["a", "b"] {
+        assert_eq!(room.last(name).0, VideoProfile::Main, "{:?}", room.switches);
+    }
+    assert_eq!(room.switches.len(), settled, "{:?}", room.switches);
+    room.close().await;
+
+    // Sozinho não há com quem comparar: a perda conta como dele.
+    let mut room = LossRoom::new(&["a"], 11_000).await;
+    room.run(100, weak_on_main(&["a"])).await;
+    assert_eq!(room.waits("a"), [30, 60], "{:?}", room.switches);
+    room.close().await;
+
+    // Uma cópia limpa ao lado prova que o envio dava conta: a culpa é de quem perdeu.
+    let mut room = LossRoom::new(&["a", "b", "clean"], 11_000).await;
+    room.run(230, weak_on_main(&["a", "b"])).await;
+    for name in ["a", "b"] {
+        assert_eq!(room.waits(name), [30, 60, 120], "{name}: {:?}", room.switches);
+    }
+    room.close().await;
+}
+
+#[tokio::test]
+async fn a_lower_room_ceiling_frees_whoever_waits_for_the_old_one() {
+    // A internet de "weak" aguenta 15 Mbps: perde a 22, não a 11.
+    let mut room = LossRoom::new(&["weak", "clean"], 22_000).await;
+    room.run(230, weak_on_main(&["weak"])).await;
+    assert_eq!(room.waits("weak"), [30, 60, 120], "{:?}", room.switches);
+    assert_eq!(room.last("weak").0, VideoProfile::Light, "{:?}", room.switches);
+    // No começo da espera de 240 s, a sala desce um degrau.
+    room.cap = 11_000;
+    room.run(500, |_, _, _| 0.0).await;
+    let (profile, back) = room.last("weak");
+    assert_eq!(profile, VideoProfile::Main, "{:?}", room.switches);
+    assert!(back <= 230 + 30, "{:?}", room.switches);
+    room.close().await;
+}
+
+#[tokio::test]
+async fn waiting_on_main_for_the_light_copy_does_not_clear_the_failures() {
+    for (cap, late) in [
+        // Uma troca vencida, ou várias.
+        (11_000, 5),
+        (11_000, 80),
+        // Um principal barato segue no ar durante a troca, e ela não vence.
+        (1_500, 3),
+    ] {
+        let weak = weak_on_main(&["weak"]);
+        let mut room = LossRoom::new(&["weak", "clean"], cap).await;
+        room.run(98, &weak).await;
+        let (profile, back) = room.last("weak");
+        assert_eq!(profile, VideoProfile::Main, "{:?}", room.switches);
+        // Reprovado pouco antes de completar um minuto no principal.
+        let bad = back + 54;
+        room.light = false;
+        room.run(bad + 4 + late, |n, p, s| if s < bad { 0.0 } else { weak(n, p, s) }).await;
+        assert_eq!(room.last("weak"), (VideoProfile::Main, back), "{:?}", room.switches);
+        room.light = true;
+        room.run(bad + 420, &weak).await;
+        let waits = room.waits("weak");
+        assert_eq!(waits[..2], [30, 60], "{:?}", room.switches);
+        assert_eq!(waits[3], 240, "{cap} kbps, atraso de {late} s: {:?}", room.switches);
+        room.close().await;
+    }
+}
+
+#[tokio::test]
+async fn ten_healthy_minutes_on_light_clear_the_failures() {
+    let weak = weak_on_main(&["weak"]);
+    let mut room = LossRoom::new(&["weak", "clean"], 11_000).await;
+    room.run(105, &weak).await;
+    assert_eq!(room.waits("weak"), [30, 60], "{:?}", room.switches);
+    let (profile, fall) = room.last("weak");
+    assert_eq!(profile, VideoProfile::Light, "{:?}", room.switches);
+    // Perda leve no leve: não é suspeita, mas adia a volta ao principal.
+    let held = |name: &str, _, _| if name == "weak" { 0.03 } else { 0.0 };
+    room.run(fall + 610, held).await;
+    assert_eq!(room.last("weak"), (VideoProfile::Light, fall), "{:?}", room.switches);
+    room.run(fall + 690, &weak).await;
+    assert_eq!(room.waits("weak").last(), Some(&30), "{:?}", room.switches);
+    room.close().await;
 }
 
 #[tokio::test]
@@ -4405,15 +4832,13 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
 
 async fn report_recovery(host: &Host, id: &str, kbps: u32, estimate: Option<u32>) {
     // Antecipar apenas o fim da carência; a promoção depende dos relatórios.
-    host.lock().get_mut(id).unwrap().video.as_mut().unwrap().negative_until = None;
-    host.lock()
-        .get_mut(id)
-        .unwrap()
-        .video
-        .as_mut()
-        .unwrap()
-        .evidence
-        .promotion_failed(Instant::now() - Duration::from_secs(31));
+    {
+        let mut peers = host.lock();
+        let v = peers.get_mut(id).unwrap().video.as_mut().unwrap();
+        v.negative_until = None;
+        v.evidence = Evidence::new(VideoProfile::Light);
+        v.evidence.promotion_failed(Instant::now() - Duration::from_secs(31));
+    }
     for _ in 0..15 {
         offer_light_window(host, Instant::now());
         if let Some(rate) = estimate {
