@@ -3187,6 +3187,212 @@ async fn a_weak_link_beside_a_clean_one_retries_main_less_and_less() {
     }
 }
 
+/// Sala com WebRTC local, perda e relógio simulados, um passo por segundo.
+struct LossRoom {
+    host: Arc<Host>,
+    members: Vec<(&'static str, RTCPeerConnection, VideoPackets)>,
+    routes: HashMap<String, (u64, bool)>,
+    start: Instant,
+    second: u64,
+    cap: u32,
+    /// O encoder leve entrega quadros.
+    light: bool,
+    /// Trocas de perfil de cada um: (nome, novo perfil, segundo).
+    switches: Vec<(&'static str, VideoProfile, u64)>,
+}
+
+impl LossRoom {
+    async fn new(names: &[&'static str], cap: u32) -> Self {
+        let (host, mut signals) = priority_host().await;
+        let mut members = Vec::new();
+        for &name in names {
+            let (pc, rx) = connect_before_feedback(&host, &mut signals, name, true, false).await;
+            members.push((name, pc, rx));
+        }
+        let routes = host.selected_routes().await;
+        let start = Instant::now();
+        let switches = Vec::new();
+        Self { host, members, routes, start, second: 0, cap, light: true, switches }
+    }
+
+    /// Avança até `end`. `loss` dá a perda por nome, perfil recebido e segundo.
+    async fn run(&mut self, end: u64, loss: impl Fn(&str, VideoProfile, u64) -> f32) {
+        use VideoProfile::{Light, Main};
+        let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(self.cap) };
+        while self.second < end {
+            let now = self.start + Duration::from_secs(self.second);
+            *self.host.gate.clock.lock().unwrap() = Some(now);
+            let mut before = Vec::new();
+            for (name, ..) in &self.members {
+                let peers = self.host.lock();
+                let profile = peers[*name].video.as_ref().unwrap().profile;
+                before.push(profile);
+                let lost = loss(name, profile, self.second);
+                let mut r = peers[*name].reports.lock().unwrap();
+                r.record_loss(lost, now);
+                r.estimate_at(if lost > 0.1 { 5_000 } else { self.cap }, now);
+            }
+            self.host.feedback_for_routes(self.cap, self.cap, true, &self.routes, limits, now);
+            let ms = (self.second + 1) * 20;
+            self.host.send_video(Main, main_idr(ms, self.cap));
+            if self.light {
+                self.host.send_video(Light, light_idr(ms + 10));
+                offer_light_window(&self.host, now);
+            }
+            // As filas comportam poucos quadros; deixar o escritor esvaziá-las.
+            for (name, _, rx) in &mut self.members {
+                let expected = {
+                    let peers = self.host.lock();
+                    let v = peers[*name].video.as_ref().unwrap();
+                    !v.paused && v.reserved > 0 && (v.profile == Main || self.light)
+                };
+                if expected {
+                    next_marker(rx).await;
+                }
+            }
+            while self.host.lock().values().any(|p| {
+                let v = p.video.as_ref().unwrap();
+                v.queue.capacity() < v.queue.max_capacity() || v.in_flight > 0
+            }) {
+                tokio::task::yield_now().await;
+            }
+            for ((name, _, rx), before) in self.members.iter_mut().zip(before) {
+                while rx.markers.try_recv().is_ok() {}
+                let mut peers = self.host.lock();
+                let v = peers.get_mut(*name).unwrap().video.as_mut().unwrap();
+                let after = v.profile;
+                if after != before {
+                    // Alinhar o prazo iniciado pelo escritor ao relógio simulado.
+                    v.main_trial_until = (after == Main).then_some(now + Duration::from_secs(5));
+                    self.switches.push((name, after, self.second));
+                }
+            }
+            self.second += 1;
+        }
+    }
+
+    /// Segundos entre cada queda e a volta seguinte ao principal.
+    fn waits(&self, name: &str) -> Vec<u64> {
+        let own: Vec<_> = self.switches.iter().filter(|s| s.0 == name).collect();
+        own.as_chunks().0.iter().map(|[fall, back]| back.2 - fall.2).collect()
+    }
+
+    fn last(&self, name: &str) -> (VideoProfile, u64) {
+        let &(_, profile, second) = self.switches.iter().rfind(|s| s.0 == name).unwrap();
+        (profile, second)
+    }
+
+    async fn close(self) {
+        self.host.close().await;
+        for (_, pc, _) in self.members {
+            pc.close().await.unwrap();
+        }
+    }
+}
+
+/// Perde no principal quem estiver em `names`; o leve chega inteiro.
+fn weak_on_main(names: &'static [&str]) -> impl Fn(&str, VideoProfile, u64) -> f32 {
+    move |name, profile, _| {
+        if profile == VideoProfile::Main && names.contains(&name) { 0.45 } else { 0.0 }
+    }
+}
+
+#[tokio::test]
+async fn loss_on_every_main_copy_keeps_the_shortest_wait() {
+    // Envio ocupado por outro programa: todos perdem, com 1 s entre os relatórios, e
+    // voltam quase juntos, cada um dentro da própria tentativa.
+    let mut room = LossRoom::new(&["a", "b"], 11_000).await;
+    let busy = weak_on_main(&["a", "b"]);
+    room.run(120, |name, p, s| if name == "b" && s == 0 { 0.0 } else { busy(name, p, s) }).await;
+    for name in ["a", "b"] {
+        assert_eq!(room.waits(name), [30, 30, 30], "{name}: {:?}", room.switches);
+    }
+    // O envio melhorou: em 30 s os dois voltam, e ficam.
+    room.run(120 + 31, |_, _, _| 0.0).await;
+    let settled = room.switches.len();
+    room.run(200, |_, _, _| 0.0).await;
+    for name in ["a", "b"] {
+        assert_eq!(room.last(name).0, VideoProfile::Main, "{:?}", room.switches);
+    }
+    assert_eq!(room.switches.len(), settled, "{:?}", room.switches);
+    room.close().await;
+
+    // Sozinho não há com quem comparar: a perda conta como dele.
+    let mut room = LossRoom::new(&["a"], 11_000).await;
+    room.run(100, weak_on_main(&["a"])).await;
+    assert_eq!(room.waits("a"), [30, 60], "{:?}", room.switches);
+    room.close().await;
+
+    // Uma cópia limpa ao lado prova que o envio dava conta: a culpa é de quem perdeu.
+    let mut room = LossRoom::new(&["a", "b", "clean"], 11_000).await;
+    room.run(230, weak_on_main(&["a", "b"])).await;
+    for name in ["a", "b"] {
+        assert_eq!(room.waits(name), [30, 60, 120], "{name}: {:?}", room.switches);
+    }
+    room.close().await;
+}
+
+#[tokio::test]
+async fn a_lower_room_ceiling_frees_whoever_waits_for_the_old_one() {
+    // A internet de "weak" aguenta 15 Mbps: perde a 22, não a 11.
+    let mut room = LossRoom::new(&["weak", "clean"], 22_000).await;
+    room.run(230, weak_on_main(&["weak"])).await;
+    assert_eq!(room.waits("weak"), [30, 60, 120], "{:?}", room.switches);
+    assert_eq!(room.last("weak").0, VideoProfile::Light, "{:?}", room.switches);
+    // No começo da espera de 240 s, a sala desce um degrau.
+    room.cap = 11_000;
+    room.run(500, |_, _, _| 0.0).await;
+    let (profile, back) = room.last("weak");
+    assert_eq!(profile, VideoProfile::Main, "{:?}", room.switches);
+    assert!(back <= 230 + 30, "{:?}", room.switches);
+    room.close().await;
+}
+
+#[tokio::test]
+async fn waiting_on_main_for_the_light_copy_does_not_clear_the_failures() {
+    for (cap, late) in [
+        // Uma troca vencida, ou várias.
+        (11_000, 5),
+        (11_000, 80),
+        // Um principal barato segue no ar durante a troca, e ela não vence.
+        (1_500, 3),
+    ] {
+        let weak = weak_on_main(&["weak"]);
+        let mut room = LossRoom::new(&["weak", "clean"], cap).await;
+        room.run(98, &weak).await;
+        let (profile, back) = room.last("weak");
+        assert_eq!(profile, VideoProfile::Main, "{:?}", room.switches);
+        // Reprovado pouco antes de completar um minuto no principal.
+        let bad = back + 54;
+        room.light = false;
+        room.run(bad + 4 + late, |n, p, s| if s < bad { 0.0 } else { weak(n, p, s) }).await;
+        assert_eq!(room.last("weak"), (VideoProfile::Main, back), "{:?}", room.switches);
+        room.light = true;
+        room.run(bad + 420, &weak).await;
+        let waits = room.waits("weak");
+        assert_eq!(waits[..2], [30, 60], "{:?}", room.switches);
+        assert_eq!(waits[3], 240, "{cap} kbps, atraso de {late} s: {:?}", room.switches);
+        room.close().await;
+    }
+}
+
+#[tokio::test]
+async fn ten_healthy_minutes_on_light_clear_the_failures() {
+    let weak = weak_on_main(&["weak"]);
+    let mut room = LossRoom::new(&["weak", "clean"], 11_000).await;
+    room.run(105, &weak).await;
+    assert_eq!(room.waits("weak"), [30, 60], "{:?}", room.switches);
+    let (profile, fall) = room.last("weak");
+    assert_eq!(profile, VideoProfile::Light, "{:?}", room.switches);
+    // Perda leve no leve: não é suspeita, mas adia a volta ao principal.
+    let held = |name: &str, _, _| if name == "weak" { 0.03 } else { 0.0 };
+    room.run(fall + 610, held).await;
+    assert_eq!(room.last("weak"), (VideoProfile::Light, fall), "{:?}", room.switches);
+    room.run(fall + 690, &weak).await;
+    assert_eq!(room.waits("weak").last(), Some(&30), "{:?}", room.switches);
+    room.close().await;
+}
+
 #[tokio::test]
 async fn priority_low_remb_cancels_pending_main_with_spare_capacity() {
     use VideoProfile::{Light, Main};

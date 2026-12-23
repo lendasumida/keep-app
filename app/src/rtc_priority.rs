@@ -177,6 +177,12 @@ impl Evidence {
             })
     }
 
+    /// Todas as cópias do principal perderam junto: a culpa é do envio. Vale também para
+    /// a janela de até 2 s atrás, porque os relatórios não chegam ao mesmo tempo.
+    pub(super) fn share_losses(&mut self, now: Instant) {
+        self.health.share_losses(now, SHARED_LOSS_SPAN);
+    }
+
     /// Outra cópia principal perdeu ao mesmo tempo: a perda veio de um pico de
     /// quem transmite, e a fila cheia com uma janela de perda não prova nada.
     pub(super) fn set_shared_loss(&mut self, shared: bool) {
@@ -225,11 +231,21 @@ impl Evidence {
         self.health.main_held(main_for);
     }
 
-    /// Escolhe a espera depois da queda do principal. Só a perda da rede de quem assiste
-    /// a aumenta; pico do nosso envio e fila local cheia ficam na espera mínima.
-    pub(super) fn main_failed(&mut self, now: Instant, main_for: Duration) {
-        if self.health.viewer_losses() >= BAD_WINDOWS || self.queue_with_loss() {
-            self.health.trial_failed(now, main_for);
+    pub(super) fn light_held(&mut self, light_for: Duration) {
+        self.health.light_held(light_for);
+    }
+
+    pub(super) fn ceiling_now(&mut self, now: Instant, kbps: u32) {
+        self.health.ceiling_now(now, kbps);
+    }
+
+    /// Escolhe a espera depois da queda do principal, com teto de `kbps`. Só a perda da
+    /// rede de quem assiste a aumenta; pico do nosso envio, perda de todos ao mesmo tempo
+    /// e fila local cheia ficam na espera mínima.
+    pub(super) fn main_failed(&mut self, now: Instant, main_for: Duration, kbps: u32) {
+        let own = self.health.own_losses();
+        if own >= BAD_WINDOWS || (own > 0 && self.queue_with_loss()) {
+            self.health.trial_failed(now, main_for, kbps);
         } else {
             self.health.defer_trial(now);
         }
@@ -265,7 +281,8 @@ impl Evidence {
                 let lost = w.lost.map(|n| format!(", {n} pacotes")).unwrap_or_default();
                 let age = now.saturating_duration_since(w.at).as_millis();
                 let burst = if w.burst { ", pico de envio" } else { "" };
-                format!("-{age} ms {:.1}%{lost}{burst}", w.loss * 100.0)
+                let shared = if w.shared { ", em todas as cópias" } else { "" };
+                format!("-{age} ms {:.1}%{lost}{burst}{shared}", w.loss * 100.0)
             })
             .collect();
         format!("{} janelas [{}]", windows.len(), windows.join("; "))
@@ -2097,6 +2114,8 @@ mod tests {
             Burst,
             Queue,
             QueueAndLoss,
+            Shared,
+            QueueAndShared,
         }
         for (cause, waits) in [
             (Cause::Loss, [30, 60, 120]),
@@ -2104,6 +2123,9 @@ mod tests {
             // Pico do próprio envio e fila local cheia não são culpa de quem assiste.
             (Cause::Burst, [30, 30, 30]),
             (Cause::Queue, [30, 30, 30]),
+            // Nem a perda que todas as cópias do principal tiveram junto.
+            (Cause::Shared, [30, 30, 30]),
+            (Cause::QueueAndShared, [30, 30, 30]),
         ] {
             let mut e = Evidence::new(Main);
             let mut now = start;
@@ -2113,15 +2135,17 @@ mod tests {
                     now += Duration::from_secs(1);
                     windows += 1;
                     let (loss, full) = match cause {
-                        Cause::Loss => (0.3, false),
-                        Cause::Burst => (0.3, false),
+                        Cause::Loss | Cause::Burst | Cause::Shared => (0.3, false),
                         Cause::Queue => (0.0, true),
-                        Cause::QueueAndLoss => (0.3, true),
+                        Cause::QueueAndLoss | Cause::QueueAndShared => (0.3, true),
                     };
                     e.set_burst(matches!(cause, Cause::Burst));
                     e.observe(now, None, Some(loss), full, 11_000);
+                    if matches!(cause, Cause::Shared | Cause::QueueAndShared) {
+                        e.share_losses(now);
+                    }
                 }
-                e.main_failed(now, Duration::from_secs(windows));
+                e.main_failed(now, Duration::from_secs(windows), 11_000);
                 e.clear_samples(Light);
                 for second in 1..=wait {
                     now += Duration::from_secs(1);
@@ -2129,6 +2153,38 @@ mod tests {
                     assert_eq!(e.can_promote(now), second == wait, "{cause:?}, {second} s");
                 }
                 e.clear_samples(Main);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_loss_excuses_only_the_failure_that_needs_it() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Só a última janela foi de todos; as outras passaram de 2 s e são dele.
+        for (windows, wait) in [(4, 30), (5, 60)] {
+            let mut e = Evidence::new(Main);
+            // Uma queda anterior, só dele: a próxima que contar espera 60 s.
+            for ms in 0..4 {
+                e.observe(at(ms), None, Some(0.3), false, 11_000);
+            }
+            e.main_failed(at(3), Duration::from_secs(4), 11_000);
+            e.clear_samples(Main);
+            let mut now = at(40_000);
+            for _ in 0..windows {
+                now += Duration::from_millis(2_100);
+                e.observe(now, None, Some(0.3), false, 11_000);
+            }
+            // O relatório de quem perdeu junto chegou um segundo depois.
+            e.share_losses(now + Duration::from_secs(1));
+            assert!(e.failed());
+            assert_eq!(e.describe_failure(now).matches("em todas as cópias").count(), 1);
+            e.main_failed(now, Duration::from_secs(4), 11_000);
+            e.clear_samples(Light);
+            for second in 1..=wait {
+                now += Duration::from_secs(1);
+                e.observe(now, Some(11_000), Some(0.0), false, 11_000);
+                assert_eq!(e.can_promote(now), second == wait, "{windows} janelas, {second} s");
             }
         }
     }
