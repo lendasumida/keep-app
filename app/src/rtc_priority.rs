@@ -183,13 +183,18 @@ impl Evidence {
         self.shared_loss = shared;
     }
 
+    /// A perda deste ciclo chegou junto de um pico do encoder acima do teto.
+    pub(super) fn set_burst(&mut self, burst: bool) {
+        self.health.set_burst(burst);
+    }
+
     /// A fila cheia com perda derrubaria o principal agora, se a perda não fosse
     /// simultânea com outra cópia. Verdadeiro uma vez por episódio, para o log.
     pub(super) fn spared_by_shared_loss(&self) -> bool {
         self.profile == VideoProfile::Main
             && self.shared_loss
             && self.full_cycles == 2
-            && self.health.bad_windows().next().is_some()
+            && self.health.viewer_losses() > 0
             && !self.failed()
     }
 
@@ -245,7 +250,8 @@ impl Evidence {
             .map(|w| {
                 let lost = w.lost.map(|n| format!(", {n} pacotes")).unwrap_or_default();
                 let age = now.saturating_duration_since(w.at).as_millis();
-                format!("-{age} ms {:.1}%{lost}", w.loss * 100.0)
+                let burst = if w.burst { ", pico de envio" } else { "" };
+                format!("-{age} ms {:.1}%{lost}{burst}", w.loss * 100.0)
             })
             .collect();
         format!("{} janelas [{}]", windows.len(), windows.join("; "))
@@ -266,9 +272,7 @@ impl Evidence {
             VideoProfile::Main => {
                 self.health.failed(VideoProfile::Main)
                     || self.queue_repeated()
-                    || self.full_cycles >= 2
-                        && !self.shared_loss
-                        && self.health.bad_windows().next().is_some()
+                    || self.full_cycles >= 2 && !self.shared_loss && self.health.viewer_losses() > 0
             }
             VideoProfile::Light => self.full_cycles >= 2 || self.health.failed(VideoProfile::Light),
         }
@@ -1726,6 +1730,61 @@ mod tests {
             e.observe(at(s * 1_000), None, None, true, 11_000);
         }
         assert!(e.failed());
+    }
+
+    #[test]
+    fn main_loss_during_a_send_burst_does_not_count_against_the_viewer() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let lose = |e: &mut Evidence, second, burst| {
+            e.set_burst(burst);
+            e.observe(at(second), None, Some(0.6), false, 11_000);
+        };
+        // Live de 22/12: a perda veio junto dos picos do próprio encoder.
+        let mut e = Evidence::new(Main);
+        for s in 0..5 {
+            lose(&mut e, s, true);
+        }
+        assert!(!e.failed());
+        // Quatro janelas fora de pico continuam bastando, com picos no meio.
+        let mut e = Evidence::new(Main);
+        for (s, burst) in [(0, false), (1, true), (2, false), (3, false)] {
+            lose(&mut e, s, burst);
+            assert!(!e.failed(), "segundo {s}");
+        }
+        lose(&mut e, 4, false);
+        assert!(e.failed());
+        // Perda sem trégua prejudica quem assiste, seja qual for a causa.
+        let mut e = Evidence::new(Main);
+        for s in 0..6 {
+            assert!(!e.failed(), "segundo {s}");
+            lose(&mut e, s, true);
+        }
+        assert!(e.failed());
+        assert!(e.describe_failure(at(5)).contains("-5000 ms 60.0%, pico de envio"));
+        // Espaçadas, as mesmas seis não cabem na janela.
+        let mut e = Evidence::new(Main);
+        for s in 0..6 {
+            lose(&mut e, s * 3, true);
+            assert!(!e.failed());
+        }
+    }
+
+    #[test]
+    fn main_queue_full_with_loss_from_a_burst_keeps_main() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for burst in [false, true] {
+            let mut e = Evidence::new(Main);
+            e.set_burst(burst);
+            e.observe(at(0), None, Some(0.3), false, 11_000);
+            e.set_burst(false);
+            e.observe(at(1), None, None, true, 11_000);
+            e.observe(at(2), None, None, true, 11_000);
+            assert_eq!(e.failed(), !burst);
+            // Para comparar as cópias entre si, a perda no pico continua valendo.
+            assert!(e.losing(&Reports::default(), at(2)));
+        }
     }
 
     #[test]

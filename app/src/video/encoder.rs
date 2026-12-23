@@ -115,12 +115,27 @@ pub fn startup() -> Result<()> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE).context("o Media Foundation não iniciou") }
 }
 
-fn vps_buffer_bytes(ceiling_kbps: u32, fps: u32) -> u32 {
+pub(crate) fn vps_buffer_bytes(ceiling_kbps: u32, fps: u32) -> u32 {
     // Até 100 ms no teto escolhido, sem depender da taxa temporária de partida.
     // O driver pode manter o buffer ao baixar o bitrate. A 60 fps, limitar a
     // 90 kB (120 ms de envio a 2 × 3 Mbps). A 30 fps a mesma fila dura o dobro.
     let max_bytes = if fps > 30 { 90_000 } else { 180_000 };
     (ceiling_kbps.saturating_mul(100) / 8).min(max_bytes)
+}
+
+/// Buffer do envio direto: até 150 ms no teto. Sem isso, o padrão da placa guarda o que
+/// uma cena calma economizou e solta de uma vez: uma troca de cena a 11 Mbps chegou a
+/// 30 Mbps em um segundo, e quem assistia perdia pacotes. Menor que isso segura pouco
+/// mais o pico e borra mais as trocas de cena.
+pub(crate) fn direct_buffer_bytes(ceiling_kbps: u32) -> u32 {
+    ceiling_kbps.saturating_mul(150) / 8
+}
+
+#[test]
+fn direct_buffer_follows_the_ceiling() {
+    assert_eq!(direct_buffer_bytes(3_500), 65_625);
+    assert_eq!(direct_buffer_bytes(11_000), 206_250);
+    assert_eq!(direct_buffer_bytes(22_000), 412_500);
 }
 
 #[test]
@@ -144,9 +159,8 @@ impl Encoder {
     pub(crate) fn hardware_for_output(
         gpu: &Gpu,
         format: Format,
-        vps_ceiling: Option<u32>,
+        buffer_bytes: Option<u32>,
     ) -> Result<Self> {
-        let buffer_bytes = vps_ceiling.map(|kbps| vps_buffer_bytes(kbps, format.fps));
         let mut failure = anyhow!("nenhum encoder de vídeo na placa");
         for activate in hardware_encoders(gpu)? {
             let name = friendly_name(&activate).unwrap_or_else(|| "Placa de vídeo".to_owned());
@@ -257,9 +271,9 @@ impl Encoder {
                 match codec.SetValue(key, &VARIANT::from(bytes)) {
                     Ok(()) => {
                         let read = codec.GetValue(key).and_then(|v| u32::try_from(&v)).ok();
-                        log::info!("VPS H.264 buffer_pedido_bytes={bytes} leitura={read:?}");
+                        log::info!("H.264 buffer_pedido_bytes={bytes} leitura={read:?}");
                     }
-                    Err(_) => log::warn!("VPS H.264 com o buffer padrão da placa"),
+                    Err(_) => log::warn!("H.264 com o buffer padrão da placa"),
                 }
             }
 

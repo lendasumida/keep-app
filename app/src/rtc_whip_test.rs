@@ -400,7 +400,11 @@ fn encode_transition(
     let gpu = Gpu::new_hardware()?;
     gpu.yield_to_games();
     let format = Format { width: 1920, height: 1080, fps: 60, bitrate_kbps: 4_000 };
-    let mut enc = Encoder::hardware_for_output(&gpu, format, Some(ceiling))?;
+    let mut enc = Encoder::hardware_for_output(
+        &gpu,
+        format,
+        Some(crate::video::encoder::vps_buffer_bytes(ceiling, format.fps)),
+    )?;
     let mut pixels = vec![128u8; 1920 * 1080 * 3 / 2];
     let mut state = 1u32;
     let mut count = 0;
