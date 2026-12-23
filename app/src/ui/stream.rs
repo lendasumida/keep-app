@@ -14,7 +14,7 @@ use eframe::egui::{
     pos2, vec2,
 };
 use keep::{
-    audio::sessions::AudioApp,
+    audio::sessions::{AppTree, AudioApp, WEBVIEW_HOST},
     config::{AudioMode, AudioSelection, Config, MAX_BITRATE_KBPS, Resolution},
     session::{Phase, Status},
     video::pipeline::VideoQuality,
@@ -494,6 +494,7 @@ impl KeepApp {
         let visible_bottom = clip.bottom().min(ui.min_rect().top() + clip.height());
         let per_app = self.per_app;
         let apps = &self.apps;
+        let tree = &self.app_tree;
         let audio = &mut self.config.audio;
         let draft = &mut self.audio_draft;
         // Com a troca em edição, a lista mostra a escolha pendente; a gravada fica igual.
@@ -577,7 +578,7 @@ impl KeepApp {
                         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
                     let mut list = ui.new_child(egui::UiBuilder::new().max_rect(area));
                     list.shrink_clip_rect(area.expand(2.0));
-                    app_mixer_list(&mut list, apps, audio);
+                    app_mixer_list(&mut list, apps, tree, audio);
                 }
                 AudioMode::SystemExcept => {
                     let size = vec2(ui.available_width(), 26.0);
@@ -585,9 +586,10 @@ impl KeepApp {
                         ui.label(body_text("Deixar de fora", 13.0, TEXT_SECONDARY));
                         // Escolher outro app abre o rascunho; a exceção gravada só muda em
                         // Aplicar.
-                        let mut target = audio.except.clone();
+                        let saved = audio.valid_exception().map(str::to_owned);
+                        let mut target = saved.clone();
                         except_picker(ui, "except", apps, &mut target);
-                        if target != audio.except {
+                        if target != saved {
                             *draft = Some(ExclusionDraft { target });
                         }
                     });
@@ -1038,14 +1040,18 @@ impl AppGroup {
 pub(super) struct AppRow<'a> {
     pub exe: &'a str,
     pub group: AppGroup,
-    /// Marcado, mas fora da lista do Windows.
+    /// Marcado, mas sem nenhum processo aberto.
     pub closed: bool,
 }
 
 /// Quem está tocando, depois os marcados (abertos ou não) e o resto, cada grupo em ordem
-/// alfabética do nome à vista.
-pub(super) fn app_rows<'a>(apps: &'a [AudioApp], marked: &'a BTreeSet<String>) -> Vec<AppRow<'a>> {
-    let open = apps.iter().map(|app| {
+/// alfabética do nome à vista. `open` são os programas abertos, com ou sem som.
+pub(super) fn app_rows<'a>(
+    apps: &'a [AudioApp],
+    open: &BTreeSet<String>,
+    marked: &'a BTreeSet<String>,
+) -> Vec<AppRow<'a>> {
+    let listed = apps.iter().map(|app| {
         let group = if app.playing {
             AppGroup::Playing
         } else if marked.contains(&app.exe) {
@@ -1055,11 +1061,11 @@ pub(super) fn app_rows<'a>(apps: &'a [AudioApp], marked: &'a BTreeSet<String>) -
         };
         AppRow { exe: &app.exe, group, closed: false }
     });
-    let closed = marked
+    let silent = marked
         .iter()
         .filter(|exe| !apps.iter().any(|app| &app.exe == *exe))
-        .map(|exe| AppRow { exe, group: AppGroup::Marked, closed: true });
-    let mut rows: Vec<_> = open.chain(closed).collect();
+        .map(|exe| AppRow { exe, group: AppGroup::Marked, closed: !open.contains(exe) });
+    let mut rows: Vec<_> = listed.chain(silent).collect();
     rows.sort_by_cached_key(|row| {
         let order = match row.group {
             AppGroup::Playing => 0,
@@ -1071,18 +1077,95 @@ pub(super) fn app_rows<'a>(apps: &'a [AudioApp], marked: &'a BTreeSet<String>) -
     rows
 }
 
+/// O que os apps marcados transmitem junto sem estar marcado: a captura de um app leva os
+/// programas que ele abriu. Devolve quem leva, já como começo da frase, e o que vai.
+fn carried_along(audio: &AudioSelection, tree: &AppTree) -> Option<(String, Vec<String>)> {
+    if audio.mode != AudioMode::Apps || audio.programs_muted {
+        return None;
+    }
+    let marked = &audio.apps;
+    // O processo auxiliar de um app marcado (Steam e Steamwebhelper) é parte dele, não outro
+    // programa, mesmo que quem abriu os dois também esteja marcado.
+    let mut known: BTreeSet<&String> = marked.iter().collect();
+    for exe in marked {
+        let name = AudioApp::display_name(exe).to_lowercase();
+        let opened = tree.carries.get(exe).into_iter().flatten();
+        // Só o nome igual no começo não basta: Obs pode abrir o Obsidian.
+        known.extend(opened.filter(|other| {
+            let other = AudioApp::display_name(other).to_lowercase();
+            other.starts_with(&name) && other.ends_with("helper")
+        }));
+    }
+    let mut openers = Vec::new();
+    let mut carried = BTreeSet::new();
+    for exe in marked {
+        let opened = tree.carries.get(exe).into_iter().flatten();
+        let mut others = opened.filter(|other| !known.contains(other)).peekable();
+        if others.peek().is_some() {
+            openers.push(AudioApp::display_name(exe));
+            carried.extend(others.map(|exe| AudioApp::display_name(exe)));
+        }
+    }
+    let who = match openers.as_slice() {
+        [] => return None,
+        [one] => format!("{one} também transmite"),
+        [one, other] => format!("{one} e {other} também transmitem"),
+        // Os nomes de quem abriu não podem tomar o lugar do que está indo junto.
+        many => format!("{} apps marcados também transmitem", many.len()),
+    };
+    Some((who, Vec::from_iter(carried)))
+}
+
+/// O aviso do que vai junto, se houver, em no máximo duas linhas. Quando os nomes não cabem,
+/// diz quantos faltam; o texto inteiro aparece ao passar o mouse e vale para leitores de tela.
+pub(super) fn carried_warning(
+    ui: &mut Ui,
+    audio: &AudioSelection,
+    tree: &AppTree,
+    font: egui::FontId,
+) {
+    let Some((who, names)) = carried_along(audio, tree) else { return };
+    let width = ui.available_width();
+    let job = |text: String| {
+        let mut job = egui::text::LayoutJob::simple(text, font.clone(), YELLOW, width);
+        job.wrap.max_rows = 2;
+        job
+    };
+    let full = format!("{who}: {}", names.join(", "));
+    let mut shown = job(full.clone());
+    if names.len() > 1 && ui.painter().layout_job(shown.clone()).elided {
+        shown = (1..names.len())
+            .rev()
+            .map(|count| {
+                let missing = names.len() - count;
+                job(format!("{who}: {} e mais {missing}", names[..count].join(", ")))
+            })
+            .find(|shorter| !ui.painter().layout_job(shorter.clone()).elided)
+            .unwrap_or_else(|| job(format!("{who}: {} programas", names.len())));
+    }
+    let shortened = shown.text != full;
+    let label = ui.add(egui::Label::new(shown).selectable(false));
+    label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &full));
+    if shortened {
+        label.on_hover_text(full);
+    }
+}
+
 /// A lista de programas, ocupando toda a altura que a seção lhe dá.
-fn app_mixer_list(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
+fn app_mixer_list(ui: &mut Ui, apps: &[AudioApp], tree: &AppTree, audio: &mut AudioSelection) {
     // O aviso reserva o pé da área; a lista fica com o resto.
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if audio.apps.is_empty() {
             ui.colored_label(YELLOW, "Nenhum app marcado para transmitir som.");
+        } else {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            carried_warning(ui, audio, tree, font);
         }
-        ui.with_layout(Layout::top_down(Align::Min), |ui| app_box(ui, apps, audio));
+        ui.with_layout(Layout::top_down(Align::Min), |ui| app_box(ui, apps, tree, audio));
     });
 }
 
-fn app_box(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
+fn app_box(ui: &mut Ui, apps: &[AudioApp], tree: &AppTree, audio: &mut AudioSelection) {
     let size = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     paint_pixel_box(ui, rect, SURFACE_SUNKEN, INK, None, None, None);
@@ -1094,7 +1177,7 @@ fn app_box(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
     let mut focused = None;
     ScrollArea::vertical().id_salt("apps").auto_shrink(false).show(&mut ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        let rows = app_rows(apps, &audio.apps);
+        let rows = app_rows(apps, &tree.open, &audio.apps);
         if rows.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(8.0);
@@ -1336,7 +1419,7 @@ fn exclusion_editor(
 }
 
 /// Por que a escolha pendente ainda não pode ser aplicada: sem separação por app, sem
-/// alvo, o mesmo app já gravado ou um app que saiu da lista.
+/// alvo, o nome comum do WebView2, o mesmo app já gravado ou um app que saiu da lista.
 fn exclusion_problem(
     audio: &AudioSelection,
     apps: &[AudioApp],
@@ -1350,6 +1433,11 @@ fn exclusion_problem(
         return Some(EXCLUSION_TARGET.to_owned());
     };
     let name = AudioApp::display_name(target);
+    if target.eq_ignore_ascii_case(WEBVIEW_HOST) {
+        return Some(format!(
+            "{name} não pode ficar de fora: vários apps usam esse mesmo processo. Escolha outro app."
+        ));
+    }
     let saved = audio.valid_exception().filter(|_| audio.mode == AudioMode::SystemExcept);
     if saved.is_some_and(|saved| saved.eq_ignore_ascii_case(target)) {
         return Some(format!("{name} já fica de fora. Escolha outro app ou cancele."));
@@ -1406,7 +1494,7 @@ fn mode_label(mode: AudioMode) -> &'static str {
 
 fn mode_help(mode: AudioMode) -> &'static str {
     match mode {
-        AudioMode::Apps => "Quem assiste ouve apenas os programas que você marcar.",
+        AudioMode::Apps => "Quem assiste ouve os programas que você marcar e os que eles abrirem.",
         AudioMode::SystemExcept => "Útil para tirar o Discord e ninguém ouvir a própria voz.",
         AudioMode::System => "Quem assiste ouve tudo o que toca no computador.",
         AudioMode::Off => "Nenhum programa é ouvido; só o microfone, se estiver marcado.",
@@ -1676,14 +1764,18 @@ mod tests {
             app("discord.exe", false),
             app("jogo.exe", true),
         ];
-        let marked = BTreeSet::from(["jogo.exe".into(), "emulador.exe".into(), "zoom.exe".into()]);
-        let rows = app_rows(&apps, &marked);
+        let marked =
+            ["jogo.exe", "emulador.exe", "zoom.exe", "chrome.exe"].map(str::to_owned).into();
+        let open = ["jogo.exe", "zoom.exe", "chrome.exe"].map(str::to_owned).into();
+        let rows = app_rows(&apps, &open, &marked);
         let rows: Vec<_> = rows.iter().map(|r| (r.exe, &r.group, r.closed)).collect();
         assert_eq!(
             rows,
             [
                 ("jogo.exe", &AppGroup::Playing, false),
                 ("spotify.exe", &AppGroup::Playing, false),
+                // Aberto, mas ainda sem som: não está fechado.
+                ("chrome.exe", &AppGroup::Marked, false),
                 ("emulador.exe", &AppGroup::Marked, true),
                 ("zoom.exe", &AppGroup::Marked, false),
                 ("discord.exe", &AppGroup::Others, false),

@@ -288,9 +288,54 @@ impl Plan {
     }
 }
 
+/// Os processos vistos do app deixado de fora, enquanto a escolha for a mesma. Quando ele
+/// fecha, um WebView2 dele pode continuar tocando para outra cópia, e só o PID do pai morto
+/// ainda diz de quem é o som.
+///
+/// Limite conhecido: não dá para saber de quem é um WebView2 que já estava sem dono antes de
+/// a live começar, e o som dele é transmitido.
+#[derive(Default)]
+struct ExcludedApp {
+    exe: Option<String>,
+    pids: HashSet<u32>,
+    /// Os WebView2 do app que já perderam o dono: continuam dele mesmo que o PID do pai
+    /// passe a outro programa.
+    webviews: Vec<Process>,
+}
+
+impl ExcludedApp {
+    /// Anota os processos abertos e devolve os WebView2 sem dono que são do app.
+    fn orphans(&mut self, selection: &AudioSelection, processes: Option<&[Process]>) -> Vec<u32> {
+        let exe = selection.valid_exception().filter(|_| selection.mode == AudioMode::SystemExcept);
+        if self.exe.as_deref() != exe {
+            *self = Self { exe: exe.map(str::to_owned), ..Default::default() };
+        }
+        // Sem a listagem, o som já fica bloqueado; o que se sabe vale para a próxima.
+        if let (Some(exe), Some(processes)) = (exe, processes) {
+            // Um PID que hoje é de outro programa não diz mais nada sobre o app.
+            for process in processes {
+                if process.exe == exe {
+                    self.pids.insert(process.pid);
+                } else {
+                    self.pids.remove(&process.pid);
+                }
+            }
+            self.webviews.retain(|webview| processes.contains(webview));
+            let ownerless = sessions::root_pids(processes, sessions::WEBVIEW_HOST);
+            for process in processes.iter().filter(|p| ownerless.contains(&p.pid)) {
+                if self.pids.contains(&process.parent) && !self.webviews.contains(process) {
+                    self.webviews.push(process.clone());
+                }
+            }
+        }
+        self.webviews.iter().map(|webview| webview.pid).collect()
+    }
+}
+
 /// Quais capturas a seleção atual pede. `processes` é `None` quando o Windows não deixou
-/// listar os programas abertos.
-pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
+/// listar os programas abertos. `orphans` são os WebView2 que o app deixado de fora largou
+/// (veja [`ExcludedApp`]): contam como mais raízes dele.
+pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>, orphans: &[u32]) -> Plan {
     let mut plan = Plan::default();
     match selection.mode {
         AudioMode::Apps => {
@@ -313,7 +358,7 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
                     .map(CaptureKind::Process),
             );
         }
-        AudioMode::SystemExcept => match except(selection.valid_exception(), processes) {
+        AudioMode::SystemExcept => match except(selection.valid_exception(), processes, orphans) {
             Ok(kind) => {
                 plan.captures.insert(kind);
             }
@@ -333,7 +378,11 @@ pub fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
 /// A captura de "tudo, menos um app". Sem app válido escolhido ou sem garantia de que ele
 /// fica de fora, o som do computador não é capturado: é melhor ficar mudo que transmitir
 /// o que deveria ficar fora.
-fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKind, String> {
+fn except(
+    exe: Option<&str>,
+    processes: Option<&[Process]>,
+    orphans: &[u32],
+) -> Result<CaptureKind, String> {
     let Some(exe) = exe else {
         return Err(EXCEPT_REQUIRED.to_owned());
     };
@@ -343,19 +392,35 @@ fn except(exe: Option<&str>, processes: Option<&[Process]>) -> Result<CaptureKin
                     possível conferir os programas abertos de novo."
             .to_owned());
     };
-    let roots = sessions::root_pids(processes, exe);
+    let mut roots = sessions::root_pids(processes, exe);
+    let copies = roots.clone();
+    roots.extend(orphans);
     // Com o app fechado não há o que excluir.
     if roots.is_empty() {
         return Ok(CaptureKind::System);
     }
     // O Windows deixa de fora uma única árvore de processos.
     sessions::covering_root(processes, &roots).map(CaptureKind::AllExcept).ok_or_else(|| {
-        format!(
-            "{} está aberto mais de uma vez, e o Windows só deixa uma cópia de fora. O som do \
-             computador não está sendo transmitido; ele volta quando só uma cópia ficar aberta: feche as \
-             outras ou reabra o app.",
-            AudioApp::display_name(exe)
-        )
+        let name = AudioApp::display_name(exe);
+        if copies.is_empty() {
+            format!(
+                "{name} fechou, mas deixou mais de um processo aberto, e o Windows só deixa um de \
+                 fora. O som do computador não está sendo transmitido; ele volta quando só um \
+                 ficar aberto: espere ou reinicie o computador."
+            )
+        } else if sessions::covering_root(processes, &copies).is_some() {
+            format!(
+                "{name} está aberto e ainda tem processo de uma cópia que fechou, e o Windows só \
+                 deixa um de fora. O som do computador não está sendo transmitido; ele volta \
+                 quando só um ficar aberto: feche o app e espere."
+            )
+        } else {
+            format!(
+                "{name} está aberto mais de uma vez, e o Windows só deixa uma cópia de fora. O \
+                 som do computador não está sendo transmitido; ele volta quando só uma cópia \
+                 ficar aberta: feche as outras ou reabra o app."
+            )
+        }
     })
 }
 
@@ -444,6 +509,7 @@ fn manage(
     let mut planned = Plan::default();
     let mut listed = Instant::now();
     let mut listing_failing = false;
+    let mut excluded = ExcludedApp::default();
     // Falhas já registradas: cada uma é tentada de novo a cada verificação.
     let mut reported = HashSet::new();
     while !stop.load(Ordering::Acquire) {
@@ -467,7 +533,8 @@ fn manage(
             } else {
                 Some(Vec::new())
             };
-            let next = plan(&current, processes.as_deref());
+            let orphans = excluded.orphans(&current, processes.as_deref());
+            let next = plan(&current, processes.as_deref(), &orphans);
             // Fora de hora, só um plano diferente justifica mexer nas capturas: o
             // dispositivo e o que falhou ao abrir esperam a próxima `RESCAN`.
             if !full && next == planned {
@@ -573,7 +640,12 @@ mod revocation_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::sessions::tests::webview_apps, *};
+
+    /// O plano sem nenhum WebView2 largado pelo app deixado de fora.
+    fn plan(selection: &AudioSelection, processes: Option<&[Process]>) -> Plan {
+        super::plan(selection, processes, &[])
+    }
 
     fn processes() -> Vec<Process> {
         let p = |pid, parent, exe: &str| Process { pid, parent, exe: exe.into() };
@@ -705,6 +777,208 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_saved_webview_exclusion_never_requests_system_audio() {
+        // Gravado por uma versão que listava todos os apps WebView2 com esse nome.
+        let apps = webview_apps();
+        let mut orphan = processes();
+        orphan.push(Process { pid: 30, parent: 77, exe: sessions::WEBVIEW_HOST.into() });
+        let closed = processes();
+        for except in [sessions::WEBVIEW_HOST, "MSEdgeWebView2.exe", " msedgewebview2.exe "] {
+            for list in [Some(apps.as_slice()), Some(&orphan), Some(&closed), None] {
+                let selection = AudioSelection {
+                    mode: AudioMode::SystemExcept,
+                    except: Some(except.to_owned()),
+                    microphone: true,
+                    ..Default::default()
+                };
+                let plan = plan(&selection, list);
+                assert_eq!(plan.captures, HashSet::from([CaptureKind::Microphone]), "{except:?}");
+                assert_eq!(plan.blocked.as_deref(), Some(EXCEPT_REQUIRED), "{except:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_webview_app_is_captured_or_left_out_by_its_own_name() {
+        let list = webview_apps();
+        let mut selection =
+            AudioSelection { apps: ["whatsapp.root.exe".to_owned()].into(), ..Default::default() };
+        let captured = |selection: &AudioSelection| plan(selection, Some(&list)).captures;
+        assert_eq!(captured(&selection), HashSet::from([CaptureKind::Process(10)]));
+        // O nome comum, marcado antes, não leva ao ar o som de nenhum dos dois.
+        selection.apps = [sessions::WEBVIEW_HOST.to_owned()].into();
+        assert!(captured(&selection).is_empty());
+        selection.mode = AudioMode::SystemExcept;
+        selection.except = Some("whatsapp.root.exe".into());
+        assert_eq!(captured(&selection), HashSet::from([CaptureKind::AllExcept(10)]));
+    }
+
+    fn excluding(exe: &str) -> AudioSelection {
+        AudioSelection {
+            mode: AudioMode::SystemExcept,
+            except: Some(exe.into()),
+            ..Default::default()
+        }
+    }
+
+    /// O que o motor faz a cada conferência, com a memória do app deixado de fora.
+    fn scan(
+        excluded: &mut ExcludedApp,
+        selection: &AudioSelection,
+        list: Option<&[Process]>,
+    ) -> Plan {
+        let orphans = excluded.orphans(selection, list);
+        super::plan(selection, list, &orphans)
+    }
+
+    fn without(list: &[Process], pids: &[u32]) -> Vec<Process> {
+        list.iter().filter(|p| !pids.contains(&p.pid)).cloned().collect()
+    }
+
+    #[test]
+    fn a_webview_left_behind_by_the_excluded_app_stays_out() {
+        let selection = excluding("whatsapp.root.exe");
+        let mut excluded = ExcludedApp::default();
+        let open = webview_apps();
+        let captured = |plan: Plan| plan.captures;
+        assert_eq!(
+            captured(scan(&mut excluded, &selection, Some(&open))),
+            HashSet::from([CaptureKind::AllExcept(10)])
+        );
+        let closed = without(&open, &[10]);
+        // Vale enquanto o WebView2 durar, não só na primeira conferência.
+        for _ in 0..3 {
+            assert_eq!(
+                captured(scan(&mut excluded, &selection, Some(&closed))),
+                HashSet::from([CaptureKind::AllExcept(11)])
+            );
+            // Uma listagem que falha não apaga o que já se sabe.
+            assert!(scan(&mut excluded, &selection, None).blocked.is_some());
+        }
+        let gone = without(&closed, &[11, 12]);
+        assert_eq!(
+            captured(scan(&mut excluded, &selection, Some(&gone))),
+            HashSet::from([CaptureKind::System])
+        );
+    }
+
+    #[test]
+    fn a_webview_left_behind_with_another_copy_open_blocks_the_computer_sound() {
+        let selection = excluding("whatsapp.root.exe");
+        let mut excluded = ExcludedApp::default();
+        let mut list = webview_apps();
+        list.push(Process { pid: 50, parent: 1, exe: "whatsapp.root.exe".into() });
+        assert!(scan(&mut excluded, &selection, Some(&list)).blocked.is_some(), "duas cópias");
+        // A cópia que abriu o WebView2 fecha, e ele segue tocando para a outra.
+        let plan = scan(&mut excluded, &selection, Some(&without(&list, &[10])));
+        assert!(plan.captures.is_empty(), "{plan:?}");
+        let reason = plan.blocked.unwrap();
+        assert!(reason.starts_with("Whatsapp está aberto e ainda tem"), "{reason}");
+        let plan = scan(&mut excluded, &selection, Some(&without(&list, &[10, 11, 12])));
+        assert_eq!(plan.captures, HashSet::from([CaptureKind::AllExcept(50)]));
+    }
+
+    #[test]
+    fn the_reason_does_not_talk_about_copies_when_only_webviews_are_left() {
+        let selection = excluding("whatsapp.root.exe");
+        let mut excluded = ExcludedApp::default();
+        let mut list = webview_apps();
+        list.push(Process { pid: 13, parent: 10, exe: sessions::WEBVIEW_HOST.into() });
+        scan(&mut excluded, &selection, Some(&list));
+        // O app fechou e deixou dois WebView2, um ao lado do outro.
+        let closed = without(&list, &[10]);
+        let plan = scan(&mut excluded, &selection, Some(&closed));
+        assert!(plan.captures.is_empty(), "{plan:?}");
+        let left = plan.blocked.unwrap();
+        assert!(left.starts_with("Whatsapp fechou, mas deixou"), "{left}");
+        // Aberto uma vez só, com os dois ainda por perto.
+        let mut again = closed.clone();
+        again.push(Process { pid: 50, parent: 1, exe: "whatsapp.root.exe".into() });
+        let one = scan(&mut excluded, &selection, Some(&again)).blocked.unwrap();
+        assert!(one.starts_with("Whatsapp está aberto e ainda tem"), "{one}");
+        // Com duas cópias de verdade, o motivo é esse.
+        again.push(Process { pid: 60, parent: 1, exe: "whatsapp.root.exe".into() });
+        let two = scan(&mut excluded, &selection, Some(&again)).blocked.unwrap();
+        assert!(two.starts_with("Whatsapp está aberto mais de uma vez"), "{two}");
+        for reason in [left, one, two] {
+            assert!(reason.contains("O som do computador não está sendo transmitido"), "{reason}");
+            assert!(reason.contains("ele volta quando"), "{reason}");
+            assert!(reason.chars().count() + 30 < 255, "{reason}");
+        }
+        // Quando só um fica, o som volta sem ele.
+        let plan = scan(&mut excluded, &selection, Some(&without(&closed, &[13])));
+        assert_eq!(plan.captures, HashSet::from([CaptureKind::AllExcept(11)]));
+    }
+
+    #[test]
+    fn a_webview_left_behind_by_another_app_does_not_change_the_exclusion() {
+        let selection = excluding("discord.exe");
+        let mut excluded = ExcludedApp::default();
+        let mut list = webview_apps();
+        list.push(Process { pid: 40, parent: 1, exe: "discord.exe".into() });
+        let whatsapp_closed = without(&list, &[10]);
+        for list in [&list, &whatsapp_closed] {
+            let plan = scan(&mut excluded, &selection, Some(list));
+            assert_eq!(plan.captures, HashSet::from([CaptureKind::AllExcept(40)]));
+        }
+        let both_closed = without(&whatsapp_closed, &[40]);
+        let plan = scan(&mut excluded, &selection, Some(&both_closed));
+        assert_eq!(plan.captures, HashSet::from([CaptureKind::System]));
+    }
+
+    #[test]
+    fn a_remembered_pid_now_used_by_another_program_does_not_count() {
+        let selection = excluding("whatsapp.root.exe");
+        let mut excluded = ExcludedApp::default();
+        let app = Process { pid: 10, parent: 1, exe: "whatsapp.root.exe".into() };
+        scan(&mut excluded, &selection, Some(&[app]));
+        let mut list = vec![
+            Process { pid: 10, parent: 1, exe: "raycast.exe".into() },
+            Process { pid: 11, parent: 10, exe: sessions::WEBVIEW_HOST.into() },
+        ];
+        let system = HashSet::from([CaptureKind::System]);
+        assert_eq!(scan(&mut excluded, &selection, Some(&list)).captures, system);
+        // Nem depois que esse outro programa fecha.
+        list.remove(0);
+        assert_eq!(scan(&mut excluded, &selection, Some(&list)).captures, system);
+    }
+
+    #[test]
+    fn a_webview_already_left_behind_stays_out_when_the_parent_pid_is_reused() {
+        let selection = excluding("whatsapp.root.exe");
+        let mut excluded = ExcludedApp::default();
+        let open = webview_apps();
+        let mut list = without(&open, &[10]);
+        scan(&mut excluded, &selection, Some(&open));
+        scan(&mut excluded, &selection, Some(&list));
+        list.push(Process { pid: 10, parent: 1, exe: "editor.exe".into() });
+        let plan = scan(&mut excluded, &selection, Some(&list));
+        assert_eq!(plan.captures, HashSet::from([CaptureKind::AllExcept(11)]));
+    }
+
+    #[test]
+    fn changing_the_exclusion_or_the_mode_forgets_the_old_app() {
+        let selection = excluding("whatsapp.root.exe");
+        let system = AudioSelection { mode: AudioMode::System, ..selection.clone() };
+        let open = webview_apps();
+        let closed = without(&open, &[10]);
+        for other in [excluding("discord.exe"), system] {
+            let mut excluded = ExcludedApp::default();
+            scan(&mut excluded, &selection, Some(&open));
+            let plan = scan(&mut excluded, &other, Some(&closed));
+            assert_eq!(plan.captures, HashSet::from([CaptureKind::System]));
+            let plan = scan(&mut excluded, &selection, Some(&closed));
+            assert_eq!(plan.captures, HashSet::from([CaptureKind::System]), "lembrou");
+        }
+        // Volumes e mudo não são outra escolha.
+        let mut excluded = ExcludedApp::default();
+        scan(&mut excluded, &selection, Some(&open));
+        let louder = AudioSelection { volume: 200, programs_muted: true, ..selection };
+        let plan = scan(&mut excluded, &louder, Some(&closed));
+        assert_eq!(plan.captures, HashSet::from([CaptureKind::AllExcept(11)]));
     }
 
     #[test]

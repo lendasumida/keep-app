@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::hotkey::Hotkey;
+use crate::{audio::sessions::WEBVIEW_HOST, hotkey::Hotkey};
 
 /// Endereço do Worker, fixado na hora do build (`KEEP_SERVER_URL`).
 pub const BUILD_SERVER_URL: Option<&str> = option_env!("KEEP_SERVER_URL");
@@ -175,8 +175,13 @@ pub const EXCEPT_REQUIRED: &str = "Escolha qual app fica de fora. O som do compu
 
 impl AudioSelection {
     /// O app a deixar de fora, quando há um nome de verdade: ausente ou em branco não vale.
+    /// O nome comum do WebView2, gravado por versões anteriores, também não: ele não diz qual
+    /// app deve ficar de fora, e tratá-lo como um app fechado transmitiria tudo.
     pub fn valid_exception(&self) -> Option<&str> {
-        self.except.as_deref().filter(|s| !s.trim().is_empty())
+        self.except.as_deref().filter(|s| {
+            let name = s.trim();
+            !name.is_empty() && !name.eq_ignore_ascii_case(WEBVIEW_HOST)
+        })
     }
 }
 
@@ -378,6 +383,12 @@ impl Config {
             self.max_bitrate_kbps = limit;
         }
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, MAX_BITRATE_KBPS);
+        // Os processos são comparados em minúsculas: escrito de outro jeito à mão, um app
+        // aberto pareceria fechado, e "tudo, menos um app" transmitiria o som dele.
+        let executable = |name: String| name.trim().to_lowercase();
+        self.audio.except = self.audio.except.take().map(executable);
+        self.audio.apps =
+            std::mem::take(&mut self.audio.apps).into_iter().map(executable).collect();
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
         self.audio.microphone_volume = self.audio.microphone_volume.min(MAX_VOLUME);
         self.ui_scale =
@@ -804,6 +815,18 @@ mod tests {
         let mut loud: Config = toml::from_str("[audio]\nvolume = 999").unwrap();
         loud.sanitize();
         assert_eq!(loud.audio.volume, MAX_VOLUME);
+    }
+
+    #[test]
+    fn app_names_typed_by_hand_match_the_running_programs() {
+        let mut config: Config = toml::from_str(
+            "[audio]\nmode = \"system_except\"\nexcept = \" WhatsApp.Root.exe \"\n\
+             apps = [\"Chrome.exe\", \" chrome.exe\", \"jogo.exe\"]",
+        )
+        .unwrap();
+        config.sanitize();
+        assert_eq!(config.audio.except.as_deref(), Some("whatsapp.root.exe"));
+        assert_eq!(Vec::from_iter(&config.audio.apps), ["chrome.exe", "jogo.exe"]);
     }
 
     #[test]
