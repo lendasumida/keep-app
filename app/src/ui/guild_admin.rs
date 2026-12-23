@@ -921,9 +921,26 @@ fn confirm_twice(ui: &Ui, admin: &mut GuildAdmin, op: Op) -> bool {
     }
 }
 
-/// Se um acionamento neste quadro confirma o que foi armado em `asked`.
+/// Se um acionamento neste quadro confirma o que foi armado em `asked`: passou
+/// `CONFIRM_AFTER` e não é a repetição de uma tecla que segue apertada. O egui entrega cada
+/// repetição de Enter ou Espaço como um clique no botão com foco, e marca `repeat` quando a
+/// tecla não foi solta desde o aperto anterior. Sem isso, o mesmo gesto que armou confirmaria
+/// sozinho.
 pub(super) fn confirmed(ui: &Ui, asked: f64) -> bool {
-    ui.input(|input| input.time - asked >= CONFIRM_AFTER)
+    ui.input(|input| {
+        let repeating = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter | egui::Key::Space,
+                    pressed: true,
+                    repeat: true,
+                    ..
+                }
+            )
+        });
+        !repeating && input.time - asked >= CONFIRM_AFTER
+    })
 }
 
 fn message(ui: &mut Ui, admin: &GuildAdmin, part: Part) {

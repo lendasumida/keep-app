@@ -19,7 +19,7 @@ use super::{
     Event, KeepApp, Screen, Stream, TASK_FAILED,
     assets::{PixelAssets, PixelIcon},
     capitalize,
-    guild_admin::CONFIRM_AFTER,
+    guild_admin::confirmed,
     widgets::{
         INK, SURFACE_ELEVATED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
         fold_row, pixel_button, pixel_icon_button, pixel_text,
@@ -327,7 +327,7 @@ impl KeepApp {
             let now = ui.input(|input| input.time);
             match &self.owner.confirm {
                 Some((armed, what, asked)) if *armed == id && *what == decision => {
-                    if now - asked < CONFIRM_AFTER {
+                    if !confirmed(ui, *asked) {
                         return;
                     }
                 }

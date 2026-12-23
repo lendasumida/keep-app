@@ -5611,6 +5611,64 @@ mod controls {
         assert!(started().is_empty());
     }
 
+    fn key_event(key: Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Segura a tecla: o sistema repete o aperto a cada quadro, sem soltar.
+    fn hold(app: &mut KeepApp, key: Key, seconds: f32) {
+        for _ in 0..(seconds * 60.0).ceil() as u32 {
+            draw(app, vec![key_event(key, true)]);
+        }
+    }
+
+    fn release(app: &mut KeepApp, key: Key) {
+        draw(app, vec![key_event(key, false)]);
+    }
+
+    #[test]
+    fn a_held_key_does_not_confirm_the_removal() {
+        for key in [Key::Enter, Key::Space] {
+            let mut app = options_of(mine(TurnSource::None));
+            focus(&mut app, REMOVE);
+            hold(&mut app, key, 2.0);
+            assert_eq!(running(&app), None, "{key:?} segura");
+            assert!(started().is_empty());
+            // Soltar e apertar de novo confirma.
+            release(&mut app, key);
+            press(&mut app, key, Modifiers::NONE);
+            assert_eq!(running(&app), Some(Op::Remove), "{key:?} solta e apertada");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_gesture_still_confirms() {
+        let mut app = options_of(mine(TurnSource::None));
+        focus(&mut app, REMOVE);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(running(&app), None);
+        wait(&mut app, 1.0);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(running(&app), Some(Op::Remove));
+    }
+
+    #[test]
+    fn a_held_key_does_not_confirm_a_disconnect() {
+        let mut app = options_of(mine(TurnSource::Own));
+        focus(&mut app, "Desconectar");
+        hold(&mut app, Key::Enter, 2.0);
+        assert_eq!(running(&app), None);
+        release(&mut app, Key::Enter);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(running(&app), Some(Op::Disconnect));
+    }
+
     #[test]
     fn leaving_the_server_screen_disarms_the_disconnect() {
         let mut app = options_of(mine(TurnSource::Own));
@@ -6166,6 +6224,23 @@ mod controls {
             click_at(&mut app, confirm);
             assert_eq!(deciding(&app), Some(("5", decision)));
             assert_eq!(started(), ["owner-decide"]);
+        }
+    }
+
+    #[test]
+    fn a_held_key_does_not_confirm_a_block_or_a_rejection() {
+        for (label, guild) in [
+            (BLOCK, seen_as("5", "Servidor E", KeepState::Approved)),
+            (REJECT, asked_by_someone("5", "Servidor E")),
+        ] {
+            let mut app = owner_area(vec![guild]);
+            focus(&mut app, label);
+            hold(&mut app, Key::Enter, 2.0);
+            assert_eq!(deciding(&app), None, "{label}");
+            assert!(started().is_empty());
+            release(&mut app, Key::Enter);
+            press(&mut app, Key::Enter, Modifiers::NONE);
+            assert!(deciding(&app).is_some(), "{label} solta e apertada");
         }
     }
 
