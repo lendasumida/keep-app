@@ -1503,6 +1503,9 @@ impl KeepApp {
                         Err(error) => {
                             log::error!("a transmissão não iniciou: {error:#}");
                             self.stream = Stream::Idle;
+                            // A última escolha feita durante a preparação vale: sem sessão,
+                            // ninguém mais a confirmaria.
+                            self.keep_pending_choice();
                             // A janela escolhida durante a preparação pode ter sido fechada.
                             self.refresh_sources();
                             // Antes de sair da conta, que pode interromper o resto.

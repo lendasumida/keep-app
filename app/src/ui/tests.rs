@@ -5022,6 +5022,40 @@ mod controls {
     }
 
     #[test]
+    fn a_source_chosen_while_starting_survives_a_failed_start() {
+        open_windows(vec![window(2, "Jogo")]);
+        let mut app = starting();
+        assert!(matches!(app.config.source, None | Some(SavedSource::Monitor { .. })));
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Jogo");
+        assert!(!app.source_choices.is_empty());
+        session_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        receive(&mut app);
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(app.source, Some(SourceId::Window(2)));
+        assert_eq!(
+            app.config.source,
+            Some(SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() })
+        );
+        assert!(app.source_choices.is_empty());
+    }
+
+    #[test]
+    fn a_window_chosen_while_starting_that_closed_is_reported_not_swapped_for_the_monitor() {
+        open_windows(vec![window(2, "Jogo")]);
+        let mut app = starting();
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Jogo");
+        open_windows(Vec::new());
+        session_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        receive(&mut app);
+        let saved = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
+        assert_eq!(app.config.source, Some(saved.clone()));
+        assert_eq!(app.missing_source(), Some(&saved), "o aviso de fonte ausente aparece");
+        assert!(app.source_choices.is_empty());
+    }
+
+    #[test]
     fn closing_while_starting_discards_the_failure() {
         let mut app = starting();
         let tray = add_tray(&mut app);

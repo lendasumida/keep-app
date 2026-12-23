@@ -219,6 +219,17 @@ impl KeepApp {
         Some(source)
     }
 
+    /// Sem sessão para confirmar as escolhas feitas durante a preparação, a última passa a
+    /// valer. Se a janela já fechou, fica o aviso de fonte ausente, não o monitor em silêncio.
+    pub(super) fn keep_pending_choice(&mut self) {
+        let Some((chosen, saved)) = self.source_choices.pop() else { return };
+        self.source_choices.clear();
+        let listed =
+            self.monitors.iter().chain(&self.windows).any(|now| now.matches_capture(&chosen));
+        self.pinned = listed.then_some(chosen.id);
+        self.config.source = Some(saved);
+    }
+
     pub(super) fn refresh_sources(&mut self) {
         self.monitors = (self.system.monitors)();
         // O Windows não lista janelas escondidas. A escolhida continua na lista enquanto
