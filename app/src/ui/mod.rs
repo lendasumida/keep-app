@@ -1528,8 +1528,9 @@ impl KeepApp {
                             self.announced_live = false;
                             self.audience_growth = 0;
                             if vps {
+                                // O aviso sai quando ela conecta: um "conectando" ficaria na
+                                // tela com a live já no ar.
                                 self.vps_room_password.clear();
-                                self.notify_stream("Conectando à VPS. O link foi copiado.");
                             } else {
                                 self.notify_stream("Transmissão iniciada. O link foi copiado.");
                             }
@@ -1616,6 +1617,9 @@ impl KeepApp {
             Some(Phase::Live | Phase::Reconnecting) if opened => {
                 self.announced_live = true;
                 self.play(Sound::Opened);
+                if matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some()) {
+                    self.notify_stream("Transmissão pela VPS iniciada. O link foi copiado.");
+                }
                 self.announce_vps();
             }
             _ => {}
