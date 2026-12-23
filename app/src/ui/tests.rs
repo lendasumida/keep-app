@@ -397,6 +397,23 @@ fn a_window_whose_title_changes_still_starts_from_the_button() {
 }
 
 #[test]
+fn a_saved_window_whose_title_changes_still_starts_from_the_button() {
+    let mut app = app_without_tasks();
+    app.windows = vec![window(2, "Jogo")];
+    app.source = Some(SourceId::Window(2));
+    app.remember_source();
+    assert!(app.config.source.is_some());
+    app.shown_source = app.selected_source().cloned();
+    open_windows(vec![window(2, "Jogo - 60 FPS")]);
+    assert_eq!(app.check_start_source(false), Ok(()));
+    assert_eq!(app.source, Some(SourceId::Window(2)));
+    // O atalho, com a fonte salva, também segue na mesma janela.
+    open_windows(vec![window(2, "Jogo - 61 FPS")]);
+    assert_eq!(app.check_start_source(true), Ok(()));
+    assert_eq!(app.source, Some(SourceId::Window(2)));
+}
+
+#[test]
 fn a_window_closed_and_reopened_with_the_same_title_is_not_the_chosen_one() {
     let mut app = app_without_tasks();
     app.windows = vec![window(2, "Jogo")];
@@ -4602,6 +4619,26 @@ mod controls {
                 title: "Outra janela".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn a_window_chosen_while_preparing_stays_chosen_after_its_title_changes() {
+        let mut app = live_on_temporary_monitor();
+        click(&mut app, "Monitor 1");
+        click(&mut app, "Outra janela");
+        assert_eq!(app.source, Some(SourceId::Window(3)));
+        // Antes de a captura confirmar, a lista é lida de novo e o título já é outro.
+        open_windows(vec![window(3, "Outra janela - 61 FPS")]);
+        app.refresh_sources();
+        let Stream::Live(session) = &app.stream else { panic!("a transmissão devia estar no ar") };
+        session.finish_inert_switch(true);
+        let context = app.mailbox.context.clone();
+        app.receive(&context);
+        assert_eq!(app.pinned, Some(SourceId::Window(3)));
+        // Ao encerrar, a seleção continua na janela e não cai no monitor.
+        app.stream = Stream::Idle;
+        app.refresh_sources();
+        assert_eq!(app.source, Some(SourceId::Window(3)));
     }
 
     #[test]

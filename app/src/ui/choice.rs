@@ -277,11 +277,11 @@ impl KeepApp {
         if let Some(index) = self.source_choices.iter().position(|(source, _)| {
             source.id == active && expected.as_ref().is_none_or(|s| s == source)
         }) {
-            let (_, saved) = self.source_choices.remove(index);
-            // Se a lista mudou, salva o que foi escolhido, mas não prende um handle antigo.
-            self.pinned = (sources::describe(active, &self.monitors, &self.windows).as_ref()
-                == Some(&saved))
-            .then_some(active);
+            let (chosen, saved) = self.source_choices.remove(index);
+            // Se a lista mudou, salva o que foi escolhido, mas só prende o handle que ainda
+            // é a mesma tela ou janela (o título pode ter mudado).
+            let mut listed = self.monitors.iter().chain(&self.windows);
+            self.pinned = listed.any(|now| now.matches_capture(&chosen)).then_some(active);
             self.config.source = Some(saved);
         }
         // Cada recusa vale uma vez, para não desfazer uma escolha mais recente.

@@ -98,7 +98,10 @@ impl Source {
         self.id == source.id
             && match self.id {
                 SourceId::Monitor(_) => self.monitor_device == source.monitor_device,
-                SourceId::Window(_) => self.app == source.app && self.owner == source.owner,
+                SourceId::Window(_) => {
+                    // Sem dono conhecido não há como provar que é a mesma janela.
+                    self.owner.is_some() && self.app == source.app && self.owner == source.owner
+                }
                 SourceId::TestPattern => true,
                 #[cfg(test)]
                 SourceId::FhdPattern => true,
@@ -351,6 +354,10 @@ mod tests {
         assert!(!old.matches_capture(&Source { owner: Some((10, 12)), ..old.clone() })); // outra thread
         assert!(!old.matches_capture(&Source { app: "editor.exe".into(), ..old.clone() }));
         assert!(!old.matches_capture(&Source { id: SourceId::Window(3), ..old.clone() })); // reaberta
+        // Sem dono conhecido, a janela não prova que é a mesma, nem com ela mesma.
+        let unowned = Source { owner: None, ..old.clone() };
+        assert!(!unowned.matches_capture(&unowned.clone()));
+        assert!(!old.matches_capture(&unowned));
         let monitor = Source {
             id: SourceId::Monitor(1),
             title: "Monitor 1".into(),
