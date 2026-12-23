@@ -2235,6 +2235,10 @@ mod controls {
         // Para quem não é a Steam, ele é outro programa.
         mark(&mut app, &["launcher.exe"]);
         assert!(shows(&mut app, "Launcher também transmite: Steamwebhelper"));
+        // Um programa cujo nome só começa igual é outro programa.
+        carry(&mut app, "obs.exe", &["obsidian.exe"]);
+        mark(&mut app, &["obs.exe"]);
+        assert!(shows(&mut app, "Obs também transmite: Obsidian"));
         // O nome igual ao de um marcado não basta: precisa ter sido aberto por ele.
         carry(&mut app, "steam.exe", &[]);
         mark(&mut app, &["steam.exe", "launcher.exe"]);

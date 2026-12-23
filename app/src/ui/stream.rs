@@ -1090,9 +1090,11 @@ fn carried_along(audio: &AudioSelection, tree: &AppTree) -> Option<(String, Vec<
     for exe in marked {
         let name = AudioApp::display_name(exe).to_lowercase();
         let opened = tree.carries.get(exe).into_iter().flatten();
-        known.extend(
-            opened.filter(|other| AudioApp::display_name(other).to_lowercase().starts_with(&name)),
-        );
+        // Só o nome igual no começo não basta: Obs pode abrir o Obsidian.
+        known.extend(opened.filter(|other| {
+            let other = AudioApp::display_name(other).to_lowercase();
+            other.starts_with(&name) && other.ends_with("helper")
+        }));
     }
     let mut openers = Vec::new();
     let mut carried = BTreeSet::new();
