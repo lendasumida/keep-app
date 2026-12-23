@@ -252,7 +252,7 @@ pub fn apps_from(sessions: &[(u32, bool)], processes: &[Process], own: u32) -> V
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn p(pid: u32, parent: u32, exe: &str) -> Process {
@@ -322,7 +322,7 @@ mod tests {
     }
 
     /// WhatsApp e Epic abertos, cada um com o próprio WebView2.
-    fn webview_apps() -> Vec<Process> {
+    pub fn webview_apps() -> Vec<Process> {
         vec![
             p(10, 1, "whatsapp.root.exe"),
             p(11, 10, WEBVIEW_HOST),

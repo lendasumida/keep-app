@@ -383,6 +383,12 @@ impl Config {
             self.max_bitrate_kbps = limit;
         }
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, MAX_BITRATE_KBPS);
+        // Os processos são comparados em minúsculas: escrito de outro jeito à mão, um app
+        // aberto pareceria fechado, e "tudo, menos um app" transmitiria o som dele.
+        let executable = |name: String| name.trim().to_lowercase();
+        self.audio.except = self.audio.except.take().map(executable);
+        self.audio.apps =
+            std::mem::take(&mut self.audio.apps).into_iter().map(executable).collect();
         self.audio.volume = self.audio.volume.min(MAX_VOLUME);
         self.audio.microphone_volume = self.audio.microphone_volume.min(MAX_VOLUME);
         self.ui_scale =
@@ -809,6 +815,18 @@ mod tests {
         let mut loud: Config = toml::from_str("[audio]\nvolume = 999").unwrap();
         loud.sanitize();
         assert_eq!(loud.audio.volume, MAX_VOLUME);
+    }
+
+    #[test]
+    fn app_names_typed_by_hand_match_the_running_programs() {
+        let mut config: Config = toml::from_str(
+            "[audio]\nmode = \"system_except\"\nexcept = \" WhatsApp.Root.exe \"\n\
+             apps = [\"Chrome.exe\", \" chrome.exe\", \"jogo.exe\"]",
+        )
+        .unwrap();
+        config.sanitize();
+        assert_eq!(config.audio.except.as_deref(), Some("whatsapp.root.exe"));
+        assert_eq!(Vec::from_iter(&config.audio.apps), ["chrome.exe", "jogo.exe"]);
     }
 
     #[test]
