@@ -552,6 +552,7 @@ fn a_capture_item_for_a_reused_window_handle_is_discarded() {
         title: "Janela escolhida".to_owned(),
         app: "jogo.exe".to_owned(),
         monitor_device: None,
+        owner: Some((1, 1)),
     };
     let same_window = std::cell::Cell::new(true);
     let opening = verified_item(
@@ -563,6 +564,25 @@ fn a_capture_item_for_a_reused_window_handle_is_discarded() {
         },
     );
     assert!(opening.is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn a_recovered_window_with_a_new_title_is_still_the_expected_one() {
+    let expected = Source {
+        id: SourceId::Window(42),
+        title: "Jogo".to_owned(),
+        app: "jogo.exe".to_owned(),
+        monitor_device: None,
+        owner: Some((1, 1)),
+    };
+    let listed = [Source { title: "Jogo - fase 2".to_owned(), ..expected.clone() }];
+    let reopened = verified_item(
+        Some(&expected),
+        |expected| listed.iter().any(|source| expected.matches_capture(source)),
+        || Ok(()),
+    );
+    assert!(reopened.is_ok(), "{reopened:?}");
 }
 
 /// Barras coloridas com um marcador em movimento.

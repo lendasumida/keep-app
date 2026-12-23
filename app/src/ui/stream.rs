@@ -1589,6 +1589,7 @@ mod tests {
             title: long.to_owned(),
             app: "spotify.exe".into(),
             monitor_device: None,
+            owner: Some((1, 1)),
         };
         app.source = Some(window.id);
         app.windows = vec![window];

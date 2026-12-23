@@ -164,8 +164,13 @@ impl KeepApp {
         if !from_window && let Some(saved) = missing {
             return Err(missing_text(saved));
         }
-        if (from_window || self.config.source.is_none()) && self.selected_source() != shown.as_ref()
-        {
+        // O título muda sozinho (FPS, aba): só uma janela ou tela diferente é "a fonte mudou".
+        let same = match (self.selected_source(), shown.as_ref()) {
+            (Some(now), Some(shown)) => now.matches_capture(shown),
+            (None, None) => true,
+            _ => false,
+        };
+        if (from_window || self.config.source.is_none()) && !same {
             return Err(missing.map_or_else(
                 || "A fonte mudou. Confira a tela ou janela escolhida antes de iniciar.".to_owned(),
                 missing_text,

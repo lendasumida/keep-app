@@ -9,7 +9,7 @@ use super::{
     VOLUME_SETTLE, config_to_write, finish_login, fit_window, hotkey_needs_request, idle_source,
     logical_size, merge_windows, missing_text, newly_shown, save_changes, screen_notice,
     start_warning,
-    test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started},
+    test_support::{app_with_recorded_tasks, app_without_tasks, open_windows, started, window},
     window_label, window_size_to_keep,
 };
 use eframe::egui;
@@ -245,6 +245,7 @@ fn a_closed_window_gives_way_to_the_whole_first_monitor() {
         title: title.to_owned(),
         app: app.to_owned(),
         monitor_device: None,
+        owner: None,
     };
     let monitors = [source(SourceId::Monitor(1), "Monitor 1", "")];
     let first = Some(SourceId::Monitor(1));
@@ -285,6 +286,7 @@ fn nothing_unrelated_inherits_the_selection() {
         title: "Outra".to_owned(),
         app: app.to_owned(),
         monitor_device: None,
+        owner: None,
     };
     let monitors = [source(SourceId::Monitor(1), "")];
     // O monitor que sobrou não vale pelo segundo, que sumiu.
@@ -306,6 +308,7 @@ fn the_shortcut_knows_when_the_monitor_is_only_standing_in() {
         title: title.to_owned(),
         app: app.to_owned(),
         monitor_device: None,
+        owner: None,
     };
     let mut app = app_without_tasks();
     let saved = SavedSource::Window { app: "jogo.exe".to_owned(), title: "Jogo".to_owned() };
@@ -337,6 +340,7 @@ fn a_selected_window_that_closed_is_noticed() {
         title: "Jogo".to_owned(),
         app: "jogo.exe".to_owned(),
         monitor_device: None,
+        owner: None,
     }];
     app.source = Some(SourceId::Window(2));
     open_windows(app.windows.clone());
@@ -355,6 +359,7 @@ fn the_chosen_window_stays_when_another_takes_its_title() {
         title: title.to_owned(),
         app: "navegador.exe".to_owned(),
         monitor_device: None,
+        owner: None,
     };
     let mut app = app_without_tasks();
     app.config.source =
@@ -373,6 +378,43 @@ fn the_chosen_window_stays_when_another_takes_its_title() {
     app.windows = vec![window(2, "Vídeo"), window(3, "Extrato")];
     app.select_source();
     assert_eq!(app.source, Some(SourceId::Window(3)));
+}
+
+#[test]
+fn a_window_whose_title_changes_still_starts_from_the_button() {
+    let mut app = app_without_tasks();
+    app.windows = vec![window(2, "Jogo")];
+    app.source = Some(SourceId::Window(2));
+    app.config.source = None;
+    app.shown_source = app.selected_source().cloned();
+    // O título muda sozinho (FPS, aba) entre a lista mostrada e o clique.
+    open_windows(vec![window(2, "Jogo - 60 FPS")]);
+    assert_eq!(app.check_start_source(true), Ok(()));
+    assert_eq!(app.source, Some(SourceId::Window(2)));
+    open_windows(vec![window(2, "Jogo - 61 FPS")]);
+    assert_eq!(app.check_start_source(false), Ok(()));
+    assert_eq!(app.source, Some(SourceId::Window(2)));
+}
+
+#[test]
+fn a_window_closed_and_reopened_with_the_same_title_is_not_the_chosen_one() {
+    let mut app = app_without_tasks();
+    app.windows = vec![window(2, "Jogo")];
+    app.source = Some(SourceId::Window(2));
+    app.config.source = None;
+    app.shown_source = app.selected_source().cloned();
+    // Outro id com o mesmo título.
+    open_windows(vec![window(3, "Jogo")]);
+    assert!(app.check_start_source(true).is_err());
+    assert_ne!(app.source, Some(SourceId::Window(3)));
+    // O mesmo id, reaproveitado por outro processo.
+    let mut app = app_without_tasks();
+    app.windows = vec![window(2, "Jogo")];
+    app.source = Some(SourceId::Window(2));
+    app.config.source = None;
+    app.shown_source = app.selected_source().cloned();
+    open_windows(vec![Source { owner: Some((7, 7)), ..window(2, "Jogo") }]);
+    assert!(app.check_start_source(true).is_err());
 }
 
 #[test]
@@ -440,6 +482,7 @@ fn a_window_to_keep_stays_in_the_list() {
         title: format!("janela {id}"),
         app: String::new(),
         monitor_device: None,
+        owner: None,
     };
     let ids = |list: Vec<Source>| list.into_iter().map(|s| s.id).collect::<Vec<_>>();
     let before = [window(1), window(2), window(3)];
