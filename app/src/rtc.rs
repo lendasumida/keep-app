@@ -537,6 +537,8 @@ struct PeerVideo {
     full_in_window: bool,
 
     main_trial_until: Option<Instant>,
+    /// Início da permanência atual no principal; uma troca ou pausa a recomeça.
+    main_since: Option<Instant>,
     spare_trial: bool,
     write_failed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
@@ -880,6 +882,7 @@ impl PeerVideo {
             full_in_window: false,
 
             main_trial_until: None,
+            main_since: None,
             spare_trial: false,
             write_failed: Arc::default(),
             epoch: Arc::default(),
@@ -1045,6 +1048,7 @@ impl PeerVideo {
         // Garante uma janela limitada mesmo que o primeiro IDR não chegue ao socket.
         self.main_trial_until =
             (profile == VideoProfile::Main).then_some(now + Duration::from_secs(5));
+        self.main_since = (profile == VideoProfile::Main).then_some(now);
         self.queued_promotion = None;
     }
 
@@ -2573,6 +2577,12 @@ impl Host {
             let backoff = reports.backoff.take().and_then(|(rate, at)| {
                 (estimate.is_some() && (v.profile == Main || offer(at) > 0)).then_some(rate)
             });
+            let main_for = if active == Some(Main) {
+                now.saturating_duration_since(*v.main_since.get_or_insert(now))
+            } else {
+                Duration::ZERO
+            };
+            v.evidence.main_held(main_for);
             let suspect = v.evidence.suspect();
             if suspect {
                 v.negative_until = Some(now + Duration::from_secs(30));
@@ -2595,7 +2605,7 @@ impl Host {
                         v.evidence.describe_failure(now),
                         reports.estimate_kbps.map_or("?".into(), |kbps| kbps.to_string()),
                     );
-                    v.evidence.defer_trial(now);
+                    v.evidence.main_failed(now, main_for);
                 }
                 v.prefer_light = true;
                 if !v.can_request(Light) && active.is_some() {
@@ -2916,6 +2926,7 @@ impl Host {
                     if v.paused {
                         *peer.reports.lock().unwrap_or_else(|e| e.into_inner()) =
                             Reports::default();
+                        v.main_since = (target == Main).then_some(now);
                     }
                     v.resume_video(target);
                     v.pending_relay = !c.direct;

@@ -28,6 +28,12 @@ pub(crate) const BAD_SPAN: std::time::Duration = std::time::Duration::from_secs(
 /// quem assiste do mesmo jeito.
 pub(crate) const ANY_BAD_WINDOWS: usize = 6;
 
+/// Espera para voltar ao principal. Dobra a cada queda seguida, até o máximo.
+const TRIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_TRIAL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Tempo no principal que prova o enlace e zera a contagem de quedas.
+const PROVEN_MAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Janela de RTCP com perda que o reenvio não esconde.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LossWindow {
@@ -70,6 +76,8 @@ pub(crate) struct ProfileHealth {
     high_loss: u8,
     healthy: u8,
     next_trial: Option<std::time::Instant>,
+    /// Quedas seguidas do principal pela rede de quem assiste. Dura a geração inteira.
+    failures: u8,
     last_estimate: Option<std::time::Instant>,
     last_loss: Option<(std::time::Instant, f32)>,
     light_estimate: Option<u32>,
@@ -205,15 +213,39 @@ impl ProfileHealth {
     }
 
     pub(crate) fn without_samples(&self) -> Self {
-        Self { next_trial: self.next_trial, ..Self::default() }
+        Self { next_trial: self.next_trial, failures: self.failures, ..Self::default() }
     }
 
+    /// Espera mínima, sem contar como queda. Nunca encurta a que já está correndo.
     pub(crate) fn defer_trial(&mut self, now: std::time::Instant) {
-        self.next_trial = Some(now + std::time::Duration::from_secs(30));
+        self.wait_trial(now + TRIAL_WAIT);
+    }
+
+    fn wait_trial(&mut self, until: std::time::Instant) {
+        self.next_trial = Some(self.next_trial.map_or(until, |at| at.max(until)));
+    }
+
+    /// Está no principal há `main_for`: depois de um minuto, as quedas antigas não contam.
+    pub(crate) fn main_held(&mut self, main_for: std::time::Duration) {
+        if main_for >= PROVEN_MAIN {
+            self.failures = 0;
+        }
+    }
+
+    /// O principal caiu pela rede de quem assiste, depois de `main_for` nele.
+    pub(crate) fn trial_failed(&mut self, now: std::time::Instant, main_for: std::time::Duration) {
+        self.main_held(main_for);
+        // Com a espera ainda correndo não houve uma nova tentativa: o leve não chegou
+        // a tempo, ou não havia leve, e o principal seguiu no ar.
+        if self.next_trial.is_some_and(|at| now < at) {
+            return self.defer_trial(now);
+        }
+        self.wait_trial(now + (TRIAL_WAIT * (1 << self.failures.min(4))).min(MAX_TRIAL_WAIT));
+        self.failures = self.failures.saturating_add(1);
     }
 
     pub(crate) fn reset(&mut self, now: std::time::Instant) {
-        *self = Self::default();
+        *self = self.without_samples();
         self.defer_trial(now);
     }
 }
@@ -629,6 +661,67 @@ mod tests {
             ),
             Some(VideoProfile::Main)
         );
+    }
+
+    /// Segundos até a próxima tentativa, com relatórios bons desde `from`.
+    fn trial_after(health: &mut ProfileHealth, from: std::time::Instant) -> u64 {
+        (1..)
+            .find(|&second| {
+                let at = from + std::time::Duration::from_secs(second);
+                let report = health.report(VideoProfile::Light, Some(1_500), Some(0.0), 10_000, at);
+                report == Some(VideoProfile::Main)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn repeated_main_failures_wait_longer_up_to_five_minutes() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let mut now = Instant::now();
+        // (segundos no principal antes da queda, espera)
+        for (main, wait) in [
+            (4, 30),
+            (4, 60),
+            (4, 120),
+            (59, 240),
+            (4, 300),
+            (4, 300),
+            // Um minuto no principal prova o enlace, e a contagem recomeça.
+            (90, 30),
+            (4, 60),
+            (60, 30),
+        ] {
+            now += Duration::from_secs(main);
+            health.trial_failed(now, Duration::from_secs(main));
+            health = health.without_samples();
+            assert_eq!(trial_after(&mut health, now), wait, "{main} s no principal");
+            now += Duration::from_secs(wait);
+            // A promoção apaga as amostras, nunca a contagem.
+            health = health.without_samples();
+        }
+    }
+
+    #[test]
+    fn a_cancelled_promotion_waits_thirty_seconds_without_forgetting_the_failures() {
+        use std::time::{Duration, Instant};
+        let mut health = ProfileHealth::default();
+        let at = |second, start: Instant| start + Duration::from_secs(second);
+        let start = Instant::now();
+        let brief = Duration::from_secs(4);
+        health.trial_failed(start, brief);
+        health.trial_failed(at(30, start), brief);
+        // O leve também falhou: a espera de 60 s em curso não encurta.
+        health.reset(at(40, start));
+        assert_eq!(trial_after(&mut health, at(40, start)), 50);
+        // O planejador cancelou a promoção: 30 s, sem contar como queda.
+        health.reset(at(90, start));
+        assert_eq!(trial_after(&mut health, at(90, start)), 30);
+        health.trial_failed(at(124, start), brief);
+        // Sem uma volta de verdade, repetir a falha não aumenta a espera.
+        health.trial_failed(at(133, start), brief);
+        health = health.without_samples();
+        assert_eq!(trial_after(&mut health, at(124, start)), 120);
     }
 
     fn run(controller: &mut Controller, feedback: Feedback, seconds: u32) -> u32 {

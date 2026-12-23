@@ -217,8 +217,22 @@ impl Evidence {
     }
 
     pub(super) fn promotion_failed(&mut self, now: Instant) {
-        *self = Self::new(VideoProfile::Light);
+        self.clear_samples(VideoProfile::Light);
         self.health.reset(now);
+    }
+
+    pub(super) fn main_held(&mut self, main_for: Duration) {
+        self.health.main_held(main_for);
+    }
+
+    /// Escolhe a espera depois da queda do principal. Só a perda da rede de quem assiste
+    /// a aumenta; pico do nosso envio e fila local cheia ficam na espera mínima.
+    pub(super) fn main_failed(&mut self, now: Instant, main_for: Duration) {
+        if self.health.viewer_losses() >= BAD_WINDOWS || self.queue_with_loss() {
+            self.health.trial_failed(now, main_for);
+        } else {
+            self.health.defer_trial(now);
+        }
     }
 
     pub(super) fn suspect(&self) -> bool {
@@ -257,6 +271,10 @@ impl Evidence {
         format!("{} janelas [{}]", windows.len(), windows.join("; "))
     }
 
+    fn queue_with_loss(&self) -> bool {
+        self.full_cycles >= 2 && !self.shared_loss && self.health.viewer_losses() > 0
+    }
+
     fn queue_repeated(&self) -> bool {
         self.full_windows.iter().all(Option::is_some)
     }
@@ -272,7 +290,7 @@ impl Evidence {
             VideoProfile::Main => {
                 self.health.failed(VideoProfile::Main)
                     || self.queue_repeated()
-                    || self.full_cycles >= 2 && !self.shared_loss && self.health.viewer_losses() > 0
+                    || self.queue_with_loss()
             }
             VideoProfile::Light => self.full_cycles >= 2 || self.health.failed(VideoProfile::Light),
         }
@@ -2067,6 +2085,51 @@ mod tests {
             }
             e.consume(&mut reports, now, full, |_| 11_000);
             assert_eq!(e.failed(), failed, "antes={earlier:?}, perda={loss}, fila={full}");
+        }
+    }
+
+    #[test]
+    fn only_the_viewer_losses_lengthen_the_wait_for_main() {
+        let start = Instant::now();
+        #[derive(Debug)]
+        enum Cause {
+            Loss,
+            Burst,
+            Queue,
+            QueueAndLoss,
+        }
+        for (cause, waits) in [
+            (Cause::Loss, [30, 60, 120]),
+            (Cause::QueueAndLoss, [30, 60, 120]),
+            // Pico do próprio envio e fila local cheia não são culpa de quem assiste.
+            (Cause::Burst, [30, 30, 30]),
+            (Cause::Queue, [30, 30, 30]),
+        ] {
+            let mut e = Evidence::new(Main);
+            let mut now = start;
+            for wait in waits {
+                let mut windows = 0;
+                while !e.failed() {
+                    now += Duration::from_secs(1);
+                    windows += 1;
+                    let (loss, full) = match cause {
+                        Cause::Loss => (0.3, false),
+                        Cause::Burst => (0.3, false),
+                        Cause::Queue => (0.0, true),
+                        Cause::QueueAndLoss => (0.3, true),
+                    };
+                    e.set_burst(matches!(cause, Cause::Burst));
+                    e.observe(now, None, Some(loss), full, 11_000);
+                }
+                e.main_failed(now, Duration::from_secs(windows));
+                e.clear_samples(Light);
+                for second in 1..=wait {
+                    now += Duration::from_secs(1);
+                    e.observe(now, Some(11_000), Some(0.0), false, 11_000);
+                    assert_eq!(e.can_promote(now), second == wait, "{cause:?}, {second} s");
+                }
+                e.clear_samples(Main);
+            }
         }
     }
 

@@ -2417,6 +2417,11 @@ async fn priority_cumulative_main_retry() {
             assert!(tick(start + 3, Some(0.3)));
             assert!(tick(start + 2 + delay, None));
             assert!(!tick(start + 3 + delay, None), "sustained={sustained}, t={start}");
+            // A pausa não conta como tempo no principal.
+            assert_eq!(
+                host.lock()["a"].video.as_ref().unwrap().main_since,
+                Some(t + Duration::from_secs(start + 3 + delay))
+            );
             host.send_video(VideoProfile::Main, main_idr(start * 100, 8000));
             assert_eq!(next_marker(&mut rx).await, 81);
             if start == 1 {
@@ -3097,6 +3102,89 @@ async fn light_retries_main_with_spare_bandwidth_after_real_loss() {
     host.close().await;
     pc.close().await.unwrap();
     other.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_weak_link_beside_a_clean_one_retries_main_less_and_less() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 11_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    let (host, mut signals) = priority_host().await;
+    let (weak, mut weak_rx) =
+        connect_before_feedback(&host, &mut signals, "weak", true, false).await;
+    let (clean, mut clean_rx) =
+        connect_before_feedback(&host, &mut signals, "clean", true, false).await;
+    let start = Instant::now();
+    let mut ms = 0;
+    // Um segundo de sala: o enlace fraco perde 45% no principal e nada no leve.
+    let mut second = |routes: &HashMap<_, _>, s: u64, improved: bool| {
+        let now = start + Duration::from_secs(s);
+        *host.gate.clock.lock().unwrap() = Some(now);
+        for (id, bad) in [("weak", !improved), ("clean", false)] {
+            let peers = host.lock();
+            let main = peers[id].video.as_ref().unwrap().profile == Main;
+            let mut r = peers[id].reports.lock().unwrap();
+            r.record_loss(if main && bad { 0.45 } else { 0.0 }, now);
+            r.estimate_at(if bad { 5_000 } else { CAP }, now);
+        }
+        host.feedback_for_routes(CAP, CAP, true, routes, limits, now);
+        ms += 20;
+        host.send_video(Main, main_idr(ms, CAP));
+        host.send_video(Light, light_idr(ms + 10));
+        offer_light_window(&host, now);
+        let peers = host.lock();
+        assert_eq!(peers["clean"].video.as_ref().unwrap().profile, Main);
+        peers["weak"].video.as_ref().unwrap().profile
+    };
+    let mut watch = async |rx: &mut VideoPackets, routes: &HashMap<_, _>, from, to, improved| {
+        let mut profile = host.lock()["weak"].video.as_ref().unwrap().profile;
+        let mut switches = Vec::new();
+        for s in from..to {
+            let after = second(routes, s, improved);
+            if after != profile {
+                switches.push((after, s));
+                profile = after;
+            }
+            // A fila comporta quatro quadros; deixar o escritor esvaziá-la.
+            next_marker(&mut clean_rx).await;
+            while host.lock().values().any(|p| {
+                let v = p.video.as_ref().unwrap();
+                v.queue.capacity() < v.queue.max_capacity() || v.in_flight > 0
+            }) {
+                tokio::task::yield_now().await;
+            }
+            while rx.markers.try_recv().is_ok() {}
+        }
+        switches
+    };
+    let routes = host.selected_routes().await;
+    let switches = watch(&mut weak_rx, &routes, 0, 600, false).await;
+    let falls: Vec<_> = switches.iter().filter(|(p, _)| *p == Light).map(|&(_, s)| s).collect();
+    let waits: Vec<_> =
+        switches.as_chunks().0.iter().map(|[(_, fall), (_, back)]| back - fall).collect();
+    assert!(falls.len() <= 5, "quedas em {falls:?}");
+    assert_eq!(waits, [30, 60, 120, 240], "{switches:?}");
+    // A rede melhorou: ele volta em até 300 s depois da última queda e fica.
+    let back = watch(&mut weak_rx, &routes, 600, 1_000, true).await;
+    let [(Main, returned)] = back[..] else { panic!("{back:?}") };
+    assert!(returned - falls.last().unwrap() <= 300, "{falls:?} {back:?}");
+    // O minuto estável já zerou a contagem, mesmo que uma pausa recomece a permanência.
+    host.lock().get_mut("weak").unwrap().video.as_mut().unwrap().main_since =
+        Some(start + Duration::from_secs(1_000));
+    let again = watch(&mut weak_rx, &routes, 1_000, 1_040, false).await;
+    assert!(matches!(again[..], [(Light, a), (Main, b), (Light, _)] if b - a == 30), "{again:?}");
+    // Quem reconecta começa do zero: sem isso, a terceira queda esperaria 120 s.
+    host.remove("weak");
+    weak.close().await.unwrap();
+    let (weak, mut weak_rx) =
+        connect_before_feedback(&host, &mut signals, "weak", true, false).await;
+    let routes = host.selected_routes().await;
+    let fresh = watch(&mut weak_rx, &routes, 1_040, 1_077, false).await;
+    assert!(matches!(fresh[..], [(Light, a), (Main, b)] if b - a == 30), "{fresh:?}");
+    host.close().await;
+    for pc in [weak, clean] {
+        pc.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -4538,15 +4626,13 @@ async fn bandwidth_feedback_orders_individual_and_shared_limits() {
 
 async fn report_recovery(host: &Host, id: &str, kbps: u32, estimate: Option<u32>) {
     // Antecipar apenas o fim da carência; a promoção depende dos relatórios.
-    host.lock().get_mut(id).unwrap().video.as_mut().unwrap().negative_until = None;
-    host.lock()
-        .get_mut(id)
-        .unwrap()
-        .video
-        .as_mut()
-        .unwrap()
-        .evidence
-        .promotion_failed(Instant::now() - Duration::from_secs(31));
+    {
+        let mut peers = host.lock();
+        let v = peers.get_mut(id).unwrap().video.as_mut().unwrap();
+        v.negative_until = None;
+        v.evidence = Evidence::new(VideoProfile::Light);
+        v.evidence.promotion_failed(Instant::now() - Duration::from_secs(31));
+    }
     for _ in 0..15 {
         offer_light_window(host, Instant::now());
         if let Some(rate) = estimate {
