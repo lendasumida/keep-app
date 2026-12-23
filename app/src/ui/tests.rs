@@ -5558,9 +5558,71 @@ mod controls {
         assert_eq!(running(&app), Some(Op::Usage), "o consumo é lido de novo");
         admin_answers(&mut app, usage(1));
         click(&mut app, "Desconectar");
+        wait(&mut app, 1.0);
+        click(&mut app, CONFIRM);
         assert_eq!(running(&app), Some(Op::Disconnect));
         admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::None))));
         assert!(has_button(&mut app, TOKEN_PAGE));
+    }
+
+    const TOKEN_LOST: &str =
+        "Vai ser preciso colar um token de novo. Sem ela, só há conexão direta.";
+
+    #[test]
+    fn disconnecting_asks_for_confirmation() {
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, "Desconectar");
+        assert_eq!(running(&app), None, "um clique só não desconecta");
+        assert!(started().is_empty());
+        assert!(shows(&mut app, TOKEN_LOST));
+        assert!(has_button(&mut app, CONFIRM));
+        // Um segundo clique logo em seguida é um clique duplo, não uma confirmação.
+        click(&mut app, CONFIRM);
+        assert_eq!(running(&app), None);
+        wait(&mut app, 0.7);
+        click(&mut app, CONFIRM);
+        assert_eq!(running(&app), Some(Op::Disconnect));
+        assert_eq!(started(), ["guild-save"]);
+    }
+
+    #[test]
+    fn the_armed_disconnect_does_not_move_its_button() {
+        let mut app = options_of(mine(TurnSource::Own));
+        let before = position(&mut app, "Desconectar");
+        let left = spans(&mut app, "Desconectar")[0].0;
+        click(&mut app, "Desconectar");
+        assert_eq!(position(&mut app, CONFIRM).y, before.y);
+        assert_eq!(spans(&mut app, CONFIRM)[0].0, left);
+    }
+
+    #[test]
+    fn arming_one_confirmation_disarms_the_other() {
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, REMOVE);
+        assert!(has_button(&mut app, CONFIRM));
+        click(&mut app, "Desconectar");
+        assert!(has_button(&mut app, REMOVE), "a remoção voltou ao começo");
+        assert!(shows(&mut app, TOKEN_LOST));
+        wait(&mut app, 1.0);
+        click(&mut app, REMOVE);
+        assert!(!shows(&mut app, TOKEN_LOST), "a desconexão voltou ao começo");
+        assert!(has_button(&mut app, "Desconectar"));
+        assert_eq!(running(&app), None);
+        assert!(started().is_empty());
+    }
+
+    #[test]
+    fn leaving_the_server_screen_disarms_the_disconnect() {
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, "Desconectar");
+        click(&mut app, "Voltar (Esc)");
+        open_options(&mut app, "Servidor A");
+        shows(&mut app, "STATUS");
+        admin_answers(&mut app, channels());
+        shows(&mut app, "CLOUDFLARE");
+        admin_answers(&mut app, usage(1));
+        assert!(has_button(&mut app, "Desconectar"));
+        assert!(!shows(&mut app, TOKEN_LOST));
     }
 
     const LIMIT: &str = "Limite: 750 GB em 31 dias";

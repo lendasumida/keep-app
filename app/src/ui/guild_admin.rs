@@ -44,6 +44,8 @@ const CHANNEL_SAVED: &str = "Canal salvo. O bot mandou uma mensagem de teste lá
 const RELAY_LOST: &str = "Este servidor usa a retransmissão do dono do Keep. Ao remover, ele a \
                           perde para sempre: adicionar o Keep de novo não a devolve.";
 const ACCOUNT_REFUSED: &str = "A Cloudflare não aceitou essa conta.";
+const CONFIRM_TEXT: &str = "Clique de novo para confirmar";
+const TOKEN_LOST: &str = "Vai ser preciso colar um token de novo. Sem ela, só há conexão direta.";
 /// Em segundos: um segundo clique antes disso é um clique duplo, não uma confirmação.
 pub(super) const CONFIRM_AFTER: f64 = 0.6;
 
@@ -137,8 +139,8 @@ pub(super) struct GuildAdmin {
     pub(super) limit_gb: Option<u32>,
     pub(super) running: Option<(Arc<AtomicBool>, Op)>,
     message: Option<Message>,
-    /// Quando a remoção foi pedida e passou a esperar a confirmação.
-    confirm_remove: Option<f64>,
+    /// A ação que espera o segundo clique e quando foi armada. Só uma de cada vez.
+    confirm: Option<(Op, f64)>,
 }
 
 impl GuildAdmin {
@@ -294,7 +296,7 @@ impl KeepApp {
         // Um pedido começado pela pessoa apaga o aviso anterior e a confirmação.
         if !matches!(op, Op::Channels | Op::Usage) {
             admin.message = None;
-            admin.confirm_remove = None;
+            admin.confirm = None;
         }
         if !started {
             match op {
@@ -869,11 +871,17 @@ fn connected(ui: &mut Ui, assets: &PixelAssets, admin: &mut GuildAdmin, click: &
         admin.forget_usage();
     }
     ui.separator();
+    let armed = matches!(admin.confirm, Some((Op::Disconnect, _)));
     ui.add_enabled_ui(free, |ui| {
-        if button(ui, assets, "Desconectar") {
+        let text = if armed { CONFIRM_TEXT } else { "Desconectar" };
+        if button(ui, assets, text) && confirm_twice(ui, admin, Op::Disconnect) {
             *click = Some(Click::Run(Op::Disconnect));
         }
     });
+    // Embaixo do botão, para ele não sair do lugar entre os dois cliques.
+    if armed {
+        ui.colored_label(YELLOW, TOKEN_LOST);
+    }
 }
 
 fn remove_panel(
@@ -886,29 +894,36 @@ fn remove_panel(
     section(ui, assets, None, "REMOVER", None, |ui| {
         let gone = "A configuração é apagada e o bot sai do servidor.";
         ui.label(body_text(gone, 12.5, TEXT_SECONDARY));
-        let text = if admin.confirm_remove.is_some() {
-            "Clique de novo para confirmar"
-        } else {
-            "Remover o Keep deste servidor"
-        };
+        let armed = matches!(admin.confirm, Some((Op::Remove, _)));
+        let text = if armed { CONFIRM_TEXT } else { "Remover o Keep deste servidor" };
         ui.add_enabled_ui(admin.running.is_none(), |ui| {
-            if button(ui, assets, text) {
-                let now = ui.input(|input| input.time);
-                match admin.confirm_remove {
-                    None => admin.confirm_remove = Some(now),
-                    Some(asked) if now - asked >= CONFIRM_AFTER => {
-                        *click = Some(Click::Run(Op::Remove));
-                    }
-                    Some(_) => {}
-                }
+            if button(ui, assets, text) && confirm_twice(ui, admin, Op::Remove) {
+                *click = Some(Click::Run(Op::Remove));
             }
         });
         // Embaixo do botão, para ele não sair do lugar entre os dois cliques.
-        if admin.confirm_remove.is_some() && guild.turn == TurnSource::Legacy {
+        if armed && guild.turn == TurnSource::Legacy {
             ui.colored_label(YELLOW, RELAY_LOST);
         }
         message(ui, admin, Part::Remove);
     });
+}
+
+/// Um clique em `op`, que pede confirmação: o primeiro arma (e desarma qualquer outra
+/// ação armada), o seguinte confirma. Devolve se este clique é a confirmação.
+fn confirm_twice(ui: &Ui, admin: &mut GuildAdmin, op: Op) -> bool {
+    match &admin.confirm {
+        Some((armed, asked)) if *armed == op => confirmed(ui, *asked),
+        _ => {
+            admin.confirm = Some((op, ui.input(|input| input.time)));
+            false
+        }
+    }
+}
+
+/// Se um acionamento neste quadro confirma o que foi armado em `asked`.
+pub(super) fn confirmed(ui: &Ui, asked: f64) -> bool {
+    ui.input(|input| input.time - asked >= CONFIRM_AFTER)
 }
 
 fn message(ui: &mut Ui, admin: &GuildAdmin, part: Part) {
