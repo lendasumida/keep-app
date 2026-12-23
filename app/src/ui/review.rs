@@ -11,10 +11,10 @@ use super::{
     ExclusionDraft, KeepApp, Screen, StartWarning, Stream,
     assets::{PixelAssets, PixelIcon},
     capitalize, screen_notice,
-    stream::selection_text,
+    stream::{carried_warning, selection_text},
     widgets::{
-        GREEN, PIXEL_RADIUS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_text,
-        focus_ring, paint_dashed_rule, paint_sprite, pixel_icon_button, pixel_text,
+        GREEN, PIXEL_RADIUS, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font,
+        body_text, focus_ring, paint_dashed_rule, paint_sprite, pixel_icon_button, pixel_text,
     },
     window_label,
 };
@@ -188,9 +188,13 @@ impl KeepApp {
 
         let audio = &self.config.audio;
         let (programs, details) = sound_summary(audio, self.audio_draft.as_ref());
-        let quiet = silent(audio) && self.audio_draft.is_none();
+        let settled = self.audio_draft.is_none();
+        let quiet = silent(audio) && settled;
         let clicked = review_row(ui, &assets, ReviewRow::Sound, focus, |ui| {
             line(ui, &programs, 14.0, TEXT_PRIMARY);
+            if settled {
+                carried_warning(ui, audio, &self.app_tree, body_font(12.5));
+            }
             line(ui, &details, 12.5, TEXT_MUTED);
             if quiet {
                 line(ui, "A transmissão fica sem som.", 12.5, YELLOW);

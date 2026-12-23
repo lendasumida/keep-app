@@ -299,6 +299,8 @@ pub struct KeepApp {
     /// Quantas trocas que falharam a tela já acompanhou.
     rejected_seen: u32,
     apps: Vec<sessions::AudioApp>,
+    /// O que cada programa aberto leva junto quando é marcado.
+    app_tree: sessions::AppTree,
     selection: SharedSelection,
     per_app: bool,
     /// A seção de áudio está à vista: só então os programas com som são listados.
@@ -559,6 +561,7 @@ impl KeepApp {
             source_choices: Vec::new(),
             rejected_seen: 0,
             apps: Vec::new(),
+            app_tree: Default::default(),
             per_app: true,
             apps_wanted: Arc::default(),
             away: false,
@@ -642,8 +645,8 @@ impl KeepApp {
                     mailbox.post(Event::PerAppSupport(found));
                 }
                 match sessions::audio_apps() {
-                    Ok(apps) => {
-                        if !mailbox.post(Event::Apps(apps)) {
+                    Ok((apps, tree)) => {
+                        if !mailbox.post(Event::Apps(apps, tree)) {
                             break;
                         }
                     }
@@ -1352,8 +1355,9 @@ impl KeepApp {
                     }
                 }
                 Event::PerAppSupport(supported) => self.per_app = supported,
-                Event::Apps(apps) => {
+                Event::Apps(apps, tree) => {
                     self.apps = apps;
+                    self.app_tree = tree;
                     // A escolha lembrada (como a janela de um jogo ou um monitor) pode
                     // ter acabado de aparecer.
                     if matches!(self.stream, Stream::Idle) && self.needs_refresh() {

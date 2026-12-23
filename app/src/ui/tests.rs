@@ -1340,7 +1340,7 @@ mod controls {
     fn ux_audio_list_says_what_is_playing_on_the_pc() {
         let mut app = ready();
         app.config.audio.mode = AudioMode::Apps;
-        app.apps = vec![AudioApp { exe: "farol.exe".into(), playing: true, ..Default::default() }];
+        app.apps = vec![AudioApp { exe: "farol.exe".into(), playing: true }];
         assert!(shows(&mut app, "TOCANDO NO PC"));
     }
 
@@ -1851,12 +1851,14 @@ mod controls {
         assert!(!texts(&mut app).iter().any(|text| text.starts_with("Proporção")));
     }
     fn app_entry(exe: &str, playing: bool) -> AudioApp {
-        AudioApp { exe: exe.to_owned(), playing, ..Default::default() }
+        AudioApp { exe: exe.to_owned(), playing }
     }
 
-    fn app_carrying(exe: &str, carries: &[&str]) -> AudioApp {
+    /// `exe` está aberto, com ou sem som próprio, e abriu os outros.
+    fn carry(app: &mut KeepApp, exe: &str, carries: &[&str]) {
+        app.app_tree.open.insert(exe.to_owned());
         let carries = carries.iter().map(|&exe| exe.to_owned()).collect();
-        AudioApp { carries, ..app_entry(exe, true) }
+        app.app_tree.carries.insert(exe.to_owned(), carries);
     }
 
     fn mark(app: &mut KeepApp, apps: &[&str]) {
@@ -2146,8 +2148,8 @@ mod controls {
     fn the_list_says_what_goes_along_with_a_marked_app() {
         let warning = "Chrome também transmite: Discord";
         let mut app = ready();
-        app.apps =
-            vec![app_carrying("chrome.exe", &["discord.exe"]), app_entry("discord.exe", true)];
+        app.apps = vec![app_entry("chrome.exe", true), app_entry("discord.exe", true)];
+        carry(&mut app, "chrome.exe", &["discord.exe"]);
         assert!(!shows(&mut app, warning), "nada marcado");
         mark(&mut app, &["chrome.exe"]);
         assert!(shows(&mut app, warning));
@@ -2162,13 +2164,89 @@ mod controls {
     }
 
     #[test]
+    fn a_silent_marked_app_warns_too_and_is_not_called_closed() {
+        for (exe, name) in [("chrome.exe", "Chrome"), ("explorer.exe", "Explorer")] {
+            let mut app = ready();
+            // Marcado ontem; hoje está aberto, mas quem toca é o Discord que ele abriu.
+            app.apps = vec![app_entry("discord.exe", true)];
+            mark(&mut app, &[exe]);
+            assert!(shows(&mut app, "FECHADO"), "{name} fechado de verdade");
+            carry(&mut app, exe, &["discord.exe"]);
+            assert!(shows(&mut app, &format!("{name} também transmite: Discord")));
+            assert!(shows(&mut app, name));
+            assert!(!shows(&mut app, "FECHADO"), "{name}");
+        }
+    }
+
+    #[test]
+    fn with_the_programs_muted_nothing_goes_along() {
+        let warning = "Chrome também transmite: Discord";
+        let mut app = ready();
+        carry(&mut app, "chrome.exe", &["discord.exe"]);
+        mark(&mut app, &["chrome.exe"]);
+        for _ in 0..2 {
+            app.config.audio.programs_muted = true;
+            assert!(!shows(&mut app, warning));
+            app.config.audio.programs_muted = false;
+            assert!(shows(&mut app, warning));
+            // Na revisão vale o mesmo.
+            app.open_review();
+        }
+    }
+
+    #[test]
+    fn the_review_says_what_goes_along_with_a_marked_app() {
+        let warning = "Chrome também transmite: Discord";
+        let mut app = ready();
+        carry(&mut app, "chrome.exe", &["discord.exe"]);
+        mark(&mut app, &["chrome.exe"]);
+        click(&mut app, "Conferir");
+        assert!(shows(&mut app, "O QUE VAI AO AR?"));
+        assert!(shows(&mut app, "Chrome") && shows(&mut app, warning));
+        // O aviso não tira o clique da linha.
+        let at = position(&mut app, warning);
+        click_at(&mut app, at);
+        assert!(!app.review_open);
+        // Com uma troca pendente, a linha já fala de outro som.
+        app.open_review();
+        app.audio_draft = Some(crate::ui::ExclusionDraft { target: Some("discord.exe".into()) });
+        assert!(!shows(&mut app, warning));
+        app.audio_draft = None;
+        app.config.audio.mode = AudioMode::System;
+        assert!(!shows(&mut app, warning));
+    }
+
+    #[test]
+    fn a_helper_of_the_marked_app_is_not_another_program() {
+        let mut app = ready();
+        carry(&mut app, "steam.exe", &["steamwebhelper.exe"]);
+        carry(&mut app, "explorer.exe", &["steam.exe", "steamwebhelper.exe"]);
+        carry(&mut app, "launcher.exe", &["steamwebhelper.exe"]);
+        let warned = |app: &mut KeepApp| texts(app).iter().any(|text| text.contains("transmite"));
+        mark(&mut app, &["steam.exe"]);
+        assert!(!warned(&mut app));
+        // Continua sendo da Steam, já marcada, quando outro marcado abriu os dois.
+        mark(&mut app, &["steam.exe", "explorer.exe"]);
+        assert!(!warned(&mut app));
+        // O que não é dela segue avisado.
+        carry(&mut app, "steam.exe", &["jogo.exe", "steamwebhelper.exe"]);
+        mark(&mut app, &["steam.exe"]);
+        assert!(shows(&mut app, "Steam também transmite: Jogo"));
+        // Para quem não é a Steam, ele é outro programa.
+        mark(&mut app, &["launcher.exe"]);
+        assert!(shows(&mut app, "Launcher também transmite: Steamwebhelper"));
+        // O nome igual ao de um marcado não basta: precisa ter sido aberto por ele.
+        carry(&mut app, "steam.exe", &[]);
+        mark(&mut app, &["steam.exe", "launcher.exe"]);
+        assert!(shows(&mut app, "Launcher também transmite: Steamwebhelper"));
+    }
+
+    #[test]
     fn several_marked_apps_share_one_warning() {
         let mut app = ready();
-        app.apps = vec![
-            app_carrying("chrome.exe", &["discord.exe", "whatsapp.root.exe"]),
-            app_carrying("steam.exe", &["discord.exe", "jogo.exe"]),
-            app_carrying("epic.exe", &["musica.exe", "steam.exe"]),
-        ];
+        carry(&mut app, "chrome.exe", &["discord.exe", "whatsapp.root.exe"]);
+        carry(&mut app, "steam.exe", &["discord.exe", "jogo.exe"]);
+        carry(&mut app, "epic.exe", &["musica.exe", "steam.exe"]);
         mark(&mut app, &["chrome.exe", "steam.exe"]);
         assert!(shows(&mut app, "Chrome e Steam também transmitem: Discord, Jogo, Whatsapp"));
         // Um app já marcado não é novidade.
@@ -2179,6 +2257,19 @@ mod controls {
         ));
     }
 
+    /// Tudo o que está pintado na tela, neste tamanho.
+    fn painted(app: &mut KeepApp, size: egui::Vec2) -> Vec<(String, bool)> {
+        for _ in 0..3 {
+            draw_sized(app, Vec::new(), size);
+        }
+        let shapes = draw_sized(app, Vec::new(), size).shapes;
+        let texts = shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.galley.elided)),
+            _ => None,
+        });
+        texts.collect()
+    }
+
     #[test]
     fn a_long_warning_keeps_two_lines_and_moves_no_control() {
         let size = egui::vec2(440.0, 560.0);
@@ -2187,18 +2278,41 @@ mod controls {
         let line = rects_at(&mut app, "Nenhum app marcado para transmitir som.", size)[0].height();
         let start = rects_at(&mut app, START, size)[0];
         let carried: Vec<_> = (1..30).map(|i| format!("app{i:02}.exe")).collect();
-        app.apps[0] =
-            app_carrying("explorer.exe", &carried.iter().map(String::as_str).collect::<Vec<_>>());
+        app.apps[0] = app_entry("explorer.exe", true);
+        carry(&mut app, "explorer.exe", &carried.iter().map(String::as_str).collect::<Vec<_>>());
         mark(&mut app, &["explorer.exe"]);
         let names: Vec<_> = (1..30).map(|i| format!("App{i:02}")).collect();
         // O texto inteiro continua valendo para leitores de tela.
-        let warning = format!("Explorer também transmite: {}", names.join(", "));
-        let warning = rects_at(&mut app, &warning, size)[0];
+        let full = format!("Explorer também transmite: {}", names.join(", "));
+        let warning = rects_at(&mut app, &full, size)[0];
         assert!(warning.height() <= line * 2.0 + 1.0, "{warning:?}, linha de {line}");
         assert!(warning.bottom() <= start.top() && warning.right() <= 440.0, "{warning:?}");
         assert_eq!(rects_at(&mut app, START, size)[0], start);
         let first = rects_at(&mut app, "Explorer", size)[0];
         assert!(warning.top() - first.top() >= 60.0, "{first:?} {warning:?}");
+        // À vista, em vez de reticências, quantos ficaram sem nome.
+        for review in [false, true] {
+            app.review_open = review;
+            let shown = painted(&mut app, size);
+            let (text, elided) =
+                shown.iter().find(|(text, _)| text.starts_with("Explorer também")).unwrap();
+            let (listed, missing) = text.rsplit_once(" e mais ").expect(text);
+            let listed = listed.split(", ").count();
+            assert!(listed > 1 && !elided, "{text}");
+            assert_eq!(listed + missing.parse::<usize>().unwrap(), 29, "{text}");
+        }
+    }
+
+    #[test]
+    fn names_too_long_for_the_warning_are_counted() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = ready();
+        let long = |first: &str| format!("{first}{}.exe", "comprido".repeat(20));
+        carry(&mut app, "explorer.exe", &[&long("a"), &long("b")]);
+        mark(&mut app, &["explorer.exe"]);
+        let shown = painted(&mut app, size);
+        let expected = ("Explorer também transmite: 2 programas".to_owned(), false);
+        assert!(shown.contains(&expected), "{shown:?}");
     }
 
     #[test]
@@ -4472,7 +4586,7 @@ mod controls {
     fn the_automatic_source_refresh_notices_when_the_selected_window_closes() {
         let mut app = with_the_game(false, false);
         open_windows(Vec::new());
-        app.mailbox.post(Event::Apps(Vec::new()));
+        app.mailbox.post(Event::Apps(Vec::new(), Default::default()));
         let context = app.mailbox.context.clone();
         app.receive(&context);
         assert_eq!(app.source, Some(SourceId::Monitor(1)));
@@ -4577,7 +4691,7 @@ mod controls {
         draw(&mut app, vec![mouse(true)]);
         let replacement = Source { monitor_device: Some("painel-b".to_owned()), ..monitor() };
         plug_monitors(vec![replacement]);
-        app.mailbox.post(Event::Apps(Vec::new()));
+        app.mailbox.post(Event::Apps(Vec::new(), Default::default()));
         let context = app.mailbox.context.clone();
         app.receive(&context);
         draw(&mut app, vec![mouse(false)]);

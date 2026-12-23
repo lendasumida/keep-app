@@ -18,7 +18,7 @@ use super::guild_admin::AdminResult;
 
 pub(super) enum Event {
     PerAppSupport(bool),
-    Apps(Vec<sessions::AudioApp>),
+    Apps(Vec<sessions::AudioApp>, sessions::AppTree),
     /// O resultado e a tentativa a que ele pertence.
     Login(Arc<AtomicBool>, Result<Account>),
     Avatar(egui::ColorImage),

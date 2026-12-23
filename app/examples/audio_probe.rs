@@ -29,7 +29,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(target) = args.first() else {
         println!("captura por app suportada: {}", process_loopback_supported());
-        for app in sessions::audio_apps()? {
+        for app in sessions::audio_apps()?.0 {
             println!("{} {}", if app.playing { "▶" } else { " " }, app.exe);
         }
         return Ok(());
