@@ -21,7 +21,11 @@ use crate::{
         engine::{AudioEngine, SharedSelection},
         opus::OpusEncoder,
     },
-    bitrate::{Controller, FrameRate, LIGHT_START_KBPS, RELAY_CEILING_KBPS, VideoProfile},
+    bitrate::{
+        Controller, FrameRate, LIGHT_START_KBPS, RELAY_CEILING_KBPS, UPLOAD_BUDGET_KBPS,
+        VideoProfile,
+    },
+    config::{MAX_BITRATE_KBPS, Resolution, STEP_KBPS},
     diagnostics::{AudioProbe, AudioStage, Diagnostics},
     rtc::{AudienceEntry, Host},
     server::{Room, Server},
@@ -42,12 +46,58 @@ pub(crate) const VIDEO_QUEUE: usize = 4;
 /// 200 ms a 60 fps para os quadros dependentes, sem esperar a fila encher.
 const VPS_VIDEO_QUEUE: usize = 12;
 const AUDIO_QUEUE: usize = 25;
-pub const VPS_CEILING_KBPS: u32 = 15_000;
+/// A VPS recebe uma cópia só, então comporta qualquer qualidade oferecida.
+pub(crate) const VPS_CEILING_KBPS: u32 = MAX_BITRATE_KBPS;
+/// Espera antes de descer um degrau, para uma conexão que ainda negocia a rota.
+const STEP_DOWN_AFTER: Duration = Duration::from_secs(2);
+/// Espera antes de voltar, para quem entra e sai não reabrir o encoder a toda hora.
+const STEP_UP_AFTER: Duration = Duration::from_secs(30);
 
-/// O teto de envio que a sessão aplica: na VPS, o limite pedido até `VPS_CEILING_KBPS`;
-/// na conexão direta, o limite pedido.
-pub fn upload_limit_kbps(max_bitrate_kbps: u32, vps: bool) -> u32 {
-    if vps { max_bitrate_kbps.min(VPS_CEILING_KBPS) } else { max_bitrate_kbps }
+/// O teto do vídeo no ar: o da resolução enviada, até o limite de quem transmite.
+fn video_ceiling_kbps(video: &VideoStatus, quality: VideoQuality) -> u32 {
+    let sent = Resolution::containing(video.width, video.height);
+    quality.max_bitrate_kbps.min(sent.ceiling_kbps(quality.fps))
+}
+
+/// Se todos cabem recebendo `kbps`. Quem está na retransmissão não recebe mais que o teto
+/// dela, e todos dividem o mesmo vídeo.
+fn room_fits(kbps: u32, audience: &[AudienceEntry]) -> bool {
+    let relayed = audience.iter().any(|&(_, _, relay)| relay == Some(true));
+    kbps <= STEP_KBPS
+        || (!relayed && audience.len() as u64 * u64::from(kbps) <= u64::from(UPLOAD_BUDGET_KBPS))
+}
+
+/// O degrau da sala inteira: melhor todos um pouco abaixo do que alguém em 540p.
+#[derive(Default)]
+struct RoomStep {
+    lowered: bool,
+    since: Option<Instant>,
+    asked: Option<Instant>,
+}
+
+impl RoomStep {
+    /// Uma vez por segundo. Devolve o degrau a pedir, quando há o que pedir; `applied` é o
+    /// que está no ar. Uma troca recusada só é pedida de novo depois de uma espera.
+    fn update(&mut self, now: Instant, fits: bool, applied: bool) -> Option<bool> {
+        if fits == self.lowered {
+            let since = *self.since.get_or_insert(now);
+            let wait = if fits { STEP_UP_AFTER } else { STEP_DOWN_AFTER };
+            if now.saturating_duration_since(since) >= wait {
+                self.lowered = !fits;
+                self.since = None;
+                self.asked = None;
+            }
+        } else {
+            self.since = None;
+        }
+        let waiting =
+            self.asked.is_some_and(|at| now.saturating_duration_since(at) < STEP_UP_AFTER);
+        if self.lowered == applied || waiting {
+            return None;
+        }
+        self.asked = Some(now);
+        Some(self.lowered)
+    }
 }
 
 #[derive(Default)]
@@ -207,6 +257,13 @@ pub struct Options {
     pub expected_source: Option<Source>,
     pub max_bitrate_kbps: u32,
     pub audio: SharedSelection,
+}
+
+impl Options {
+    /// O teto de partida, antes de a captura dizer o tamanho enviado.
+    fn ceiling_kbps(&self) -> u32 {
+        self.max_bitrate_kbps.min(self.video.resolution.ceiling_kbps(self.video.fps))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -468,11 +525,12 @@ impl Session {
                 send(frame)
             }
         };
+        let ceiling = options.ceiling_kbps();
         let video = VideoPipeline::start_with_light(
             options.video,
             options.source,
             options.expected_source,
-            Controller::new(options.max_bitrate_kbps).update(Default::default()),
+            Controller::new(ceiling).update(Default::default()),
             options.max_bitrate_kbps,
             video_sink(video_tx, video_full_drops.clone(), encoded_bytes[0].clone()),
             light.clone(),
@@ -509,7 +567,8 @@ impl Session {
             video,
             audio,
             status: status.clone(),
-            controller: Controller::new(options.max_bitrate_kbps),
+            controller: Controller::new(ceiling),
+            step: RoomStep::default(),
             frame_rate: FrameRate::default(),
             relayed: false,
             video_full_drops,
@@ -547,7 +606,8 @@ impl Session {
         open_room: impl FnOnce() -> Result<VpsRoom>,
     ) -> Result<Self> {
         let runtime = runtime()?;
-        let ceiling = upload_limit_kbps(options.max_bitrate_kbps, true);
+        let limit = options.max_bitrate_kbps.min(VPS_CEILING_KBPS);
+        let ceiling = options.ceiling_kbps();
         let video_full_drops = Arc::new(AtomicU64::new(0));
         let (sink, video_rx) = vps_video_queue(video_full_drops.clone());
         let video = VideoPipeline::start_vps(
@@ -555,7 +615,7 @@ impl Session {
             options.source,
             options.expected_source,
             Controller::new(ceiling).update(Default::default()),
-            ceiling,
+            limit,
             sink,
         )
         .context("não foi possível iniciar o vídeo")?;
@@ -680,14 +740,23 @@ impl Session {
 
     /// Formato e teto pedidos para a sala existente.
     pub fn set_quality(&self, mut quality: VideoQuality) {
-        quality.max_bitrate_kbps =
-            upload_limit_kbps(quality.max_bitrate_kbps, self.vps_room.is_some());
+        quality.fps = quality.fps.min(quality.resolution.max_fps());
+        if self.vps_room.is_some() {
+            quality.max_bitrate_kbps = quality.max_bitrate_kbps.min(VPS_CEILING_KBPS);
+        }
         self.video.set_quality(quality);
     }
 
     /// Qualidade pedida e aceita, respectivamente.
     pub fn quality(&self) -> (VideoQuality, VideoQuality) {
         self.video.quality()
+    }
+
+    /// A resolução enviada quando ela está um degrau abaixo da escolhida, e se foi por
+    /// causa da sala (senão, foi pelo limite).
+    pub fn lowered_resolution(&self) -> Option<(Resolution, bool)> {
+        let sent = self.video.sent_resolution();
+        (sent != self.quality().1.resolution).then(|| (sent, self.video.crowded()))
     }
 
     /// Troca a tela ou janela sem derrubar ninguém.
@@ -820,7 +889,7 @@ impl VpsDriver {
                     }
                     feedback.sender_drops = drops.sample(encoded, full);
                     let (_, active) = control.quality();
-                    controller.set_max_kbps(active.max_bitrate_kbps);
+                    controller.set_max_kbps(video_ceiling_kbps(&video, active));
                     let target = controller.update(feedback);
                     let current = control.bitrate_kbps.load(Ordering::Relaxed);
                     if let Some(bitrate) = controller.adjustment(current) {
@@ -870,6 +939,7 @@ struct Driver {
     status: Arc<Mutex<Status>>,
     controller: Controller,
     frame_rate: FrameRate,
+    step: RoomStep,
     /// Na última leitura, alguém recebia por um relay.
     relayed: bool,
     /// Quadros perdidos enquanto a fila de envio estava cheia, desde a última leitura.
@@ -973,7 +1043,7 @@ impl Driver {
                     recovery.watch(&self.light,now,light_frames);
                     let available = !self.light.unavailable.load(Ordering::Acquire);
                     let (_, active) = self.video.control.quality();
-                    let ceiling = active.max_bitrate_kbps;
+                    let ceiling = video_ceiling_kbps(&video, active);
                     let quality = self.host.quality_feedback(
                         main_target.max(video.bitrate_kbps), offer,
                         available, crate::rtc::PolicyLimits {
@@ -983,6 +1053,19 @@ impl Driver {
                         },
                     ).await;
                     recovery.update(&self.light,now,quality.light_demand,light_frames);
+                    let lowered = self.video.control.crowded();
+                    // Já um degrau abaixo, conta a qualidade escolhida, para saber se ela volta
+                    // a caber. Uma fonte pequena não chega às taxas que precisam descer.
+                    let full = if lowered {
+                        active.max_bitrate_kbps.min(active.resolution.ceiling_kbps(active.fps))
+                    } else {
+                        ceiling
+                    };
+                    let fits = room_fits(full, &quality.audience);
+                    if let Some(lower) = self.step.update(now, fits, lowered) {
+                        log::info!("resolução {} por causa da sala", if lower { "reduzida" } else { "de volta" });
+                        self.video.control.set_crowded(lower);
+                    }
                     let [feedback, light_feedback] = quality.profiles;
                     let relayed = feedback.relayed;
                     if relayed != self.relayed {
@@ -1271,12 +1354,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_vps_caps_the_upload_limit_without_raising_a_lower_one() {
-        assert_eq!(upload_limit_kbps(20_000, true), 15_000);
-        assert_eq!(upload_limit_kbps(20_000, false), 20_000);
-        assert_eq!(upload_limit_kbps(10_500, true), 10_500);
-        assert_eq!(upload_limit_kbps(10_500, false), 10_500);
-        assert_eq!(upload_limit_kbps(VPS_CEILING_KBPS, true), 15_000);
+    fn the_ceiling_follows_the_size_on_air_and_never_raises_a_lower_limit() {
+        let ceiling = |(width, height), fps, max_bitrate_kbps| {
+            let video = VideoStatus { width, height, ..Default::default() };
+            let quality = VideoQuality { resolution: Resolution::P2160, fps, max_bitrate_kbps };
+            video_ceiling_kbps(&video, quality)
+        };
+        assert_eq!(ceiling((3840, 2160), 30, MAX_BITRATE_KBPS), 22_000);
+        assert_eq!(ceiling((2560, 1440), 60, MAX_BITRATE_KBPS), 18_000);
+        // 4K escolhido num monitor 1080p.
+        assert_eq!(ceiling((1920, 1080), 30, MAX_BITRATE_KBPS), 7_000);
+        assert_eq!(ceiling((3840, 2160), 30, 9_000), 9_000);
+    }
+
+    #[test]
+    fn only_two_direct_viewers_fit_above_the_relay_ceiling() {
+        let direct = |n: u64| (0..n).map(|id| (id, 0, Some(false))).collect::<Vec<_>>();
+        for kbps in [18_000, 22_000] {
+            assert!(room_fits(kbps, &direct(0)) && room_fits(kbps, &direct(2)));
+            assert!(!room_fits(kbps, &direct(3)));
+            assert!(!room_fits(kbps, &[(1, 0, Some(true))]));
+            // A rota ainda desconhecida não derruba a resolução.
+            assert!(room_fits(kbps, &[(1, 0, None)]));
+        }
+        assert!(room_fits(11_000, &direct(10)), "abaixo disso não há degrau a descer");
+    }
+
+    #[test]
+    fn the_room_steps_down_soon_and_back_only_after_it_settles() {
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        let mut step = RoomStep::default();
+        assert_eq!(step.update(at(0), true, false), None);
+        // Uma oscilação de um segundo não troca nada.
+        assert_eq!(step.update(at(1), false, false), None);
+        assert_eq!(step.update(at(2), true, false), None);
+        assert_eq!(step.update(at(3), false, false), None);
+        assert_eq!(step.update(at(5), false, false), Some(true));
+        // A troca recusada espera antes de ser pedida outra vez.
+        assert_eq!(step.update(at(6), false, false), None);
+        assert_eq!(step.update(at(35), false, false), Some(true));
+        assert_eq!(step.update(at(36), false, true), None);
+        // Voltar a caber precisa durar.
+        assert_eq!(step.update(at(40), true, true), None);
+        assert_eq!(step.update(at(60), false, true), None);
+        assert_eq!(step.update(at(61), true, true), None);
+        assert_eq!(step.update(at(90), true, true), None);
+        assert_eq!(step.update(at(91), true, true), Some(false));
+        assert_eq!(step.update(at(92), true, false), None);
     }
 
     #[test]

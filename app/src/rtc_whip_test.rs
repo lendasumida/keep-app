@@ -293,7 +293,14 @@ async fn whip_finishes_a_slow_idr_and_refreshes_even_without_new_frames() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "bancada de cadência com relógio real, executar isoladamente"]
-async fn whip_15mbps_60fps() {
+async fn whip_keeps_the_pace_at_every_heavy_rate() {
+    // 1440p60 e 4K30 nos tetos deles, e a taxa mais alta das versões anteriores.
+    for (kbps, fps) in [(15_000, 60), (18_000, 60), (22_000, 30)] {
+        whip_pace(kbps, fps).await;
+    }
+}
+
+async fn whip_pace(kbps: u32, fps: u64) {
     timeout(Duration::from_secs(20), async {
         let (mut enqueue, rx) = vps_video_queue(Arc::default());
         let mut session = LocalWhip::start(Arc::default(), rx).await?;
@@ -311,12 +318,15 @@ async fn whip_15mbps_60fps() {
             fragments += 1;
             u64::from(p.header.marker)
         };
-        // Por segundo, 400 kB de IDR + 59 x 25 kB de diferenças = 15 Mbit.
-        const N: u64 = 360;
-        for i in 0..N {
-            tokio::time::sleep_until(start + Duration::from_micros(i * 1_000_000 / 60)).await;
-            let mut frame = if i % 60 == 0 { main_idr(i * 1_000 / 60, 15_000) } else { delta(i) };
-            frame.data.resize(if frame.keyframe { 400_000 } else { 25_000 }, 0x55);
+        // Por segundo, um IDR de 400 kB e o resto da taxa nas diferenças.
+        let count = fps * 6;
+        let delta_bytes = (kbps as usize * 125 - 400_000) / (fps as usize - 1);
+        for i in 0..count {
+            tokio::time::sleep_until(start + Duration::from_micros(i * 1_000_000 / fps)).await;
+            let mut frame = if i % fps == 0 { main_idr(i * 1_000 / fps, kbps) } else { delta(i) };
+            frame.time = Duration::from_micros(i * 1_000_000 / fps);
+            frame.bitrate_kbps = kbps;
+            frame.data.resize(if frame.keyframe { 400_000 } else { delta_bytes }, 0x55);
             if !enqueue(frame) {
                 refused += 1;
             }
@@ -325,18 +335,18 @@ async fn whip_15mbps_60fps() {
             }
             peak = peak.max(i + 1 - sent);
         }
-        while sent < N - refused {
+        while sent < count - refused {
             // Relatar a contagem real em caso de perda, antes do prazo externo.
             let Ok(Some(p)) = timeout(Duration::from_secs(2), session.received.recv()).await else { break };
             sent += observe(p);
         }
         eprintln!(
-            "VPS 15 Mbps/60 fps: {sent}/{N} marcadores em {:?}, {fragments} pacotes, pico de {peak} pendentes, {refused} recusas",
+            "VPS {kbps} kbps/{fps} fps: {sent}/{count} marcadores em {:?}, {fragments} pacotes, pico de {peak} pendentes, {refused} recusas",
             start.elapsed()
         );
         session.close().await?;
         assert_eq!(refused, 0);
-        assert_eq!(sent, N);
+        assert_eq!(sent, count);
         Ok::<_, anyhow::Error>(())
     }).await.unwrap().unwrap();
 }

@@ -16,7 +16,8 @@ use eframe::egui::{
 use keep::{
     audio::sessions::AudioApp,
     config::{AudioMode, AudioSelection, Config, MAX_BITRATE_KBPS, Resolution},
-    session::{Phase, Status, VPS_CEILING_KBPS, upload_limit_kbps},
+    session::{Phase, Status},
+    video::pipeline::VideoQuality,
 };
 
 use super::{
@@ -33,7 +34,8 @@ use super::{
         SURFACE_SUNKEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, YELLOW, body_font, body_text,
         broadcast_button, cancel_button, focus_ring, heading, help, mono_font, paint_pixel_box,
         paint_sprite, pixel_avatar, pixel_button, pixel_font, pixel_icon_button, pixel_segmented,
-        pixel_text, section, segmented_vu_meter, toggle_chip_size, toggle_chip_sized, watching,
+        pixel_segmented_some, pixel_text, section, segmented_vu_meter, toggle_chip_size,
+        toggle_chip_sized, watching,
     },
     window_label,
 };
@@ -277,8 +279,7 @@ impl KeepApp {
         });
     }
 
-    /// O resumo da qualidade: no ar, o que está sendo enviado; antes, o limite que a sessão
-    /// vai aplicar no modo escolhido.
+    /// O resumo da qualidade: no ar, o que está sendo enviado; antes, o que foi escolhido.
     pub(super) fn quality_description(&self) -> String {
         let sent = self.live_view().map(|(status, ..)| status).filter(|s| s.video.width > 0);
         let vps = matches!(&self.stream, Stream::Live(session) if session.vps_room.is_some());
@@ -289,13 +290,9 @@ impl KeepApp {
                     || format!("{} · {} fps", active.resolution.label(), active.fps),
                     |s| format!("{}×{} · {} fps", s.video.width, s.video.height, s.video.fps),
                 );
-                format!("{format} · até {}", megabits(active.max_bitrate_kbps as f32 / 1000.))
+                format!("{format} · até {}", limit_text(active))
             }
-            // Antes de entrar no ar, o limite que a sessão vai aplicar no modo escolhido.
-            _ => {
-                let vps = self.vps_mode && self.vps_selected();
-                sent.as_ref().map_or_else(|| summary(&self.config, vps), live_summary)
-            }
+            _ => sent.as_ref().map_or_else(|| summary(&self.config), live_summary),
         }
     }
 
@@ -376,7 +373,7 @@ impl KeepApp {
         let applying = live.is_some_and(|(wanted, active)| wanted != active);
         let editable = idle || (live.is_some() && !applying);
         let mut quality = live.map_or_else(
-            || keep::video::pipeline::VideoQuality {
+            || VideoQuality {
                 resolution: self.config.resolution,
                 fps: self.config.fps,
                 max_bitrate_kbps: self.config.max_bitrate_kbps,
@@ -389,7 +386,8 @@ impl KeepApp {
                 let res_opts = [
                     (Resolution::P720, "720p"),
                     (Resolution::P1080, "1080p"),
-                    (Resolution::Source, "Original"),
+                    (Resolution::P1440, "1440p"),
+                    (Resolution::P2160, "4K"),
                 ];
                 pixel_segmented(ui, "Resolução", &mut quality.resolution, &res_opts);
             });
@@ -398,7 +396,15 @@ impl KeepApp {
             ui.label(body_text("Fluidez", 13.0, TEXT_SECONDARY));
             ui.add_enabled_ui(editable, |ui| {
                 let fps_opts = [(30u32, "30 fps"), (60u32, "60 fps")];
-                pixel_segmented(ui, "Fluidez", &mut quality.fps, &fps_opts);
+                let max = quality.resolution.max_fps();
+                let mut fps = quality.fps.min(max);
+                // Só uma escolha muda a preferência: passar pelo 4K não a perde.
+                if pixel_segmented_some(ui, "Fluidez", &mut fps, &fps_opts, |fps| fps <= max) {
+                    quality.fps = fps;
+                }
+                if max < 60 {
+                    ui.label(body_text("4K vai só até 30 fps.", 12.0, TEXT_MUTED));
+                }
             });
             ui.end_row();
 
@@ -406,33 +412,44 @@ impl KeepApp {
             let limit = ui.label(body_text(label, 13.0, TEXT_SECONDARY));
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(editable, |ui| {
-                    let mut mbps = quality.max_bitrate_kbps as f32 / 1000.0;
-                    let max = if vps { VPS_CEILING_KBPS } else { MAX_BITRATE_KBPS } as f32 / 1000.0;
+                    let max = automatic_kbps(quality) as f32 / 1000.0;
+                    let mut mbps = (quality.max_bitrate_kbps as f32 / 1000.0).min(max);
                     let slider = egui::Slider::new(&mut mbps, 1.5..=max)
                         .step_by(0.5)
                         .custom_formatter(|value, _| megabits(value as f32))
                         .custom_parser(parse_megabits);
                     if ui.add(slider).labelled_by(limit.id).changed() {
-                        quality.max_bitrate_kbps = (mbps * 1000.0) as u32;
+                        // No máximo, volta a valer o teto automático de cada qualidade.
+                        quality.max_bitrate_kbps =
+                            if mbps >= max { MAX_BITRATE_KBPS } else { (mbps * 1000.0) as u32 };
                     }
                 });
                 let tip = if vps {
-                    "O limite de envio para a VPS vale só para esta transmissão.".to_owned()
-                } else if idle && self.vps_mode && self.vps_selected() {
-                    format!(
-                        "O máximo de envio na conexão direta. No modo VPS, o envio fica em até \
-                         {}, sem mudar este valor.",
-                        megabits(VPS_CEILING_KBPS as f32 / 1000.0)
-                    )
+                    "O máximo de envio para a VPS. O valor muda com a resolução e a fluidez; se \
+                     você diminuir, vale só para esta transmissão."
                 } else {
-                    "O máximo de envio do vídeo para cada pessoa. Diminua se o ping do jogo \
-                     subir durante a transmissão."
-                        .to_owned()
+                    "O máximo de envio do vídeo para cada pessoa. O valor muda com a resolução e a \
+                     fluidez; diminua se o ping do jogo subir durante a transmissão."
                 };
-                help(ui, &tip);
+                help(ui, tip);
             });
             ui.end_row();
         });
+        if live.is_some() {
+            quality.fps = quality.fps.min(quality.resolution.max_fps());
+        }
+        // O que está no ar fala mais alto que o rascunho; sem live, vale o que foi escolhido.
+        let lowered = match &self.stream {
+            Stream::Live(session) => session.lowered_resolution(),
+            _ => {
+                let fps = quality.fps.min(quality.resolution.max_fps());
+                let sent = quality.resolution.fitting(fps, quality.max_bitrate_kbps);
+                (sent != quality.resolution).then_some((sent, false))
+            }
+        };
+        if let Some((sent, crowded)) = lowered {
+            ui.label(body_text(lowered_text(sent, crowded), 12.0, YELLOW));
+        }
         if let (Stream::Live(session), Some((_, active))) = (&self.stream, live) {
             let changed = quality != active;
             let applied = ui
@@ -837,7 +854,7 @@ impl KeepApp {
         let text = match self.vps_status() {
             Some(status) => status.to_owned(),
             None if self.vps_mode => {
-                let limit = upload_limit_kbps(self.config.max_bitrate_kbps, true);
+                let limit = self.config.sent_limit_kbps();
                 let password =
                     if self.vps_room_password.is_empty() { "Sem senha" } else { "Com senha" };
                 format!("Até {} · {password}", megabits(limit as f32 / 1000.0))
@@ -1496,14 +1513,33 @@ fn vps_toggle_name(status: Option<&str>) -> String {
     status.map_or_else(|| VPS_CHIP.to_owned(), |status| format!("{VPS_CHIP}: {status}"))
 }
 
-/// O que a linha "Qualidade" mostra fechada, com o limite que a sessão aplica (`vps`: no
-/// modo VPS). A preferência guardada continua a da conexão direta.
-fn summary(config: &Config, vps: bool) -> String {
+/// O teto automático da qualidade.
+fn automatic_kbps(quality: VideoQuality) -> u32 {
+    quality.resolution.ceiling_kbps(quality.fps.min(quality.resolution.max_fps()))
+}
+
+/// O teto que vale para a qualidade, com o limite da pessoa.
+fn limit_text(quality: VideoQuality) -> String {
+    megabits(quality.max_bitrate_kbps.min(automatic_kbps(quality)) as f32 / 1000.0)
+}
+
+/// Por que a resolução enviada é menor que a escolhida.
+fn lowered_text(sent: Resolution, crowded: bool) -> String {
+    let sent = sent.label();
+    if crowded {
+        format!("Enviando em até {sent} para todos caberem na mesma qualidade.")
+    } else {
+        format!("Com este limite, o envio fica em até {sent}, para não perder nitidez.")
+    }
+}
+
+/// O que a linha "Qualidade" mostra fechada.
+fn summary(config: &Config) -> String {
     format!(
         "{} · {} fps · até {}",
         config.resolution.label(),
-        config.fps,
-        megabits(upload_limit_kbps(config.max_bitrate_kbps, vps) as f32 / 1000.0)
+        config.sent_fps(),
+        megabits(config.sent_limit_kbps() as f32 / 1000.0)
     )
 }
 
@@ -1858,15 +1894,17 @@ mod tests {
 
     #[test]
     fn summarizes_the_quality() {
-        assert_eq!(summary(&Config::default(), false), "1080p · 60 fps · até 11 Mbps");
-        assert_eq!(summary(&Config::default(), true), "1080p · 60 fps · até 11 Mbps");
+        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 11 Mbps");
         let mut config: Config = toml::from_str(
-            "stretch = true\nresolution = 'source'\nfps = 30\nmax_bitrate_kbps = 7500",
+            "stretch = true\nresolution = 'source'\nfps = 30\nvideo_limit_kbps = 7500",
         )
         .unwrap();
-        assert_eq!(summary(&config, false), "Original · 30 fps · até 7,5 Mbps");
-        config.max_bitrate_kbps = 20_000;
-        assert_eq!(summary(&config, true), "Original · 30 fps · até 15 Mbps");
-        assert_eq!(summary(&config, false), "Original · 30 fps · até 20 Mbps");
+        assert_eq!(summary(&config), "1440p · 30 fps · até 7,5 Mbps");
+        config.max_bitrate_kbps = MAX_BITRATE_KBPS;
+        assert_eq!(summary(&config), "1440p · 30 fps · até 11 Mbps");
+        config.fps = 60;
+        assert_eq!(summary(&config), "1440p · 60 fps · até 18 Mbps");
+        config.resolution = Resolution::P2160;
+        assert_eq!(summary(&config), "4K · 30 fps · até 22 Mbps");
     }
 }

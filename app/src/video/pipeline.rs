@@ -195,13 +195,21 @@ struct CaptureChoice {
     stretch: bool,
     expected: Option<Source>,
     quality: VideoQuality,
+    /// A sala não comporta a resolução pedida: envia um degrau abaixo, para todos.
+    crowded: bool,
 }
 
 impl CaptureChoice {
+    /// A resolução que vai para o encoder. A pedida continua em `quality`.
+    fn sent_resolution(&self) -> Resolution {
+        let VideoQuality { resolution, fps, max_bitrate_kbps } = self.quality;
+        resolution.fitting(fps, if self.crowded { 0 } else { max_bitrate_kbps })
+    }
+
     fn changes_format(&self, on_air: &Self) -> bool {
         // Esticar uma fonte estreita também pode mudar as dimensões codificadas.
         self.stretch != on_air.stretch
-            || self.quality.resolution != on_air.quality.resolution
+            || self.sent_resolution() != on_air.sent_resolution()
             || self.quality.fps != on_air.quality.fps
     }
 
@@ -257,7 +265,8 @@ impl VideoControl {
     pub(crate) fn inert(source: SourceId) -> Self {
         let quality =
             VideoQuality { resolution: Resolution::P1080, fps: 60, max_bitrate_kbps: 8_000 };
-        let choice = CaptureChoice { source, stretch: false, expected: None, quality };
+        let choice =
+            CaptureChoice { source, stretch: false, expected: None, quality, crowded: false };
         Self {
             bitrate_kbps: AtomicU32::new(0),
             fps_limit: AtomicU32::new(0),
@@ -289,6 +298,20 @@ impl VideoControl {
         lock(&self.choice).quality = quality;
     }
 
+    /// Pede o degrau abaixo (ou a volta), sem mudar a qualidade escolhida pela pessoa.
+    pub(crate) fn set_crowded(&self, crowded: bool) {
+        lock(&self.choice).crowded = crowded;
+    }
+
+    /// Se o vídeo no ar está um degrau abaixo porque a sala não o comporta.
+    pub(crate) fn crowded(&self) -> bool {
+        lock(&self.active).choice.crowded
+    }
+
+    pub(crate) fn sent_resolution(&self) -> Resolution {
+        lock(&self.active).choice.sent_resolution()
+    }
+
     pub(crate) fn quality(&self) -> (VideoQuality, VideoQuality) {
         let wanted = lock(&self.choice);
         (wanted.quality, lock(&self.active).choice.quality)
@@ -298,7 +321,7 @@ impl VideoControl {
         lock(&self.status).switch_problem
     }
 
-    /// Um teto de bitrate não requer trocar o encoder nem a captura.
+    /// O que não muda o formato enviado não requer trocar o encoder nem a captura.
     fn apply_bitrate_only(
         &self,
         wanted: &CaptureChoice,
@@ -315,7 +338,9 @@ impl VideoControl {
         if *latest != *wanted || active.frozen {
             return false;
         }
-        active.choice.quality.max_bitrate_kbps = ceiling;
+        // A resolução pedida também pode mudar sem mudar a enviada.
+        active.choice.quality = wanted.quality;
+        active.choice.crowded = wanted.crowded;
         lock(&self.status).switch_problem = None;
         true
     }
@@ -467,7 +492,7 @@ impl VideoPipeline {
     }
 
     fn start_outputs(
-        settings: VideoSettings,
+        mut settings: VideoSettings,
         source: SourceId,
         expected: Option<Source>,
         bitrate_kbps: u32,
@@ -475,9 +500,11 @@ impl VideoPipeline {
         sink: impl FnMut(VideoFrame) -> bool + Send + 'static,
         outputs: Outputs,
     ) -> Result<Self> {
+        settings.fps = settings.fps.min(settings.resolution.max_fps());
         let quality =
             VideoQuality { resolution: settings.resolution, fps: settings.fps, max_bitrate_kbps };
-        let choice = CaptureChoice { source, stretch: settings.stretch, expected, quality };
+        let choice =
+            CaptureChoice { source, stretch: settings.stretch, expected, quality, crowded: false };
         let control = Arc::new(VideoControl {
             bitrate_kbps: AtomicU32::new(bitrate_kbps),
             fps_limit: AtomicU32::new(0),
@@ -1199,6 +1226,9 @@ fn run(
     let mut on_air = lock(&control.choice).clone();
     let vps = matches!(outputs, Outputs::Vps);
     let open_stage = |gpu: &Gpu, choice: &CaptureChoice, grabber, settings, software, rate| {
+        let resolution = choice.sent_resolution();
+        let settings = VideoSettings { resolution, ..settings };
+        let VideoQuality { fps, max_bitrate_kbps, .. } = choice.quality;
         Stage::new(
             gpu,
             choice.source,
@@ -1206,7 +1236,7 @@ fn run(
             settings,
             software,
             rate,
-            vps.then_some(choice.quality.max_bitrate_kbps),
+            vps.then_some(max_bitrate_kbps.min(resolution.ceiling_kbps(fps))),
         )
     };
     let light = match outputs {
@@ -1808,7 +1838,8 @@ mod tests {
     pub(super) fn control(source: SourceId) -> VideoControl {
         let quality =
             VideoQuality { resolution: Resolution::P1080, fps: 60, max_bitrate_kbps: 8_000 };
-        let choice = CaptureChoice { source, stretch: false, expected: None, quality };
+        let choice =
+            CaptureChoice { source, stretch: false, expected: None, quality, crowded: false };
         VideoControl {
             bitrate_kbps: AtomicU32::new(4_000),
             fps_limit: AtomicU32::new(0),
@@ -1823,6 +1854,40 @@ mod tests {
     const OLD: SourceId = SourceId::Monitor(1);
     const NEW: SourceId = SourceId::Window(2);
     const OTHER: SourceId = SourceId::Window(3);
+
+    #[test]
+    fn a_crowded_room_lowers_what_is_sent_and_keeps_the_choice() {
+        let control = control(OLD);
+        let asked = VideoQuality {
+            resolution: Resolution::P1440,
+            fps: 60,
+            max_bitrate_kbps: crate::config::MAX_BITRATE_KBPS,
+        };
+        let apply = || {
+            let wanted = lock(&control.choice).clone();
+            let changed = wanted.changes_format(&lock(&control.active).choice);
+            assert!(switch(&control, &mut (), &wanted, |_, _| Ok(((), None))));
+            changed
+        };
+        control.set_quality(asked);
+        assert!(apply());
+        assert_eq!(control.sent_resolution(), Resolution::P1440);
+        control.set_crowded(true);
+        assert!(apply(), "descer um degrau reabre o encoder");
+        assert_eq!(control.sent_resolution(), Resolution::P1080);
+        assert_eq!(control.quality(), (asked, asked), "a escolha da pessoa não muda");
+
+        // 1080p já é o que está no ar: aceita sem reabrir, com a escolha nova.
+        let full_hd = VideoQuality { resolution: Resolution::P1080, ..asked };
+        control.set_quality(full_hd);
+        let wanted = lock(&control.choice).clone();
+        assert!(!wanted.changes_format(&lock(&control.active).choice));
+        assert!(control.apply_bitrate_only(&wanted, |_| Ok(())));
+        assert_eq!(control.quality(), (full_hd, full_hd));
+        control.set_crowded(false);
+        let wanted = lock(&control.choice).clone();
+        assert!(!wanted.changes_format(&lock(&control.active).choice));
+    }
 
     #[test]
     #[ignore = "requer dois encoders de hardware no Windows"]

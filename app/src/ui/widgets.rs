@@ -654,7 +654,7 @@ pub fn pixel_toggle(
     response
 }
 
-/// Banco de teclas segmentado em pixel art (ex.: `720p | 1080p | Original`).
+/// Banco de teclas segmentado em pixel art (ex.: `720p | 1080p | 1440p`).
 ///
 /// `label` é o nome do grupo para leitores de tela. O Tab para uma vez por grupo, na opção
 /// escolhida, e as setas trocam a escolha enquanto o grupo tem o foco.
@@ -663,6 +663,17 @@ pub fn pixel_segmented<T: PartialEq + Copy>(
     label: &str,
     current: &mut T,
     options: &[(T, &str)],
+) -> bool {
+    pixel_segmented_some(ui, label, current, options, |_| true)
+}
+
+/// [`pixel_segmented`] em que só dá para escolher as opções aceitas por `available`.
+pub fn pixel_segmented_some<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    label: &str,
+    current: &mut T,
+    options: &[(T, &str)],
+    available: impl Fn(T) -> bool,
 ) -> bool {
     let mut changed = false;
     let group = ui.horizontal(|ui| {
@@ -684,6 +695,7 @@ pub fn pixel_segmented<T: PartialEq + Copy>(
             && let Some(steps) = take_arrows(ui)
         {
             let to = (from as isize + steps).rem_euclid(options.len() as isize) as usize;
+            let to = if available(options[to].0) { to } else { from };
             ui.memory_mut(|memory| {
                 // Sem isto, o egui também levaria o foco para o controle ao lado da seta.
                 memory.move_focus(egui::FocusDirection::None);
@@ -700,6 +712,7 @@ pub fn pixel_segmented<T: PartialEq + Copy>(
             .unwrap_or(0);
         for (index, ((value, label), (id, rect))) in options.iter().zip(slots).enumerate() {
             let selected = *current == *value;
+            let enabled = enabled && available(*value);
             let sense = if index == tab_stop { Sense::click() } else { Sense::CLICK };
             let response = ui.interact(rect, id, sense);
             response.widget_info(|| {

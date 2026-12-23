@@ -1019,7 +1019,7 @@ impl KeepApp {
     fn video_settings(&self) -> VideoSettings {
         VideoSettings {
             resolution: self.config.resolution,
-            fps: self.config.fps,
+            fps: self.config.sent_fps(),
             monitor_capture: self.config.monitor_capture,
             stretch: true,
             force_software: false,

@@ -20,12 +20,12 @@ testes em série, fora de uma transmissão. Os dois últimos usam o encoder
 H.264 de hardware.
 
 ```powershell
-cargo test --locked --release --lib whip_15mbps_60fps -- --ignored --nocapture
+cargo test --locked --release --lib whip_keeps_the_pace -- --ignored --nocapture
 cargo test --locked --release --lib whip_motion_after_still -- --ignored --nocapture
 cargo test --locked --release --lib whip_hardware_round_trip -- --ignored --nocapture
 ```
 
-- Em `whip_15mbps_60fps`, espere 360 quadros em cerca de seis segundos,
+- Em `whip_keeps_the_pace_at_every_heavy_rate`, espere, em cada taxa, 360 quadros (180 a 30 fps) em cerca de seis segundos,
   sem recusas nem lacunas na sequência RTP. Essa medição inclui a espera
   do Windows entre os lotes de pacotes.
 - Em `whip_motion_after_still`, confira o maior tempo de envio ao sair

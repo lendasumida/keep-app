@@ -10,6 +10,7 @@
 //! cargo run --release --example video_bench -- resize  # janela que muda de tamanho
 //! cargo run --release --example video_bench -- --paint=pulse  # só a janela de teste
 //! opções: --seconds=15 --software --fps=60 --limit=30 --bitrate=8000 --audio
+//!         --size=2560x1440 (janela de teste) --resolution=720p|1080p|1440p|4k
 //!         --idr-every=1000 (pede um quadro completo a cada N ms, como um PLI)
 //!         --swing=7700 (alterna o alvo entre 7700 e --bitrate a cada segundo)
 //!         --peaks (taxa máxima em 1 s e em 250 ms, e tamanho dos quadros completos)
@@ -62,11 +63,19 @@ use windows::{
     core::w,
 };
 
-const WIDTH: i32 = 1920;
-const HEIGHT: i32 = 1080;
+/// Tamanho da janela de teste; pode passar do monitor.
+static SIZE: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+
+fn size() -> (i32, i32) {
+    *SIZE.get().unwrap_or(&(1920, 1080))
+}
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = args.iter().find_map(|a| a.strip_prefix("--size=")) {
+        let (width, height) = text.split_once('x').context("use --size=2560x1440")?;
+        let _ = SIZE.set((width.parse()?, height.parse()?));
+    }
     let mode = args.first().map(String::as_str).unwrap_or("moving");
     if let Some(kind) = mode.strip_prefix("--paint=") {
         return paint(kind);
@@ -98,7 +107,12 @@ fn main() -> Result<()> {
     let samples = Arc::new(Mutex::new(Vec::<(Duration, usize, bool)>::new()));
     let sink_samples = samples.clone();
     let settings = VideoSettings {
-        resolution: Resolution::P1080,
+        resolution: match option("--resolution=") {
+            Some("720p") => Resolution::P720,
+            Some("1440p") => Resolution::P1440,
+            Some("4k") => Resolution::P2160,
+            _ => Resolution::P1080,
+        },
         fps,
         monitor_capture: Default::default(),
         stretch: args.iter().any(|a| a == "--stretch"),
@@ -292,6 +306,7 @@ fn private_megabytes() -> usize {
 fn spawn_window(mode: &str) -> Result<(Child, isize)> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg(format!("--paint={mode}"))
+        .arg(format!("--size={}x{}", size().0, size().1))
         .stdout(Stdio::piped())
         .spawn()?;
     let mut line = String::new();
@@ -321,13 +336,13 @@ unsafe fn draw(context: HDC, frame: i32) {
         for stripe in 0..48 {
             let shade = ((stripe * 37) % 200) as u32;
             SetDCBrushColor(context, COLORREF(shade | ((255 - shade) << 8) | (120 << 16)));
-            let left = (stripe * WIDTH / 48 + frame * 7) % WIDTH;
-            let area = RECT { left, top: 0, right: left + WIDTH / 48, bottom: HEIGHT };
+            let left = (stripe * size().0 / 48 + frame * 7) % size().0;
+            let area = RECT { left, top: 0, right: left + size().0 / 48, bottom: size().1 };
             FillRect(context, &area, HBRUSH(brush.0));
         }
         SetDCBrushColor(context, COLORREF(0x00FF_FFFF));
-        let x = (frame * 13) % (WIDTH - 300);
-        let y = (frame * 9) % (HEIGHT - 300);
+        let x = (frame * 13) % (size().0 - 300);
+        let y = (frame * 9) % (size().1 - 300);
         FillRect(
             context,
             &RECT { left: x, top: y, right: x + 300, bottom: y + 300 },
@@ -365,15 +380,15 @@ unsafe fn draw_busy(context: HDC, frame: i32, noise: &mut [u32], seed: &mut u32,
         },
         ..Default::default()
     };
-    let shift = (frame * 12) % WIDTH;
-    for left in [-shift, WIDTH - shift] {
+    let shift = (frame * 12) % size().0;
+    for left in [-shift, size().0 - shift] {
         unsafe {
             StretchDIBits(
                 context,
                 left,
                 0,
-                WIDTH,
-                HEIGHT,
+                size().0,
+                size().1,
                 0,
                 0,
                 W,
@@ -399,7 +414,7 @@ fn paint(kind: &str) -> Result<()> {
     let mut noise = vec![0u32; 480 * 270];
     let mut last_cut = u128::MAX;
     let mut seed = 1u32;
-    let mut size = 0;
+    let mut step = 0;
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -416,10 +431,10 @@ fn paint(kind: &str) -> Result<()> {
             WS_POPUP,
             // Parada: quase toda fora da tela, para o mouse não passar por cima e gerar
             // quadros. Animada: na tela, pois o Windows não desenha o que está fora dela.
-            if moving { 0 } else { 2 - WIDTH },
+            if moving { 0 } else { 2 - size().0 },
             0,
-            WIDTH,
-            HEIGHT,
+            size().0,
+            size().1,
             None,
             None,
             Some(instance.into()),
@@ -445,11 +460,11 @@ fn paint(kind: &str) -> Result<()> {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            if resize && started.elapsed().as_secs() / 2 != size {
-                size = started.elapsed().as_secs() / 2;
-                let shrink = (size % 3) as i32 * 300;
+            if resize && started.elapsed().as_secs() / 2 != step {
+                step = started.elapsed().as_secs() / 2;
+                let shrink = (step % 3) as i32 * 300;
                 let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-                SetWindowPos(window, None, 0, 0, WIDTH - shrink, HEIGHT - shrink / 2, flags)?;
+                SetWindowPos(window, None, 0, 0, size().0 - shrink, size().1 - shrink / 2, flags)?;
             }
             if moving && !(pulse && started.elapsed().as_secs() % 8 >= 4) {
                 frame += 1;

@@ -243,7 +243,7 @@ mod tests {
         session.set_quality(low);
         assert_eq!(session.quality().0, low);
         session.set_quality(high);
-        assert_eq!(session.quality().0, VideoQuality { max_bitrate_kbps: 15_000, ..high });
+        assert_eq!(session.quality().0, VideoQuality { max_bitrate_kbps: 22_000, ..high });
         assert_eq!(session.audience(), (None, 0));
     }
 
