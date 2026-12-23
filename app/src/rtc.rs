@@ -2772,6 +2772,7 @@ impl Host {
             .common
             .min(UPLOAD_BUDGET_KBPS.saturating_sub(retiring))
             .saturating_sub(return_kbps);
+        probe.light_down = !can_light;
         let mut plan = probe.decide(now, &mut room, planning, retiring, pressure, |id, share| {
             can_light && peers[id].video.as_ref().unwrap().evidence.qualified(now, share)
         });
@@ -2800,6 +2801,9 @@ impl Host {
         let mut wants_light = can_light && light_demand;
         let direct = room.iter().any(|c| c.direct && c.target == Some(Main));
         let mut requests = [room.iter().any(|c| c.main && !c.known_main), can_light && discover];
+        // Numa sala mista, a vaga do leve baixa o principal de quem já está nele. Só
+        // relays, ou com dados à espera do saldo, a cópia antiga ainda sai primeiro.
+        let keep_relays = direct && self.data_kbps.load(Ordering::Relaxed) == 0;
         // Liberar primeiro. Uma reserva antiga só sobrevive se couber durante
         // a troca; escritas que já começaram continuam cobradas por VideoWrite.
         for c in &room {
@@ -2844,7 +2848,9 @@ impl Host {
             };
             let ceiling = ceilings[target.index()];
             v.grant[target.index()] = ceiling;
-            if target == Main && v.protected && c.direct {
+            let keeps_copy = target == Main
+                && if c.direct { v.protected } else { keep_relays && v.profile == Main };
+            if keeps_copy {
                 // Manter a cópia antiga até o encoder confirmar o corte.
                 v.grant[0] = ceiling.max(v.reserved);
             }
@@ -2868,7 +2874,7 @@ impl Host {
             } else if target != v.profile && v.reserved > 0 {
                 v.invalidate();
             }
-            if v.profile == target && v.reserved > ceiling && !v.protected {
+            if v.profile == target && v.reserved > ceiling && !v.protected && !keeps_copy {
                 v.invalidate();
             }
             if target == Main && !direct && v.selected == Some(true) {

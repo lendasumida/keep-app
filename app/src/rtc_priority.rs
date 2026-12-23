@@ -423,6 +423,11 @@ pub(super) struct RoomProbe {
     discovery_started: Option<Instant>,
     active: Option<ProbeInput>,
     waiting: Vec<u64>,
+    /// Sem encoder leve, reservar para ele só baixaria o principal à toa.
+    pub(super) light_down: bool,
+    /// Volta à sala sem reserva, a única em que o empréstimo ainda é alcançável.
+    #[cfg(test)]
+    pub(super) no_reserve: bool,
 }
 
 impl RoomProbe {
@@ -704,7 +709,11 @@ impl RoomProbe {
             group.cap = post;
         }
         let mut spare = common - group.cap * group.main;
-        if group.main == 0 && !has_data {
+        // Um direto novo que espera o SPS do principal não entra no leve.
+        let awaits_main =
+            |c: &Candidate| fallback_active && new_direct(c) && wants_main(c) && !c.known_main;
+        let indirect_only = group.main == 0 && !has_data;
+        if indirect_only {
             // Sem principal direto ou de dados, os indiretos dividem o saldo.
             // Um direto vetado acima não pode voltar por esta alternativa.
             room.sort_by_key(|c| (c.light != Some(false), c.active != Some(Main), c.generation));
@@ -752,6 +761,21 @@ impl RoomProbe {
                 c.main_block = Some("route");
             }
         }
+        // Ninguém sem vídeo: quem ficou fora do principal tem a vaga leve antes de
+        // o principal usar o teto inteiro. Reduzir quem já está nele não pede prova.
+        let reserve = group.main > 0 && !indirect_only && !self.light_down;
+        #[cfg(test)]
+        let reserve = reserve && !self.no_reserve;
+        if reserve {
+            let waiting = room
+                .iter()
+                .filter(|c| c.target.is_none() && c.light != Some(false) && !awaits_main(c))
+                .count() as u32;
+            // Se o piso não deixar vaga para todos, reservar as que couberem: o leve
+            // custa mais que o piso, então tirar alguém do principal não ajudaria.
+            let slots = waiting.min((common - group.main * FLOOR_KBPS) / light_slot);
+            group.cap = group.cap.min((common - slots * light_slot) / group.main);
+        }
         let base = allocate(group);
         spare = common - base.main_kbps * group.main;
         room.sort_by_key(|c| {
@@ -765,7 +789,7 @@ impl RoomProbe {
             }
             // Com um principal via relay, aguardar o SPS pedido pelo Host.
             // Entrar no leve agora imporia a espera de recuperação ao novo direto.
-            if fallback_active && new_direct(c) && wants_main(c) && !c.known_main && spare >= cap {
+            if awaits_main(c) && spare >= cap {
                 continue;
             }
             if light_active && c.light.is_none() {
@@ -1124,6 +1148,162 @@ mod tests {
         assert_eq!(plan.ceilings[0], 11_000);
     }
 
+    fn newcomer(generation: u64, direct: bool) -> Candidate {
+        Candidate {
+            direct,
+            light: Some(true),
+            active: None,
+            stable: false,
+            ..indirect(generation, Main)
+        }
+    }
+
+    /// Alguns ciclos por mudança na sala: o destino vira o perfil no ar.
+    fn settle(probe: &mut RoomProbe, room: &mut [Candidate], configured: u32) -> [u32; 2] {
+        let limits = super::super::PolicyLimits {
+            configured,
+            common: UPLOAD_BUDGET_KBPS,
+            light_rate: LIGHT_CEILING_KBPS,
+            min_main_for_fps: 2_000,
+        };
+        let mut ceilings = [0; 2];
+        for _ in 0..3 {
+            for c in room.iter_mut() {
+                (c.target, c.proof) = (None, 0);
+            }
+            let plan = probe.decide(Instant::now(), room, limits, 0, false, |_, _| false);
+            // Com a vaga reservada, ninguém mais depende do empréstimo de 20 s.
+            assert!(plan.loan.is_none());
+            ceilings = plan.ceilings;
+            for c in room.iter_mut() {
+                c.active = c.target;
+                c.protected = c.direct && c.target == Some(Main);
+            }
+        }
+        ceilings
+    }
+
+    fn count(room: &[Candidate], target: Option<VideoProfile>) -> u32 {
+        room.iter().filter(|c| c.target == target).count() as u32
+    }
+
+    #[test]
+    fn a_full_room_gives_everyone_a_picture() {
+        for (viewers, configured, main, light, ceiling) in [
+            (10, 11_000, 4, 6, 10_250),
+            (6, 10_000, 5, 1, 9_700),
+            (10, 10_000, 5, 5, 8_500),
+            (10, 8_000, 6, 4, 7_333),
+            (10, 7_000, 7, 3, 6_500),
+            (4, 11_000, 4, 0, 11_000),
+        ] {
+            let mut probe = RoomProbe::default();
+            let mut room = Vec::new();
+            let mut ceilings = [0; 2];
+            for g in 0..viewers {
+                room.push(newcomer(g, true));
+                ceilings = settle(&mut probe, &mut room, configured);
+            }
+            assert_eq!(
+                (count(&room, Some(Main)), count(&room, Some(Light)), count(&room, None)),
+                (main, light, 0),
+                "{viewers} pessoas a {configured}"
+            );
+            assert_eq!(ceilings[0], ceiling, "{viewers} pessoas a {configured}");
+        }
+    }
+
+    #[test]
+    fn the_light_reserve_spares_who_cannot_use_it() {
+        let limits = |common| super::super::PolicyLimits {
+            configured: 10_000,
+            common,
+            light_rate: LIGHT_START_KBPS,
+            min_main_for_fps: 2_000,
+        };
+        let on_main = |g| Candidate { active: Some(Main), protected: true, ..newcomer(g, true) };
+        let decide = |probe: &mut RoomProbe, last: Candidate, common| {
+            let mut room: Vec<_> = (0..5).map(on_main).chain([last]).collect();
+            let plan =
+                probe.decide(Instant::now(), &mut room, limits(common), 0, false, |_, _| false);
+            assert_eq!(count(&room, Some(Main)), 5);
+            (plan.ceilings[0], room.into_iter().find(|c| c.generation == 5).unwrap().target)
+        };
+        let all = UPLOAD_BUDGET_KBPS;
+        let probe = &mut RoomProbe::default();
+        assert_eq!(decide(probe, newcomer(5, true), all), (9_700, Some(Light)));
+        // O primeiro leve da sala ainda não tem formato conhecido.
+        let unknown = Candidate { light: None, ..newcomer(5, true) };
+        assert_eq!(decide(probe, unknown, all), (9_700, Some(Light)));
+        let main_only = Candidate { light: Some(false), ..newcomer(5, true) };
+        assert_eq!(decide(probe, main_only, all), (10_000, None));
+        // Sem encoder leve, ninguém ganharia com a redução.
+        let probe = &mut RoomProbe { light_down: true, ..Default::default() };
+        let unknown = Candidate { light: None, ..newcomer(5, true) };
+        assert_eq!(decide(probe, unknown, all).0, 10_000);
+        // Se nem o piso deixa a vaga, quem já está no principal continua nele.
+        let probe = &mut RoomProbe::default();
+        assert_eq!(decide(probe, newcomer(5, true), 7_499), (1_499, None));
+        assert_eq!(decide(probe, newcomer(5, true), 7_500), (1_200, Some(Light)));
+    }
+
+    #[test]
+    fn a_new_direct_viewer_waiting_for_the_main_format_does_not_enter_light() {
+        let limits = super::super::PolicyLimits {
+            configured: 10_000,
+            common: UPLOAD_BUDGET_KBPS,
+            light_rate: LIGHT_START_KBPS,
+            min_main_for_fps: 2_000,
+        };
+        let direct = Candidate { protected: true, active: Some(Main), ..newcomer(0, true) };
+        let mut room: Vec<_> = (1..5).map(|g| indirect(g, Main)).chain([direct]).collect();
+        room.push(Candidate { known_main: false, light: None, ..newcomer(5, true) });
+        let plan =
+            RoomProbe::default().decide(Instant::now(), &mut room, limits, 0, false, |_, _| false);
+        assert_eq!(plan.ceilings[0], 10_000);
+        assert_eq!((count(&room, Some(Main)), count(&room, None)), (5, 1));
+    }
+
+    #[test]
+    fn no_viewer_is_left_without_video() {
+        let check = |room: &[Candidate], ceilings: [u32; 2], case: &str| {
+            assert_eq!(count(room, None), 0, "{case}");
+            let used =
+                count(room, Some(Main)) * ceilings[0] + count(room, Some(Light)) * ceilings[1];
+            assert!(used <= UPLOAD_BUDGET_KBPS, "{case}: {used}");
+        };
+        for viewers in 1..=10 {
+            for configured in (1_500..=22_000).step_by(500) {
+                for relays in [0, viewers / 2, viewers] {
+                    // Quem usa o relay chega antes ou depois dos diretos.
+                    for relays_first in [false, true] {
+                        let enter = |g| {
+                            newcomer(
+                                g,
+                                if relays_first { g >= relays } else { g < viewers - relays },
+                            )
+                        };
+                        for leaver in 0..viewers {
+                            let case = format!(
+                                "{viewers} pessoas, {relays} por relay (antes={relays_first}), limite {configured}, sai {leaver}"
+                            );
+                            let mut probe = RoomProbe::default();
+                            let mut room = Vec::new();
+                            for g in 0..viewers {
+                                room.push(enter(g));
+                                let ceilings = settle(&mut probe, &mut room, configured);
+                                check(&room, ceilings, &case);
+                            }
+                            room.retain(|c| c.generation != leaver);
+                            let ceilings = settle(&mut probe, &mut room, configured);
+                            check(&room, ceilings, &case);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn new_direct_main_respects_the_active_light_budget_before_its_first_idr() {
         for (common, expected) in [(12_999, Light), (13_000, Main)] {
@@ -1264,7 +1444,7 @@ mod tests {
 
     #[test]
     fn priority_diagnostics_probe_queue() {
-        let mut probe = RoomProbe::default();
+        let mut probe = RoomProbe { no_reserve: true, ..Default::default() };
         let t = Instant::now();
         let limits = super::super::PolicyLimits {
             configured: 20000,
@@ -1339,7 +1519,7 @@ mod tests {
                 proof: 0,
             })
             .collect();
-        let mut probe = RoomProbe::default();
+        let mut probe = RoomProbe { no_reserve: true, ..Default::default() };
         let t = Instant::now();
         let limits = super::super::PolicyLimits {
             configured: 14125,
@@ -1370,9 +1550,13 @@ mod tests {
 
     #[test]
     fn priority_room_distributions_in_both_orders() {
-        for (cap, n, high, lights) in
-            [(15000, 2, 15000, 1), (10000, 3, 10000, 1), (20000, 2, 16000, 0), (20000, 4, 8000, 0)]
-        {
+        // Os dois sem lugar no principal têm a vaga leve reservada.
+        for (cap, n, high, low) in [
+            (15000, 2, 14500, 1500),
+            (10000, 3, 9666, 1501),
+            (20000, 2, 14500, 1500),
+            (20000, 4, 7250, 1500),
+        ] {
             for reverse in [false, true] {
                 let mut room: Vec<_> = (0..n + 2)
                     .map(|g| Candidate {
@@ -1411,18 +1595,10 @@ mod tests {
                     false,
                     |_, _| false,
                 );
-                assert_eq!(plan.ceilings, [high, if lights == 0 { 0 } else { 2000 }]);
+                assert_eq!(plan.ceilings, [high, low]);
+                assert!(plan.loan.is_none());
                 for c in room {
-                    assert_eq!(
-                        c.target,
-                        if c.generation < n {
-                            Some(Main)
-                        } else if c.generation < n + lights {
-                            Some(Light)
-                        } else {
-                            None
-                        }
-                    );
+                    assert_eq!(c.target, Some(if c.generation < n { Main } else { Light }));
                 }
             }
         }

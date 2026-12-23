@@ -1566,7 +1566,8 @@ async fn priority_diagnostics_turn_without_spare() {
         8000,
         true,
         &routes,
-        PolicyLimits { common: 8000, ..limits_for(8000) },
+        // Nem com o principal no piso caberia uma cópia leve.
+        PolicyLimits { common: 2699, ..limits_for(8000) },
         Instant::now(),
     );
     let c = copy_for(&q, routes["b"].0);
@@ -1704,6 +1705,8 @@ async fn busy_probe(case: ProofCase) {
     if measured || case == ProofCase::LateSample {
         Arc::get_mut(&mut host).unwrap().metrics = Some(Default::default());
     }
+    // O empréstimo só existe numa sala em que alguém ficou sem a vaga leve.
+    host.probe.lock().unwrap().no_reserve = true;
     let mut a = join_level(&host, &mut signals, "a", true).await;
     let mut b = join_level(&host, &mut signals, "b", true).await;
     host.send_video(Main, main_idr(0, 8000));
@@ -2450,6 +2453,8 @@ async fn cumulative_promotion(queued: bool, partial: bool) {
     let mut a = join_level(&host, &mut signals, "a", true).await;
     let mut b = join_level(&host, &mut signals, "b", true).await;
     let mut lows = Vec::new();
+    // O empréstimo parcial só existe sem a vaga leve reservada.
+    host.probe.lock().unwrap().no_reserve = partial;
     if partial {
         for name in ["d", "e"] {
             lows.push(join(&host, &mut signals, name).await);
@@ -2877,6 +2882,125 @@ async fn direct_new_viewer_starts_and_stays_on_main_with_low_remb() {
         for (pc, _) in viewers {
             pc.close().await.unwrap();
         }
+    }
+}
+
+/// Um quadro dependente do anterior: quem precisar de um IDR não o recebe.
+fn main_delta(ms: u64, kbps: u32) -> VideoFrame {
+    let mut frame = main_idr(ms, kbps);
+    frame.keyframe = false;
+    frame.data = vec![0, 0, 1, 0x41, 87];
+    frame
+}
+
+fn light_idr(ms: u64) -> VideoFrame {
+    let mut frame = idr(ms, 85);
+    frame.light_generation = Some(0);
+    frame.bitrate_kbps = 1_500;
+    frame
+}
+
+#[tokio::test]
+async fn a_full_room_lowers_the_main_copy_without_interrupting_it() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 11_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    let (host, mut signals) = priority_host().await;
+    let mut viewers = Vec::new();
+    let mut ms = 0;
+    let mut rate = CAP;
+    for n in 1..=10 {
+        let name = n.to_string();
+        viewers.push(connect_before_feedback(&host, &mut signals, &name, true, false).await);
+        let routes = host.selected_routes().await;
+        let cycle = || host.feedback_for_routes(CAP, CAP, true, &routes, limits, Instant::now());
+        let expected = [CAP, 10_625, 10_250][(n as usize).saturating_sub(8)];
+        assert_eq!(cycle().ceilings[0], expected, "{n} pessoas");
+        // O encoder ainda não confirmou o corte: a cópia de antes continua valendo.
+        ms += 10;
+        host.send_video(Main, if n <= 4 { main_idr(ms, rate) } else { main_delta(ms, rate) });
+        for (_, rx) in viewers.iter_mut().take(4) {
+            assert_eq!(next_marker(rx).await, if n <= 4 { 81 } else { 87 }, "{n} pessoas");
+        }
+        if n <= 4 {
+            continue;
+        }
+        // O corte confirmado passa sem IDR e abre a vaga de quem entrou.
+        rate = expected;
+        ms += 10;
+        host.send_video(Main, main_delta(ms, rate));
+        for (_, rx) in viewers.iter_mut().take(4) {
+            assert_eq!(next_marker(rx).await, 87, "{n} pessoas");
+        }
+        // O primeiro IDR leve só ensina o formato a quem acabou de chegar.
+        for _ in 0..2 {
+            cycle();
+            ms += 10;
+            host.send_video(Light, light_idr(ms));
+        }
+        for (_, rx) in viewers.iter_mut().skip(4) {
+            while next_marker(rx).await != 85 {}
+        }
+        let q = cycle();
+        assert_eq!(q.audience.len(), n as usize, "todos recebem vídeo");
+        assert_eq!((q.profiles[0].viewers, q.profiles[1].viewers), (4, n - 4));
+        assert!(q.charged_kbps <= UPLOAD_BUDGET_KBPS);
+        let peers = host.lock();
+        for n in 1..=4 {
+            let v = peers[&n.to_string()].video.as_ref().unwrap();
+            assert_eq!((v.profile, v.reserved, v.paused), (Main, rate, false));
+        }
+    }
+    host.close().await;
+    for (pc, _) in viewers {
+        pc.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_full_mixed_room_lowers_the_main_copy_of_relay_viewers_without_a_new_idr() {
+    use VideoProfile::{Light, Main};
+    const CAP: u32 = 10_000;
+    let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(CAP) };
+    let (host, mut signals) = priority_host().await;
+    let mut viewers = Vec::new();
+    for name in ["direct", "b", "c", "d", "e", "last"] {
+        viewers.push(connect_before_feedback(&host, &mut signals, name, true, false).await);
+    }
+    let mut routes = host.selected_routes().await;
+    for (name, (_, relay)) in &mut routes {
+        *relay = name != "direct";
+    }
+    let cycle = || host.feedback_for_routes(CAP, CAP, true, &routes, limits, Instant::now());
+    let binding = host.lock()["last"].video.as_ref().unwrap().binding.clone();
+    // Sem `await` daqui em diante: o escritor veria a rota local de verdade.
+    let caps = binding.lock().unwrap().caps.take();
+    assert_eq!(cycle().ceilings[0], CAP);
+    host.send_video(Main, main_idr(10, CAP));
+    let check = |ms, rate| {
+        let peers = host.lock();
+        for name in ["direct", "b", "c", "d", "e"] {
+            let v = peers[name].video.as_ref().unwrap();
+            assert_eq!(v.last_queued, Some(Duration::from_millis(ms)), "{name}");
+            assert_eq!((v.profile, v.reserved, v.needs_keyframe), (Main, rate, false), "{name}");
+        }
+    };
+    check(10, CAP);
+    // A sexta pessoa passa a contar.
+    binding.lock().unwrap().caps = caps;
+    assert_eq!(cycle().ceilings[0], 9_700);
+    host.send_video(Main, main_delta(20, CAP));
+    check(20, CAP);
+    host.send_video(Main, main_delta(30, 9_700));
+    check(30, 9_700);
+    cycle();
+    host.send_video(Light, light_idr(40));
+    let q = cycle();
+    assert_eq!(q.audience.len(), 6);
+    assert!(q.charged_kbps <= UPLOAD_BUDGET_KBPS);
+    host.close().await;
+    for (pc, _) in viewers {
+        pc.close().await.unwrap();
     }
 }
 
