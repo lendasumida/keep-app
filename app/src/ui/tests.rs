@@ -2029,6 +2029,45 @@ mod controls {
     }
 
     #[test]
+    fn the_room_total_waits_for_apply_and_does_not_reopen_the_video() {
+        let mut app = ready();
+        app.stream = Stream::Live(Box::new(Session::inert(SourceId::Monitor(1), Phase::Live)));
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps");
+        assert!(shows(&mut app, "Por pessoa") && shows(&mut app, "Sala inteira"));
+        app.room_draft = Some(12_000);
+        let notice =
+            "Com 12 Mbps para a sala, até 8 pessoas recebem imagem. As outras ficam sem vídeo.";
+        assert!(shows(&mut app, notice));
+        let room = |app: &KeepApp| match &app.stream {
+            Stream::Live(session) => session.room_limit(),
+            _ => panic!("a live acabou"),
+        };
+        assert_eq!((room(&app), app.config.room_limit_kbps), (50_000, 50_000));
+        click(&mut app, "Aplicar");
+        assert_eq!((room(&app), app.config.room_limit_kbps), (12_000, 12_000));
+        assert_eq!(app.room_draft, None);
+        let Stream::Live(session) = &app.stream else { unreachable!() };
+        assert_eq!(session.quality().0, session.quality().1, "pediu outro vídeo à toa");
+    }
+
+    #[test]
+    fn the_vps_mode_has_no_room_total() {
+        let mut app = vps_ready();
+        app.config.room_limit_kbps = 5_000;
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 5 Mbps");
+        assert!(shows(&mut app, "Sala inteira"));
+        click(&mut app, "Modo VPS");
+        assert!(!shows(&mut app, "Sala inteira"));
+        assert!(shows(&mut app, "Qualidade: 1080p · 60 fps · até 11 Mbps"));
+        assert_eq!(app.config.room_limit_kbps, 5_000);
+
+        let mut app = vps_with_a_lower_limit(Phase::Live);
+        app.sync_choice();
+        click(&mut app, "Qualidade: 1080p · 60 fps · até 9 Mbps");
+        assert!(!shows(&mut app, "Sala inteira"));
+    }
+
+    #[test]
     fn settings_can_configure_the_microphone_shortcut_independently() {
         let mut app = ready();
         add_tray(&mut app);

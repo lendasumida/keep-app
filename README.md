@@ -37,8 +37,9 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 
 **Imagem**
 - Monitor ou janela, em 720p, 1080p, 1440p ou 4K, a 30 ou 60 fps (4K só a 30). A imagem nunca é ampliada: um monitor 1080p sai em 1080p. Dá para trocar de tela durante a transmissão. Janelas minimizadas aparecem na lista; até você restaurá-las, quem assiste vê uma tela preta.
-- O limite de vídeo por pessoa acompanha a qualidade enviada, também no modo VPS: 720p usa até 3,5 Mbps a 30 fps e 6 a 60; 1080p, 7 e 11; 1440p, 11 e 18; 4K, 22. Dá para diminuir em **Limite**.
-- Fora do modo VPS, 1440p a 60 fps e 4K precisam de conexão direta e de no máximo duas pessoas assistindo. Quando isso não acontece, ou com um limite de até 11 Mbps em qualquer modo, a live desce um degrau para todos (1080p60 e 1440p30) e volta depois de 30 segundos cabendo de novo.
+- O limite de vídeo por pessoa acompanha a qualidade enviada, também no modo VPS: 720p usa até 3,5 Mbps a 30 fps e 6 a 60; 1080p, 7 e 11; 1440p, 11 e 18; 4K, 22. Dá para diminuir em **Por pessoa** (**Limite**, no modo VPS).
+- Fora do modo VPS, **Sala inteira** limita a soma do vídeo de todos, de 5 a 50 Mbps, e pode mudar durante a live. Com 30 Mbps e três pessoas, cada uma recebe até 10. Cada pessoa precisa de pelo menos 1,5 Mbps para ter imagem: abaixo de 15 Mbps, uma sala cheia não cabe, e o app avisa quantas cabem.
+- Fora do modo VPS, 1440p a 60 fps e 4K precisam de conexão direta e de no máximo duas pessoas assistindo (menos, se o total da sala for menor). Quando isso não acontece, ou com um limite de até 11 Mbps em qualquer modo, a live desce um degrau para todos (1080p60 e 1440p30) e volta depois de 30 segundos cabendo de novo.
 - A captura do monitor é escolhida automaticamente: no Windows 10, o Keep usa o modo Compatibilidade (DXGI), sem a borda amarela; no Windows 11, o Padrão. Se compartilhar o monitor afetar o jogo, troque em **Configurações → Tela → Captura do monitor**. A Compatibilidade precisa que o monitor esteja ligado à placa de vídeo usada pelo Keep; no Automático, quando ela não abre ao iniciar a transmissão ou ao trocar de tela, o Keep usa o Padrão.
 - O Keep estica automaticamente para 16:9 as imagens horizontais mais estreitas, como 4:3, 5:4 e 16:10: quem assiste vê a tela cheia, como quem joga. As demais mantêm a proporção original.
 - Codificação pela placa de vídeo (NVIDIA, AMD ou Intel). Sem ela, usa o processador em até 720p30.
@@ -74,7 +75,7 @@ Um pedido recusado pode ser refeito depois de 7 dias; um servidor bloqueado não
 |---|---|
 | Sistema | Windows 10 1903 ou mais novo, 64 bits |
 | Som por programa | Windows 10 2004 ou Windows 11; antes disso, só o som do computador inteiro |
-| Internet | De 3,5 a 22 Mbps de vídeo por pessoa, conforme a qualidade (11 em 1080p60; dá para diminuir até 1,5), até 50 Mbps de vídeo por sala, também pela retransmissão |
+| Internet | De 3,5 a 22 Mbps de vídeo por pessoa, conforme a qualidade (11 em 1080p60; dá para diminuir até 1,5), até 50 Mbps de vídeo por sala (dá para diminuir até 5), também pela retransmissão |
 | Espectadores | Até 10 por sala |
 | Edições "N" do Windows | Precisam do Media Feature Pack |
 
@@ -146,7 +147,7 @@ Nenhum segredo fica no app nem neste repositório.
 | Transporte | WebRTC (`webrtc-rs`) |
 | Interface | `egui` |
 
-O vídeo é codificado em até dois perfis: o principal, até o limite escolhido, e um leve, de 1,5 a 2 Mbps. Um espectador com perda repetida passa para o leve e volta a tentar o principal depois, para não puxar para baixo a imagem dos outros. A perda que chega junto de um pico do próprio envio só conta se não der trégua. Os dois perfis repartem até 50.000 kbps de vídeo por sala, e o principal não desce do piso de 1,2 Mbps. Quem não cabe no principal tem uma vaga reservada no leve, e o principal baixa o necessário para isso: com 10 pessoas em conexão direta e limite de 11 Mbps, quatro ficam no principal a 10,25 Mbps e seis no leve. Enquanto o par ICE em uso de algum espectador do perfil principal passar por um relay TURN, esse perfil tem teto de 11.000 kbps (só o vídeo; áudio, protocolos e reenvios vão além). O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
+O vídeo é codificado em até dois perfis: o principal, até o limite escolhido, e um leve, de 1,5 a 2 Mbps. Um espectador com perda repetida passa para o leve e volta a tentar o principal depois, para não puxar para baixo a imagem dos outros. A perda que chega junto de um pico do próprio envio só conta se não der trégua. Os dois perfis repartem até 50.000 kbps de vídeo por sala, e o principal não desce do piso de 1,2 Mbps. Quem não cabe no principal tem uma vaga reservada no leve, e o principal baixa o necessário para isso: com 10 pessoas em conexão direta e limite de 11 Mbps, quatro ficam no principal a 10,25 Mbps e seis no leve. Se quem transmite escolher um total menor que 50.000 kbps, ele é dividido em partes iguais enquanto cada uma tiver pelo menos 3.500 kbps; abaixo disso, vale a mesma divisão entre principal e leve. Enquanto o par ICE em uso de algum espectador do perfil principal passar por um relay TURN, esse perfil tem teto de 11.000 kbps (só o vídeo; áudio, protocolos e reenvios vão além). O relay TURN do lado de quem transmite funciona só por UDP. A pasta `app/vendor` tem uma [correção para o Windows](app/vendor/webrtc-ice/KEEP.md) na biblioteca de rede.
 
 ### Diagnóstico
 

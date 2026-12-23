@@ -2447,6 +2447,11 @@ impl Host {
         routes
     }
 
+    /// Quantas pessoas conectadas dividem o vídeo, inclusive quem ainda espera por ele.
+    pub(crate) fn viewers(&self) -> u32 {
+        self.lock().values().filter(|p| p.video.is_some() && p.connected()).count() as u32
+    }
+
     pub async fn relayed(&self) -> bool {
         self.selected_routes()
             .await
