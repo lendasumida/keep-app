@@ -1,6 +1,6 @@
 //! Descobre quais programas têm áudio e quais processos pertencem a eles.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use windows::{
@@ -36,11 +36,14 @@ pub struct Process {
 }
 
 /// Um programa que o usuário pode marcar na lista de áudio.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioApp {
     pub exe: String,
     /// Está tocando som agora.
     pub playing: bool,
+    /// Executáveis dos outros apps com áudio abertos por este: marcá-lo transmite também o
+    /// som deles, porque a captura leva a árvore inteira.
+    pub carries: BTreeSet<String>,
 }
 
 impl AudioApp {
@@ -235,20 +238,35 @@ pub fn audio_apps() -> Result<Vec<AudioApp>> {
     Ok(apps_from(&session_pids()?, &processes()?, std::process::id()))
 }
 
-/// Agrupa as sessões de áudio (PID e se está tocando) pelo programa a que pertencem. `own`
-/// é o PID do Keep.
+/// Agrupa as sessões de áudio (PID e se está tocando) pelo programa a que pertencem, e diz
+/// quais outros cada programa leva junto. `own` é o PID do Keep.
 pub fn apps_from(sessions: &[(u32, bool)], processes: &[Process], own: u32) -> Vec<AudioApp> {
     let by_pid: HashMap<u32, &Process> = processes.iter().map(|p| (p.pid, p)).collect();
-    let mut apps = BTreeMap::<String, bool>::new();
-    for &(pid, playing) in sessions {
-        let Some(process) = by_pid.get(&pid).map(|process| owner(&by_pid, process)) else {
-            continue;
-        };
-        if process.pid != own {
-            *apps.entry(process.exe.clone()).or_default() |= playing;
-        }
+    let owned: Vec<(u32, bool, &str)> = sessions
+        .iter()
+        .filter_map(|&(pid, playing)| {
+            let app = owner(&by_pid, by_pid.get(&pid)?);
+            (app.pid != own).then_some((pid, playing, app.exe.as_str()))
+        })
+        .collect();
+    let mut apps = BTreeMap::<&str, bool>::new();
+    for &(_, playing, exe) in &owned {
+        *apps.entry(exe).or_default() |= playing;
     }
-    apps.into_iter().map(|(exe, playing)| AudioApp { exe, playing }).collect()
+    apps.into_iter()
+        .map(|(exe, playing)| {
+            // As mesmas raízes que o motor captura quando o app é marcado.
+            let roots = root_pids(processes, exe);
+            let carries = owned
+                .iter()
+                .filter(|&&(pid, _, other)| {
+                    other != exe && roots.iter().any(|&root| descends_from(&by_pid, pid, root))
+                })
+                .map(|&(_, _, other)| other.to_owned())
+                .collect();
+            AudioApp { exe: exe.to_owned(), playing, carries }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -335,7 +353,7 @@ pub(super) mod tests {
     #[test]
     fn webview_sound_belongs_to_the_app_that_opened_it() {
         let list = webview_apps();
-        let app = |exe: &str, playing| AudioApp { exe: exe.into(), playing };
+        let app = |exe: &str, playing| AudioApp { exe: exe.into(), playing, ..Default::default() };
         assert_eq!(
             apps_from(&[(12, true), (21, false)], &list, 99),
             [app("epicgameslauncher.exe", false), app("whatsapp.root.exe", true)]
@@ -363,7 +381,7 @@ pub(super) mod tests {
         let mut list = webview_apps();
         list.push(p(30, 77, WEBVIEW_HOST));
         list.push(p(31, 30, WEBVIEW_HOST));
-        let orphan = || AudioApp { exe: WEBVIEW_HOST.into(), playing: true };
+        let orphan = || AudioApp { exe: WEBVIEW_HOST.into(), playing: true, ..Default::default() };
         assert_eq!(apps_from(&[(31, true)], &list, 99), [orphan()]);
         assert_eq!(root_pids(&list, WEBVIEW_HOST), vec![30], "sem os que têm dono");
         // O PID 0 é o processo ocioso do Windows, não um app.
@@ -373,6 +391,49 @@ pub(super) mod tests {
         let cycle = [p(5, 6, WEBVIEW_HOST), p(6, 5, WEBVIEW_HOST)];
         assert_eq!(apps_from(&[(5, true)], &cycle, 99), [orphan()]);
         assert!(!root_pids(&cycle, WEBVIEW_HOST).is_empty());
+    }
+
+    /// O que cada app com áudio leva junto.
+    fn carried(sessions: &[u32], list: &[Process], own: u32) -> Vec<(String, Vec<String>)> {
+        let sessions: Vec<_> = sessions.iter().map(|&pid| (pid, false)).collect();
+        apps_from(&sessions, list, own)
+            .into_iter()
+            .map(|app| (app.exe, Vec::from_iter(app.carries)))
+            .collect()
+    }
+
+    fn row(exe: &str, carries: &[&str]) -> (String, Vec<String>) {
+        (exe.to_owned(), carries.iter().map(|&exe| exe.to_owned()).collect())
+    }
+
+    #[test]
+    fn an_app_carries_the_ones_it_opened() {
+        let list = [p(10, 1, "chrome.exe"), p(11, 10, "discord.exe"), p(12, 11, "discord.exe")];
+        let expected = [row("chrome.exe", &["discord.exe"]), row("discord.exe", &[])];
+        assert_eq!(carried(&[10, 11], &list, 99), expected);
+        // Navegadores e o Discord tocam o som num processo filho.
+        assert_eq!(carried(&[10, 12], &list, 99), expected);
+        // Sem som, o Discord não é avisado; e o Keep nunca é.
+        assert_eq!(carried(&[10], &list, 99), [row("chrome.exe", &[])]);
+        let keep = [p(10, 1, "chrome.exe"), p(11, 10, "keep.exe")];
+        assert_eq!(carried(&[10, 11], &keep, 11), [row("chrome.exe", &[])]);
+    }
+
+    #[test]
+    fn explorer_carries_webview_apps_by_their_own_names() {
+        let mut list = webview_apps();
+        list.push(p(1, 0, "explorer.exe"));
+        list.push(p(30, 1, "steam.exe"));
+        list.push(p(31, 30, "jogo.exe"));
+        assert_eq!(
+            carried(&[1, 12, 21, 31], &list, 99),
+            [
+                row("epicgameslauncher.exe", &[]),
+                row("explorer.exe", &["epicgameslauncher.exe", "jogo.exe", "whatsapp.root.exe"]),
+                row("jogo.exe", &[]),
+                row("whatsapp.root.exe", &[]),
+            ]
+        );
     }
 
     #[test]

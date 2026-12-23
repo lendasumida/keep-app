@@ -1072,12 +1072,41 @@ pub(super) fn app_rows<'a>(apps: &'a [AudioApp], marked: &'a BTreeSet<String>) -
     rows
 }
 
+/// O que os apps marcados transmitem junto sem estar marcado: a captura de um app leva os
+/// programas que ele abriu.
+fn carried_text(apps: &[AudioApp], marked: &BTreeSet<String>) -> Option<String> {
+    let mut openers = Vec::new();
+    let mut carried = BTreeSet::new();
+    for app in apps.iter().filter(|app| marked.contains(&app.exe)) {
+        let mut others = app.carries.difference(marked).peekable();
+        if others.peek().is_some() {
+            openers.push(AudioApp::display_name(&app.exe));
+            carried.extend(others.map(|exe| AudioApp::display_name(exe)));
+        }
+    }
+    let who = match openers.as_slice() {
+        [] => return None,
+        [one] => format!("{one} também transmite"),
+        [one, other] => format!("{one} e {other} também transmitem"),
+        // Os nomes de quem abriu não podem tomar o lugar do que está indo junto.
+        many => format!("{} apps marcados também transmitem", many.len()),
+    };
+    Some(format!("{who}: {}", Vec::from_iter(carried).join(", ")))
+}
+
 /// A lista de programas, ocupando toda a altura que a seção lhe dá.
 fn app_mixer_list(ui: &mut Ui, apps: &[AudioApp], audio: &mut AudioSelection) {
     // O aviso reserva o pé da área; a lista fica com o resto.
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if audio.apps.is_empty() {
             ui.colored_label(YELLOW, "Nenhum app marcado para transmitir som.");
+        } else if let Some(text) = carried_text(apps, &audio.apps) {
+            // No máximo duas linhas, para não tomar a lista; o texto inteiro aparece ao passar
+            // o mouse.
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let mut job = egui::text::LayoutJob::simple(text, font, YELLOW, 0.0);
+            job.wrap.max_rows = 2;
+            ui.label(job);
         }
         ui.with_layout(Layout::top_down(Align::Min), |ui| app_box(ui, apps, audio));
     });
@@ -1412,7 +1441,7 @@ fn mode_label(mode: AudioMode) -> &'static str {
 
 fn mode_help(mode: AudioMode) -> &'static str {
     match mode {
-        AudioMode::Apps => "Quem assiste ouve apenas os programas que você marcar.",
+        AudioMode::Apps => "Quem assiste ouve os programas que você marcar e os que eles abrirem.",
         AudioMode::SystemExcept => "Útil para tirar o Discord e ninguém ouvir a própria voz.",
         AudioMode::System => "Quem assiste ouve tudo o que toca no computador.",
         AudioMode::Off => "Nenhum programa é ouvido; só o microfone, se estiver marcado.",
@@ -1674,7 +1703,8 @@ mod tests {
 
     #[test]
     fn playing_apps_come_first_then_marked_then_the_rest_each_alphabetical() {
-        let app = |exe: &str, playing| AudioApp { exe: exe.to_owned(), playing };
+        let app =
+            |exe: &str, playing| AudioApp { exe: exe.to_owned(), playing, ..Default::default() };
         let apps = [
             app("zoom.exe", false),
             app("spotify.exe", true),

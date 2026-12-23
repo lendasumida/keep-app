@@ -1340,7 +1340,7 @@ mod controls {
     fn ux_audio_list_says_what_is_playing_on_the_pc() {
         let mut app = ready();
         app.config.audio.mode = AudioMode::Apps;
-        app.apps = vec![AudioApp { exe: "farol.exe".into(), playing: true }];
+        app.apps = vec![AudioApp { exe: "farol.exe".into(), playing: true, ..Default::default() }];
         assert!(shows(&mut app, "TOCANDO NO PC"));
     }
 
@@ -1851,7 +1851,16 @@ mod controls {
         assert!(!texts(&mut app).iter().any(|text| text.starts_with("Proporção")));
     }
     fn app_entry(exe: &str, playing: bool) -> AudioApp {
-        AudioApp { exe: exe.to_owned(), playing }
+        AudioApp { exe: exe.to_owned(), playing, ..Default::default() }
+    }
+
+    fn app_carrying(exe: &str, carries: &[&str]) -> AudioApp {
+        let carries = carries.iter().map(|&exe| exe.to_owned()).collect();
+        AudioApp { carries, ..app_entry(exe, true) }
+    }
+
+    fn mark(app: &mut KeepApp, apps: &[&str]) {
+        app.config.audio.apps = apps.iter().map(|&exe| exe.to_owned()).collect();
     }
 
     #[test]
@@ -2131,6 +2140,65 @@ mod controls {
         let first = rects_at(&mut app, "App00", size)[0];
         let warning = rects_at(&mut app, "Nenhum app marcado para transmitir som.", size)[0];
         assert!(warning.top() - first.top() >= 75.0, "{first:?} {warning:?}");
+    }
+
+    #[test]
+    fn the_list_says_what_goes_along_with_a_marked_app() {
+        let warning = "Chrome também transmite: Discord";
+        let mut app = ready();
+        app.apps =
+            vec![app_carrying("chrome.exe", &["discord.exe"]), app_entry("discord.exe", true)];
+        assert!(!shows(&mut app, warning), "nada marcado");
+        mark(&mut app, &["chrome.exe"]);
+        assert!(shows(&mut app, warning));
+        mark(&mut app, &["chrome.exe", "discord.exe"]);
+        assert!(!shows(&mut app, warning), "os dois marcados");
+        mark(&mut app, &["discord.exe"]);
+        assert!(!shows(&mut app, warning), "só o que foi aberto");
+        // Fora desse modo, a lista de marcados não vale.
+        mark(&mut app, &["chrome.exe"]);
+        app.config.audio.mode = AudioMode::System;
+        assert!(!shows(&mut app, warning));
+    }
+
+    #[test]
+    fn several_marked_apps_share_one_warning() {
+        let mut app = ready();
+        app.apps = vec![
+            app_carrying("chrome.exe", &["discord.exe", "whatsapp.root.exe"]),
+            app_carrying("steam.exe", &["discord.exe", "jogo.exe"]),
+            app_carrying("epic.exe", &["musica.exe", "steam.exe"]),
+        ];
+        mark(&mut app, &["chrome.exe", "steam.exe"]);
+        assert!(shows(&mut app, "Chrome e Steam também transmitem: Discord, Jogo, Whatsapp"));
+        // Um app já marcado não é novidade.
+        mark(&mut app, &["chrome.exe", "steam.exe", "epic.exe"]);
+        assert!(shows(
+            &mut app,
+            "3 apps marcados também transmitem: Discord, Jogo, Musica, Whatsapp"
+        ));
+    }
+
+    #[test]
+    fn a_long_warning_keeps_two_lines_and_moves_no_control() {
+        let size = egui::vec2(440.0, 560.0);
+        let mut app = ready();
+        app.apps = many_apps();
+        let line = rects_at(&mut app, "Nenhum app marcado para transmitir som.", size)[0].height();
+        let start = rects_at(&mut app, START, size)[0];
+        let carried: Vec<_> = (1..30).map(|i| format!("app{i:02}.exe")).collect();
+        app.apps[0] =
+            app_carrying("explorer.exe", &carried.iter().map(String::as_str).collect::<Vec<_>>());
+        mark(&mut app, &["explorer.exe"]);
+        let names: Vec<_> = (1..30).map(|i| format!("App{i:02}")).collect();
+        // O texto inteiro continua valendo para leitores de tela.
+        let warning = format!("Explorer também transmite: {}", names.join(", "));
+        let warning = rects_at(&mut app, &warning, size)[0];
+        assert!(warning.height() <= line * 2.0 + 1.0, "{warning:?}, linha de {line}");
+        assert!(warning.bottom() <= start.top() && warning.right() <= 440.0, "{warning:?}");
+        assert_eq!(rects_at(&mut app, START, size)[0], start);
+        let first = rects_at(&mut app, "Explorer", size)[0];
+        assert!(warning.top() - first.top() >= 60.0, "{first:?} {warning:?}");
     }
 
     #[test]
