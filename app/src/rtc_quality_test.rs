@@ -2972,6 +2972,93 @@ async fn a_full_room_lowers_the_main_copy_without_interrupting_it() {
 }
 
 #[tokio::test]
+async fn a_chosen_room_total_is_shared_without_interrupting_anyone() {
+    use VideoProfile::Main;
+    const CAP: u32 = 11_000;
+    let (host, mut signals) = priority_host().await;
+    let mut viewers = Vec::new();
+    for name in ["a", "b", "c"] {
+        viewers.push(connect_before_feedback(&host, &mut signals, name, true, false).await);
+    }
+    let mut routes = host.selected_routes().await;
+    let mut budget = crate::bitrate::RoomBudget::new(UPLOAD_BUDGET_KBPS);
+    let mut charged = 0;
+    // O mesmo que a sessão faz a cada segundo.
+    let mut cycle = |routes: &HashMap<_, _>, room| {
+        let (common, share) = budget.update(room, host.viewers(), charged);
+        let limits = PolicyLimits { common, ..limits_for(CAP.min(share)) };
+        let q = host.feedback_for_routes(CAP, CAP, true, routes, limits, Instant::now());
+        charged = q.charged_kbps;
+        q
+    };
+    assert_eq!(cycle(&routes, UPLOAD_BUDGET_KBPS).ceilings[0], CAP);
+    host.send_video(Main, main_idr(10, CAP));
+    for (_, rx) in &mut viewers {
+        assert_eq!(next_marker(rx).await, 81);
+    }
+    // O total cai de 50 para 30: 33 já estão no ar, e o encoder ainda não cortou.
+    assert_eq!(cycle(&routes, 30_000).ceilings[0], 10_000);
+    host.send_video(Main, main_delta(20, CAP));
+    for (_, rx) in &mut viewers {
+        assert_eq!(next_marker(rx).await, 87, "a imagem parou antes do corte");
+    }
+    host.send_video(Main, main_delta(30, 10_000));
+    for (_, rx) in &mut viewers {
+        assert_eq!(next_marker(rx).await, 87, "o corte pediu outro IDR");
+    }
+    // Com o corte confirmado, o total novo vale por inteiro.
+    cycle(&routes, 30_000);
+    let q = cycle(&routes, 30_000);
+    assert_eq!((q.profiles[0].viewers, q.charged_kbps), (3, 30_000));
+    assert_eq!(host.common_kbps.load(Ordering::Relaxed), 30_000);
+
+    // Quem entra depois também recebe a sua parte no principal, sem passar pelo leve.
+    viewers.push(connect_before_feedback(&host, &mut signals, "d", true, false).await);
+    routes = host.selected_routes().await;
+    assert_eq!(cycle(&routes, 30_000).ceilings[0], 7_500);
+    host.send_video(Main, main_delta(40, 7_500));
+    cycle(&routes, 30_000);
+    host.send_video(Main, main_idr(50, 7_500));
+    assert_eq!(next_marker(&mut viewers[3].1).await, 81);
+    let q = cycle(&routes, 30_000);
+    assert_eq!((q.profiles[0].viewers, q.charged_kbps), (4, 30_000));
+    assert_eq!(q.ceilings[0], 7_500);
+    host.close().await;
+    for (pc, _) in viewers {
+        pc.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_smallest_room_total_never_goes_over_it() {
+    use VideoProfile::{Light, Main};
+    const ROOM: u32 = crate::bitrate::MIN_ROOM_KBPS;
+    let limits = PolicyLimits { common: ROOM, ..limits_for(11_000) };
+    let (host, mut signals) = priority_host().await;
+    let mut viewers = Vec::new();
+    for n in 1..=5u32 {
+        let name = n.to_string();
+        viewers.push(connect_before_feedback(&host, &mut signals, &name, true, false).await);
+        let routes = host.selected_routes().await;
+        let cycle = || host.feedback_for_routes(ROOM, ROOM, true, &routes, limits, Instant::now());
+        let mut q = cycle();
+        for step in 0..4 {
+            let ms = u64::from(n) * 100 + step * 10;
+            host.send_video(Main, main_idr(ms, q.ceilings[0]));
+            host.send_video(Light, light_idr(ms + 5));
+            q = cycle();
+        }
+        let expected = n.min(crate::bitrate::viewers_with_video(ROOM));
+        assert_eq!(q.audience.len() as u32, expected, "{n} pessoas");
+        assert!(q.charged_kbps <= ROOM, "{n} pessoas: {}", q.charged_kbps);
+    }
+    host.close().await;
+    for (pc, _) in viewers {
+        pc.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_full_mixed_room_lowers_the_main_copy_of_relay_viewers_without_a_new_idr() {
     use VideoProfile::{Light, Main};
     const CAP: u32 = 10_000;

@@ -83,6 +83,7 @@ fn main() -> Result<()> {
         source,
         expected_source: None,
         max_bitrate_kbps: 8_000,
+        room_limit_kbps: keep::bitrate::UPLOAD_BUDGET_KBPS,
         audio: Arc::new(Mutex::new(audio)),
     };
     let session = Session::start(options, move || Ok(room))?;

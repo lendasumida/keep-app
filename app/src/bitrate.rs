@@ -2,6 +2,8 @@
 
 /// Banda de envio dividida entre os espectadores (mesmo valor da versão web).
 pub const UPLOAD_BUDGET_KBPS: u32 = 50_000;
+/// O menor total que quem transmite pode escolher para a sala.
+pub const MIN_ROOM_KBPS: u32 = 5_000;
 /// Abaixo disso a imagem deixa de ser útil; um espectador lento não derruba os outros além daqui.
 pub const FLOOR_KBPS: u32 = 1_200;
 /// Teto do vídeo enquanto alguém assiste por um relay TURN, que gasta a franquia da
@@ -9,6 +11,8 @@ pub const FLOOR_KBPS: u32 = 1_200;
 pub const RELAY_CEILING_KBPS: u32 = 11_000;
 pub(crate) const LIGHT_START_KBPS: u32 = 1_500;
 pub(crate) const LIGHT_CEILING_KBPS: u32 = 2_000;
+/// Abaixo disso, dividir por igual deixa o 1080p de todos pior que alguns no leve.
+const MIN_SHARE_KBPS: u32 = 3_500;
 /// Perda numa janela de RTCP que o reenvio já não esconde.
 pub(crate) const BAD_LOSS: f32 = 0.05;
 /// Com a tela parada chegam poucos pacotes por relatório, e um só perdido passaria
@@ -67,6 +71,39 @@ impl VideoProfile {
             Self::Main => 0,
             Self::Light => 1,
         }
+    }
+}
+
+/// Quantas pessoas recebem imagem com `room_kbps` para a sala inteira.
+pub fn viewers_with_video(room_kbps: u32) -> u32 {
+    room_kbps / LIGHT_START_KBPS
+}
+
+/// O teto de cada cópia quando quem transmite escolheu um total menor para a sala: partes
+/// iguais. Sem essa escolha, ou se a parte ficar pequena demais, quem decide é a política
+/// da sala, que põe alguns no vídeo leve.
+fn room_share(room_kbps: u32, viewers: u32) -> u32 {
+    let share = room_kbps / viewers.max(1);
+    if room_kbps >= UPLOAD_BUDGET_KBPS || share < MIN_SHARE_KBPS { u32::MAX } else { share }
+}
+
+/// O total da sala no envio. Diminuir durante a live só aperta quando o que já está no ar
+/// couber: até o encoder confirmar o corte, recusar as cópias de antes pararia a imagem.
+pub(crate) struct RoomBudget(u32);
+
+impl RoomBudget {
+    pub(crate) fn new(room_kbps: u32) -> Self {
+        Self(room_kbps)
+    }
+
+    /// Uma vez por segundo, com o que a sala reservou na última leitura. Devolve o total que
+    /// vale agora e o teto de cada cópia.
+    pub(crate) fn update(&mut self, room_kbps: u32, viewers: u32, charged_kbps: u32) -> (u32, u32) {
+        let share = room_share(room_kbps, viewers);
+        // Sem a parte por pessoa, o corte só acontece com o total já apertado.
+        let on_air = if share == u32::MAX { 0 } else { charged_kbps.min(self.0) };
+        self.0 = room_kbps.max(on_air);
+        (self.0, share)
     }
 }
 
@@ -481,6 +518,35 @@ impl FrameRate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_room_total_is_shared_equally_while_the_share_is_worth_it() {
+        assert_eq!(room_share(30_000, 0), 30_000);
+        assert_eq!(room_share(30_000, 3), 10_000);
+        assert_eq!(room_share(30_000, 8), 3_750);
+        // Partes pequenas demais, ou o total automático: decide a política da sala.
+        assert_eq!(room_share(30_000, 9), u32::MAX);
+        assert_eq!(room_share(UPLOAD_BUDGET_KBPS, 5), u32::MAX);
+        assert_eq!(viewers_with_video(MIN_ROOM_KBPS), 3);
+    }
+
+    #[test]
+    fn a_lower_room_total_waits_for_the_copies_on_air_to_shrink() {
+        let mut room = RoomBudget::new(UPLOAD_BUDGET_KBPS);
+        assert_eq!(room.update(UPLOAD_BUDGET_KBPS, 3, 33_000), (UPLOAD_BUDGET_KBPS, u32::MAX));
+        assert_eq!(room.update(30_000, 3, 33_000), (33_000, 10_000));
+        assert_eq!(room.update(30_000, 3, 30_000), (30_000, 10_000));
+        // Já apertado, não volta a passar do total.
+        assert_eq!(room.update(30_000, 4, 33_000), (30_000, 7_500));
+        // Sem divisão por igual não há corte a esperar.
+        assert_eq!(room.update(10_000, 4, 30_000), (10_000, u32::MAX));
+        assert_eq!(room.update(40_000, 1, 10_000), (40_000, 40_000));
+    }
+
+    #[test]
+    fn a_full_room_fits_in_fifteen_megabits() {
+        assert_eq!(viewers_with_video(15_000), 10);
+    }
 
     #[test]
     fn profile_budget_accounts_for_copies_without_exceeding_the_upload() {

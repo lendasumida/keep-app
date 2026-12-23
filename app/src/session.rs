@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -22,8 +22,8 @@ use crate::{
         opus::OpusEncoder,
     },
     bitrate::{
-        Controller, FrameRate, LIGHT_START_KBPS, RELAY_CEILING_KBPS, UPLOAD_BUDGET_KBPS,
-        VideoProfile,
+        Controller, FrameRate, LIGHT_START_KBPS, MIN_ROOM_KBPS, RELAY_CEILING_KBPS, RoomBudget,
+        UPLOAD_BUDGET_KBPS, VideoProfile,
     },
     config::{MAX_BITRATE_KBPS, Resolution, STEP_KBPS},
     diagnostics::{AudioProbe, AudioStage, Diagnostics},
@@ -59,12 +59,12 @@ fn video_ceiling_kbps(video: &VideoStatus, quality: VideoQuality) -> u32 {
     quality.max_bitrate_kbps.min(sent.ceiling_kbps(quality.fps))
 }
 
-/// Se todos cabem recebendo `kbps`. Quem está na retransmissão não recebe mais que o teto
-/// dela, e todos dividem o mesmo vídeo.
-fn room_fits(kbps: u32, audience: &[AudienceEntry]) -> bool {
+/// Se todos cabem em `room_kbps` recebendo `kbps`. Quem está na retransmissão não recebe
+/// mais que o teto dela, e todos dividem o mesmo vídeo.
+fn room_fits(kbps: u32, room_kbps: u32, audience: &[AudienceEntry]) -> bool {
     let relayed = audience.iter().any(|&(_, _, relay)| relay == Some(true));
     kbps <= STEP_KBPS
-        || (!relayed && audience.len() as u64 * u64::from(kbps) <= u64::from(UPLOAD_BUDGET_KBPS))
+        || (!relayed && audience.len() as u64 * u64::from(kbps) <= u64::from(room_kbps))
 }
 
 /// O degrau da sala inteira: melhor todos um pouco abaixo do que alguém em 540p.
@@ -256,6 +256,8 @@ pub struct Options {
     /// Identidade conferida pela janela; diagnósticos que escolhem sua própria fonte não precisam.
     pub expected_source: Option<Source>,
     pub max_bitrate_kbps: u32,
+    /// O máximo de vídeo somado de todos os espectadores. O modo VPS não usa.
+    pub room_limit_kbps: u32,
     pub audio: SharedSelection,
 }
 
@@ -414,6 +416,7 @@ pub struct Session {
     pub started: u64,
     pub vps_room: Option<Arc<VpsRoom>>,
     video: Arc<VideoControl>,
+    room_limit_kbps: Arc<AtomicU32>,
     status: Arc<Mutex<Status>>,
     stop: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -526,6 +529,7 @@ impl Session {
             }
         };
         let ceiling = options.ceiling_kbps();
+        let room_limit_kbps = Arc::new(AtomicU32::new(options.room_limit_kbps));
         let video = VideoPipeline::start_with_light(
             options.video,
             options.source,
@@ -568,6 +572,7 @@ impl Session {
             audio,
             status: status.clone(),
             controller: Controller::new(ceiling),
+            room_limit_kbps: room_limit_kbps.clone(),
             step: RoomStep::default(),
             frame_rate: FrameRate::default(),
             relayed: false,
@@ -593,6 +598,7 @@ impl Session {
             started: now.as_secs(),
             vps_room: None,
             video: control,
+            room_limit_kbps,
             status,
             stop,
             task: Some(task),
@@ -634,6 +640,7 @@ impl Session {
             started,
             vps_room: Some(room),
             video: control,
+            room_limit_kbps: Arc::new(AtomicU32::new(options.room_limit_kbps)),
             status,
             stop,
             task: Some(task),
@@ -649,6 +656,7 @@ impl Session {
             started: 0,
             vps_room: None,
             video: Arc::new(VideoControl::inert(source)),
+            room_limit_kbps: Arc::new(AtomicU32::new(UPLOAD_BUDGET_KBPS)),
             status: Arc::new(Mutex::new(Status { phase, ..Status::default() })),
             stop: watch::channel(false).0,
             task: None,
@@ -745,6 +753,18 @@ impl Session {
             quality.max_bitrate_kbps = quality.max_bitrate_kbps.min(VPS_CEILING_KBPS);
         }
         self.video.set_quality(quality);
+    }
+
+    /// O máximo de vídeo da sala inteira. Vale em até um segundo, sem reabrir o vídeo.
+    pub fn set_room_limit(&self, kbps: u32) {
+        let kbps = kbps.clamp(MIN_ROOM_KBPS, UPLOAD_BUDGET_KBPS);
+        if self.room_limit_kbps.swap(kbps, Ordering::Relaxed) != kbps {
+            log::info!("total da sala: {kbps} kbps");
+        }
+    }
+
+    pub fn room_limit(&self) -> u32 {
+        self.room_limit_kbps.load(Ordering::Relaxed)
     }
 
     /// Qualidade pedida e aceita, respectivamente.
@@ -938,6 +958,7 @@ struct Driver {
     audio: AudioEngine,
     status: Arc<Mutex<Status>>,
     controller: Controller,
+    room_limit_kbps: Arc<AtomicU32>,
     frame_rate: FrameRate,
     step: RoomStep,
     /// Na última leitura, alguém recebia por um relay.
@@ -1004,6 +1025,8 @@ impl Driver {
         let mut light_controller = Controller::new(LIGHT_START_KBPS);
         let mut last_light_demand = None;
         let mut recovery = LightRecovery::default();
+        let mut budget = RoomBudget::new(self.room_limit_kbps.load(Ordering::Relaxed));
+        let mut charged_kbps = 0;
         let mut main_target = self.video.control.bitrate_kbps.load(Ordering::Relaxed);
         let ended = loop {
             tokio::select! {
@@ -1043,15 +1066,19 @@ impl Driver {
                     recovery.watch(&self.light,now,light_frames);
                     let available = !self.light.unavailable.load(Ordering::Acquire);
                     let (_, active) = self.video.control.quality();
-                    let ceiling = video_ceiling_kbps(&video, active);
+                    let full = video_ceiling_kbps(&video, active);
+                    let room = self.room_limit_kbps.load(Ordering::Relaxed);
+                    let (common, share) = budget.update(room, self.host.viewers(), charged_kbps);
+                    let ceiling = full.min(share);
                     let quality = self.host.quality_feedback(
                         main_target.max(video.bitrate_kbps), offer,
                         available, crate::rtc::PolicyLimits {
-                            configured: ceiling, common: crate::bitrate::UPLOAD_BUDGET_KBPS,
+                            configured: ceiling, common,
                             light_rate: self.host.light_rate(),
                             min_main_for_fps: self.frame_rate.probe_floor(video.width,video.height,active.fps),
                         },
                     ).await;
+                    charged_kbps = quality.charged_kbps;
                     recovery.update(&self.light,now,quality.light_demand,light_frames);
                     let lowered = self.video.control.crowded();
                     // Já um degrau abaixo, conta a qualidade escolhida, para saber se ela volta
@@ -1059,9 +1086,9 @@ impl Driver {
                     let full = if lowered {
                         active.max_bitrate_kbps.min(active.resolution.ceiling_kbps(active.fps))
                     } else {
-                        ceiling
+                        full
                     };
-                    let fits = room_fits(full, &quality.audience);
+                    let fits = room_fits(full, room, &quality.audience);
                     if let Some(lower) = self.step.update(now, fits, lowered) {
                         log::info!("resolução {} por causa da sala", if lower { "reduzida" } else { "de volta" });
                         self.video.control.set_crowded(lower);
@@ -1410,14 +1437,19 @@ mod tests {
     #[test]
     fn only_two_direct_viewers_fit_above_the_relay_ceiling() {
         let direct = |n: u64| (0..n).map(|id| (id, 0, Some(false))).collect::<Vec<_>>();
+        let all = UPLOAD_BUDGET_KBPS;
         for kbps in [18_000, 22_000] {
-            assert!(room_fits(kbps, &direct(0)) && room_fits(kbps, &direct(2)));
-            assert!(!room_fits(kbps, &direct(3)));
-            assert!(!room_fits(kbps, &[(1, 0, Some(true))]));
+            assert!(room_fits(kbps, all, &direct(0)) && room_fits(kbps, all, &direct(2)));
+            assert!(!room_fits(kbps, all, &direct(3)));
+            assert!(!room_fits(kbps, all, &[(1, 0, Some(true))]));
             // A rota ainda desconhecida não derruba a resolução.
-            assert!(room_fits(kbps, &[(1, 0, None)]));
+            assert!(room_fits(kbps, all, &[(1, 0, None)]));
         }
-        assert!(room_fits(11_000, &direct(10)), "abaixo disso não há degrau a descer");
+        assert!(room_fits(11_000, all, &direct(10)), "abaixo disso não há degrau a descer");
+        // Com um total menor, a resolução desce com menos gente.
+        assert!(room_fits(18_000, 30_000, &direct(1)));
+        assert!(!room_fits(18_000, 30_000, &direct(2)));
+        assert!(!room_fits(18_000, 15_000, &direct(1)));
     }
 
     #[test]

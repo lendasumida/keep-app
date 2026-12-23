@@ -15,6 +15,7 @@ use eframe::egui::{
 };
 use keep::{
     audio::sessions::{AppTree, AudioApp, WEBVIEW_HOST},
+    bitrate::{MIN_ROOM_KBPS, UPLOAD_BUDGET_KBPS, viewers_with_video},
     config::{AudioMode, AudioSelection, Config, MAX_BITRATE_KBPS, Resolution},
     session::{Phase, Status},
     video::pipeline::VideoQuality,
@@ -44,6 +45,8 @@ use super::{
 const APPS_MIN_HEIGHT: f32 = 120.0;
 /// Folga abaixo da lista, para o recorte da rolagem.
 const AUDIO_BOTTOM: f32 = 4.0;
+/// Quantas pessoas uma sala aceita; quem decide é o servidor.
+const MAX_VIEWERS: u32 = 10;
 const SOFTWARE_ENCODER: &str = "Sem encoder na placa de vídeo: usando o processador.";
 /// As duas chaves do rodapé, em coluna.
 const CHAT_CHIP: &str = "Avisar no chat";
@@ -292,7 +295,7 @@ impl KeepApp {
                 );
                 format!("{format} · até {}", limit_text(active))
             }
-            _ => sent.as_ref().map_or_else(|| summary(&self.config), live_summary),
+            _ => sent.as_ref().map_or_else(|| summary(&self.config, self.vps_mode), live_summary),
         }
     }
 
@@ -380,6 +383,13 @@ impl KeepApp {
             },
             |(wanted, _)| self.quality_draft.unwrap_or(wanted),
         );
+        // A VPS recebe uma cópia só: lá, o limite do vídeo já é o total.
+        let shares = !vps && !(idle && self.vps_mode);
+        let room_active = match &self.stream {
+            Stream::Live(session) => session.room_limit(),
+            _ => self.config.room_limit_kbps,
+        };
+        let mut room = self.room_draft.filter(|_| live.is_some()).unwrap_or(room_active);
         egui::Grid::new("quality-grid").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
             ui.label(body_text("Resolução", 13.0, TEXT_SECONDARY));
             ui.add_enabled_ui(editable, |ui| {
@@ -408,7 +418,11 @@ impl KeepApp {
             });
             ui.end_row();
 
-            let label = if vps { "Limite da VPS" } else { "Limite" };
+            let label = match (vps, shares) {
+                (true, _) => "Limite da VPS",
+                (false, true) => "Por pessoa",
+                (false, false) => "Limite",
+            };
             let limit = ui.label(body_text(label, 13.0, TEXT_SECONDARY));
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(editable, |ui| {
@@ -434,7 +448,35 @@ impl KeepApp {
                 help(ui, tip);
             });
             ui.end_row();
+
+            if shares {
+                let total = ui.label(body_text("Sala inteira", 13.0, TEXT_SECONDARY));
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(editable, |ui| {
+                        let mut mbps = room as f32 / 1000.0;
+                        let range =
+                            MIN_ROOM_KBPS as f32 / 1000.0..=UPLOAD_BUDGET_KBPS as f32 / 1000.0;
+                        let slider = egui::Slider::new(&mut mbps, range)
+                            .step_by(1.0)
+                            .custom_formatter(|value, _| megabits(value as f32))
+                            .custom_parser(parse_megabits);
+                        if ui.add(slider).labelled_by(total.id).changed() {
+                            room = (mbps * 1000.0) as u32;
+                        }
+                    });
+                    help(
+                        ui,
+                        "O máximo de envio do vídeo somando todas as pessoas. O Keep divide esse \
+                         total entre quem está assistindo. O som e os reenvios da rede vão um \
+                         pouco além dele.",
+                    );
+                });
+                ui.end_row();
+            }
         });
+        if shares && let Some(text) = few_seats_text(room) {
+            ui.label(body_text(text, 12.0, YELLOW));
+        }
         if live.is_some() {
             quality.fps = quality.fps.min(quality.resolution.max_fps());
         }
@@ -451,7 +493,9 @@ impl KeepApp {
             ui.label(body_text(lowered_text(sent, crowded), 12.0, YELLOW));
         }
         if let (Stream::Live(session), Some((_, active))) = (&self.stream, live) {
-            let changed = quality != active;
+            let quality_changed = quality != active;
+            let room_changed = room != room_active;
+            let changed = quality_changed || room_changed;
             let applied = ui
                 .horizontal(|ui| {
                     let clicked = ui
@@ -476,15 +520,24 @@ impl KeepApp {
                 })
                 .inner;
             if applied {
-                session.set_quality(quality);
+                if quality_changed {
+                    session.set_quality(quality);
+                }
+                if room_changed {
+                    session.set_room_limit(room);
+                    self.config.room_limit_kbps = room;
+                }
                 self.quality_draft = None;
+                self.room_draft = None;
             } else if !applying {
-                self.quality_draft = changed.then_some(quality);
+                self.quality_draft = quality_changed.then_some(quality);
+                self.room_draft = room_changed.then_some(room);
             }
         } else if idle {
             self.config.resolution = quality.resolution;
             self.config.fps = quality.fps;
             self.config.max_bitrate_kbps = quality.max_bitrate_kbps;
+            self.config.room_limit_kbps = room;
         }
     }
 
@@ -1621,13 +1674,25 @@ fn lowered_text(sent: Resolution, crowded: bool) -> String {
     }
 }
 
+/// O aviso de que o total escolhido não dá imagem para uma sala cheia.
+fn few_seats_text(room_kbps: u32) -> Option<String> {
+    let seats = viewers_with_video(room_kbps);
+    (seats < MAX_VIEWERS).then(|| {
+        format!(
+            "Com {} para a sala, até {seats} pessoas recebem imagem. As outras ficam sem vídeo.",
+            megabits(room_kbps as f32 / 1000.0)
+        )
+    })
+}
+
 /// O que a linha "Qualidade" mostra fechada.
-fn summary(config: &Config) -> String {
+fn summary(config: &Config, vps: bool) -> String {
+    let room = if vps { u32::MAX } else { config.room_limit_kbps };
     format!(
         "{} · {} fps · até {}",
         config.resolution.label(),
         config.sent_fps(),
-        megabits(config.sent_limit_kbps() as f32 / 1000.0)
+        megabits(config.sent_limit_kbps().min(room) as f32 / 1000.0)
     )
 }
 
@@ -1645,7 +1710,7 @@ mod tests {
         let output = frame(&context, &[], |ui| app.quality_options(ui));
         let update = output.platform_output.accesskit_update.unwrap();
         {
-            let name = "Limite";
+            let name = "Por pessoa";
             let id = update
                 .nodes
                 .iter()
@@ -1987,17 +2052,31 @@ mod tests {
 
     #[test]
     fn summarizes_the_quality() {
-        assert_eq!(summary(&Config::default()), "1080p · 60 fps · até 11 Mbps");
+        assert_eq!(summary(&Config::default(), false), "1080p · 60 fps · até 11 Mbps");
         let mut config: Config = toml::from_str(
             "stretch = true\nresolution = 'source'\nfps = 30\nvideo_limit_kbps = 7500",
         )
         .unwrap();
-        assert_eq!(summary(&config), "1440p · 30 fps · até 7,5 Mbps");
+        assert_eq!(summary(&config, false), "1440p · 30 fps · até 7,5 Mbps");
         config.max_bitrate_kbps = MAX_BITRATE_KBPS;
-        assert_eq!(summary(&config), "1440p · 30 fps · até 11 Mbps");
+        assert_eq!(summary(&config, false), "1440p · 30 fps · até 11 Mbps");
         config.fps = 60;
-        assert_eq!(summary(&config), "1440p · 60 fps · até 18 Mbps");
+        assert_eq!(summary(&config, false), "1440p · 60 fps · até 18 Mbps");
         config.resolution = Resolution::P2160;
-        assert_eq!(summary(&config), "4K · 30 fps · até 22 Mbps");
+        assert_eq!(summary(&config, false), "4K · 30 fps · até 22 Mbps");
+        // Ninguém recebe mais que o total da sala; a VPS não usa esse total.
+        config.room_limit_kbps = 15_000;
+        assert_eq!(summary(&config, false), "4K · 30 fps · até 15 Mbps");
+        assert_eq!(summary(&config, true), "4K · 30 fps · até 22 Mbps");
+    }
+
+    #[test]
+    fn a_small_room_total_says_how_many_people_get_video() {
+        assert_eq!(few_seats_text(UPLOAD_BUDGET_KBPS), None);
+        assert_eq!(few_seats_text(15_000), None);
+        assert_eq!(
+            few_seats_text(MIN_ROOM_KBPS).unwrap(),
+            "Com 5 Mbps para a sala, até 3 pessoas recebem imagem. As outras ficam sem vídeo."
+        );
     }
 }

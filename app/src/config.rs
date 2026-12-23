@@ -10,7 +10,11 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{audio::sessions::WEBVIEW_HOST, hotkey::Hotkey};
+use crate::{
+    audio::sessions::WEBVIEW_HOST,
+    bitrate::{MIN_ROOM_KBPS, UPLOAD_BUDGET_KBPS},
+    hotkey::Hotkey,
+};
 
 /// Endereço do Worker, fixado na hora do build (`KEEP_SERVER_URL`).
 pub const BUILD_SERVER_URL: Option<&str> = option_env!("KEEP_SERVER_URL");
@@ -243,6 +247,9 @@ pub struct Config {
     /// Limite pessoal do vídeo por espectador, abaixo do teto automático da qualidade.
     #[serde(rename = "video_limit_kbps")]
     pub max_bitrate_kbps: u32,
+    /// Limite pessoal do vídeo somado de todos os espectadores. Não vale no modo VPS, que
+    /// envia uma cópia só.
+    pub room_limit_kbps: u32,
     /// A chave das versões anteriores: só é lida, e some em [`Config::sanitize`].
     #[serde(rename = "max_bitrate_kbps", skip_serializing)]
     pub legacy_limit: Option<u32>,
@@ -299,6 +306,7 @@ impl Default for Config {
             monitor_capture: MonitorCapture::default(),
             legacy_capture: None,
             max_bitrate_kbps: MAX_BITRATE_KBPS,
+            room_limit_kbps: UPLOAD_BUDGET_KBPS,
             legacy_limit: None,
             audio: AudioSelection::default(),
             discord_status: true,
@@ -383,6 +391,7 @@ impl Config {
             self.max_bitrate_kbps = limit;
         }
         self.max_bitrate_kbps = self.max_bitrate_kbps.clamp(1_500, MAX_BITRATE_KBPS);
+        self.room_limit_kbps = self.room_limit_kbps.clamp(MIN_ROOM_KBPS, UPLOAD_BUDGET_KBPS);
         // Os processos são comparados em minúsculas: escrito de outro jeito à mão, um app
         // aberto pareceria fechado, e "tudo, menos um app" transmitiria o som dele.
         let executable = |name: String| name.trim().to_lowercase();
@@ -879,6 +888,20 @@ mod tests {
         assert_eq!((config.sent_fps(), config.sent_limit_kbps()), (60, 18_000));
         config.max_bitrate_kbps = 5_000;
         assert_eq!(config.sent_limit_kbps(), 5_000);
+    }
+
+    #[test]
+    fn the_room_limit_starts_at_the_maximum_and_is_kept_in_range() {
+        let load = |text: &str| {
+            let mut config: Config = toml::from_str(text).unwrap();
+            config.sanitize();
+            config
+        };
+        assert_eq!(load("fps = 60").room_limit_kbps, UPLOAD_BUDGET_KBPS);
+        assert_eq!(load("room_limit_kbps = 1").room_limit_kbps, MIN_ROOM_KBPS);
+        assert_eq!(load("room_limit_kbps = 900000").room_limit_kbps, UPLOAD_BUDGET_KBPS);
+        let chosen = Config { room_limit_kbps: 20_000, ..Default::default() };
+        assert_eq!(load(&toml::to_string_pretty(&chosen).unwrap()), chosen);
     }
 
     #[test]

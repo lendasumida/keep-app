@@ -286,6 +286,8 @@ pub struct KeepApp {
     pinned: Option<SourceId>,
     /// Ajustes ainda não enviados ao vídeo da live.
     quality_draft: Option<VideoQuality>,
+    /// O total da sala ainda não aplicado na live.
+    room_draft: Option<u32>,
     /// A escolha do app que fica de fora, enquanto não é aplicada nem cancelada.
     audio_draft: Option<ExclusionDraft>,
     /// Conferir está aberto no corpo da tela de transmissão, no lugar dos controles.
@@ -556,6 +558,7 @@ impl KeepApp {
             shown_source: None,
             pinned: None,
             quality_draft: None,
+            room_draft: None,
             audio_draft: None,
             review_open: false,
             review_focus: None,
@@ -1145,6 +1148,7 @@ impl KeepApp {
         self.link_copied = false;
         self.source_choices.clear();
         self.quality_draft = None;
+        self.room_draft = None;
         self.stream = Stream::Starting;
         // O corpo volta ao normal: a revisão não fica aberta durante a transmissão.
         self.review_open = false;
@@ -1157,6 +1161,7 @@ impl KeepApp {
             source,
             expected_source: self.selected_source().cloned(),
             max_bitrate_kbps: self.config.max_bitrate_kbps,
+            room_limit_kbps: self.config.room_limit_kbps,
             audio: self.selection.clone(),
         };
         let task = if self.vps_mode { "start-vps" } else { "start" };
@@ -1224,6 +1229,7 @@ impl KeepApp {
     fn stopped(&mut self) {
         self.source_choices.clear();
         self.quality_draft = None;
+        self.room_draft = None;
         self.stream = Stream::Idle;
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
