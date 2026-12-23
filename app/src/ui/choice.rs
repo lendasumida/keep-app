@@ -164,8 +164,13 @@ impl KeepApp {
         if !from_window && let Some(saved) = missing {
             return Err(missing_text(saved));
         }
-        if (from_window || self.config.source.is_none()) && self.selected_source() != shown.as_ref()
-        {
+        // O título muda sozinho (FPS, aba): só uma janela ou tela diferente é "a fonte mudou".
+        let same = match (self.selected_source(), shown.as_ref()) {
+            (Some(now), Some(shown)) => now.matches_capture(shown),
+            (None, None) => true,
+            _ => false,
+        };
+        if (from_window || self.config.source.is_none()) && !same {
             return Err(missing.map_or_else(
                 || "A fonte mudou. Confira a tela ou janela escolhida antes de iniciar.".to_owned(),
                 missing_text,
@@ -212,6 +217,21 @@ impl KeepApp {
         self.source_choices.retain(|(source, _)| source.id != id);
         self.source_choices.push((source.clone(), saved));
         Some(source)
+    }
+
+    /// Sem sessão para confirmar as escolhas feitas durante a preparação, a última passa a
+    /// valer. Se a janela já fechou, fica o aviso de fonte ausente, não o monitor em silêncio.
+    pub(super) fn keep_pending_choice(&mut self) {
+        let Some((chosen, saved)) = self.source_choices.pop() else { return };
+        self.source_choices.clear();
+        self.pinned = self.pin_if_listed(&chosen);
+        self.config.source = Some(saved);
+    }
+
+    /// Só prende o handle que ainda é a mesma tela ou janela (o título pode ter mudado).
+    fn pin_if_listed(&self, chosen: &Source) -> Option<SourceId> {
+        let mut listed = self.monitors.iter().chain(&self.windows);
+        listed.any(|now| now.matches_capture(chosen)).then_some(chosen.id)
     }
 
     pub(super) fn refresh_sources(&mut self) {
@@ -272,11 +292,10 @@ impl KeepApp {
         if let Some(index) = self.source_choices.iter().position(|(source, _)| {
             source.id == active && expected.as_ref().is_none_or(|s| s == source)
         }) {
-            let (_, saved) = self.source_choices.remove(index);
-            // Se a lista mudou, salva o que foi escolhido, mas não prende um handle antigo.
-            self.pinned = (sources::describe(active, &self.monitors, &self.windows).as_ref()
-                == Some(&saved))
-            .then_some(active);
+            let (chosen, saved) = self.source_choices.remove(index);
+            // Se a lista mudou, salva o que foi escolhido, mas só prende o handle que ainda
+            // é a mesma tela ou janela.
+            self.pinned = self.pin_if_listed(&chosen);
             self.config.source = Some(saved);
         }
         // Cada recusa vale uma vez, para não desfazer uma escolha mais recente.

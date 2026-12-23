@@ -496,6 +496,7 @@ pub(super) mod tests {
                 title: "Monitor escolhido".to_owned(),
                 app: String::new(),
                 monitor_device: None,
+                owner: None,
             },
             acquired: None,
             output: None,

@@ -73,6 +73,9 @@ pub struct Source {
     pub app: String,
     /// Caminho da interface da tela dado pelo Windows. Não é o número do monitor.
     pub monitor_device: Option<String>,
+    /// PID e thread dona da janela; `None` nos monitores. Com `id` e `app`, diz que é a mesma
+    /// janela mesmo que o título mude; um handle reaproveitado quase sempre muda de dono.
+    pub owner: Option<(u32, u32)>,
 }
 
 impl Source {
@@ -89,11 +92,16 @@ impl Source {
         current.iter().any(|source| self.matches_capture(source))
     }
 
-    pub(super) fn matches_capture(&self, source: &Self) -> bool {
+    /// Se `source` é a mesma tela ou janela. O título muda sozinho (aba, FPS) e não conta:
+    /// serve só para exibir e para reencontrar a escolha salva.
+    pub fn matches_capture(&self, source: &Self) -> bool {
         self.id == source.id
             && match self.id {
                 SourceId::Monitor(_) => self.monitor_device == source.monitor_device,
-                SourceId::Window(_) => self.app == source.app && self.title == source.title,
+                SourceId::Window(_) => {
+                    // Sem dono conhecido não há como provar que é a mesma janela.
+                    self.owner.is_some() && self.app == source.app && self.owner == source.owner
+                }
                 SourceId::TestPattern => true,
                 #[cfg(test)]
                 SourceId::FhdPattern => true,
@@ -191,6 +199,7 @@ pub fn monitors() -> Vec<Source> {
                 ),
                 app: String::new(),
                 monitor_device: monitor_device(&info.szDevice),
+                owner: None,
             }
         })
         .collect()
@@ -231,9 +240,16 @@ pub fn windows() -> Vec<Source> {
     unsafe extern "system" fn visit(window: HWND, list: LPARAM) -> BOOL {
         unsafe {
             let list = &mut *(list.0 as *mut Vec<(u32, Source)>);
-            if let Some((pid, title)) = shareable_title(window) {
+            if let Some((owner, title)) = shareable_title(window) {
                 let id = SourceId::Window(window.0 as isize);
-                list.push((pid, Source { id, title, app: String::new(), monitor_device: None }));
+                let source = Source {
+                    id,
+                    title,
+                    app: String::new(),
+                    monitor_device: None,
+                    owner: Some(owner),
+                };
+                list.push((owner.0, source));
             }
         }
         true.into()
@@ -271,20 +287,20 @@ unsafe fn listable(window: HWND) -> bool {
     }
 }
 
-unsafe fn shareable_title(window: HWND) -> Option<(u32, String)> {
+unsafe fn shareable_title(window: HWND) -> Option<((u32, u32), String)> {
     unsafe {
         if !listable(window) {
             return None;
         }
         let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
+        let thread = GetWindowThreadProcessId(window, Some(&mut pid));
         if pid == std::process::id() {
             return None;
         }
         let mut title = [0u16; 256];
         let len = GetWindowTextW(window, &mut title).max(0) as usize;
         let title = String::from_utf16_lossy(&title[..len]);
-        (!title.trim().is_empty()).then_some((pid, title))
+        (!title.trim().is_empty()).then_some(((pid, thread), title))
     }
 }
 
@@ -298,6 +314,7 @@ mod tests {
             title: title.into(),
             app: app.into(),
             monitor_device: None,
+            owner: Some((1, 1)),
         }
     }
 
@@ -331,14 +348,22 @@ mod tests {
 
     #[test]
     fn capture_revalidation_distinguishes_reused_handles_but_ignores_monitor_number() {
-        let old = window(2, "browser.exe", "Reunião");
-        assert!(!old.matches_capture(&window(2, "browser.exe", "Banco")));
-        assert!(!old.matches_capture(&window(2, "editor.exe", "Reunião")));
+        let old = Source { owner: Some((10, 11)), ..window(2, "browser.exe", "Reunião") };
+        assert!(old.matches_capture(&Source { title: "Banco".into(), ..old.clone() }));
+        assert!(!old.matches_capture(&Source { owner: Some((20, 11)), ..old.clone() })); // outro processo
+        assert!(!old.matches_capture(&Source { owner: Some((10, 12)), ..old.clone() })); // outra thread
+        assert!(!old.matches_capture(&Source { app: "editor.exe".into(), ..old.clone() }));
+        assert!(!old.matches_capture(&Source { id: SourceId::Window(3), ..old.clone() })); // reaberta
+        // Sem dono conhecido, a janela não prova que é a mesma, nem com ela mesma.
+        let unowned = Source { owner: None, ..old.clone() };
+        assert!(!unowned.matches_capture(&unowned.clone()));
+        assert!(!old.matches_capture(&unowned));
         let monitor = Source {
             id: SourceId::Monitor(1),
             title: "Monitor 1".into(),
             app: String::new(),
             monitor_device: Some("painel-a".into()),
+            owner: None,
         };
         let moved = Source { title: "Monitor 2".into(), ..monitor.clone() };
         let replacement = Source { monitor_device: Some("painel-b".into()), ..monitor.clone() };
@@ -456,6 +481,7 @@ mod tests {
             title: String::new(),
             app: String::new(),
             monitor_device: Some(path.to_owned()),
+            owner: None,
         };
         let before = [monitor(1, "painel-a"), monitor(2, "painel-b")];
         let mut unidentified = before[1].clone();
@@ -482,6 +508,7 @@ mod tests {
             title: "Monitor 1".into(),
             app: String::new(),
             monitor_device: Some("painel-novo".to_owned()),
+            owner: None,
         }];
         assert_eq!(find(&saved, &remaining, &[]), None);
     }

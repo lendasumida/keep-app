@@ -124,6 +124,7 @@ pub(super) fn monitor() -> Source {
         title: "Monitor 1".to_owned(),
         app: String::new(),
         monitor_device: Some("painel-a".to_owned()),
+        owner: None,
     }
 }
 
@@ -133,6 +134,7 @@ pub(super) fn window(id: isize, title: &str) -> Source {
         title: title.to_owned(),
         app: "jogo.exe".to_owned(),
         monitor_device: None,
+        owner: Some((1, 1)),
     }
 }
 
