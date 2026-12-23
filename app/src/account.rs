@@ -30,6 +30,8 @@ pub const SCOPES: &str = "identify guilds";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
+/// Quanto o token atual ainda precisa valer para seguir com ele depois de uma renovação que falhou.
+const KEEP_CURRENT_FOR: u64 = 60;
 static REFRESH: Mutex<()> = Mutex::new(());
 static SESSION: Mutex<SessionState> = Mutex::new(SessionState::new());
 
@@ -344,7 +346,23 @@ impl Account {
             self.use_latest_before_refresh(server, &mut *self.current_session(session)?, &file);
             if self.expiring() {
                 let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
-                let tokens = refresh_token(&refresh)?;
+                let tokens = match refresh_token(&refresh) {
+                    Ok(tokens) => tokens,
+                    // A renovação começa antes do fim: se o token atual ainda vale por um tempo, uma falha
+                    // passageira não derruba a tarefa. A próxima tenta renovar de novo. A
+                    // sessão recusada (`Unauthorized`) segue para o login.
+                    Err(error)
+                        if self.expires_at > now().saturating_add(KEEP_CURRENT_FOR)
+                            && error.downcast_ref::<Unauthorized>().is_none() =>
+                    {
+                        log::warn!(
+                            "a renovação da sessão falhou; o token atual segue valendo: {error:#}"
+                        );
+                        drop(self.current_session(session)?);
+                        return Ok(&self.access_token);
+                    }
+                    Err(error) => return Err(error),
+                };
                 let mut current = self.current_session(session)?;
                 // Login novo e renovação gravam sob a mesma trava, sem segurar a trava
                 // durante a consulta à rede.
@@ -614,6 +632,78 @@ mod tests {
             &signed_out,
             || panic!("uma tarefa cancelada não precisa de disco"),
             |_| panic!("uma tarefa cancelada não deve fazer pedido"),
+        );
+        assert!(result.unwrap_err().downcast_ref::<Unauthorized>().is_some());
+    }
+
+    /// Uma conta com a renovação já devida e o token valendo mais `left` segundos.
+    fn due_for_renewal(server: &Server, left: i64) -> Account {
+        let mut account = Account::signed_in_for_test(server, "token-de-teste");
+        account.refresh_token = Some("refresh".to_owned());
+        account.refresh_at = Some(now().saturating_sub(1));
+        account.expires_at = now().saturating_add_signed(left);
+        account
+    }
+
+    #[test]
+    fn a_failed_renewal_keeps_a_token_that_still_works() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = due_for_renewal(&server, 120);
+        let token = account.access_token_in(
+            &server,
+            &session,
+            || bail!("sem disco"),
+            |_| {
+                // A rede não é feita com a trava da sessão na mão.
+                assert!(session.try_lock().is_ok(), "a trava da sessão ficou presa na rede");
+                Err(anyhow!("o Discord não respondeu"))
+            },
+        );
+        assert_eq!(token.unwrap(), "token-de-teste");
+        assert!(session.try_lock().is_ok());
+        assert_eq!(account.refresh_token.as_deref(), Some("refresh"), "a renovação segue pendente");
+    }
+
+    #[test]
+    fn a_failed_renewal_fails_when_the_token_is_about_to_expire() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = due_for_renewal(&server, 5);
+        let result = account.access_token_in(
+            &server,
+            &session,
+            || bail!("sem disco"),
+            |_| Err(anyhow!("o Discord não respondeu")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "o Discord não respondeu");
+        assert_eq!(account.refresh_token.as_deref(), Some("refresh"), "a sessão salva sobrevive");
+    }
+
+    #[test]
+    fn a_failed_renewal_still_fails_once_the_token_expired() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = due_for_renewal(&server, -1);
+        let result = account.access_token_in(
+            &server,
+            &session,
+            || bail!("sem disco"),
+            |_| Err(anyhow!("o Discord não respondeu")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "o Discord não respondeu");
+    }
+
+    #[test]
+    fn a_refused_renewal_still_sends_the_person_to_the_login() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = due_for_renewal(&server, 120);
+        let result = account.access_token_in(
+            &server,
+            &session,
+            || bail!("sem disco"),
+            |_| Err(Unauthorized.into()),
         );
         assert!(result.unwrap_err().downcast_ref::<Unauthorized>().is_some());
     }

@@ -56,8 +56,7 @@ impl KeepApp {
         self.cancel_exclusion();
         self.forget_vps_check();
         self.avatar = None;
-        self.usage = None;
-        self.report = None;
+        self.forget_usage();
         let restored = match self.server() {
             Ok(server) => (self.system.restore_account)(&server),
             Err(_) => Restored::None,
@@ -132,8 +131,7 @@ impl KeepApp {
         self.review_jump = None;
         self.forget_vps_check();
         let forgotten = (self.system.forget_account)();
-        self.usage = None;
-        self.report = None;
+        self.forget_usage();
         self.account = None;
         self.avatar = None;
         self.go_to(Screen::Stream, self.mailbox.context.input(|i| i.time));

@@ -5941,9 +5941,129 @@ mod controls {
         assert_eq!(running(&app), Some(Op::Usage), "o consumo é lido de novo");
         admin_answers(&mut app, usage(1));
         click(&mut app, "Desconectar");
+        wait(&mut app, 1.0);
+        click(&mut app, CONFIRM);
         assert_eq!(running(&app), Some(Op::Disconnect));
         admin_answers(&mut app, AdminResult::Saved(Ok(mine(TurnSource::None))));
         assert!(has_button(&mut app, TOKEN_PAGE));
+    }
+
+    const TOKEN_LOST: &str =
+        "Vai ser preciso colar um token de novo. Sem isso, só há conexão direta.";
+
+    #[test]
+    fn disconnecting_asks_for_confirmation() {
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, "Desconectar");
+        assert_eq!(running(&app), None, "um clique só não desconecta");
+        assert!(started().is_empty());
+        assert!(shows(&mut app, TOKEN_LOST));
+        assert!(has_button(&mut app, CONFIRM));
+        // Um segundo clique logo em seguida é um clique duplo, não uma confirmação.
+        click(&mut app, CONFIRM);
+        assert_eq!(running(&app), None);
+        wait(&mut app, 0.7);
+        click(&mut app, CONFIRM);
+        assert_eq!(running(&app), Some(Op::Disconnect));
+        assert_eq!(started(), ["guild-save"]);
+    }
+
+    #[test]
+    fn the_armed_disconnect_does_not_move_its_button() {
+        let mut app = options_of(mine(TurnSource::Own));
+        let before = position(&mut app, "Desconectar");
+        let left = spans(&mut app, "Desconectar")[0].0;
+        click(&mut app, "Desconectar");
+        assert_eq!(position(&mut app, CONFIRM).y, before.y);
+        assert_eq!(spans(&mut app, CONFIRM)[0].0, left);
+    }
+
+    #[test]
+    fn arming_one_confirmation_disarms_the_other() {
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, REMOVE);
+        assert!(has_button(&mut app, CONFIRM));
+        click(&mut app, "Desconectar");
+        assert!(has_button(&mut app, REMOVE), "a remoção voltou ao começo");
+        assert!(shows(&mut app, TOKEN_LOST));
+        wait(&mut app, 1.0);
+        click(&mut app, REMOVE);
+        assert!(!shows(&mut app, TOKEN_LOST), "a desconexão voltou ao começo");
+        assert!(has_button(&mut app, "Desconectar"));
+        assert_eq!(running(&app), None);
+        assert!(started().is_empty());
+    }
+
+    fn key_event(key: Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Segura a tecla: o sistema repete o aperto a cada quadro, sem soltar.
+    fn hold(app: &mut KeepApp, key: Key, seconds: f32) {
+        for _ in 0..(seconds * 60.0).ceil() as u32 {
+            draw(app, vec![key_event(key, true)]);
+        }
+    }
+
+    fn release(app: &mut KeepApp, key: Key) {
+        draw(app, vec![key_event(key, false)]);
+    }
+
+    #[test]
+    fn a_held_key_does_not_confirm_the_removal() {
+        for key in [Key::Enter, Key::Space] {
+            let mut app = options_of(mine(TurnSource::None));
+            focus(&mut app, REMOVE);
+            hold(&mut app, key, 2.0);
+            assert_eq!(running(&app), None, "{key:?} segura");
+            assert!(started().is_empty());
+            // Soltar e apertar de novo confirma.
+            release(&mut app, key);
+            press(&mut app, key, Modifiers::NONE);
+            assert_eq!(running(&app), Some(Op::Remove), "{key:?} solta e apertada");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_gesture_still_confirms() {
+        let mut app = options_of(mine(TurnSource::None));
+        focus(&mut app, REMOVE);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(running(&app), None);
+        wait(&mut app, 1.0);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(running(&app), Some(Op::Remove));
+    }
+
+    #[test]
+    fn a_held_key_does_not_confirm_a_disconnect() {
+        let mut app = options_of(mine(TurnSource::Own));
+        focus(&mut app, "Desconectar");
+        hold(&mut app, Key::Enter, 2.0);
+        assert_eq!(running(&app), None);
+        release(&mut app, Key::Enter);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert_eq!(running(&app), Some(Op::Disconnect));
+    }
+
+    #[test]
+    fn leaving_the_server_screen_disarms_the_disconnect() {
+        let mut app = options_of(mine(TurnSource::Own));
+        click(&mut app, "Desconectar");
+        click(&mut app, "Voltar (Esc)");
+        open_options(&mut app, "Servidor A");
+        shows(&mut app, "STATUS");
+        admin_answers(&mut app, channels());
+        shows(&mut app, "CLOUDFLARE");
+        admin_answers(&mut app, usage(1));
+        assert!(has_button(&mut app, "Desconectar"));
+        assert!(!shows(&mut app, TOKEN_LOST));
     }
 
     const LIMIT: &str = "Limite: 750 GB em 31 dias";
@@ -6177,6 +6297,8 @@ mod controls {
 
         let mut app = options_of(mine(TurnSource::Own));
         click(&mut app, "Desconectar");
+        wait(&mut app, 1.0);
+        click(&mut app, CONFIRM);
         let left = slider_start(&mut app);
         click_at(&mut app, left);
         assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, None);
@@ -6388,6 +6510,49 @@ mod controls {
         assert!(app.owner.request.is_none());
     }
 
+    /// A resposta da consulta de uso que está a caminho, entregue como veio do servidor.
+    fn usage_arrives(app: &mut KeepApp, result: anyhow::Result<RelayUsage>) {
+        let request = app.usage_request.clone().expect("a consulta de uso começou");
+        let account = Box::new(app.account.clone().unwrap());
+        deliver(app, Event::Usage(request, result, account));
+    }
+
+    #[test]
+    fn a_failed_usage_query_keeps_the_owner_area_and_shows_the_error() {
+        let mut app = settings_of(true);
+        app.refresh_usage(true);
+        usage_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, OWNER_PANEL), "a seção não some");
+        assert!(shows(&mut app, "Sem rede"));
+        assert!(has_button(&mut app, "Cloudflare TURN"));
+        assert!(app.usage.as_ref().is_some_and(|(_, usage)| usage.is_ok()));
+        assert!(app.usage_request.is_none());
+        click(&mut app, "Tentar de novo");
+        assert!(app.usage_request.is_some(), "a consulta recomeça");
+        usage_arrives(&mut app, Ok(owner_usage()));
+        assert!(shows(&mut app, OWNER_PANEL));
+        assert!(!shows(&mut app, "Sem rede"), "o erro some quando a consulta dá certo");
+    }
+
+    #[test]
+    fn signing_out_forgets_that_the_account_was_the_owner() {
+        let mut app = settings_of(true);
+        app.refresh_usage(true);
+        usage_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(shows(&mut app, OWNER_PANEL));
+        click(&mut app, "Sair da conta");
+        assert!(app.usage.is_none());
+        assert!(app.usage_error.is_none());
+        sign_in(&mut app);
+        app.screen = Screen::Settings;
+        assert!(!shows(&mut app, OWNER_PANEL), "nem por um instante");
+        app.refresh_usage(true);
+        usage_arrives(&mut app, Err(anyhow::anyhow!("sem rede")));
+        assert!(!shows(&mut app, OWNER_PANEL));
+        assert!(!shows(&mut app, "Sem rede"));
+        assert!(app.usage_error.is_none());
+    }
+
     #[test]
     fn the_owner_list_is_asked_once_each_time_the_settings_open() {
         let mut app = settings_of(true);
@@ -6487,6 +6652,23 @@ mod controls {
             click_at(&mut app, confirm);
             assert_eq!(deciding(&app), Some(("5", decision)));
             assert_eq!(started(), ["owner-decide"]);
+        }
+    }
+
+    #[test]
+    fn a_held_key_does_not_confirm_a_block_or_a_rejection() {
+        for (label, guild) in [
+            (BLOCK, seen_as("5", "Servidor E", KeepState::Approved)),
+            (REJECT, asked_by_someone("5", "Servidor E")),
+        ] {
+            let mut app = owner_area(vec![guild]);
+            focus(&mut app, label);
+            hold(&mut app, Key::Enter, 2.0);
+            assert_eq!(deciding(&app), None, "{label}");
+            assert!(started().is_empty());
+            release(&mut app, Key::Enter);
+            press(&mut app, Key::Enter, Modifiers::NONE);
+            assert!(deciding(&app).is_some(), "{label} solta e apertada");
         }
     }
 
