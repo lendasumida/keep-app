@@ -224,10 +224,14 @@ impl KeepApp {
     pub(super) fn keep_pending_choice(&mut self) {
         let Some((chosen, saved)) = self.source_choices.pop() else { return };
         self.source_choices.clear();
-        let listed =
-            self.monitors.iter().chain(&self.windows).any(|now| now.matches_capture(&chosen));
-        self.pinned = listed.then_some(chosen.id);
+        self.pinned = self.pin_if_listed(&chosen);
         self.config.source = Some(saved);
+    }
+
+    /// Só prende o handle que ainda é a mesma tela ou janela (o título pode ter mudado).
+    fn pin_if_listed(&self, chosen: &Source) -> Option<SourceId> {
+        let mut listed = self.monitors.iter().chain(&self.windows);
+        listed.any(|now| now.matches_capture(chosen)).then_some(chosen.id)
     }
 
     pub(super) fn refresh_sources(&mut self) {
@@ -290,9 +294,8 @@ impl KeepApp {
         }) {
             let (chosen, saved) = self.source_choices.remove(index);
             // Se a lista mudou, salva o que foi escolhido, mas só prende o handle que ainda
-            // é a mesma tela ou janela (o título pode ter mudado).
-            let mut listed = self.monitors.iter().chain(&self.windows);
-            self.pinned = listed.any(|now| now.matches_capture(&chosen)).then_some(active);
+            // é a mesma tela ou janela.
+            self.pinned = self.pin_if_listed(&chosen);
             self.config.source = Some(saved);
         }
         // Cada recusa vale uma vez, para não desfazer uma escolha mais recente.
