@@ -229,7 +229,7 @@ impl CaptureChoice {
         let kbps = effective_kbps(candidate.bitrate_kbps, candidate.fps, fps);
         let packets = probe(fps)?;
         let first = packets.first().ok_or_else(|| anyhow!("prova sem quadro"))?;
-        let rate = RateEpoch { kbps, fps, since: first.time };
+        let rate = Rate { kbps, fps, since: first.time };
         Ok(Some(FormatProbe { packets, rate }))
     }
 }
@@ -862,61 +862,87 @@ impl RateLimit {
 
 struct FormatProbe {
     packets: Vec<Packet>,
-    rate: RateEpoch,
+    rate: Rate,
 }
 
+/// A taxa e a cadência com que as entradas passaram a ser codificadas em `since`.
 #[derive(Clone, Copy)]
-struct RateEpoch {
+struct Rate {
     kbps: u32,
     fps: u32,
     since: Duration,
 }
 
+/// O que se anuncia sobre os quadros que entraram no encoder a partir de `rate.since`.
+#[derive(Clone, Copy)]
+struct Label {
+    format: Format,
+    rate: Rate,
+}
+
+/// Acompanha as mudanças de taxa. Com a placa ocupada, um quadro sai do encoder depois de
+/// a taxa já ter mudado; ele leva o rótulo da época em que entrou.
+struct RateEpoch {
+    rate: Rate,
+    last: Option<Label>,
+    previous: Option<Label>,
+}
+
 impl RateEpoch {
     fn new(kbps: u32, fps: u32) -> Self {
-        Self { kbps, fps, since: Duration::ZERO }
+        Self { rate: Rate { kbps, fps, since: Duration::ZERO }, last: None, previous: None }
     }
 
     fn for_batch(
         &mut self,
         kbps: u32,
         now: Duration,
-        mut format: Format,
+        format: Format,
         proof: Option<&FormatProbe>,
     ) -> BatchFormat {
-        if let Some(proof) = proof {
-            *self = proof.rate;
+        let proven = proof.map(|proof| Label {
+            format: Format { fps: proof.rate.fps, bitrate_kbps: proof.rate.kbps, ..format },
+            rate: proof.rate,
+        });
+        if let Some(proven) = proven {
+            // O encoder é outro: os rótulos do anterior não valem para ele.
+            *self = Self { rate: proven.rate, last: Some(proven), previous: None };
         }
         // Mesmo com os mesmos kbps efetivos, a compensação de FPS muda
         // a cadência de entrada e o formato anunciado ao receptor.
-        if self.kbps != kbps || self.fps != format.fps {
-            *self = Self { kbps, fps: format.fps, since: now };
+        if self.rate.kbps != kbps || self.rate.fps != format.fps {
+            self.previous = self.last;
+            self.rate = Rate { kbps, fps: format.fps, since: now };
         }
-        if let Some(proof) = proof {
+        let current = Label { format, rate: self.rate };
+        self.last = Some(current);
+        match proven {
             // A época nova vale só para as próximas entradas, nunca para o IDR.
-            format.fps = proof.rate.fps;
-            format.bitrate_kbps = proof.rate.kbps;
-            return BatchFormat { format, rate: proof.rate };
+            Some(proven) => BatchFormat { current: proven, previous: None },
+            None => BatchFormat { current, previous: self.previous },
         }
-        BatchFormat { format, rate: *self }
     }
 }
 
 struct BatchFormat {
-    format: Format,
-    rate: RateEpoch,
+    current: Label,
+    previous: Option<Label>,
 }
 
 impl BatchFormat {
     fn frame(&self, packet: Packet) -> VideoFrame {
-        let known = packet.time >= self.rate.since;
+        // Mais antigo que as duas épocas: a taxa é desconhecida e o envio o recusa.
+        let label = [Some(self.current), self.previous]
+            .into_iter()
+            .flatten()
+            .find(|label| packet.time >= label.rate.since);
         VideoFrame {
-            encoder_format: known.then_some(self.format),
+            encoder_format: label.map(|label| label.format),
             data: packet.data,
             time: packet.time,
             keyframe: packet.keyframe,
             light_generation: None,
-            bitrate_kbps: if known { self.rate.kbps } else { u32::MAX },
+            bitrate_kbps: label.map_or(u32::MAX, |label| label.rate.kbps),
         }
     }
 }
@@ -1807,9 +1833,9 @@ mod tests {
             // taxa nominal e mantém os mesmos 1.500 efetivos.
             let adjusted = Format { fps: after, bitrate_kbps: 1500 * 60 / after, ..candidate };
             let batch = epoch.for_batch(1500, Duration::from_millis(200), adjusted, None);
-            let stale = batch.frame(key(170));
-            assert_eq!(stale.bitrate_kbps, u32::MAX);
-            assert!(stale.encoder_format.is_none());
+            let late = batch.frame(key(170));
+            assert_eq!(late.bitrate_kbps, 1500);
+            assert_eq!(late.encoder_format.unwrap().fps, before);
             let new = batch.frame(key(210));
             assert_eq!(new.bitrate_kbps, 1500);
             assert_eq!(new.encoder_format.unwrap().fps, after);
@@ -1819,18 +1845,65 @@ mod tests {
     #[test]
     fn switch_encoder_delayed_proof_keeps_the_input_cadence_across_a_limit_change() {
         for (limits, fps, kbps) in [((30, 0), 30, 2000), ((0, 30), 60, 4000)] {
-            let [key, delta, stale, next] = format_switch_frames((60, 4000), limits, 2000);
-            for frame in [key, delta] {
+            let [key, delta, late, next] = format_switch_frames((60, 4000), limits, 2000);
+            for frame in [key, delta, late] {
                 let format = frame.encoder_format.unwrap();
                 assert_eq!(
                     (format.fps, format.bitrate_kbps, frame.bitrate_kbps),
                     (fps, kbps, kbps)
                 );
             }
-            assert_eq!(stale.bitrate_kbps, u32::MAX);
             assert_eq!(next.bitrate_kbps, 2000);
             assert_ne!(next.encoder_format.unwrap().fps, fps);
         }
+    }
+
+    #[test]
+    fn a_late_frame_keeps_the_label_of_the_limit_it_was_encoded_with() {
+        let at = Duration::from_millis;
+        let packet = |ms| Packet { data: vec![1], time: at(ms), keyframe: false };
+        let format = |bitrate_kbps| Format { width: 1920, height: 1080, fps: 60, bitrate_kbps };
+        let label = |batch: &BatchFormat, ms| {
+            let frame = batch.frame(packet(ms));
+            (frame.bitrate_kbps, frame.encoder_format)
+        };
+        let mut epoch = RateEpoch::new(8000, 60);
+        epoch.for_batch(8000, at(10), format(8000), None);
+        let batch = epoch.for_batch(9000, at(30), format(9000), None);
+        assert_eq!(label(&batch, 10), (8000, Some(format(8000))));
+        assert_eq!(label(&batch, 30), (9000, Some(format(9000))));
+
+        // Na volta seguinte, sem outra mudança, o atrasado ainda é reconhecido.
+        let batch = epoch.for_batch(9000, at(50), format(9000), None);
+        assert_eq!(label(&batch, 10), (8000, Some(format(8000))));
+
+        // Só o que veio antes das duas últimas taxas fica sem rótulo.
+        let batch = epoch.for_batch(10_000, at(70), format(10_000), None);
+        assert_eq!(label(&batch, 10), (u32::MAX, None));
+        assert_eq!(label(&batch, 50), (9000, Some(format(9000))));
+
+        // O encoder reaberto com a mesma taxa muda o tamanho anunciado, não a época.
+        let small = |kbps| Format { width: 1280, height: 720, ..format(kbps) };
+        epoch.for_batch(10_000, at(90), small(10_000), None);
+        let batch = epoch.for_batch(9000, at(110), small(9000), None);
+        assert_eq!(label(&batch, 90), (10_000, Some(small(10_000))));
+    }
+
+    #[test]
+    fn a_proof_forgets_the_labels_of_the_previous_encoder() {
+        let at = Duration::from_millis;
+        let format = |fps, bitrate_kbps| Format { width: 1920, height: 1080, fps, bitrate_kbps };
+        let mut epoch = RateEpoch::new(8000, 60);
+        epoch.for_batch(8000, at(10), format(60, 8000), None);
+        epoch.for_batch(9000, at(30), format(60, 9000), None);
+        let proof =
+            FormatProbe { packets: Vec::new(), rate: Rate { kbps: 4000, fps: 30, since: at(100) } };
+        let packet = |ms| Packet { data: vec![1], time: at(ms), keyframe: false };
+        let batch = epoch.for_batch(4000, at(150), format(30, 4000), Some(&proof));
+        assert_eq!(batch.frame(packet(20)).bitrate_kbps, u32::MAX);
+        let batch = epoch.for_batch(4000, at(170), format(30, 4000), None);
+        assert_eq!(batch.frame(packet(40)).bitrate_kbps, u32::MAX);
+        assert_eq!(batch.frame(packet(120)).bitrate_kbps, 4000);
     }
 
     pub(super) fn control(source: SourceId) -> VideoControl {

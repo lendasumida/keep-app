@@ -29,7 +29,7 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(1);
 const BUFFERING_AFTER: Duration = Duration::from_millis(8);
 const OUTPUT_TIMEOUT: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     pub width: u32,
     pub height: u32,

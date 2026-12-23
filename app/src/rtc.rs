@@ -1562,15 +1562,24 @@ impl WhipMedia {
             video_rx,
             self.max_send_ms.clone(),
         )));
-        let audio = PeerAudio::new(self.audio.clone(), probe.clone(), faults);
+        let audio = PeerAudio::new(self.audio.clone(), probe.clone(), faults.clone());
         self.tasks.0.push(tokio::spawn(async move {
+            let mut flowing = false;
             while let Some((data, at, queued)) = audio_rx.recv().await {
                 // Não despejar no escritor os blocos acumulados durante a negociação.
-                if queued.elapsed() < FRAME_DURATION
-                    && !audio.try_enqueue(Bytes::from(data), at, queued)
-                    && let Some(p) = &probe
-                {
-                    p.observe(AudioStage::Queue, Duration::ZERO, true);
+                // Eles também não contam como atraso: ainda não havia quem ouvisse.
+                if queued.elapsed() >= FRAME_DURATION {
+                    if flowing {
+                        faults.late(1);
+                    }
+                    continue;
+                }
+                flowing = true;
+                if !audio.try_enqueue(Bytes::from(data), at, queued) {
+                    faults.late(1);
+                    if let Some(p) = &probe {
+                        p.observe(AudioStage::Queue, Duration::ZERO, true);
+                    }
                 }
             }
         }));
@@ -1950,13 +1959,16 @@ impl Host {
         if let Some(p) = &self.audio_probe {
             p.observe(AudioStage::Wait, wait, stale);
         }
+        let listeners = peers.values().filter_map(|p| p.audio.as_ref());
         if stale {
+            self.audio_faults.late(listeners.count() as u64);
             return false;
         }
         let mut accepted = true;
-        for audio in peers.values().filter_map(|p| p.audio.as_ref()) {
+        for audio in listeners {
             if !audio.try_enqueue(packet.clone(), at, queued) {
                 accepted = false;
+                self.audio_faults.late(1);
                 if let Some(p) = &self.audio_probe {
                     p.observe(AudioStage::Queue, Duration::ZERO, true);
                 }

@@ -5071,6 +5071,27 @@ mod controls {
     }
 
     #[test]
+    fn the_vps_live_is_announced_only_when_it_is_on_air() {
+        started();
+        let mut app = starting();
+        app.attentive = false;
+        let tray = add_tray(&mut app);
+        let account = Box::new(app.account.clone().unwrap());
+        let mut session = Session::inert(SourceId::Monitor(1), Phase::Connecting);
+        session.vps_room = Some(Arc::new(keep::whip::inert_room()));
+        app.mailbox.post(Event::Started(Ok(Box::new(session)), account));
+        receive(&mut app);
+        assert!(tray.borrow().notices.is_empty(), "ainda não há live para avisar");
+
+        let on_air = ["Transmissão pela VPS iniciada. O link foi copiado."];
+        turns(&mut app, Phase::Live);
+        assert_eq!(tray.borrow().notices, on_air);
+        turns(&mut app, Phase::Reconnecting);
+        turns(&mut app, Phase::Live);
+        assert_eq!(tray.borrow().notices, on_air, "uma vez por live");
+    }
+
+    #[test]
     fn stopping_a_live_sounds_when_it_has_finished() {
         let mut app = still_connecting();
         turns(&mut app, Phase::Live);

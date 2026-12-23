@@ -579,7 +579,7 @@ async fn switch_to_720(
     host.quality_feedback(6000, 6000, true, limits_for(6000)).await;
     host.send_video(Main, main_idr(50, 6000));
     assert_eq!(next_marker(&mut rtp).await, 81);
-    let [key, delta, stale, next] =
+    let [key, delta, late, next] =
         crate::video::pipeline::format_switch_frames(opening, (30, 30), target);
     for frame in [&key, &delta] {
         let encoded = frame.encoder_format.unwrap();
@@ -603,9 +603,15 @@ async fn switch_to_720(
         host.send_video(Main, delta);
         assert_eq!(queued(), Some(Duration::from_millis(50)));
     }
+    // O atrasado leva a taxa da prova: passa se ela cabe e é recusado se não cabe.
     let before = queued();
-    host.send_video(Main, stale);
-    assert_eq!(queued(), before, "quadro atrasado sem taxa conhecida");
+    host.send_video(Main, late);
+    if deliver {
+        assert_eq!(queued(), Some(Duration::from_millis(140)), "quadro atrasado recusado");
+        assert_eq!(next_marker(&mut rtp).await, 0x3c);
+    } else {
+        assert_eq!(queued(), before);
+    }
     host.send_video(Main, next);
     assert_eq!(next_marker(&mut rtp).await, 0x3c);
     assert_eq!(host.lock()[FIRST].video.as_ref().unwrap().reserved, 2000);

@@ -921,7 +921,7 @@ impl VpsDriver {
         peer.close().await;
         let _ = tokio::task::spawn_blocking(move || {
             drop((video, audio));
-            AudioFaults::warn(audio_faults.take());
+            audio_faults.warn_rest();
         })
         .await;
         if let Some(reason) = ended {
@@ -1179,7 +1179,7 @@ impl Driver {
         let faults = self.audio_faults.clone();
         let _ = tokio::task::spawn_blocking(move || {
             drop(self);
-            AudioFaults::warn(faults.take());
+            faults.warn_rest();
         })
         .await;
         if let Some(reason) = ended {
@@ -1249,9 +1249,15 @@ async fn forward(
 pub(crate) struct AudioFaults {
     opus: AtomicU64,
     write: AtomicU64,
+    /// Blocos não entregues por atraso ou fila cheia, somados por espectador.
+    late: AtomicU64,
+    late_reported: Mutex<Option<Instant>>,
     #[cfg(test)]
     expired: AtomicU64,
 }
+
+/// Intervalo mínimo entre as linhas do registro sobre som atrasado.
+const LATE_REPORT: Duration = Duration::from_secs(60);
 
 impl AudioFaults {
     #[cfg(test)]
@@ -1269,12 +1275,45 @@ impl AudioFaults {
         (self.opus.swap(0, Ordering::Relaxed), self.write.swap(0, Ordering::Relaxed))
     }
 
+    pub(crate) fn late(&self, blocks: u64) {
+        self.late.fetch_add(blocks, Ordering::Relaxed);
+    }
+
+    /// Os blocos atrasados ainda não registrados, no máximo uma vez por minuto.
+    fn take_late(&self, now: Instant) -> u64 {
+        let mut reported = self.late_reported.lock().unwrap_or_else(|e| e.into_inner());
+        if reported.is_some_and(|at| now.saturating_duration_since(at) < LATE_REPORT) {
+            return 0;
+        }
+        let late = self.late.swap(0, Ordering::Relaxed);
+        if late > 0 {
+            *reported = Some(now);
+        }
+        late
+    }
+
     fn warn_pending(&self, warning: &mut Option<tokio::task::JoinHandle<()>>) {
         if warning.as_ref().is_none_or(|task| task.is_finished()) {
             let counts = self.take();
-            if counts != (0, 0) {
-                *warning = Some(tokio::task::spawn_blocking(move || Self::warn(counts)));
+            let late = self.take_late(Instant::now());
+            if counts != (0, 0) || late > 0 {
+                *warning = Some(tokio::task::spawn_blocking(move || {
+                    Self::warn(counts);
+                    Self::log_late(late);
+                }));
             }
+        }
+    }
+
+    /// No fim da transmissão, o que ainda não foi registrado.
+    fn warn_rest(&self) {
+        Self::warn(self.take());
+        Self::log_late(self.late.swap(0, Ordering::Relaxed));
+    }
+
+    fn log_late(late: u64) {
+        if late > 0 {
+            log::info!("som: {late} blocos de 20 ms não entregues por atraso, somando quem ouve");
         }
     }
 
@@ -1315,6 +1354,7 @@ pub(crate) async fn consume_audio_queue<T, F: Future<Output = bool>>(
                 p.observe(AudioStage::Wait, age, late);
             }
             if late {
+                faults.late(1);
                 #[cfg(test)]
                 faults.expired.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -1853,4 +1893,24 @@ async fn audio_warnings_without_diagnostics() {
     consume_audio(rx, None, &faults, |_| std::future::ready(false)).await;
     assert_eq!(faults.take(), (1, 1));
     assert_eq!(faults.take(), (0, 0));
+}
+
+#[tokio::test]
+async fn late_audio_is_reported_at_most_once_a_minute() {
+    let faults = AudioFaults::default();
+    let start = Instant::now();
+    assert_eq!(faults.take_late(start), 0);
+
+    let limit = Duration::from_millis(20);
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send((Vec::<u8>::new(), start.checked_sub(limit))).unwrap();
+    tx.try_send((Vec::new(), Some(Instant::now() + limit))).unwrap();
+    drop(tx);
+    consume_audio_queue(rx, None, &faults, Some(limit), |_| std::future::ready(true)).await;
+    assert_eq!(faults.take_late(start), 1, "só o que passou do prazo conta");
+
+    faults.late(2);
+    assert_eq!(faults.take_late(start + Duration::from_secs(59)), 0);
+    assert_eq!(faults.take_late(start + LATE_REPORT), 2);
+    assert_eq!(faults.take_late(start + 2 * LATE_REPORT), 0);
 }
