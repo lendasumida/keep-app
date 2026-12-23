@@ -30,6 +30,8 @@ pub const SCOPES: &str = "identify guilds";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 /// Renova o token antes que ele vença no meio de uma transmissão.
 const REFRESH_MARGIN: u64 = 60 * 60;
+/// Quanto o token atual ainda precisa valer para seguir com ele depois de uma renovação que falhou.
+const KEEP_CURRENT_FOR: u64 = 60;
 static REFRESH: Mutex<()> = Mutex::new(());
 static SESSION: Mutex<SessionState> = Mutex::new(SessionState::new());
 
@@ -346,11 +348,11 @@ impl Account {
                 let refresh = self.refresh_token.clone().ok_or(Unauthorized)?;
                 let tokens = match refresh_token(&refresh) {
                     Ok(tokens) => tokens,
-                    // A renovação começa antes do fim: se o token atual ainda vale, uma falha
+                    // A renovação começa antes do fim: se o token atual ainda vale por um tempo, uma falha
                     // passageira não derruba a tarefa. A próxima tenta renovar de novo. A
                     // sessão recusada (`Unauthorized`) segue para o login.
                     Err(error)
-                        if self.expires_at > now()
+                        if self.expires_at > now().saturating_add(KEEP_CURRENT_FOR)
                             && error.downcast_ref::<Unauthorized>().is_none() =>
                     {
                         log::warn!(
@@ -661,6 +663,21 @@ mod tests {
         assert_eq!(token.unwrap(), "token-de-teste");
         assert!(session.try_lock().is_ok());
         assert_eq!(account.refresh_token.as_deref(), Some("refresh"), "a renovação segue pendente");
+    }
+
+    #[test]
+    fn a_failed_renewal_fails_when_the_token_is_about_to_expire() {
+        let server = Server::new("https://keep.invalid").unwrap();
+        let session = Mutex::new(SessionState::new());
+        let mut account = due_for_renewal(&server, 5);
+        let result = account.access_token_in(
+            &server,
+            &session,
+            || bail!("sem disco"),
+            |_| Err(anyhow!("o Discord não respondeu")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "o Discord não respondeu");
+        assert_eq!(account.refresh_token.as_deref(), Some("refresh"), "a sessão salva sobrevive");
     }
 
     #[test]

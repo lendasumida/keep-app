@@ -14,6 +14,7 @@ use keep::{
 use super::{
     KeepApp, Screen, Stream,
     assets::{PixelAssets, PixelIcon},
+    guild_admin::button,
     server_bar,
     widgets::{
         ACCENT, ACCENT_DARK, ACCENT_GLOW, COPPER, COPPER_LIGHT, FOCUS, GREEN, ICON_BUTTON, INK,
@@ -122,18 +123,7 @@ impl KeepApp {
             section(ui, &assets, Some(PixelIcon::Cloud), "DONO DO KEEP", badge, |ui| {
                 if let Some(error) = &self.usage_error {
                     ui.colored_label(YELLOW, error);
-                    let size = vec2(150.0, 28.0);
-                    if pixel_button(
-                        ui,
-                        &assets,
-                        None,
-                        "Tentar de novo",
-                        SURFACE_ELEVATED,
-                        INK,
-                        size,
-                    )
-                    .clicked()
-                    {
+                    if button(ui, &assets, "Tentar de novo") {
                         self.refresh_usage(true);
                     }
                 }

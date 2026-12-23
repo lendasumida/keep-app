@@ -45,7 +45,7 @@ const RELAY_LOST: &str = "Este servidor usa a retransmissão do dono do Keep. Ao
                           perde para sempre: adicionar o Keep de novo não a devolve.";
 const ACCOUNT_REFUSED: &str = "A Cloudflare não aceitou essa conta.";
 const CONFIRM_TEXT: &str = "Clique de novo para confirmar";
-const TOKEN_LOST: &str = "Vai ser preciso colar um token de novo. Sem ela, só há conexão direta.";
+const TOKEN_LOST: &str = "Vai ser preciso colar um token de novo. Sem isso, só há conexão direta.";
 /// Em segundos: um segundo clique antes disso é um clique duplo, não uma confirmação.
 pub(super) const CONFIRM_AFTER: f64 = 0.6;
 
@@ -949,7 +949,7 @@ fn message(ui: &mut Ui, admin: &GuildAdmin, part: Part) {
     }
 }
 
-fn button(ui: &mut Ui, assets: &PixelAssets, text: &str) -> bool {
+pub(super) fn button(ui: &mut Ui, assets: &PixelAssets, text: &str) -> bool {
     pixel_button(ui, assets, None, text, SURFACE_ELEVATED, INK, vec2(150.0, 28.0)).clicked()
 }
 

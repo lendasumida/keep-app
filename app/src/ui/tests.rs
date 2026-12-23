@@ -5566,7 +5566,7 @@ mod controls {
     }
 
     const TOKEN_LOST: &str =
-        "Vai ser preciso colar um token de novo. Sem ela, só há conexão direta.";
+        "Vai ser preciso colar um token de novo. Sem isso, só há conexão direta.";
 
     #[test]
     fn disconnecting_asks_for_confirmation() {
@@ -5914,6 +5914,8 @@ mod controls {
 
         let mut app = options_of(mine(TurnSource::Own));
         click(&mut app, "Desconectar");
+        wait(&mut app, 1.0);
+        click(&mut app, CONFIRM);
         let left = slider_start(&mut app);
         click_at(&mut app, left);
         assert_eq!(app.guild_admin.as_ref().unwrap().limit_gb, None);
