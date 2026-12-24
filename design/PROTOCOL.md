@@ -275,14 +275,17 @@ Códigos de `error`:
 | `bad-request` (`errorBadRequest`) | Chave em formato inválido | o app registra; a página ignora |
 | `bad-json` (`errorBadJson`) | Mensagem ilegível | o app registra; a página ignora |
 | `unknown` | `type` desconhecido | o app registra; a página ignora |
-| `full` | Dez espectadores já conectados; a conexão é fechada (1008) | a página avisa |
+| `full` | Dez espectadores já conectados, nenhum em silêncio (ver "Conexão viva"); a conexão é fechada (1008) | a página avisa e tenta de novo a cada 30 s |
 
 Um `type` desconhecido recebido é ignorado pelo app e pela página.
 
 **Fechamentos pela sala:** 1008 (`full`, ou `too many`: mais de cinco conexões de quem
 transmite ainda sem provar a chave) e 1009 (mensagem maior que 64 mil caracteres).
 
-**Conexão viva:** o texto `ping` (não é JSON) recebe `pong`.
+**Conexão viva:** o texto `ping` (não é JSON) recebe `pong`. A página manda um a cada
+20 s. Com a sala lotada, quem chega toma o lugar de uma conexão em silêncio há mais de 90 s,
+primeiro uma do mesmo navegador, depois a calada há mais tempo: ela é fechada com 1001 e o
+transmissor recebe `viewer-left`. Uma conexão que manda `ping` nunca perde o lugar.
 
 **Fim:** fechar com 1000, 1001 ou sem código encerra a live na hora. Uma queda dá 10 s para
 quem transmite voltar; com a mesma `session`, continua a mesma live.
