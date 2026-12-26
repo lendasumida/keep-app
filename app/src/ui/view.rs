@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use super::{
-    KeepApp, SAVE_FAILED, Screen, Stream,
+    KeepApp, SAVE_FAILED, SETTINGS_UNREAD, Screen, Stream,
     assets::PixelIcon,
     server_bar,
     widgets::{
@@ -241,6 +241,9 @@ impl KeepApp {
                     });
                 }
             });
+        }
+        if self.unread_warning && dismissible(ui, SETTINGS_UNREAD) {
+            self.unread_warning = false;
         }
         if self.save_warning && dismissible(ui, SAVE_FAILED) {
             self.save_warning = false;

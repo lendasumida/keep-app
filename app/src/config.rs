@@ -19,7 +19,7 @@ use crate::{
 /// Endereço do Worker, fixado na hora do build (`KEEP_SERVER_URL`).
 pub const BUILD_SERVER_URL: Option<&str> = option_env!("KEEP_SERVER_URL");
 
-/// Nome, ao lado do `config.toml`, onde fica guardado o último arquivo que não pôde ser lido.
+/// Nome, ao lado do `config.toml`, onde fica guardado o último arquivo que não era válido.
 const INVALID_NAME: &str = "config.invalid.toml";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,19 +329,30 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn load() -> Self {
-        match data_dir() {
-            Ok(dir) => Self::load_from(&dir.join("config.toml")),
-            Err(_) => Self::default(),
-        }
+    /// As preferências salvas, ou o padrão se ainda não houver. O erro é de preferências que
+    /// podem existir e não foram lidas: gravar por cima as apagaria.
+    pub fn load() -> Result<Self> {
+        Self::load_in(data_dir())
     }
 
-    /// Lê `path`. Um arquivo inválido não é apagado: vai para `config.invalid.toml` na mesma
-    /// pasta (substituindo um anterior) e o padrão é usado.
-    fn load_from(path: &Path) -> Self {
-        // Erro de leitura (ausente, pasta, sem permissão): nada a guardar.
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
+    fn load_in(dir: Result<PathBuf>) -> Result<Self> {
+        let path = dir?.join("config.toml");
+        Self::load_from(&path, |path| fs::read(path))
+            .with_context(|| format!("não foi possível ler {}", path.display()))
+    }
+
+    /// Lê `path` com `read`, insistindo se outro programa o segura por um instante. Um arquivo
+    /// inválido não é apagado: vai para `config.invalid.toml` na mesma pasta (substituindo um
+    /// anterior) e o padrão é usado.
+    fn load_from(
+        path: &Path,
+        mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> std::io::Result<Self> {
+        let bytes = match retry_transient(FILE_ATTEMPTS, FILE_PAUSE, || read(path)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            read => read?,
         };
         let parsed = String::from_utf8(bytes)
             .map_err(|error| error.to_string())
@@ -349,11 +360,11 @@ impl Config {
         match parsed {
             Ok(mut config) => {
                 config.sanitize();
-                config
+                Ok(config)
             }
             Err(error) => {
-                keep_aside(path, &error);
-                Self::default()
+                keep_aside(path, &error)?;
+                Ok(Self::default())
             }
         }
     }
@@ -412,18 +423,18 @@ impl Config {
     }
 }
 
-/// Move o `config.toml` que não pôde ser lido para `config.invalid.toml`, ao lado dele.
-fn keep_aside(path: &Path, error: &str) {
+/// Move o `config.toml` inválido para `config.invalid.toml`, ao lado dele.
+fn keep_aside(path: &Path, error: &str) -> std::io::Result<()> {
     let aside = path.with_file_name(INVALID_NAME);
-    match rename_with_retry(path, &aside) {
+    let kept = rename_with_retry(path, &aside);
+    match &kept {
         Ok(()) => log::warn!(
             "config.toml inválido, guardado em {}; usando o padrão: {error}",
             aside.display()
         ),
-        Err(rename) => log::warn!(
-            "config.toml inválido e não foi possível guardá-lo ({rename}); usando o padrão: {error}"
-        ),
+        Err(_) => log::warn!("config.toml inválido, e não foi possível guardá-lo: {error}"),
     }
+    kept
 }
 
 /// Troca o conteúdo de um arquivo de uma vez: grava ao lado e renomeia por cima. Uma
@@ -467,18 +478,22 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_extension(format!("{}-{sequence}.tmp", std::process::id()))
 }
 
+/// Quanto insistir num arquivo que outro programa segura.
+const FILE_ATTEMPTS: u32 = 8;
+const FILE_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
+
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    retry_transient(8, std::time::Duration::from_millis(30), || fs::rename(from, to))
+    retry_transient(FILE_ATTEMPTS, FILE_PAUSE, || fs::rename(from, to))
 }
 
 /// Repete `operation` até `attempts` vezes quando o Windows nega acesso ou acusa
 /// compartilhamento (antivírus e o Explorer seguram arquivos por instantes). Qualquer
 /// outro erro, e o último desses, é devolvido sem esperar mais.
-pub(crate) fn retry_transient(
+pub(crate) fn retry_transient<T>(
     attempts: u32,
     pause: std::time::Duration,
-    mut operation: impl FnMut() -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let mut attempt = 1;
     loop {
         match operation() {
@@ -491,10 +506,10 @@ pub(crate) fn retry_transient(
     }
 }
 
-/// `ERROR_ACCESS_DENIED` (5) e `ERROR_SHARING_VIOLATION` (32).
+/// `ERROR_ACCESS_DENIED` (5), `ERROR_SHARING_VIOLATION` (32) e `ERROR_LOCK_VIOLATION` (33).
 fn is_transient(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(error.raw_os_error(), Some(5 | 32))
+        || matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 /// Onde ficam configuração, sessão e registro (`%APPDATA%\Keep`), criada se não existir.
@@ -566,18 +581,21 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(calls, 3);
 
-        let mut calls = 0;
-        let result = retry_transient(5, pause, || {
-            calls += 1;
-            Err(Error::from_raw_os_error(32))
-        });
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
-        assert_eq!(calls, 5, "tenta o número combinado de vezes e devolve o erro");
+        // O arquivo inteiro em uso, ou só um trecho dele travado.
+        for code in [32, 33] {
+            let mut calls = 0;
+            let result = retry_transient(5, pause, || {
+                calls += 1;
+                Err::<(), _>(Error::from_raw_os_error(code))
+            });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(calls, 5, "tenta o número combinado de vezes e devolve o erro");
+        }
 
         let mut calls = 0;
         let result = retry_transient(5, pause, || {
             calls += 1;
-            Err(Error::from(ErrorKind::NotFound))
+            Err::<(), _>(Error::from(ErrorKind::NotFound))
         });
         assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
         assert_eq!(calls, 1, "outros erros não se resolvem esperando");
@@ -638,12 +656,80 @@ mod tests {
         root
     }
 
+    fn load(path: &Path) -> Config {
+        Config::load_from(path, |path| fs::read(path)).unwrap()
+    }
+
+    /// Segura o arquivo como um antivírus ou um programa de cópia: os outros só podem fazer
+    /// o que `share` permite (0, nada; 1, ler).
+    fn hold(path: &Path, share: u32) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(share).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_config_held_for_an_instant_is_still_read() {
+        let root = fresh_dir("held-config");
+        let path = root.join("config.toml");
+        let saved = Config { fps: 30, sounds: false, ..Default::default() };
+        fs::write(&path, toml::to_string_pretty(&saved).unwrap()).unwrap();
+        let mut held = Some(hold(&path, 0));
+        let mut attempts = 0;
+        let config = Config::load_from(&path, |path| {
+            attempts += 1;
+            if attempts == 3 {
+                held = None;
+            }
+            fs::read(path)
+        });
+        assert_eq!(config.unwrap(), saved);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_config_that_stays_held_is_an_error_not_the_default() {
+        let root = fresh_dir("stuck-config");
+        let path = root.join("config.toml");
+        fs::write(&path, "fps = 30").unwrap();
+        let held = hold(&path, 0);
+        assert!(Config::load_from(&path, |path| fs::read(path)).is_err());
+        drop(held);
+        assert_eq!(load(&path).fps, 30, "volta sozinha na próxima abertura");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preferences_out_of_reach_are_never_taken_for_the_default() {
+        assert!(Config::load_in(Err(anyhow::anyhow!("sem APPDATA"))).is_err());
+        let root = fresh_dir("out-of-reach");
+        assert_eq!(Config::load_in(Ok(root.clone())).unwrap(), Config::default(), "sem arquivo");
+        fs::write(root.join("config.toml"), "fps = 30").unwrap();
+        let held = hold(&root.join("config.toml"), 0);
+        assert!(Config::load_in(Ok(root.clone())).is_err());
+        drop(held);
+        assert_eq!(Config::load_in(Ok(root.clone())).unwrap().fps, 30);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_invalid_config_that_could_not_be_kept_aside_is_an_error_too() {
+        let root = fresh_dir("stuck-invalid");
+        let path = root.join("config.toml");
+        fs::write(&path, "fps = [").unwrap();
+        // Dá para ler, mas não para trocar de nome.
+        let held = hold(&path, 1);
+        assert!(Config::load_from(&path, |path| fs::read(path)).is_err());
+        drop(held);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fps = [");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn an_invalid_config_is_kept_aside_not_erased() {
         let root = fresh_dir("invalid-config");
         let path = root.join("config.toml");
         fs::write(&path, "fps = \"rápido\"").unwrap();
-        assert_eq!(Config::load_from(&path), Config::default());
+        assert_eq!(load(&path), Config::default());
         assert!(!path.exists());
         assert_eq!(fs::read_to_string(root.join(INVALID_NAME)).unwrap(), "fps = \"rápido\"");
         let _ = fs::remove_dir_all(&root);
@@ -654,7 +740,7 @@ mod tests {
         let root = fresh_dir("invalid-variant");
         let path = root.join("config.toml");
         fs::write(&path, "resolution = \"8k\"\nfps = 30").unwrap();
-        assert_eq!(Config::load_from(&path), Config::default());
+        assert_eq!(load(&path), Config::default());
         assert!(!path.exists());
         assert_eq!(
             fs::read_to_string(root.join(INVALID_NAME)).unwrap(),
@@ -668,7 +754,7 @@ mod tests {
         let root = fresh_dir("broken-toml");
         let path = root.join("config.toml");
         fs::write(&path, "fps = [").unwrap();
-        assert_eq!(Config::load_from(&path), Config::default());
+        assert_eq!(load(&path), Config::default());
         assert!(!path.exists());
         assert_eq!(fs::read_to_string(root.join(INVALID_NAME)).unwrap(), "fps = [");
         let _ = fs::remove_dir_all(&root);
@@ -685,7 +771,7 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         fs::write(&path, &bytes).unwrap();
-        assert_eq!(Config::load_from(&path), Config::default());
+        assert_eq!(load(&path), Config::default());
         assert!(!path.exists());
         assert_eq!(fs::read(root.join(INVALID_NAME)).unwrap(), bytes);
         let _ = fs::remove_dir_all(&root);
@@ -697,7 +783,7 @@ mod tests {
         let path = root.join("config.toml");
         let saved = Config { fps: 30, sounds: false, ..Default::default() };
         fs::write(&path, toml::to_string_pretty(&saved).unwrap()).unwrap();
-        assert_eq!(Config::load_from(&path), saved);
+        assert_eq!(load(&path), saved);
         assert!(path.exists());
         assert!(!root.join(INVALID_NAME).exists());
         let _ = fs::remove_dir_all(&root);
@@ -711,7 +797,7 @@ mod tests {
             let root = fresh_dir("legacy-stretch");
             let path = root.join("config.toml");
             fs::write(&path, format!("{field}\n{preferences}")).unwrap();
-            let config = Config::load_from(&path);
+            let config = load(&path);
             assert!(!root.join(INVALID_NAME).exists());
             let _ = fs::remove_dir_all(&root);
             assert_eq!((config.resolution, config.fps), (Resolution::P1440, 30));
@@ -726,7 +812,7 @@ mod tests {
     #[test]
     fn a_missing_config_gives_the_default_and_creates_nothing() {
         let root = fresh_dir("missing-config");
-        assert_eq!(Config::load_from(&root.join("config.toml")), Config::default());
+        assert_eq!(load(&root.join("config.toml")), Config::default());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
     }
@@ -736,9 +822,9 @@ mod tests {
         let root = fresh_dir("second-invalid");
         let path = root.join("config.toml");
         fs::write(&path, "fps = \"primeiro\"").unwrap();
-        Config::load_from(&path);
+        load(&path);
         fs::write(&path, "fps = \"segundo\"").unwrap();
-        assert_eq!(Config::load_from(&path), Config::default());
+        assert_eq!(load(&path), Config::default());
         assert!(!path.exists());
         assert_eq!(fs::read_to_string(root.join(INVALID_NAME)).unwrap(), "fps = \"segundo\"");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
@@ -779,7 +865,7 @@ mod tests {
         let path = root.join("config.toml");
         let load = |text: &str| {
             fs::write(&path, text).unwrap();
-            Config::load_from(&path)
+            load(&path)
         };
         // "standard" era gravado mesmo sem ninguém escolher.
         let old = load("monitor_capture = \"standard\"");
@@ -964,7 +1050,7 @@ mod tests {
         let root = fresh_dir("window-size");
         let path = root.join("config.toml");
         fs::write(&path, "window_size = [300, 900]\n").unwrap();
-        assert_eq!(Config::load_from(&path).window_size, Some([440, 900]));
+        assert_eq!(load(&path).window_size, Some([440, 900]));
         assert_eq!(Config::default().window_size, None);
         let _ = fs::remove_dir_all(&root);
     }

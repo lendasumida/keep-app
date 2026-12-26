@@ -92,6 +92,8 @@ const SAVE_RETRY: Duration = Duration::from_secs(5);
 /// Espera entre pedidos do atalho recusado, que outro programa pode soltar logo depois.
 const HOTKEY_RETRY: Duration = Duration::from_secs(5);
 const SAVE_FAILED: &str = "Não foi possível salvar as configurações. O Keep vai tentar de novo.";
+const SETTINGS_UNREAD: &str = "Não foi possível ler suas configurações, e o Keep abriu com o \
+     padrão. O que você mudar agora não será salvo. Feche e abra o Keep para tentar de novo.";
 const STORAGE_REFRESH: Duration = Duration::from_secs(2);
 /// O servidor também guarda a consulta por um minuto.
 const USAGE_REFRESH: Duration = Duration::from_secs(60);
@@ -260,6 +262,10 @@ pub struct KeepApp {
     limit_seen: (u32, Instant),
     /// O aviso dessa falha, separado para não esconder nem ser escondido por outro erro.
     save_warning: bool,
+    /// As configurações salvas não puderam ser lidas: nesta sessão nada é gravado por cima.
+    settings_unread: bool,
+    /// O aviso disso, até a pessoa fechar.
+    unread_warning: bool,
     account: Option<Account>,
     vps_room_password: String,
     vps_mode: bool,
@@ -457,7 +463,11 @@ impl KeepApp {
         self.instance = Some(instance);
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>, instance: Option<Instance>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: Result<Config>,
+        instance: Option<Instance>,
+    ) -> Self {
         widgets::theme(&cc.egui_ctx);
         // O tamanho da interface é uma opção do app: Ctrl +/- brigaria com ela.
         cc.egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
@@ -472,7 +482,7 @@ impl KeepApp {
         let (sender, events) = mpsc::channel();
         let mailbox = Mailbox { sender, context: cc.egui_ctx.clone(), start: start_thread };
         let assets = Arc::new(assets::PixelAssets::load(&cc.egui_ctx));
-        let mut app = Self::blank(mailbox, events, Config::load(), assets);
+        let mut app = Self::blank(mailbox, events, config, assets);
         app.frame_handle = frame_handle;
         app.taskbar_button = frame_handle.and_then(frame::TaskbarButton::watch);
         app.animations = transition::animations_enabled();
@@ -520,9 +530,14 @@ impl KeepApp {
     fn blank(
         mailbox: Mailbox,
         events: mpsc::Receiver<Event>,
-        config: Config,
+        config: Result<Config>,
         assets: Arc<assets::PixelAssets>,
     ) -> Self {
+        let settings_unread = config.is_err();
+        let config = config.unwrap_or_else(|error| {
+            log::warn!("{error:#}; mudanças nelas não serão gravadas até o Keep abrir de novo");
+            Config::default()
+        });
         Self {
             mailbox,
             system: System::WINDOWS,
@@ -539,6 +554,8 @@ impl KeepApp {
             microphone_volume_seen: (config.audio.microphone_volume, Instant::now()),
             limit_seen: (config.max_bitrate_kbps, Instant::now()),
             save_warning: false,
+            settings_unread,
+            unread_warning: settings_unread,
             selection: Arc::new(Mutex::new(config.audio.clone())),
             config,
             account: None,
@@ -1691,6 +1708,11 @@ impl KeepApp {
         }
     }
 
+    /// Como gravar as configurações nesta sessão.
+    fn save_config(&self) -> fn(&Config) -> Result<()> {
+        if self.settings_unread { |_| Ok(()) } else { self.system.save_config }
+    }
+
     /// Leva mudanças da tela para o disco e para a transmissão em andamento.
     fn persist(&mut self, flush: bool) {
         {
@@ -1726,13 +1748,9 @@ impl KeepApp {
             return;
         };
         let already_failing = self.save_failed.is_some();
-        let result = save_changes(
-            &to_save,
-            &mut self.saved,
-            &mut self.save_failed,
-            Instant::now(),
-            self.system.save_config,
-        );
+        let save = self.save_config();
+        let result =
+            save_changes(&to_save, &mut self.saved, &mut self.save_failed, Instant::now(), save);
         match result {
             // Avisa uma vez: quem fechar o aviso não o recebe de novo a cada tentativa.
             Some(Err(error)) if !already_failing => {
