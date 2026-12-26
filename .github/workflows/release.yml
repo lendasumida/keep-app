@@ -1,8 +1,8 @@
 name: build
 
 # Cada push testa e gera o executável portátil, em tarefas paralelas. Uma tag vX.Y.Z
-# também assina e publica a Release, só se as duas passarem e o dono aprovar. Os caches são
-# gravados pela `main`; uma tag compila do zero, sem restaurar nenhum.
+# também assina e publica a Release, só se todas passarem, o commit dela estiver na `main` e o
+# dono aprovar. Os caches são gravados pela `main`; uma tag compila do zero, sem restaurar nenhum.
 # As ferramentas são fixadas pelo código exato; a versão fica no comentário. A do Rust é a
 # do rust-toolchain.toml.
 on:
@@ -23,8 +23,56 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Os testes das ferramentas em JavaScript e PowerShell. Nenhum usa pacotes do npm.
+  scripts:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A série 24 já vem no Windows do GitHub. Ela só roda testes: nada dela vai no executável.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Testes
+        run: node --test "scripts/**/*.test.mjs" "design/**/*.test.mjs"
+
+  # As cópias ajustadas de app/vendor: os testes do app não rodam os delas. O KEEP.md de cada
+  # uma explica os filtros. Sem cache: compilar as três do zero leva poucos minutos.
+  vendor:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # Uma pasta só (app/target): cada uma aproveita o que a anterior compilou.
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Rust
+        run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+
+      - name: ICE
+        working-directory: app
+        run: cargo test --locked --manifest-path vendor/webrtc-ice/Cargo.toml --features keep-wire-test --lib -- keep_ resolved_mdns_host
+
+      - name: mDNS
+        working-directory: app
+        run: cargo test --locked --manifest-path vendor/webrtc-mdns/Cargo.toml --lib -- keep_mdns_
+
+      - name: SCTP como no app publicado
+        working-directory: app
+        run: cargo test --locked --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-control --lib -- --skip fuzz_artifact_test
+
+      - name: SCTP da variante standby
+        working-directory: app
+        run: cargo test --locked --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-pending --lib -- --skip fuzz_artifact_test
+
   test:
     runs-on: windows-latest
+    # Compilar e testar leva até 10 minutos; gravar o cache na `main` já levou outros 11.
+    timeout-minutes: 45
     env:
       # Sem informações de depuração: compila mais rápido e o cache fica menor.
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -54,6 +102,11 @@ jobs:
         working-directory: app
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # Não é publicada, mas precisa continuar compilando. Aqui, reaproveita o passo anterior.
+      - name: Variante standby
+        working-directory: app
+        run: cargo clippy --all-targets --locked --features standby -- -D warnings
+
       - name: Testes
         working-directory: app
         run: cargo test --locked
@@ -69,8 +122,21 @@ jobs:
 
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # O histórico inteiro, com a `main`: o próximo passo procura nela o commit da tag.
+          fetch-depth: 0
+
+      # Evita publicar por engano o que não foi juntado. Depois de um merge comum, basta rodar
+      # de novo; squash e rebase criam outro commit, e a tag precisa ser refeita nele.
+      - name: Tag na main
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "O commit da tag $env:GITHUB_REF_NAME não está na main." }
 
       - name: Versão
         id: version
@@ -142,8 +208,10 @@ jobs:
   # Só nas tags, e só depois da aprovação do dono: o ambiente guarda a chave de assinatura.
   sign:
     if: github.ref_type == 'tag'
-    needs: [test, build]
+    needs: [scripts, vendor, test, build]
     runs-on: windows-latest
+    # Conta só a execução: a espera pela aprovação fica de fora.
+    timeout-minutes: 20
     environment: publicacao
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -181,6 +249,7 @@ jobs:
     if: github.ref_type == 'tag'
     needs: [sign]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
