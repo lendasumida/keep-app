@@ -234,7 +234,8 @@ impl Grabber {
             Self::Test(_) => Self::Test(TestPattern::new(gpu)?),
             #[cfg(test)]
             Self::Test(test) => {
-                Self::Test(TestPattern { paused: test.paused, ..TestPattern::new(gpu)? })
+                let broken = test.broken.map(|(shows, _)| (shows, 0));
+                Self::Test(TestPattern { paused: test.paused, broken, ..TestPattern::new(gpu)? })
             }
             #[cfg(test)]
             Self::Fhd(_) => Self::Fhd(FhdPattern::new(gpu)?),
@@ -295,6 +296,13 @@ impl Grabber {
             Self::Desktop(desktop) => desktop.borrow_mut().picture(),
             #[cfg(test)]
             Self::Test(test) if test.paused => Ok(None),
+            #[cfg(test)]
+            Self::Test(test) if test.broken.is_some() => {
+                let (shows, reads) = test.broken.as_mut().expect("conferido acima");
+                *reads += 1;
+                anyhow::ensure!(*reads == 1, "a captura falhou de propósito");
+                Ok(shows.then(|| test.next()))
+            }
             #[cfg(test)]
             Self::Fhd(test) => Ok(Some(test.next())),
             Self::Test(test) => Ok(Some(test.next())),
@@ -598,6 +606,10 @@ pub struct TestPattern {
     frame: u32,
     #[cfg(test)]
     pub(super) paused: bool,
+    /// Uma fonte com defeito: se a primeira leitura traz imagem, e quantas já houve. As
+    /// seguintes falham.
+    #[cfg(test)]
+    pub(super) broken: Option<(bool, u32)>,
 }
 
 impl TestPattern {
@@ -612,6 +624,8 @@ impl TestPattern {
             frame: 0,
             #[cfg(test)]
             paused: false,
+            #[cfg(test)]
+            broken: None,
         })
     }
 

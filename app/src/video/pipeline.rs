@@ -62,6 +62,12 @@ const ALWAYS_MUTE: u32 = 2;
 /// Cala o encoder e para a fonte, que segue parada depois de reaberta: uma janela escondida.
 #[cfg(test)]
 const MUTE_AND_FREEZE: u32 = 3;
+/// O encoder funciona, mas a captura falha, inclusive depois de reaberta: sem entregar nada
+/// ou depois de uma imagem.
+#[cfg(test)]
+const BREAK_SOURCE: u32 = 4;
+#[cfg(test)]
+const STUTTER_SOURCE: u32 = 5;
 const SILENT: &str = "o encoder deixou de responder; inicie a transmissão novamente";
 const CRASHED: &str = "erro interno no Keep; inicie a transmissão novamente";
 const FORMAT_PROBE_LIMIT: Duration = Duration::from_secs(1);
@@ -1375,6 +1381,8 @@ fn run(
     let mut next = started;
     let mut rate_epoch = RateEpoch::new(bitrate, stage.fps);
     let mut keyframes = KeyframeGate::default();
+    // A fonte entregou alguma imagem desde a última falha.
+    let mut fresh = false;
     let mut checked = started;
     let mut resized = Settled::default();
     // `None` só enquanto o dispositivo perdido é recriado.
@@ -1425,6 +1433,12 @@ fn run(
         match control.mute.load(Ordering::Acquire) {
             0 => {}
             ALWAYS_MUTE => stage.encoder.mute(),
+            fault @ (BREAK_SOURCE | STUTTER_SOURCE) => {
+                if let Grabber::Test(test) = &mut stage.grabber {
+                    test.broken = Some((fault == STUTTER_SOURCE, 0));
+                }
+                control.mute.store(0, Ordering::Release);
+            }
             // Só este encoder; o que for reaberto funciona.
             once => {
                 stage.encoder.mute();
@@ -1625,6 +1639,7 @@ fn run(
                 if let Some(light) = &mut light {
                     light.publish(&gpu, stage, picture.is_some());
                 }
+                fresh |= picture.is_some();
                 drop(picture);
                 // Como no leve, datar a entrada no encoder. Durante a captura
                 // e a conversão, o worker leve pode avançar o PTS da trilha.
@@ -1651,7 +1666,7 @@ fn run(
         match packets {
             Ok(packets) => {
                 for packet in packets {
-                    recovery.succeeded(Instant::now());
+                    recovery.succeeded(Instant::now(), fresh);
                     device_recovery.succeeded();
                     let bytes = packet.data.len() as u64;
                     let keyframe = packet.keyframe;
@@ -1669,6 +1684,7 @@ fn run(
                 }
             }
             Err(error) => {
+                fresh = false;
                 if error.is::<MonitorRecoveryExhausted>() {
                     return Err(error);
                 }
@@ -1719,13 +1735,17 @@ struct Recovery {
 }
 
 impl Recovery {
-    /// Um quadro saiu: enquanto há imagem, a live nunca encerra sozinha. As falhas da placa só
-    /// são esquecidas depois de um tempo: um encoder que reabre, entrega uma imagem e para de
+    /// Um quadro saiu. Com imagem nova (`fresh`) entre as falhas, a live nunca encerra sozinha;
+    /// repetir a última não prova nada, porque a captura pode estar quebrada. As falhas da placa
+    /// só são esquecidas depois de um tempo: um encoder que reabre, entrega uma imagem e para de
     /// novo ficaria nisso para sempre, sem passar para o processador.
-    fn succeeded(&mut self, now: Instant) {
+    fn succeeded(&mut self, now: Instant, fresh: bool) {
         let steady = self.failed_at.is_none_or(|at| now.saturating_duration_since(at) >= STEADY);
-        let remembered = if self.software || steady { 0 } else { FAILURE_LIMIT - 1 };
-        self.failures = self.failures.min(remembered);
+        if steady || (fresh && self.software) {
+            self.failures = 0;
+        } else if fresh {
+            self.failures = self.failures.min(FAILURE_LIMIT - 1);
+        }
     }
 
     /// Recomeça a etapa depois de uma falha: erros de driver costumam ser passageiros. Se
@@ -1737,7 +1757,7 @@ impl Recovery {
         stage: &mut S,
         error: anyhow::Error,
         light: Option<&LightProducer>,
-        open: impl FnOnce(&S, bool) -> Result<S>,
+        mut open: impl FnMut(&S, bool) -> Result<S>,
     ) -> Result<bool> {
         self.failures += 1;
         self.failed_at = Some(Instant::now());
@@ -1748,16 +1768,24 @@ impl Recovery {
             return Err(error);
         }
         let software = self.software || self.failures >= FAILURE_LIMIT;
-        match reopen_stage(stage, light, |stage| open(stage, software)) {
-            Ok(()) => {
+        let mut reopened = reopen_stage(stage, light, |stage| open(stage, software));
+        if software && !self.software {
+            match &reopened {
                 // Só conta como trocado quando a etapa por software abre de fato.
-                if software && !self.software {
+                Ok(()) => {
                     log::warn!("trocando para o encoder por software");
                     self.software = true;
                     self.failures = 0;
                 }
-                Ok(true)
+                // A etapa que falhou não pode ficar no ar: a placa ganha outra chance.
+                Err(error) => {
+                    log::warn!("o encoder por software não abriu: {error:#}");
+                    reopened = reopen_stage(stage, light, |stage| open(stage, false));
+                }
             }
+        }
+        match reopened {
+            Ok(()) => Ok(true),
             Err(error) => {
                 log::warn!("o vídeo não reabriu: {error:#}");
                 Ok(false)
@@ -2541,16 +2569,44 @@ mod tests {
         let video = synthetic(sent);
         frames.recv_timeout(Duration::from_secs(5)).unwrap();
         video.control.mute.store(ALWAYS_MUTE, Ordering::Release);
-        let silent = Instant::now();
-        let failure = loop {
+        assert_eq!(failure_of(&video, Duration::from_secs(40)), SILENT);
+    }
+
+    #[test]
+    #[ignore = "usa encoder do Windows e apenas imagem sintética"]
+    fn a_silent_capture_failure_never_freezes_the_live_on_the_last_picture() {
+        let (sent, frames) = mpsc::channel();
+        let video = synthetic(sent);
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        video.control.mute.store(BREAK_SOURCE, Ordering::Release);
+        let failure = failure_of(&video, Duration::from_secs(10));
+        assert_eq!(failure, "a captura falhou de propósito");
+    }
+
+    #[test]
+    #[ignore = "usa encoder do Windows e apenas imagem sintética"]
+    fn a_silent_failure_after_each_new_picture_does_not_end_the_live() {
+        let (sent, frames) = mpsc::channel();
+        let video = synthetic(sent);
+        frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        video.control.mute.store(STUTTER_SOURCE, Ordering::Release);
+        std::thread::sleep(Duration::from_secs(4));
+        assert_eq!(video.control.status().failure, None);
+        assert!(!video.control.status().hardware, "a placa já devia ter dado a vez");
+        while frames.try_recv().is_ok() {}
+        frames.recv_timeout(Duration::from_secs(1)).expect("a live tem imagem");
+    }
+
+    fn failure_of(video: &VideoPipeline, limit: Duration) -> String {
+        let start = Instant::now();
+        loop {
             if let Some(failure) = video.control.status().failure {
-                break failure;
+                eprintln!("encerrou após {:?}: {failure}", start.elapsed());
+                return failure;
             }
-            assert!(silent.elapsed() < Duration::from_secs(40), "a live seguiu sem imagem");
+            assert!(start.elapsed() < limit, "a live seguiu sem imagem nova e sem aviso");
             std::thread::sleep(Duration::from_millis(50));
-        };
-        eprintln!("encerrou após {:?}: {failure}", silent.elapsed());
-        assert_eq!(failure, SILENT);
+        }
     }
 
     #[test]
@@ -2904,8 +2960,9 @@ mod tests {
                 break error;
             }
         };
-        // Três tentativas na placa e três no processador, mesmo sem reabrir nenhuma vez.
-        assert_eq!(asked, [false, false, true, true, true]);
+        // Três tentativas na placa e três no processador, mesmo sem reabrir nenhuma vez. Quando
+        // o processador não abre, a placa ganha outra chance na mesma hora.
+        assert_eq!(asked, [false, false, true, false, true, false, true, false]);
         assert_eq!(given_up.to_string(), "encode");
     }
 
@@ -2913,11 +2970,11 @@ mod tests {
     fn the_software_encoder_gets_all_its_attempts_once_it_opens() {
         let mut recovery = Recovery::default();
         let mut stage = 0;
-        let mut attempt = 0;
+        let mut refused = false;
         // Só abre por software na segunda tentativa de trocar.
         let mut open = |_: &i32, software: bool| {
-            attempt += 1;
-            if attempt == 3 { Err(anyhow!("driver")) } else { Ok(i32::from(software)) }
+            anyhow::ensure!(!software || std::mem::replace(&mut refused, true), "driver");
+            Ok(i32::from(software))
         };
         for _ in 0..4 {
             recovery.retry(&mut stage, anyhow!("encode"), None, &mut open).unwrap();
@@ -2939,7 +2996,7 @@ mod tests {
             recovery.retry(&mut stage, anyhow!("encode"), None, failed).unwrap();
         }
         // A troca não abriu e a placa voltou a codificar: o vídeo continua nela.
-        recovery.succeeded(Instant::now() + STEADY);
+        recovery.succeeded(Instant::now() + STEADY, true);
         assert!(!recovery.software);
         recovery
             .retry(&mut stage, anyhow!("encode"), None, |_, software| {
@@ -2953,11 +3010,12 @@ mod tests {
     fn a_picture_that_goes_through_clears_the_failures() {
         let mut recovery = Recovery::default();
         let mut stage = 0;
-        for _ in 0..10 {
+        for i in 0..10 {
             recovery
                 .retry(&mut stage, anyhow!("encode"), None, |_, software| Ok(i32::from(software)))
                 .unwrap();
-            recovery.succeeded(Instant::now() + STEADY);
+            // Uma tela parada também conta: a imagem repetida saiu durante todo esse tempo.
+            recovery.succeeded(Instant::now() + STEADY, i % 2 == 0);
         }
         assert_eq!(stage, 0, "falhas espaçadas não trocam de encoder");
     }
@@ -2968,7 +3026,7 @@ mod tests {
         let mut stage = 0;
         for _ in 0..FAILURE_LIMIT {
             // Reabre, entrega uma imagem e para de novo: sem trocar, isso não teria fim.
-            recovery.succeeded(Instant::now());
+            recovery.succeeded(Instant::now(), true);
             recovery
                 .retry(&mut stage, anyhow!("encode"), None, |_, software| Ok(i32::from(software)))
                 .unwrap();
@@ -2982,15 +3040,33 @@ mod tests {
             let mut recovery = Recovery::default();
             let mut stage = 0;
             for _ in 0..50 {
-                recovery
-                    .retry(&mut stage, anyhow!("captura"), None, |_, software| {
+                let reopened = recovery
+                    .retry(&mut stage, anyhow!("encode"), None, |_, software| {
                         anyhow::ensure!(!software || software_opens, "sem encoder por software");
                         Ok(i32::from(software))
                     })
                     .expect("encerrou uma live que tem imagem");
-                recovery.succeeded(Instant::now());
+                assert!(reopened, "ficou com a etapa que falhou");
+                recovery.succeeded(Instant::now(), true);
             }
             assert_eq!(recovery.software, software_opens);
+        }
+    }
+
+    #[test]
+    fn repeating_the_old_picture_does_not_keep_a_broken_live_on_air() {
+        for software_opens in [true, false] {
+            let mut recovery = Recovery::default();
+            let mut stage = 0;
+            let ended = (0..50).any(|_| {
+                let result = recovery.retry(&mut stage, anyhow!("captura"), None, |_, software| {
+                    anyhow::ensure!(!software || software_opens, "sem encoder por software");
+                    Ok(i32::from(software))
+                });
+                recovery.succeeded(Instant::now(), false);
+                result.is_err()
+            });
+            assert!(ended, "congelada para sempre (software: {software_opens})");
         }
     }
 
