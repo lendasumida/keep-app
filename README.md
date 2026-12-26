@@ -118,7 +118,7 @@ Em ambientes com assinatura obrigatória, a política do Windows precisa autoriz
 1. Uma única vez: crie no GitHub a variável `KEEP_SERVER_URL` e configure as chaves de [atualização](design/UPDATES.md)
    e o ambiente protegido `publicacao`.
 2. Mude a versão em `app/Cargo.toml`, rode `cargo build` e faça o commit, incluindo o `Cargo.lock`.
-3. Envie a tag: `git tag v1.2.3` e `git push origin v1.2.3`.
+3. Com esse commit já na `main`, envie a tag: `git tag v1.2.3` e `git push origin v1.2.3`. Uma tag fora da `main` é recusada.
 
 O GitHub Actions testa e compila, **espera a aprovação** do dono em **Actions → Review deployments** e só então assina
 e publica o `keep-portable.exe`.

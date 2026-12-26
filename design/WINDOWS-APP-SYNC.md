@@ -68,4 +68,4 @@ Elas continuam no relatório, separadas, e uma justificativa sem efeito é apont
 node --test scripts/compare-windows-app.test.mjs
 ```
 
-O CI não roda estes testes nem a comparação.
+O CI roda estes testes, mas não a comparação.

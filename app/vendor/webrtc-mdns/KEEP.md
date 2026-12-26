@@ -14,3 +14,11 @@ incompletos, consultas e endereços sem validade.
 
 Ao atualizar a biblioteca, rodar os testes `keep_mdns_` desta cópia
 e `edge_adaptive_two_viewers` do app em Windows com mDNS habilitado.
+
+O CI roda os `keep_mdns_`. Os originais ficam de fora por abrirem a porta
+5353, que pode estar em uso. O `Cargo.lock` desta pasta nasceu do
+`app/Cargo.lock`. Para refazê-lo, ver o KEEP.md do `webrtc-ice`.
+
+```powershell
+cargo test --locked --manifest-path vendor/webrtc-mdns/Cargo.toml --lib -- keep_mdns_
+```
