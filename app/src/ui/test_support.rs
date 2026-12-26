@@ -45,26 +45,38 @@ pub(super) fn app_without_tasks() -> KeepApp {
     fn refuse(_: &str, _: Task) -> std::io::Result<()> {
         Err(std::io::Error::other("sem recursos"))
     }
-    app_starting_tasks_with(refuse)
+    app_starting_tasks_with(refuse, Ok(test_config()))
 }
 
 /// Como [`app_without_tasks`], mas as tarefas "começam": o nome é anotado e o trabalho,
 /// descartado sem rodar.
 pub(super) fn app_with_recorded_tasks() -> KeepApp {
-    fn record(name: &str, _: Task) -> std::io::Result<()> {
-        TASKS.with_borrow_mut(|tasks| tasks.push(name.to_owned()));
-        Ok(())
-    }
-    app_starting_tasks_with(record)
+    app_starting_tasks_with(record, Ok(test_config()))
 }
 
-fn app_starting_tasks_with(start: fn(&str, Task) -> std::io::Result<()>) -> KeepApp {
+/// Como [`app_with_recorded_tasks`], mas aberto sem conseguir ler as configurações.
+pub(super) fn app_with_unread_settings() -> KeepApp {
+    app_starting_tasks_with(record, Err(anyhow!("arquivo preso")))
+}
+
+fn record(name: &str, _: Task) -> std::io::Result<()> {
+    TASKS.with_borrow_mut(|tasks| tasks.push(name.to_owned()));
+    Ok(())
+}
+
+fn test_config() -> Config {
+    Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() }
+}
+
+fn app_starting_tasks_with(
+    start: fn(&str, Task) -> std::io::Result<()>,
+    config: Result<Config>,
+) -> KeepApp {
     let (sender, events) = mpsc::channel();
     let context = egui::Context::default();
     // As fontes do tema precisam estar no contexto antes do primeiro desenho.
     super::theme::install_fonts(&context);
     let assets = Arc::new(PixelAssets::load(&context));
-    let config = Config { server_url: "https://keep.invalid".to_owned(), ..Config::default() };
     let mailbox = Mailbox { sender, context, start };
     let mut app = KeepApp::blank(mailbox, events, config, assets);
     app.system = System {

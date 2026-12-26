@@ -37,12 +37,13 @@ fn main() -> eframe::Result {
     };
     logging::init();
     // O tamanho salvo precisa ser lido antes de a janela existir.
-    let viewport = viewport(Config::load().window_size);
+    let config = Config::load();
+    let viewport = viewport(config.as_ref().ok().and_then(|config| config.window_size));
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "Keep",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::KeepApp::new(cc, instance)))),
+        Box::new(move |cc| Ok(Box::new(ui::KeepApp::new(cc, config, instance)))),
     )
 }
 

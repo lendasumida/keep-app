@@ -711,8 +711,8 @@ mod controls {
     };
 
     use crate::ui::{
-        Adding, AdminResult, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Op, Screen, Stream,
-        VOLUME_SETTLE,
+        Adding, AdminResult, CLOSE_LIMIT, Event, HOTKEY_RETRY, KeepApp, Op, SETTINGS_UNREAD,
+        Screen, Stream, VOLUME_SETTLE,
         test_support::*,
         titlebar::TITLE_BAR,
         widgets::{BACKGROUND, broadcast_content_width, shortcut_keys, theme},
@@ -4953,6 +4953,32 @@ mod controls {
             Ok(())
         };
         app
+    }
+
+    #[test]
+    fn settings_that_could_not_be_read_are_never_overwritten() {
+        let mut app = app_with_unread_settings();
+        app.system.save_config = |config| {
+            WRITES.with_borrow_mut(|writes| writes.push(config.clone()));
+            Ok(())
+        };
+        app.config.sounds = !app.config.sounds;
+        app.persist(false);
+        app.persist(true);
+        // A versão nova lê o arquivo de novo: não há o que gravar antes, nem por que parar.
+        app.restart_into(keep::update::Prepared::inert());
+        assert!(app.restarting);
+        assert!(WRITES.with_borrow(Vec::is_empty), "gravou por cima do que não leu");
+    }
+
+    #[test]
+    fn the_person_is_told_that_the_settings_were_not_read() {
+        let mut app = app_with_unread_settings();
+        assert!(shows(&mut app, SETTINGS_UNREAD));
+        click(&mut app, "Fechar aviso");
+        assert!(!shows(&mut app, SETTINGS_UNREAD));
+        assert!(!shows(&mut ready(), SETTINGS_UNREAD));
+        assert!(!SETTINGS_UNREAD.contains("  "), "espaços a mais aparecem na tela");
     }
 
     /// Aperta ou solta o botão do mouse num canto sem controles.
