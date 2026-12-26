@@ -230,7 +230,12 @@ impl Grabber {
             }
             // DXGI não permite duas duplicações da mesma saída no processo.
             Self::Desktop(desktop) => Self::Desktop(desktop.clone()),
+            #[cfg(not(test))]
             Self::Test(_) => Self::Test(TestPattern::new(gpu)?),
+            #[cfg(test)]
+            Self::Test(test) => {
+                Self::Test(TestPattern { paused: test.paused, ..TestPattern::new(gpu)? })
+            }
             #[cfg(test)]
             Self::Fhd(_) => Self::Fhd(FhdPattern::new(gpu)?),
         })

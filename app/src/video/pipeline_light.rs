@@ -13,8 +13,8 @@ use anyhow::Result;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use super::{
-    FAILURE_LIMIT, KeyframeGate, LightControl, RETRY_PAUSE, Stage, VideoFrame, lock,
-    yield_processor_to_games,
+    FAILURE_LIMIT, KeyframeGate, LightControl, OUTPUT_LIMIT, RETRY_PAUSE, Stage, VideoFrame,
+    contained, lock, yield_processor_to_games,
 };
 use crate::{
     com::ComGuard,
@@ -30,7 +30,6 @@ const SIZE: (u32, u32) = (960, 540);
 const FPS: u32 = 30;
 const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / FPS as u64);
 const CLOCK_TOLERANCE: Duration = Duration::from_millis(5);
-const OUTPUT_LIMIT: Duration = Duration::from_secs(2);
 /// Três períodos do leve. Se o driver travar, a captura segue com o principal antigo.
 const SWITCH_WAIT: Duration = Duration::from_millis(100);
 
@@ -172,11 +171,7 @@ impl LightProducer {
             let control = control.clone();
             let shared = shared.clone();
             move || match ComGuard::new() {
-                Ok(_com) => {
-                    control.retryable.store(true, Ordering::Release);
-                    run(&control, &shared, rx, sink, started);
-                    control.retryable.store(false, Ordering::Release);
-                }
+                Ok(_com) => work(&control, || run(&control, &shared, rx, sink, started)),
                 Err(error) => {
                     log::warn!("sem COM para o vídeo leve: {error:#}");
                     control.unavailable.store(true, Ordering::Release);
@@ -324,6 +319,19 @@ impl Drop for LightProducer {
     fn drop(&mut self) {
         // Invalida inclusive um quadro feito por um worker ainda dentro do MFT.
         self.revoke();
+    }
+}
+
+fn work(control: &LightControl, run: impl FnOnce()) {
+    control.retryable.store(true, Ordering::Release);
+    let ended = contained(|| {
+        run();
+        Ok(())
+    });
+    control.retryable.store(false, Ordering::Release);
+    if let Err(error) = ended {
+        log::error!("vídeo leve interrompido: {error:#}");
+        control.suspend();
     }
 }
 
@@ -611,6 +619,20 @@ fn light_failure_revokes_once_even_before_session_stops_demand() {
     assert!(!producer.active);
     producer.device_lost();
     assert!(control.unavailable.load(Ordering::Acquire));
+}
+
+#[cfg(test)]
+#[test]
+fn a_light_worker_that_panics_is_suspended_and_never_retried() {
+    let control = LightControl::default();
+    control.bitrate_kbps.store(1500, Ordering::Release);
+    work(&control, || panic!("de propósito"));
+    assert!(control.unavailable.load(Ordering::Acquire));
+    assert!(!control.retryable.load(Ordering::Acquire), "não há mais quem tente de novo");
+
+    let control = LightControl::default();
+    work(&control, || {});
+    assert!(!control.unavailable.load(Ordering::Acquire), "encerrar é normal");
 }
 
 #[cfg(test)]

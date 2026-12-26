@@ -108,6 +108,8 @@ pub struct Encoder {
     /// Amostra de saída criada e não usada, no encoder que não traz as próprias.
     spare: Option<IMFSample>,
     pub name: String,
+    #[cfg(test)]
+    muted: bool,
 }
 
 /// Inicia o Media Foundation (uma vez por processo é suficiente).
@@ -307,6 +309,8 @@ impl Encoder {
                 submitted: Duration::ZERO,
                 spare: None,
                 name,
+                #[cfg(test)]
+                muted: false,
             };
             encoder.read_sequence_header();
             Ok(encoder)
@@ -336,6 +340,12 @@ impl Encoder {
         {
             log::debug!("quadro completo não forçado: {error}");
         }
+    }
+
+    /// Daqui em diante, como um driver com defeito: aceita os quadros e não devolve nada.
+    #[cfg(test)]
+    pub(super) fn mute(&mut self) {
+        self.muted = true;
     }
 
     /// Codifica um quadro NV12. Pode devolver nada, se o encoder ainda estiver trabalhando.
@@ -383,6 +393,10 @@ impl Encoder {
                 }
                 while self.pull(&mut packets)? {}
             }
+        }
+        #[cfg(test)]
+        if self.muted {
+            packets.clear();
         }
         Ok(packets)
     }
