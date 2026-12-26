@@ -1,7 +1,23 @@
 # webrtc-ice 0.17.3 (cópia ajustada)
 
 Origem em crates.io, pacote `webrtc-ice` 0.17.3, sob licença MIT ou Apache-2.0.
-Os exemplos foram removidos do Cargo.toml.
+Os exemplos foram removidos do Cargo.toml, com as dependências de
+desenvolvimento que nenhum teste usa.
+
+## Testes no CI
+
+O `Cargo.lock` desta pasta só serve aos testes dela: o app usa o dele. Nasceu
+do `app/Cargo.lock`, para testar com as versões que vão no executável. A
+exceção é o `webrtc-mdns`: aqui entra o original, não a cópia ajustada. Para
+refazer, copie o do app para cá, rode `cargo metadata` sem `--locked` e corrija
+com `cargo update --precise` o que ficar diferente. A partir de `app`:
+
+```powershell
+cargo test --locked --manifest-path vendor/webrtc-ice/Cargo.toml --features keep-wire-test --lib -- keep_ resolved_mdns_host
+```
+
+Os testes originais abrem portas e percorrem as interfaces de rede da máquina,
+por isso o CI roda só os do Keep.
 
 ## Leitura UDP no Windows
 

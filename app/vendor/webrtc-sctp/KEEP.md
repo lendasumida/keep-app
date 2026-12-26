@@ -59,11 +59,12 @@ tipo de mensagem e continua limitada pelo prazo de cada parcela.
 ## Verificação ao atualizar
 
 A partir de `app`, executar os testes locais de regressão e os testes
-originais cujos dados acompanham o pacote.
+originais cujos dados acompanham o pacote, na configuração do app publicado
+e na da variante `standby`. O CI roda os dois comandos.
 
 ```powershell
-cargo test --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-pending --lib keep_
-cargo test --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-pending --lib -- --skip fuzz_artifact_test
+cargo test --locked --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-control --lib -- --skip fuzz_artifact_test
+cargo test --locked --manifest-path vendor/webrtc-sctp/Cargo.toml --features keep-pending --lib -- --skip fuzz_artifact_test
 ```
 
 As duas funções em `src/fuzz_artifact_test.rs` dependem de diretórios

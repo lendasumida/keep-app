@@ -110,21 +110,11 @@ version = "0.1"
 [dev-dependencies.chrono]
 version = "0.4.28"
 
-[dev-dependencies.clap]
-version = "3"
-
 [dev-dependencies.env_logger]
 version = "0.11.3"
 
-[dev-dependencies.hyper]
-version = "0.14.27"
-features = ["full"]
-
 [dev-dependencies.ipnet]
 version = "2"
-
-[dev-dependencies.lazy_static]
-version = "1"
 
 [dev-dependencies.regex]
 version = "1.9.5"
