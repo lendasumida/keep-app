@@ -3059,6 +3059,202 @@ async fn the_smallest_room_total_never_goes_over_it() {
 }
 
 #[tokio::test]
+async fn an_immediate_room_cut_releases_unaffordable_main_copies() {
+    use VideoProfile::Main;
+    let (host, mut signals) = priority_host().await;
+    let mut viewers = Vec::new();
+    for name in ["a", "b"] {
+        viewers.push(connect_before_feedback(&host, &mut signals, name, true, false).await);
+    }
+    let routes = HashMap::new();
+    let tick = |common, configured| {
+        let limits = PolicyLimits { common, ..limits_for(configured) };
+        host.feedback_for_routes(11_000, 11_000, true, &routes, limits, Instant::now())
+    };
+    tick(32_000, 11_000);
+    host.send_video(Main, main_idr(10, 11_000));
+    assert_eq!(host.charged_kbps(&host.lock()), 22_000);
+    tick(32_000, 10_000);
+    host.send_video(Main, main_delta(20, 10_000));
+    let cut = tick(5_000, 2_500);
+    assert!(cut.charged_kbps <= 5_000);
+    host.send_video(Main, main_idr(30, 2_500));
+    let q = tick(5_000, 2_500);
+    assert_eq!((q.audience.len(), q.charged_kbps), (2, 5_000));
+    host.close().await;
+    for (pc, _) in viewers {
+        pc.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_full_queue_releases_old_references_when_the_cut_does_not_fit() {
+    use VideoProfile::Main;
+    let (host, mut signals) = priority_host().await;
+    let (pc, mut rx) = connect_before_feedback(&host, &mut signals, "a", true, false).await;
+    let routes = host.selected_routes().await;
+    cycle(&host, 11_000, &routes, Instant::now());
+    host.send_video(Main, main_idr(10, 11_000));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    cycle(&host, 10_000, &routes, Instant::now());
+    let queue = host.lock()["a"].video.as_ref().unwrap().queue.clone();
+    let count = queue.max_capacity() as u64;
+    for i in 1..=count {
+        host.send_video(Main, main_delta(10 + i, 11_000));
+    }
+    assert_eq!(queue.capacity(), 0);
+    host.send_video(Main, main_delta(11 + count, 10_000));
+    assert!(host.lock()["a"].video.as_ref().unwrap().needs_keyframe);
+    assert_eq!(host.charged_kbps(&host.lock()), 10_000);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while queue.capacity() != queue.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    host.send_video(Main, main_idr(12 + count, 10_000));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    drop(queue);
+    host.close().await;
+    pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_references_do_not_keep_the_old_rate_reserved() {
+    use VideoProfile::Main;
+    let (host, mut signals) = priority_host().await;
+    let (pc, mut rx) = connect_before_feedback(&host, &mut signals, "a", true, false).await;
+    let routes = host.selected_routes().await;
+    cycle(&host, 11_000, &routes, Instant::now());
+    host.send_video(Main, main_idr(10, 11_000));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    cycle(&host, 10_000, &routes, Instant::now());
+    host.send_video(Main, main_delta(20, 11_000));
+    host.send_video(Main, main_delta(30, 11_000));
+    host.send_video(Main, main_delta(40, 10_000));
+    assert_eq!(host.charged_kbps(&host.lock()), 11_000);
+    // O escritor veta a primeira referência e descarta as seguintes até um IDR.
+    host.common_kbps.store(5_000, Ordering::Relaxed);
+    assert!(!host.lock()["a"].video.as_ref().unwrap().needs_keyframe);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !host.lock()["a"].video.as_ref().unwrap().needs_keyframe {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(host.charged_kbps(&host.lock()), 10_000);
+    cycle(&host, 5_000, &routes, Instant::now());
+    host.send_video(Main, main_idr(50, 5_000));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    host.close().await;
+    pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bitrate_cut_keeps_the_queued_reference_charged_until_written() {
+    use VideoProfile::Main;
+    let (host, mut signals) = priority_host().await;
+    let (pc, mut rx) = connect_before_feedback(&host, &mut signals, "a", true, false).await;
+    let routes = host.selected_routes().await;
+    cycle(&host, 11_000, &routes, Instant::now());
+    host.send_video(Main, main_idr(10, 11_000));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    cycle(&host, 10_000, &routes, Instant::now());
+    // O primeiro quadro na taxa nova ainda precisa do anterior na fila.
+    host.send_video(Main, main_delta(20, 11_000));
+    host.send_video(Main, main_delta(30, 10_000));
+    assert_eq!(host.charged_kbps(&host.lock()), 11_000);
+    assert_eq!(next_marker(&mut rx).await, 87);
+    assert_eq!(next_marker(&mut rx).await, 87);
+    assert_eq!(host.charged_kbps(&host.lock()), 10_000);
+    host.send_video(Main, main_delta(40, 10_000));
+    assert_eq!(next_marker(&mut rx).await, 87);
+    host.close().await;
+    pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_queued_frame_from_before_the_cut_cannot_break_the_next_keyframe() {
+    use VideoProfile::Main;
+    let (host, mut signals) = priority_host().await;
+    let (pc, mut rx) = connect_before_feedback(&host, &mut signals, "a", true, false).await;
+    let routes = host.selected_routes().await;
+    cycle(&host, 11_000, &routes, Instant::now());
+    host.send_video(Main, main_idr(10, 11_000));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    cycle(&host, 10_000, &routes, Instant::now());
+    // Os dois quadros entram antes de o escritor voltar a rodar.
+    host.send_video(Main, main_delta(20, 11_000));
+    host.send_video(Main, main_idr(30, 10_000));
+    assert_eq!(next_marker(&mut rx).await, 81);
+    host.send_video(Main, main_delta(40, 10_000));
+    assert!(!host.lock()["a"].video.as_ref().unwrap().needs_keyframe);
+    assert_eq!(next_marker(&mut rx).await, 87);
+    host.close().await;
+    pc.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_fifth_viewer_does_not_interrupt_main_without_a_confirmed_direct_route() {
+    use VideoProfile::Main;
+    const OLD: u32 = 11_000;
+    const NEW: u32 = 10_000;
+    // O último a receber vídeo pode ser o primeiro a estabelecer a conexão.
+    for (relay, order) in
+        [(false, ["last", "a", "b", "c", "d"]), (true, ["a", "b", "c", "d", "last"])]
+    {
+        let (host, mut signals) = priority_host().await;
+        let mut viewers = Vec::new();
+        for name in order {
+            viewers.push(connect_before_feedback(&host, &mut signals, name, true, false).await);
+        }
+        let mut routes = host.selected_routes().await;
+        if relay {
+            for (_, is_relay) in routes.values_mut() {
+                *is_relay = true;
+            }
+        } else {
+            // Par reflexivo sem confirmação da rota pelo ICE.
+            routes.clear();
+        }
+        let cycle = |configured| {
+            let limits = PolicyLimits { common: UPLOAD_BUDGET_KBPS, ..limits_for(configured) };
+            host.feedback_for_routes(OLD, OLD, true, &routes, limits, Instant::now())
+        };
+        // Sem await durante o corte. O escritor local escolheria o par direto real.
+        let binding = host.lock()["last"].video.as_ref().unwrap().binding.clone();
+        let caps = binding.lock().unwrap().caps.take();
+        assert_eq!(cycle(OLD).ceilings[0], OLD);
+        host.send_video(Main, main_idr(10, OLD));
+        binding.lock().unwrap().caps = caps;
+        let cut = cycle(NEW);
+        assert_eq!(cut.ceilings[0], NEW);
+        assert_eq!(cut.audience.len(), 4);
+        assert_eq!(cut.charged_kbps, 4 * OLD);
+        for (ms, rate) in [(20, OLD), (30, NEW)] {
+            host.send_video(Main, main_delta(ms, rate));
+            let peers = host.lock();
+            for name in ["a", "b", "c", "d"] {
+                let v = peers[name].video.as_ref().unwrap();
+                assert_eq!(v.last_queued, Some(Duration::from_millis(ms)), "{name}");
+                assert_eq!((v.reserved, v.needs_keyframe), (rate, false));
+            }
+            assert!(peers["last"].video.as_ref().unwrap().needs_keyframe);
+            assert!(host.charged_kbps(&peers) <= UPLOAD_BUDGET_KBPS);
+        }
+        host.send_video(Main, main_idr(40, NEW));
+        let full = cycle(NEW);
+        assert_eq!((full.audience.len(), full.charged_kbps), (5, 5 * NEW));
+        host.close().await;
+        for (pc, _) in viewers {
+            pc.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_full_mixed_room_lowers_the_main_copy_of_relay_viewers_without_a_new_idr() {
     use VideoProfile::{Light, Main};
     const CAP: u32 = 10_000;
@@ -3074,7 +3270,7 @@ async fn a_full_mixed_room_lowers_the_main_copy_of_relay_viewers_without_a_new_i
     }
     let cycle = || host.feedback_for_routes(CAP, CAP, true, &routes, limits, Instant::now());
     let binding = host.lock()["last"].video.as_ref().unwrap().binding.clone();
-    // Sem `await` daqui em diante: o escritor veria a rota local de verdade.
+    // Simular TURN na decisão e na fila até ceder ao escritor local.
     let caps = binding.lock().unwrap().caps.take();
     assert_eq!(cycle().ceilings[0], CAP);
     host.send_video(Main, main_idr(10, CAP));
@@ -3094,6 +3290,21 @@ async fn a_full_mixed_room_lowers_the_main_copy_of_relay_viewers_without_a_new_i
     check(20, CAP);
     host.send_video(Main, main_delta(30, 9_700));
     check(30, 9_700);
+    // Os deltas de 10 Mbps ainda estão pendentes nas cinco filas. A vaga
+    // Light só cabe depois da escrita das referências na taxa antiga.
+    assert_eq!(cycle().charged_kbps, UPLOAD_BUDGET_KBPS);
+    let simulate_relays = |enabled: bool| {
+        for (name, peer) in host.lock().iter_mut() {
+            peer.video.as_mut().unwrap().selected = Some(enabled && routes[name].1);
+        }
+    };
+    simulate_relays(false);
+    for (_, rx) in &mut viewers[..5] {
+        for marker in [81, 87, 87] {
+            assert_eq!(next_marker(rx).await, marker);
+        }
+    }
+    simulate_relays(true);
     cycle();
     host.send_video(Light, light_idr(40));
     let q = cycle();
