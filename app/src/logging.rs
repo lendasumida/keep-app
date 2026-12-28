@@ -104,10 +104,20 @@ mod tests {
     use std::{fs, fs::OpenOptions, os::windows::fs::OpenOptionsExt};
 
     fn test_dir() -> std::path::PathBuf {
-        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("keep-log-{}-{id}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        dir
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Dois testes podem ler a mesma hora. A criação exclusiva também protege contra
+        // pastas deixadas por uma execução interrompida com o mesmo PID.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("keep-log-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("não foi possível criar {}: {error}", dir.display()),
+            }
+        }
     }
 
     #[test]
