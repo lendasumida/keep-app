@@ -153,7 +153,8 @@ enum Stream {
     Idle,
     Starting,
     Live(Box<Session>),
-    Stopping(StopReport),
+    /// Sem relatório se o motivo já foi anunciado quando a transmissão caiu.
+    Stopping(Option<StopReport>),
 }
 
 /// O que a janela usa do ícone na bandeja; os testes colocam um inventado no lugar.
@@ -1222,13 +1223,24 @@ impl KeepApp {
     }
 
     fn stop_stream(&mut self) {
+        self.begin_stop(None);
+    }
+
+    fn begin_stop(&mut self, failure: Option<String>) {
         // Uma troca que falhou há instantes ainda precisa ser desfeita na tela.
         if let Stream::Live(session) = &self.stream {
             session.freeze_switches();
         }
         self.sync_choice();
         if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Idle) {
-            self.stream = Stream::Stopping(session.stop_report());
+            let report = if let Some(reason) = failure {
+                self.announced_live = false;
+                self.fail_stream(reason);
+                None
+            } else {
+                Some(session.stop_report())
+            };
+            self.stream = Stream::Stopping(report);
             // Encerrar espera a sala ser avisada; fora da thread da janela.
             let started = self.mailbox.spawn("stop", move |mailbox| {
                 drop(session);
@@ -1243,20 +1255,21 @@ impl KeepApp {
 
     /// A transmissão terminou de encerrar.
     fn stopped(&mut self) {
-        if let Stream::Stopping(report) = &self.stream
-            && let Some(reason) = report.failure()
-        {
-            self.announced_live = false;
-            if self.error.as_ref() != Some(&reason) {
-                self.fail_stream(reason);
-            }
-        }
         self.source_choices.clear();
         self.quality_draft = None;
         self.room_draft = None;
-        self.stream = Stream::Idle;
+        let previous = std::mem::replace(&mut self.stream, Stream::Idle);
         // A janela escolhida pode ter sido fechada durante a transmissão.
         self.refresh_sources();
+        if let Stream::Stopping(report) = previous {
+            // Não repita um aviso já dispensado nem anuncie sucesso depois de uma queda.
+            let Some(report) = report else { return };
+            if let Some(reason) = report.failure() {
+                self.announced_live = false;
+                self.fail_stream(reason);
+                return;
+            }
+        }
         // Só de uma transmissão que entrou no ar; e depois de a captura terminar, para
         // quem assistia não ouvir.
         if std::mem::take(&mut self.announced_live) {
@@ -1637,12 +1650,7 @@ impl KeepApp {
         let opened =
             matches!(phase, Some(Phase::Live | Phase::Reconnecting)) && !self.announced_live;
         match phase {
-            Some(Phase::Ended(reason)) => {
-                // Quem caiu ouve a falha, e não também o som de encerramento.
-                self.announced_live = false;
-                self.fail_stream(reason);
-                self.stop_stream();
-            }
+            Some(Phase::Ended(reason)) => self.begin_stop(Some(reason)),
             // Só se reconecta quem já esteve no ar.
             Some(Phase::Live | Phase::Reconnecting) if opened => {
                 self.announced_live = true;

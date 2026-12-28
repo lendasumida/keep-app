@@ -298,7 +298,7 @@ impl ActiveChoice {
 
 impl VideoControl {
     /// Pedidos sem vídeo por trás, para os testes da janela.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn inert(source: SourceId) -> Self {
         let quality =
             VideoQuality { resolution: Resolution::P1080, fps: 60, max_bitrate_kbps: 8_000 };

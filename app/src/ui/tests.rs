@@ -5198,6 +5198,20 @@ mod controls {
     }
 
     #[test]
+    fn dismissing_a_failure_while_stopping_does_not_repeat_it_or_announce_success() {
+        let mut app = still_connecting();
+        turns(&mut app, Phase::Live);
+        played();
+        turns(&mut app, Phase::Ended("A captura travou.".into()));
+        assert_eq!(played(), [Sound::Failed]);
+        app.error = None;
+        finishes_stopping(&mut app);
+        assert!(app.error.is_none());
+        assert!(app.last_stream_ended.is_none());
+        assert_eq!(played(), []);
+    }
+
+    #[test]
     fn a_live_that_drops_sounds_only_the_failure() {
         for was_on_air in [false, true] {
             let mut app = still_connecting();
