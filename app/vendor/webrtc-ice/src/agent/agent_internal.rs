@@ -542,6 +542,11 @@ impl AgentInternal {
         remote: Arc<dyn Candidate + Send + Sync>,
         generation: u64,
     ) {
+        // An SDP with rtcp-mux can advertise components 1 and 2 on one socket.
+        // Only the matching component sees the inbound packets.
+        if local.component() != remote.component() {
+            return;
+        }
         let p = Arc::new(CandidatePair::new(
             local,
             remote,
@@ -560,7 +565,12 @@ impl AgentInternal {
     ) -> Option<Arc<CandidatePair>> {
         let checklist = self.agent_conn.checklist.lock().await;
         for p in &*checklist {
-            if p.local.equal(&**local) && p.remote.equal(&**remote) {
+            // Candidate::equal does not compare components.
+            if p.local.component() == local.component()
+                && p.remote.component() == remote.component()
+                && p.local.equal(&**local)
+                && p.remote.equal(&**remote)
+            {
                 return Some(p.clone());
             }
         }

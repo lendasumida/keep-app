@@ -2349,6 +2349,35 @@ fn endpoint(
 }
 
 #[tokio::test]
+async fn keep_rtcp_announced_first_cannot_take_over_rtp_on_the_same_port() {
+    let (a, _channels) = AgentInternal::new(&AgentConfig::default());
+    let local = endpoint(CandidateType::Host, "127.0.0.1", 34000, "udp", 1);
+    let rtp = endpoint(CandidateType::Host, "127.0.0.1", 31000, "udp", 1);
+    let rtcp = endpoint(CandidateType::Host, "127.0.0.1", 31000, "udp", 2);
+    a.local_candidates
+        .lock()
+        .await
+        .insert(local.network_type(), vec![local.clone()]);
+    a.add_remote_candidate(&rtcp).await;
+    a.add_remote_candidate(&rtp).await;
+
+    assert!(a.validate_non_stun_traffic(&local, rtp.addr()).await);
+    let pair = a.find_pair(&local, &rtp).await.unwrap();
+    assert!(Arc::ptr_eq(&pair.remote, &rtp));
+    assert_ne!(pair.remote.last_received(), std::time::UNIX_EPOCH);
+    assert_eq!(rtcp.last_received(), std::time::UNIX_EPOCH);
+    assert!(a.find_pair(&local, &rtcp).await.is_none());
+    assert_eq!(a.agent_conn.checklist.lock().await.len(), 1);
+
+    // With a separate RTCP component, both valid pairs must be distinguishable.
+    let control = endpoint(CandidateType::Host, "127.0.0.1", 34000, "udp", 2);
+    a.add_pair(control.clone(), rtcp.clone()).await;
+    let pair = a.find_pair(&control, &rtcp).await.unwrap();
+    assert!(Arc::ptr_eq(&pair.remote, &rtcp));
+    assert!(Arc::ptr_eq(&pair.local, &control));
+}
+
+#[tokio::test]
 async fn keep_restart_does_not_reinsert_a_pair_from_a_pending_announcement() -> Result<()> {
     let agent = Agent::new(AgentConfig {
         multicast_dns_mode: MulticastDnsMode::Disabled,

@@ -26,6 +26,15 @@ A biblioteca encerrava a leitura e o Firefox não conseguia conectar.
 O ajuste em agent_internal.rs ignora esse erro. O teste tests/closed_port.rs
 do app cobre o caso.
 
+## Componentes na mesma porta
+
+O SDP pode anunciar RTP e RTCP com o mesmo endereço e porta. Se o anúncio
+de RTCP chegasse primeiro, a busca podia selecionar o componente 2 para
+um socket do componente 1. O tráfego atualizava o horário de recepção do
+componente 1 e o ICE declarava o outro inativo logo após conectar.
+Só formamos pares entre componentes iguais e distinguimos os componentes
+na busca do par, mesmo quando ambos usam a mesma porta.
+
 ## Identidade da rota selecionada
 
 Na busca, comparar o endereço já resolvido, a porta, a rede e o componente.
