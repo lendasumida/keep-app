@@ -33,6 +33,29 @@ cargo test --locked --release --lib whip_hardware_round_trip -- --ignored --noca
 - Em `whip_hardware_round_trip`, o pedido de quadro completo (PLI) no
   quadro 35 deve antecipar o próximo IDR. O teste reconstrói 300 quadros.
 
+## Quando a captura ou o encoder para de responder
+
+O vídeo principal usa a mesma proteção na transmissão direta e na VPS.
+Estes testes usam o encoder do Windows com imagem sintética e dispensam
+uma sala. Execute em série, fora de uma transmissão.
+
+```powershell
+cargo test --locked --lib -- --ignored --test-threads=1 --nocapture a_blocked_video_loop the_picture_comes_back_when_the_encoder encoders_that_stay_silent a_silent_capture_failure a_silent_failure_after_each a_reopened_stage_still
+```
+
+Um encoder que recebe quadros e devolve respostas vazias ainda pode ser
+reaberto. Se uma chamada bloquear o laço de vídeo por cerca de 20 segundos,
+a sessão encerra a transmissão e pede para reiniciar o Keep. Uma janela
+minimizada pode ficar sem imagens novas enquanto o laço continua rodando.
+
+O teste `a_blocked_video_loop` bloqueia a saída e adianta o relógio da
+sessão. Ao liberar a saída, confira que nenhum outro quadro chega.
+O encerramento espera a thread de vídeo por até um segundo. Se o driver
+continuar preso, os recursos dele podem ficar ocupados até o processo sair.
+Mesmo ao clicar em Parar antes dos 20 segundos, o Keep deve avisar se a
+captura ainda não tiver sido liberada. Depois de uma suspensão prolongada
+do computador, o vídeo recebe um novo prazo para responder.
+
 ## Conferência em uma live
 
 Alterne abas e deixe a tela parada. Depois, mantenha movimento contínuo

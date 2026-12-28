@@ -48,7 +48,8 @@ impl Rig {
             }
             tx.send((start.elapsed(), frame)).is_ok()
         };
-        let mut light = LightProducer::spawn(control, Box::new(sink), start, false).unwrap();
+        let mut light =
+            LightProducer::spawn(control, Box::new(sink), start, false, Arc::default()).unwrap();
         light.poll();
         Ok(Self {
             gpu,

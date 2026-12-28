@@ -2882,7 +2882,7 @@ mod controls {
         click(&mut app, LIVE_BADGE);
         click(&mut app, STOP);
         assert_eq!(started(), ["stop"]);
-        assert!(matches!(app.stream, Stream::Stopping));
+        assert!(matches!(app.stream, Stream::Stopping(_)));
         assert!(shows(&mut app, "Encerrando…"));
     }
 
@@ -2897,7 +2897,7 @@ mod controls {
         on_air(&mut app);
         from_the_tray(&mut app);
         assert_eq!(started(), ["stop"]);
-        assert!(matches!(app.stream, Stream::Stopping));
+        assert!(matches!(app.stream, Stream::Stopping(_)));
     }
 
     #[test]
@@ -2944,7 +2944,7 @@ mod controls {
         assert!(is_enabled(&mut app, STOP));
         from_the_tray(&mut app);
         assert_eq!(started(), ["stop"]);
-        assert!(matches!(app.stream, Stream::Stopping));
+        assert!(matches!(app.stream, Stream::Stopping(_)));
     }
 
     /// A seleção que o motor lê, copiada com a trava já solta.
@@ -3261,7 +3261,7 @@ mod controls {
         assert!(is_enabled(&mut app, STOP));
         from_the_tray(&mut app);
         assert_eq!(started(), ["stop"]);
-        assert!(matches!(app.stream, Stream::Stopping));
+        assert!(matches!(app.stream, Stream::Stopping(_)));
         assert_eq!(app.config.audio.mode, AudioMode::Apps);
     }
 
@@ -5174,10 +5174,40 @@ mod controls {
     }
 
     #[test]
+    fn stopping_manually_preserves_a_failure_before_the_next_refresh() {
+        let mut app = still_connecting();
+        turns(&mut app, Phase::Live);
+        played();
+        let Stream::Live(session) = &app.stream else { panic!("esperava uma live") };
+        let reason = "O vídeo parou. Reinicie o Keep.";
+        session.set_inert_phase(Phase::Ended(reason.into()));
+        app.stop_stream();
+        finishes_stopping(&mut app);
+        assert!(matches!(app.stream, Stream::Idle));
+        assert_eq!(app.error.as_deref(), Some(reason));
+        assert_eq!(played(), [Sound::Failed]);
+        assert!(app.last_stream_ended.is_none());
+    }
+
+    #[test]
     fn giving_up_before_going_on_air_is_silent() {
         let mut app = still_connecting();
         from_the_tray(&mut app);
         finishes_stopping(&mut app);
+        assert_eq!(played(), []);
+    }
+
+    #[test]
+    fn dismissing_a_failure_while_stopping_does_not_repeat_it_or_announce_success() {
+        let mut app = still_connecting();
+        turns(&mut app, Phase::Live);
+        played();
+        turns(&mut app, Phase::Ended("A captura travou.".into()));
+        assert_eq!(played(), [Sound::Failed]);
+        app.error = None;
+        finishes_stopping(&mut app);
+        assert!(app.error.is_none());
+        assert!(app.last_stream_ended.is_none());
         assert_eq!(played(), []);
     }
 
@@ -5315,7 +5345,7 @@ mod controls {
         let commands = logic(&mut app, false);
         assert!(!closes(&commands), "fechou antes de a sala ser avisada");
         assert!(started().contains(&"stop".to_owned()));
-        assert!(matches!(app.stream, Stream::Stopping));
+        assert!(matches!(app.stream, Stream::Stopping(_)));
         assert!(!app.link_copied, "o link de uma sala que vai fechar não serve");
         app.mailbox.post(Event::Stopped);
         assert!(closes(&logic(&mut app, false)));

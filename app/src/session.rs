@@ -423,6 +423,22 @@ pub struct Session {
     runtime: Option<Runtime>,
 }
 
+/// A janela ainda pode consultar o motivo depois que a tarefa de parada
+/// descartou a sessão e esperou a captura terminar.
+pub struct StopReport {
+    status: Arc<Mutex<Status>>,
+    video: Arc<VideoControl>,
+}
+
+impl StopReport {
+    pub fn failure(&self) -> Option<String> {
+        if let Phase::Ended(reason) = &self.status.lock().unwrap_or_else(|e| e.into_inner()).phase {
+            return Some(reason.clone());
+        }
+        self.video.status().failure.map(|reason| format!("O vídeo parou: {reason}"))
+    }
+}
+
 fn runtime() -> Result<Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -649,7 +665,7 @@ impl Session {
     }
 
     /// Uma transmissão sem captura, sala nem rede, para os testes da janela.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub fn inert(source: SourceId, phase: Phase) -> Self {
         Self {
             link: "https://keep.invalid/s/teste?v=1".to_owned(),
@@ -672,6 +688,13 @@ impl Session {
 
     pub fn status(&self) -> Status {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Sinaliza agora, antes mesmo que a tarefa de parada comece a executar.
+    /// Só o descarte da sessão espera a rede e a captura.
+    pub fn request_stop(&self) -> StopReport {
+        let _ = self.stop.send(true);
+        StopReport { status: self.status.clone(), video: self.video.clone() }
     }
 
     /// Só a fase, sem copiar o resto do estado.
@@ -787,17 +810,30 @@ impl Session {
     pub fn set_verified_source(&self, source: Source) {
         self.video.set_verified_source(source);
     }
+
+    fn shutdown(&mut self, limit: Duration) {
+        let _ = self.stop.send(true);
+        if let (Some(runtime), Some(task)) = (self.runtime.take(), self.task.take()) {
+            let result = runtime.block_on(async { tokio::time::timeout(limit, task).await });
+            runtime.shutdown_timeout(Duration::from_secs(1));
+            // A rede pode ter consumido o prazo antes de a captura ser liberada.
+            // A tarefa também pode ter saído com pânico em vez de confirmar a parada.
+            if !matches!(result, Ok(Ok(()))) && self.video.status().failure.is_none() {
+                let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(status.phase, Phase::Ended(_)) {
+                    status.phase = Phase::Ended(
+                        "Não foi possível confirmar o fim da transmissão. Se a captura continuar ativa, reinicie o Keep.".into(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Encerrar é largar a sessão. Espera a sala ser avisada.
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        if let (Some(runtime), Some(task)) = (self.runtime.take(), self.task.take()) {
-            let _ = runtime
-                .block_on(async { tokio::time::timeout(Duration::from_secs(8), task).await });
-            runtime.shutdown_timeout(Duration::from_secs(1));
-        }
+        self.shutdown(Duration::from_secs(8));
     }
 }
 
@@ -810,6 +846,14 @@ struct VpsDriver {
 }
 
 impl VpsDriver {
+    fn report_failure(status: &Mutex<Status>, stop: &watch::Receiver<bool>, reason: String) {
+        // A negociação ou a confirmação da sala pode voltar depois de um cancelamento.
+        // O relatório ainda consulta a captura para avisar se a limpeza falhar.
+        if !*stop.borrow() {
+            status.lock().unwrap_or_else(|e| e.into_inner()).phase = Phase::Ended(reason);
+        }
+    }
+
     async fn run(
         self,
         room: Arc<VpsRoom>,
@@ -822,16 +866,16 @@ impl VpsDriver {
         {
             Ok(peer) => peer,
             Err(_) => {
+                Self::report_failure(&status, &stop, "Não foi possível conectar à VPS.".to_owned());
                 let _ = tokio::task::spawn_blocking(move || {
                     drop(self);
                     room.cancel();
                 })
                 .await;
-                phase(Phase::Ended("Não foi possível conectar à VPS.".to_owned()));
                 return;
             }
         };
-        let Self { video, video_rx, video_full_drops, audio, mut controller } = self;
+        let Self { mut video, video_rx, video_full_drops, audio, mut controller } = self;
         let AudioCapture { audio, audio_rx, audio_probe, audio_faults } = audio;
         peer.media.publish(video_rx, audio_rx, audio_probe, audio_faults.clone());
 
@@ -859,6 +903,10 @@ impl VpsDriver {
             tokio::select! {
                 _ = stop.changed() => break None,
                 _ = second.tick() => {
+                    let video = match video.checked_status(Instant::now()) {
+                        Ok(status) => status,
+                        Err(reason) => break Some(reason),
+                    };
                     let state = peer.pc.connection_state();
                     if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
                         break Some("A conexão de vídeo com a VPS terminou.".to_owned());
@@ -894,10 +942,6 @@ impl VpsDriver {
                         break Some("O MediaMTX não confirmou a publicação.".to_owned());
                     }
                     audio_faults.warn_pending(&mut warning);
-                    let video = control.status();
-                    if let Some(error) = &video.failure {
-                        break Some(format!("O vídeo parou: {error}"));
-                    }
                     let encoded = video.frames.saturating_sub(frames);
                     frames = video.frames;
                     let mut feedback = peer.media.feedback();
@@ -938,15 +982,15 @@ impl VpsDriver {
             last.bitrate_kbps,
             last.fps,
         );
+        if let Some(reason) = ended {
+            Self::report_failure(&status, &stop, reason);
+        }
         peer.close().await;
         let _ = tokio::task::spawn_blocking(move || {
             drop((video, audio));
             audio_faults.warn_rest();
         })
         .await;
-        if let Some(reason) = ended {
-            phase(Phase::Ended(reason));
-        }
     }
 }
 
@@ -1045,8 +1089,11 @@ impl Driver {
                     None => break Some("A conexão com a sala foi encerrada.".to_owned()),
                 },
                 _ = second.tick() => {
+                    let video = match self.video.checked_status(Instant::now()) {
+                        Ok(status) => status,
+                        Err(reason) => break Some(reason),
+                    };
                     self.audio_faults.warn_pending(&mut warning);
-                    let video = self.video.control.status();
                     let (since, frames, dropped, bytes) = std::mem::replace(
                         &mut video_totals,
                         (Instant::now(), video.frames, video.dropped_frames, video.enqueued_bytes),
@@ -1154,9 +1201,6 @@ impl Driver {
                             encoded, discarded, full_drops, sent, light_feedback, light_target, light_full,
                         });
                     }
-                    if let Some(failure) = &video.failure {
-                        break Some(format!("O vídeo parou: {failure}"));
-                    }
                     if self.phase() == Phase::Connecting && started.elapsed() > Duration::from_secs(30) {
                         break Some("Não foi possível conectar à sala.".to_owned());
                     }
@@ -1201,7 +1245,11 @@ impl Driver {
         audio_task.abort();
         let _ = audio_task.await;
         self.host.close().await;
-        let status = self.status.clone();
+        // A entrega terminou. A janela não depende da limpeza dos drivers para avisar.
+        if let Some(reason) = ended {
+            log::warn!("transmissão encerrada: {reason}");
+            self.update(|s| s.phase = Phase::Ended(reason));
+        }
         // Parar as threads de captura bloqueia.
         let faults = self.audio_faults.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -1209,10 +1257,6 @@ impl Driver {
             faults.warn_rest();
         })
         .await;
-        if let Some(reason) = ended {
-            log::warn!("transmissão encerrada: {reason}");
-            status.lock().unwrap_or_else(|e| e.into_inner()).phase = Phase::Ended(reason);
-        }
     }
 
     /// Devolve o motivo quando a transmissão precisa terminar.
@@ -1419,6 +1463,40 @@ fn base36(mut value: u128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_timeout_is_not_a_success_and_keeps_the_first_failure() {
+        for phase in [Phase::Live, Phase::Ended("A captura travou.".into())] {
+            let mut session = Session::inert(SourceId::Monitor(1), phase.clone());
+            let report = session.request_stop();
+            let runtime = runtime().unwrap();
+            // A rede ainda não terminou de fechar, a captura não confirmou a liberação.
+            session.task = Some(runtime.spawn(std::future::pending()));
+            session.runtime = Some(runtime);
+            session.shutdown(Duration::from_millis(5));
+            drop(session);
+            let reason = report.failure().expect("a parada não foi confirmada");
+            if let Phase::Ended(first) = phase {
+                assert_eq!(reason, first);
+            } else {
+                assert!(reason.contains("confirmar") && reason.contains("Keep"));
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_a_vps_connection_suppresses_a_late_negotiation_error() {
+        for cancelled in [true, false] {
+            let session = Session::inert(SourceId::Monitor(1), Phase::Connecting);
+            let stop = session.stop.subscribe();
+            // A janela já pediu para parar, mas a tarefa que descarta a sessão
+            // ainda não executou. A negociação termina nesse intervalo.
+            let report = cancelled.then(|| session.request_stop());
+            VpsDriver::report_failure(&session.status, &stop, "Sem conexão".into());
+            let report = report.unwrap_or_else(|| session.request_stop());
+            assert_eq!(report.failure().is_none(), cancelled);
+        }
+    }
 
     #[test]
     fn the_ceiling_follows_the_size_on_air_and_never_raises_a_lower_limit() {
