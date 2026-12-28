@@ -52,6 +52,9 @@ O teste `a_blocked_video_loop` bloqueia a saída e adianta o relógio da
 sessão. Ao liberar a saída, confira que nenhum outro quadro chega.
 O encerramento espera a thread de vídeo por até um segundo. Se o driver
 continuar preso, os recursos dele podem ficar ocupados até o processo sair.
+Mesmo ao clicar em Parar antes dos 20 segundos, o Keep deve avisar se a
+captura ainda não tiver sido liberada. Depois de uma suspensão prolongada
+do computador, o vídeo recebe um novo prazo para responder.
 
 ## Conferência em uma live
 

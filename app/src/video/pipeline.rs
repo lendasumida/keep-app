@@ -50,6 +50,8 @@ const STOP_WAIT_MS: u32 = 1_000;
 /// A troca de fonte pode reabrir a captura e o encoder. Dê a mesma margem da abertura.
 const STALL_LIMIT: Duration = START_LIMIT;
 const STALLED: &str = "a captura ou o codificador deixou de responder. Reinicie o Keep";
+const CLEANUP_PENDING: &str =
+    "a captura ainda não foi liberada. Se o problema persistir, reinicie o Keep";
 /// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(500);
 /// A espera pela recuperação local congela a imagem. Limita só as novas tentativas.
@@ -470,8 +472,14 @@ impl VideoPipeline {
         if self.control.progressed.swap(false, Ordering::Relaxed) {
             self.stalled_for = Duration::ZERO;
         } else if let Some(last) = last {
-            // Um salto no relógio (suspensão do PC, por exemplo) não prova um travamento.
-            self.stalled_for += now.saturating_duration_since(last).min(Duration::from_secs(2));
+            let elapsed = now.saturating_duration_since(last);
+            // Após perder várias consultas (por exemplo, durante uma suspensão),
+            // dê ao driver um novo prazo, mesmo se ele já demorava antes da pausa.
+            if elapsed > Duration::from_secs(5) {
+                self.stalled_for = Duration::ZERO;
+            } else {
+                self.stalled_for += elapsed.min(Duration::from_secs(2));
+            }
         }
         if self.stalled_for >= STALL_LIMIT {
             lock(&self.control.status).failure.get_or_insert_with(|| STALLED.to_owned());
@@ -642,6 +650,9 @@ impl Drop for VideoPipeline {
             if unsafe { WaitForSingleObject(handle, STOP_WAIT_MS) } == WAIT_OBJECT_0 {
                 let _ = thread.join();
             } else {
+                lock(&self.control.status)
+                    .failure
+                    .get_or_insert_with(|| CLEANUP_PENDING.to_owned());
                 log::warn!("a thread de vídeo não parou a tempo. Ela vai sair se o driver voltar");
             }
         }
@@ -2508,12 +2519,15 @@ mod tests {
             let _ = blocked.recv_timeout(Duration::from_secs(6));
             let _ = done.send(stopping.load(Ordering::Acquire));
         });
-        let video = VideoPipeline::new(Arc::new(control(OLD)), stop, thread);
+        let control = Arc::new(control(OLD));
+        let video = VideoPipeline::new(control.clone(), stop, thread);
         let started = Instant::now();
         drop(video);
         assert!(started.elapsed() < Duration::from_secs(3), "a parada ficou presa no driver");
         release.send(()).unwrap();
         assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
+        let failure = control.status().failure.expect("a janela precisa avisar sobre o driver");
+        assert!(failure.contains("captura") && failure.contains("Keep"));
     }
 
     #[test]
@@ -2526,8 +2540,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             done.send(stopping.load(Ordering::Acquire)).unwrap();
         });
-        drop(VideoPipeline::new(Arc::new(control(OLD)), stop, thread));
+        let control = Arc::new(control(OLD));
+        drop(VideoPipeline::new(control.clone(), stop, thread));
         assert!(finished.try_recv().unwrap());
+        assert!(control.status().failure.is_none());
     }
 
     #[test]
@@ -2557,9 +2573,12 @@ mod tests {
         let mut video =
             VideoPipeline::new(Arc::new(control(OLD)), Arc::default(), std::thread::spawn(|| {}));
         let now = Instant::now();
-        video.checked_status(now).unwrap();
-        let back = now + Duration::from_secs(3600);
+        for second in 0..20 {
+            video.checked_status(now + Duration::from_secs(second)).unwrap();
+        }
+        let back = now + Duration::from_secs(19 + 3600);
         video.checked_status(back).expect("o PC acabou de acordar");
+        video.control.progressed.store(true, Ordering::Relaxed);
         for second in 1..=60 {
             // O dispositivo demora para reabrir e a janela continua sem imagem.
             if second % 5 == 0 {
@@ -2690,13 +2709,21 @@ mod tests {
         // Acelera apenas o relógio da sessão. O laço real precisa dar sinais de vida.
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
-        for second in 0..=25 {
+        let mut second = 0;
+        for _ in 0..100 {
             frames.recv_timeout(Duration::from_secs(5)).unwrap();
-            video.checked_status(at(second)).unwrap();
-            if second != 25 {
-                release.send(()).unwrap();
+            // Uma volta do laço pode entregar vários pacotes. Só avance o relógio
+            // no primeiro deles, para iniciar o bloqueio com o prazo inteiro.
+            if video.control.progressed.load(Ordering::Relaxed) {
+                video.checked_status(at(second)).unwrap();
+                second += 1;
+                if second == 26 {
+                    break;
+                }
             }
+            release.send(()).unwrap();
         }
+        assert_eq!(second, 26, "o laço não sinalizou progresso");
         // A última chamada não voltou. Não há mais sinais de vida nem erro do encoder.
         for second in 26..45 {
             video.checked_status(at(second)).unwrap();

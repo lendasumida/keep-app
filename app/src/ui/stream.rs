@@ -258,7 +258,7 @@ impl KeepApp {
             if (changed || chose_monitor)
                 && let Some(source) = self.source
             {
-                if matches!(self.stream, Stream::Idle | Stream::Stopping) {
+                if matches!(self.stream, Stream::Idle | Stream::Stopping(_)) {
                     self.remember_source();
                 } else if let Some(source) = self.record_pending_source(source)
                     && let Stream::Live(session) = &self.stream
@@ -726,7 +726,7 @@ impl KeepApp {
             return;
         }
         match self.stream {
-            Stream::Starting | Stream::Stopping => {
+            Stream::Starting | Stream::Stopping(_) => {
                 self.account_row(ui, false);
                 ui.vertical_centered(|ui| {
                     ui.spinner();

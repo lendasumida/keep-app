@@ -43,6 +43,8 @@ pub(super) type LightSink = Box<dyn FnMut(VideoFrame) -> bool + Send>;
 struct Shared {
     generation: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
+    #[cfg(test)]
+    idle: Option<mpsc::Sender<()>>,
     failed: AtomicU64,
     pending: AtomicBool,
     slot: Mutex<EncoderSlot>,
@@ -468,6 +470,10 @@ fn run(
         } else {
             // A captura presa no driver ainda segura a fila. Observe também a parada
             // da sessão mesmo quando nunca chegou uma imagem.
+            #[cfg(test)]
+            if let Some(idle) = &shared.idle {
+                let _ = idle.send(());
+            }
             rx.recv_timeout(Duration::from_millis(500))
         };
         match received {
@@ -591,7 +597,8 @@ fn fhd_remote_light_cadence_keeps_distinct_images_despite_timer_jitter() {
 fn stopping_the_main_pipeline_releases_the_idle_light_worker_even_with_the_sender_alive() {
     let control = LightControl::default();
     control.bitrate_kbps.store(900, Ordering::Release);
-    let shared = Shared::default();
+    let (idle, waiting) = mpsc::channel();
+    let shared = Shared { idle: Some(idle), ..Default::default() };
     let (tx, rx) = mpsc::sync_channel(1);
     let (done, finished) = mpsc::channel();
     std::thread::scope(|scope| {
@@ -599,6 +606,7 @@ fn stopping_the_main_pipeline_releases_the_idle_light_worker_even_with_the_sende
             run(&control, &shared, rx, Box::new(|_| true), Instant::now());
             done.send(()).unwrap();
         });
+        waiting.recv_timeout(Duration::from_secs(2)).expect("o perfil leve não chegou à espera");
         shared.stop.store(true, Ordering::Release);
         let result = finished.recv_timeout(Duration::from_secs(2));
         // A captura presa ainda tem o emissor. Liberá-lo mesmo se o teste falhar.

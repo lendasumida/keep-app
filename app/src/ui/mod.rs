@@ -61,7 +61,7 @@ use keep::{
     lives,
     presence::{Activity, Presence},
     server::{Guild, GuildList, RelayReport, RelayUsage, Server, Unauthorized},
-    session::{Options, Phase, Session},
+    session::{Options, Phase, Session, StopReport},
     sound::{self, Sound},
     tray::{self, Tray},
     update::{self, Release},
@@ -153,7 +153,7 @@ enum Stream {
     Idle,
     Starting,
     Live(Box<Session>),
-    Stopping,
+    Stopping(StopReport),
 }
 
 /// O que a janela usa do ícone na bandeja; os testes colocam um inventado no lugar.
@@ -853,7 +853,7 @@ impl KeepApp {
                 }
                 self.start_stream();
             }
-            Stream::Starting | Stream::Stopping => {}
+            Stream::Starting | Stream::Stopping(_) => {}
         }
     }
 
@@ -1227,7 +1227,8 @@ impl KeepApp {
             session.freeze_switches();
         }
         self.sync_choice();
-        if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Stopping) {
+        if let Stream::Live(session) = std::mem::replace(&mut self.stream, Stream::Idle) {
+            self.stream = Stream::Stopping(session.stop_report());
             // Encerrar espera a sala ser avisada; fora da thread da janela.
             let started = self.mailbox.spawn("stop", move |mailbox| {
                 drop(session);
@@ -1237,13 +1238,19 @@ impl KeepApp {
             if !started {
                 self.stopped();
             }
-        } else {
-            self.stream = Stream::Idle;
         }
     }
 
     /// A transmissão terminou de encerrar.
     fn stopped(&mut self) {
+        if let Stream::Stopping(report) = &self.stream
+            && let Some(reason) = report.failure()
+        {
+            self.announced_live = false;
+            if self.error.as_ref() != Some(&reason) {
+                self.fail_stream(reason);
+            }
+        }
         self.source_choices.clear();
         self.quality_draft = None;
         self.room_draft = None;
@@ -1359,7 +1366,7 @@ impl KeepApp {
                     (Mood::Live, "NO AR")
                 }
             }
-            Stream::Starting | Stream::Stopping => (Mood::Prep, "PREPARANDO"),
+            Stream::Starting | Stream::Stopping(_) => (Mood::Prep, "PREPARANDO"),
             Stream::Idle => {
                 if self.login.is_some() {
                     (Mood::Prep, "CONECTANDO")
@@ -1780,7 +1787,7 @@ impl KeepApp {
             self.closing = Some(Instant::now());
         }
         // Iniciando ou parando, a sala ainda não sabe que o Keep vai embora.
-        let busy = matches!(self.stream, Stream::Starting | Stream::Stopping);
+        let busy = matches!(self.stream, Stream::Starting | Stream::Stopping(_));
         let Some(since) = self.closing else {
             return;
         };

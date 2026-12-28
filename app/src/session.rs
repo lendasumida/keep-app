@@ -423,6 +423,22 @@ pub struct Session {
     runtime: Option<Runtime>,
 }
 
+/// A janela ainda pode consultar o motivo depois que a tarefa de parada
+/// descartou a sessão e esperou a captura terminar.
+pub struct StopReport {
+    status: Arc<Mutex<Status>>,
+    video: Arc<VideoControl>,
+}
+
+impl StopReport {
+    pub fn failure(&self) -> Option<String> {
+        if let Phase::Ended(reason) = &self.status.lock().unwrap_or_else(|e| e.into_inner()).phase {
+            return Some(reason.clone());
+        }
+        self.video.status().failure.map(|reason| format!("O vídeo parou: {reason}"))
+    }
+}
+
 fn runtime() -> Result<Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -672,6 +688,10 @@ impl Session {
 
     pub fn status(&self) -> Status {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn stop_report(&self) -> StopReport {
+        StopReport { status: self.status.clone(), video: self.video.clone() }
     }
 
     /// Só a fase, sem copiar o resto do estado.
