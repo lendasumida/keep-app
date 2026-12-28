@@ -822,16 +822,16 @@ impl VpsDriver {
         {
             Ok(peer) => peer,
             Err(_) => {
+                phase(Phase::Ended("Não foi possível conectar à VPS.".to_owned()));
                 let _ = tokio::task::spawn_blocking(move || {
                     drop(self);
                     room.cancel();
                 })
                 .await;
-                phase(Phase::Ended("Não foi possível conectar à VPS.".to_owned()));
                 return;
             }
         };
-        let Self { video, video_rx, video_full_drops, audio, mut controller } = self;
+        let Self { mut video, video_rx, video_full_drops, audio, mut controller } = self;
         let AudioCapture { audio, audio_rx, audio_probe, audio_faults } = audio;
         peer.media.publish(video_rx, audio_rx, audio_probe, audio_faults.clone());
 
@@ -859,6 +859,10 @@ impl VpsDriver {
             tokio::select! {
                 _ = stop.changed() => break None,
                 _ = second.tick() => {
+                    let video = match video.checked_status(Instant::now()) {
+                        Ok(status) => status,
+                        Err(reason) => break Some(reason),
+                    };
                     let state = peer.pc.connection_state();
                     if matches!(state, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
                         break Some("A conexão de vídeo com a VPS terminou.".to_owned());
@@ -894,10 +898,6 @@ impl VpsDriver {
                         break Some("O MediaMTX não confirmou a publicação.".to_owned());
                     }
                     audio_faults.warn_pending(&mut warning);
-                    let video = control.status();
-                    if let Some(error) = &video.failure {
-                        break Some(format!("O vídeo parou: {error}"));
-                    }
                     let encoded = video.frames.saturating_sub(frames);
                     frames = video.frames;
                     let mut feedback = peer.media.feedback();
@@ -938,15 +938,15 @@ impl VpsDriver {
             last.bitrate_kbps,
             last.fps,
         );
+        if let Some(reason) = ended {
+            phase(Phase::Ended(reason));
+        }
         peer.close().await;
         let _ = tokio::task::spawn_blocking(move || {
             drop((video, audio));
             audio_faults.warn_rest();
         })
         .await;
-        if let Some(reason) = ended {
-            phase(Phase::Ended(reason));
-        }
     }
 }
 
@@ -1045,8 +1045,11 @@ impl Driver {
                     None => break Some("A conexão com a sala foi encerrada.".to_owned()),
                 },
                 _ = second.tick() => {
+                    let video = match self.video.checked_status(Instant::now()) {
+                        Ok(status) => status,
+                        Err(reason) => break Some(reason),
+                    };
                     self.audio_faults.warn_pending(&mut warning);
-                    let video = self.video.control.status();
                     let (since, frames, dropped, bytes) = std::mem::replace(
                         &mut video_totals,
                         (Instant::now(), video.frames, video.dropped_frames, video.enqueued_bytes),
@@ -1154,9 +1157,6 @@ impl Driver {
                             encoded, discarded, full_drops, sent, light_feedback, light_target, light_full,
                         });
                     }
-                    if let Some(failure) = &video.failure {
-                        break Some(format!("O vídeo parou: {failure}"));
-                    }
                     if self.phase() == Phase::Connecting && started.elapsed() > Duration::from_secs(30) {
                         break Some("Não foi possível conectar à sala.".to_owned());
                     }
@@ -1201,7 +1201,11 @@ impl Driver {
         audio_task.abort();
         let _ = audio_task.await;
         self.host.close().await;
-        let status = self.status.clone();
+        // A entrega terminou. A janela não depende da limpeza dos drivers para avisar.
+        if let Some(reason) = ended {
+            log::warn!("transmissão encerrada: {reason}");
+            self.update(|s| s.phase = Phase::Ended(reason));
+        }
         // Parar as threads de captura bloqueia.
         let faults = self.audio_faults.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -1209,10 +1213,6 @@ impl Driver {
             faults.warn_rest();
         })
         .await;
-        if let Some(reason) = ended {
-            log::warn!("transmissão encerrada: {reason}");
-            status.lock().unwrap_or_else(|e| e.into_inner()).phase = Phase::Ended(reason);
-        }
     }
 
     /// Devolve o motivo quando a transmissão precisa terminar.

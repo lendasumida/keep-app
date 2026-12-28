@@ -42,6 +42,7 @@ pub(super) type LightSink = Box<dyn FnMut(VideoFrame) -> bool + Send>;
 #[derive(Default)]
 struct Shared {
     generation: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
     failed: AtomicU64,
     pending: AtomicBool,
     slot: Mutex<EncoderSlot>,
@@ -158,13 +159,14 @@ impl LightProducer {
         sink: LightSink,
         started: Instant,
         force_software: bool,
+        stop: Arc<AtomicBool>,
     ) -> Option<Self> {
         control.unavailable.store(force_software, Ordering::Release);
         if force_software {
             return None;
         }
         let shared =
-            Arc::new(Shared { generation: control.generation.clone(), ..Shared::default() });
+            Arc::new(Shared { generation: control.generation.clone(), stop, ..Shared::default() });
         shared.generation.store(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("vídeo leve".into()).spawn({
@@ -427,7 +429,8 @@ impl Encoding {
 }
 
 fn current(control: &LightControl, shared: &Shared, generation: u64) -> bool {
-    control.bitrate_kbps.load(Ordering::Acquire) != 0
+    !shared.stop.load(Ordering::Acquire)
+        && control.bitrate_kbps.load(Ordering::Acquire) != 0
         && !control.unavailable.load(Ordering::Acquire)
         && shared.generation.load(Ordering::Acquire) == generation
 }
@@ -451,7 +454,7 @@ fn run(
     #[cfg(not(test))]
     let paced = false;
 
-    loop {
+    while !shared.stop.load(Ordering::Acquire) {
         // No padrão animado da T9 a captura já marca os slots de 30 Hz.
         // Uma segunda agenda independente pode recodificar a última textura
         // logo antes da nova chegar. Aceitar uma vez cada imagem publicada.
@@ -463,8 +466,9 @@ fn run(
         } else if latest.is_some() || encoding.is_some() {
             rx.recv_timeout(next.saturating_duration_since(Instant::now()))
         } else {
-            // Sem imagem e sem encoder, só a chegada de um quadro exige acordar.
-            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            // A captura presa no driver ainda segura a fila. Observe também a parada
+            // da sessão mesmo quando nunca chegou uma imagem.
+            rx.recv_timeout(Duration::from_millis(500))
         };
         match received {
             Ok(image) => {
@@ -584,10 +588,39 @@ fn fhd_remote_light_cadence_keeps_distinct_images_despite_timer_jitter() {
 
 #[cfg(test)]
 #[test]
+fn stopping_the_main_pipeline_releases_the_idle_light_worker_even_with_the_sender_alive() {
+    let control = LightControl::default();
+    control.bitrate_kbps.store(900, Ordering::Release);
+    let shared = Shared::default();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (done, finished) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            run(&control, &shared, rx, Box::new(|_| true), Instant::now());
+            done.send(()).unwrap();
+        });
+        shared.stop.store(true, Ordering::Release);
+        let result = finished.recv_timeout(Duration::from_secs(2));
+        // A captura presa ainda tem o emissor. Liberá-lo mesmo se o teste falhar.
+        drop(tx);
+        result.expect("o perfil leve ficou preso esperando a captura");
+        assert!(!current(&control, &shared, 0), "um quadro atrasado ainda iria ao ar");
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn light_retry_forced_software_cannot_spawn_a_worker() {
     let control = Arc::new(LightControl::default());
     assert!(
-        LightProducer::spawn(control.clone(), Box::new(|_| true), Instant::now(), true).is_none()
+        LightProducer::spawn(
+            control.clone(),
+            Box::new(|_| true),
+            Instant::now(),
+            true,
+            Arc::default()
+        )
+        .is_none()
     );
     assert!(!control.retryable.load(Ordering::Acquire));
     let mut recovery = crate::session::LightRecovery::default();
@@ -603,8 +636,14 @@ fn light_retry_forced_software_cannot_spawn_a_worker() {
 #[test]
 fn light_failure_revokes_once_even_before_session_stops_demand() {
     let control = Arc::new(LightControl::default());
-    let mut producer =
-        LightProducer::spawn(control.clone(), Box::new(|_| true), Instant::now(), false).unwrap();
+    let mut producer = LightProducer::spawn(
+        control.clone(),
+        Box::new(|_| true),
+        Instant::now(),
+        false,
+        Arc::default(),
+    )
+    .unwrap();
     control.bitrate_kbps.store(1500, Ordering::Release);
     producer.poll();
     let old = control.generation.load(Ordering::Acquire);

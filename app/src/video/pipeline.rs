@@ -1,6 +1,7 @@
 //! Thread de vídeo: captura, converte e codifica no ritmo pedido.
 
 use std::{
+    os::windows::io::AsRawHandle,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -12,8 +13,11 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0},
     Graphics::Direct3D11::ID3D11Texture2D,
-    System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL},
+    System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
+    },
 };
 
 use super::{
@@ -41,6 +45,11 @@ mod idle_test;
 
 /// Quanto a captura e o encoder podem levar para ficar prontos.
 const START_LIMIT: Duration = Duration::from_secs(20);
+/// A sessão pode encerrar mesmo com o driver preso na captura ou na própria limpeza.
+const STOP_WAIT_MS: u32 = 1_000;
+/// A troca de fonte pode reabrir a captura e o encoder. Dê a mesma margem da abertura.
+const STALL_LIMIT: Duration = START_LIMIT;
+const STALLED: &str = "a captura ou o codificador deixou de responder. Reinicie o Keep";
 /// Intervalo mínimo entre quadros completos pedidos pelos espectadores.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(500);
 /// A espera pela recuperação local congela a imagem. Limita só as novas tentativas.
@@ -208,6 +217,8 @@ pub struct VideoControl {
     choice: Mutex<CaptureChoice>,
     active: Mutex<ActiveChoice>,
     status: Mutex<VideoStatus>,
+    /// Marcado pela captura e consumido somente pela sessão, uma vez por segundo.
+    progressed: AtomicBool,
     rejected: AtomicU32,
     #[cfg(test)]
     mute: AtomicU32,
@@ -298,6 +309,7 @@ impl VideoControl {
             choice: Mutex::new(choice.clone()),
             active: Mutex::new(ActiveChoice::new(choice)),
             status: Mutex::default(),
+            progressed: AtomicBool::default(),
             rejected: AtomicU32::new(0),
             #[cfg(test)]
             mute: AtomicU32::new(0),
@@ -437,6 +449,8 @@ pub struct VideoPipeline {
     pub control: Arc<VideoControl>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    last_check: Option<Instant>,
+    stalled_for: Duration,
 }
 
 enum Outputs {
@@ -446,6 +460,31 @@ enum Outputs {
 }
 
 impl VideoPipeline {
+    fn new(control: Arc<VideoControl>, stop: Arc<AtomicBool>, thread: JoinHandle<()>) -> Self {
+        Self { control, stop, thread: Some(thread), last_check: None, stalled_for: Duration::ZERO }
+    }
+
+    /// Uma vez por segundo, antes das consultas à rede, nas duas formas de transmissão.
+    pub(crate) fn checked_status(&mut self, now: Instant) -> Result<VideoStatus, String> {
+        let last = self.last_check.replace(now);
+        if self.control.progressed.swap(false, Ordering::Relaxed) {
+            self.stalled_for = Duration::ZERO;
+        } else if let Some(last) = last {
+            // Um salto no relógio (suspensão do PC, por exemplo) não prova um travamento.
+            self.stalled_for += now.saturating_duration_since(last).min(Duration::from_secs(2));
+        }
+        if self.stalled_for >= STALL_LIMIT {
+            lock(&self.control.status).failure.get_or_insert_with(|| STALLED.to_owned());
+        }
+        let video = self.control.status();
+        if let Some(error) = &video.failure {
+            self.stop.store(true, Ordering::Release);
+            self.control.freeze_switches();
+            return Err(format!("O vídeo parou: {error}"));
+        }
+        Ok(video)
+    }
+
     /// Só retorna depois que captura e encoder estão prontos. `sink` devolve `false`
     /// quando precisou descartar o quadro.
     pub fn start(
@@ -538,6 +577,7 @@ impl VideoPipeline {
             choice: Mutex::new(choice.clone()),
             active: Mutex::new(ActiveChoice::new(choice)),
             status: Mutex::default(),
+            progressed: AtomicBool::default(),
             rejected: AtomicU32::new(0),
             #[cfg(test)]
             mute: AtomicU32::new(0),
@@ -553,7 +593,7 @@ impl VideoPipeline {
             })?
         };
         wait_until_ready(ready_rx, &stop, START_LIMIT)?;
-        Ok(Self { control, stop, thread: Some(thread) })
+        Ok(Self::new(control, stop, thread))
     }
 }
 
@@ -566,7 +606,7 @@ fn supervise(
 ) {
     if let Err(error) = contained(work) {
         log::error!("vídeo interrompido: {error:#}");
-        lock(&control.status).failure = Some(format!("{error:#}"));
+        lock(&control.status).failure.get_or_insert_with(|| format!("{error:#}"));
         let _ = ready.send(Err(error));
     }
 }
@@ -596,7 +636,14 @@ impl Drop for VideoPipeline {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // O JoinHandle mantém o identificador aberto durante a espera. Só fazemos
+            // join depois de o Windows confirmar a saída, inclusive dos destrutores.
+            let handle = HANDLE(thread.as_raw_handle());
+            if unsafe { WaitForSingleObject(handle, STOP_WAIT_MS) } == WAIT_OBJECT_0 {
+                let _ = thread.join();
+            } else {
+                log::warn!("a thread de vídeo não parou a tempo. Ela vai sair se o driver voltar");
+            }
         }
     }
 }
@@ -1326,7 +1373,7 @@ fn yield_processor_to_games() {
 fn run(
     mut settings: VideoSettings,
     control: &VideoControl,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
     mut sink: impl FnMut(VideoFrame) -> bool,
     outputs: Outputs,
     ready: &mpsc::Sender<Result<()>>,
@@ -1376,7 +1423,7 @@ fn run(
 
     let started = Instant::now();
     let mut light = light.and_then(|(control, sink)| {
-        LightProducer::spawn(control, sink, started, settings.force_software)
+        LightProducer::spawn(control, sink, started, settings.force_software, stop.clone())
     });
     let mut next = started;
     let mut rate_epoch = RateEpoch::new(bitrate, stage.fps);
@@ -1391,6 +1438,9 @@ fn run(
     let mut lost_desktop = false;
 
     while !stop.load(Ordering::Acquire) {
+        // Conta voltas, inclusive durante a recuperação do dispositivo e com janela
+        // minimizada. Nesses casos, ficar sem quadros novos é normal.
+        control.progressed.store(true, Ordering::Relaxed);
         #[cfg(test)]
         if let Some(guard) = &reserved {
             anyhow::ensure!(slot.is_some() && guard.permits(on_air.source));
@@ -1666,6 +1716,9 @@ fn run(
         match packets {
             Ok(packets) => {
                 for packet in packets {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     recovery.succeeded(Instant::now(), fresh);
                     device_recovery.succeeded();
                     let bytes = packet.data.len() as u64;
@@ -1684,6 +1737,9 @@ fn run(
                 }
             }
             Err(error) => {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 fresh = false;
                 if error.is::<MonitorRecoveryExhausted>() {
                     return Err(error);
@@ -2052,6 +2108,7 @@ mod tests {
             choice: Mutex::new(choice.clone()),
             active: Mutex::new(ActiveChoice::new(choice)),
             status: Mutex::default(),
+            progressed: AtomicBool::default(),
             rejected: AtomicU32::new(0),
             mute: AtomicU32::new(0),
         }
@@ -2324,6 +2381,7 @@ mod tests {
             Box::new(move |frame| tx.try_send(frame).is_ok()),
             Instant::now(),
             false,
+            Arc::default(),
         )
         .unwrap();
         control.bitrate_kbps.store(900, Ordering::Release);
@@ -2439,6 +2497,83 @@ mod tests {
         assert!(answer.try_recv().is_err());
     }
 
+    #[test]
+    fn dropping_video_does_not_wait_forever_for_a_stuck_driver() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
+            // Como um driver que só volta depois de o encerramento desistir dele.
+            let _ = blocked.recv_timeout(Duration::from_secs(6));
+            let _ = done.send(stopping.load(Ordering::Acquire));
+        });
+        let video = VideoPipeline::new(Arc::new(control(OLD)), stop, thread);
+        let started = Instant::now();
+        drop(video);
+        assert!(started.elapsed() < Duration::from_secs(3), "a parada ficou presa no driver");
+        release.send(()).unwrap();
+        assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn stopping_video_waits_for_normal_cleanup() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let (done, finished) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            pause(&stopping, Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+            done.send(stopping.load(Ordering::Acquire)).unwrap();
+        });
+        drop(VideoPipeline::new(Arc::new(control(OLD)), stop, thread));
+        assert!(finished.try_recv().unwrap());
+    }
+
+    #[test]
+    fn a_video_loop_stuck_after_startup_ends_the_live_and_rejects_late_switches() {
+        let mut video =
+            VideoPipeline::new(Arc::new(control(OLD)), Arc::default(), std::thread::spawn(|| {}));
+        video.control.set_source(NEW);
+        let choice = lock(&video.control.choice).clone();
+        let now = Instant::now();
+        for second in 0..20 {
+            video.checked_status(now + Duration::from_secs(second)).unwrap();
+        }
+        let error = video.checked_status(now + Duration::from_secs(20)).unwrap_err();
+        assert!(error.contains("vídeo") && error.contains("Keep"));
+        assert!(video.stop.load(Ordering::Acquire));
+
+        // O driver finalmente respondeu a uma troca já iniciada na sessão encerrada.
+        assert!(!switch(&video.control, &mut (), &choice, |_, _| Ok(((), None))));
+        assert_eq!(video.control.active_source().0, OLD);
+        let (ready, _) = mpsc::channel();
+        supervise(&video.control, &ready, || Err(anyhow!("falha tardia")));
+        assert_eq!(video.checked_status(now + Duration::from_secs(21)).unwrap_err(), error);
+    }
+
+    #[test]
+    fn a_responsive_loop_needs_no_frames_and_a_suspended_pc_gets_time_to_resume() {
+        let mut video =
+            VideoPipeline::new(Arc::new(control(OLD)), Arc::default(), std::thread::spawn(|| {}));
+        let now = Instant::now();
+        video.checked_status(now).unwrap();
+        let back = now + Duration::from_secs(3600);
+        video.checked_status(back).expect("o PC acabou de acordar");
+        for second in 1..=60 {
+            // O dispositivo demora para reabrir e a janela continua sem imagem.
+            if second % 5 == 0 {
+                video.control.progressed.store(true, Ordering::Relaxed);
+            }
+            let status = video.checked_status(back + Duration::from_secs(second)).unwrap();
+            assert_eq!(status.frames, 0);
+        }
+        assert!(!video.stop.load(Ordering::Acquire));
+        lock(&video.control.status).failure = Some(CRASHED.to_owned());
+        let reason = video.checked_status(back + Duration::from_secs(61)).unwrap_err();
+        assert!(reason.contains(CRASHED), "uma falha conhecida não deve esperar o prazo");
+    }
+
     /// O brilho no centro de cada uma das seis barras da imagem sintética.
     fn bars(gpu: &Gpu, texture: &ID3D11Texture2D) -> [u8; 6] {
         use windows::Win32::Graphics::Direct3D11::*;
@@ -2521,6 +2656,13 @@ mod tests {
     }
 
     fn synthetic(sent: mpsc::Sender<bool>) -> VideoPipeline {
+        synthetic_with_sink(move |frame| {
+            let _ = sent.send(frame.keyframe);
+            true
+        })
+    }
+
+    fn synthetic_with_sink(sink: impl FnMut(VideoFrame) -> bool + Send + 'static) -> VideoPipeline {
         VideoPipeline::start(
             VideoSettings {
                 resolution: Resolution::P720,
@@ -2531,12 +2673,40 @@ mod tests {
             },
             SourceId::TestPattern,
             4_000,
-            move |frame| {
-                let _ = sent.send(frame.keyframe);
-                true
-            },
+            sink,
         )
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "usa encoder do Windows e apenas imagem sintética"]
+    fn a_blocked_video_loop_can_return_late_without_publishing_again() {
+        let (sent, frames) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut video = synthetic_with_sink(move |_| {
+            let _ = sent.send(());
+            blocked.recv_timeout(Duration::from_secs(5)).is_ok()
+        });
+        // Acelera apenas o relógio da sessão. O laço real precisa dar sinais de vida.
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for second in 0..=25 {
+            frames.recv_timeout(Duration::from_secs(5)).unwrap();
+            video.checked_status(at(second)).unwrap();
+            if second != 25 {
+                release.send(()).unwrap();
+            }
+        }
+        // A última chamada não voltou. Não há mais sinais de vida nem erro do encoder.
+        for second in 26..45 {
+            video.checked_status(at(second)).unwrap();
+        }
+        assert!(video.checked_status(at(45)).unwrap_err().contains(STALLED));
+        release.send(()).unwrap();
+        assert_eq!(
+            frames.recv_timeout(Duration::from_secs(3)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
