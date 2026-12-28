@@ -690,7 +690,10 @@ impl Session {
         self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn stop_report(&self) -> StopReport {
+    /// Sinaliza agora, antes mesmo que a tarefa de parada comece a executar.
+    /// Só o descarte da sessão espera a rede e a captura.
+    pub fn request_stop(&self) -> StopReport {
+        let _ = self.stop.send(true);
         StopReport { status: self.status.clone(), video: self.video.clone() }
     }
 
@@ -1465,7 +1468,7 @@ mod tests {
     fn a_stop_timeout_is_not_a_success_and_keeps_the_first_failure() {
         for phase in [Phase::Live, Phase::Ended("A captura travou.".into())] {
             let mut session = Session::inert(SourceId::Monitor(1), phase.clone());
-            let report = session.stop_report();
+            let report = session.request_stop();
             let runtime = runtime().unwrap();
             // A rede ainda não terminou de fechar, a captura não confirmou a liberação.
             session.task = Some(runtime.spawn(std::future::pending()));
@@ -1486,11 +1489,12 @@ mod tests {
         for cancelled in [true, false] {
             let session = Session::inert(SourceId::Monitor(1), Phase::Connecting);
             let stop = session.stop.subscribe();
-            if cancelled {
-                session.stop.send(true).unwrap();
-            }
+            // A janela já pediu para parar, mas a tarefa que descarta a sessão
+            // ainda não executou. A negociação termina nesse intervalo.
+            let report = cancelled.then(|| session.request_stop());
             VpsDriver::report_failure(&session.status, &stop, "Sem conexão".into());
-            assert_eq!(session.stop_report().failure().is_none(), cancelled);
+            let report = report.unwrap_or_else(|| session.request_stop());
+            assert_eq!(report.failure().is_none(), cancelled);
         }
     }
 

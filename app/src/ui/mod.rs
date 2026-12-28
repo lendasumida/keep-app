@@ -1238,7 +1238,7 @@ impl KeepApp {
                 self.fail_stream(reason);
                 None
             } else {
-                Some(session.stop_report())
+                Some(session.request_stop())
             };
             self.stream = Stream::Stopping(report);
             // Encerrar espera a sala ser avisada; fora da thread da janela.
