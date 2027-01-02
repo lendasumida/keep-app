@@ -532,8 +532,11 @@ struct PeerVideo {
     loan_until: Option<Instant>,
     protected: bool,
     last_queued: Option<Duration>,
-    // Os tempos da fila são estritamente crescentes, mesmo na volta ao mesmo perfil.
-    profile_since: Duration,
+    last_started: Option<Duration>,
+    // O primeiro delta na taxa menor ainda depende dos quadros na fila.
+    draining_main: Option<(Duration, u32)>,
+    // Primeiro quadro da cadeia atual. A fila tem tempos estritamente crescentes.
+    chain_since: Duration,
     full_in_window: bool,
 
     main_trial_until: Option<Instant>,
@@ -542,7 +545,6 @@ struct PeerVideo {
     /// Início do tempo seguido no leve sem sinal ruim.
     light_since: Option<Instant>,
     spare_trial: bool,
-    write_failed: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     pending_relay: bool,
     promotion_ceiling: u32,
@@ -585,7 +587,28 @@ impl PeerVideo {
     }
 
     fn charged_kbps(&self) -> u32 {
-        self.reserved.max(self.committed).max(self.in_flight).max(self.lab.return_kbps)
+        self.reserved
+            .max(self.committed)
+            .max(self.in_flight)
+            .max(self.lab.return_kbps)
+            .max(self.draining_main.map_or(0, |(_, rate)| rate))
+    }
+
+    fn lower_reservation(&mut self, frame: &OutboundVideo) {
+        if self.profile == VideoProfile::Main
+            && !frame.keyframe
+            && !self.needs_keyframe
+            && frame.bitrate_kbps < self.reserved
+            && let Some(last) = self.last_queued
+            && self.last_started.is_none_or(|time| time < last)
+        {
+            let previous = self.draining_main.map_or(0, |(_, rate)| rate);
+            self.draining_main = Some((last, previous.max(self.reserved)));
+        }
+        self.reserved = self.reserved.min(frame.bitrate_kbps);
+        if self.profile == VideoProfile::Main {
+            self.grant[0] = self.grant[0].min(self.reserved.max(self.promotion_ceiling));
+        }
     }
 
     fn pause_video(&mut self) {
@@ -671,7 +694,6 @@ impl PeerVideo {
         !self.paused
             && self.reserved > 0
             && !self.needs_keyframe
-            && !self.write_failed.load(Ordering::Acquire)
             && !self.queue.is_closed()
             && self.bound()
             && self.router.streams[self.profile.index()].is_some_and(|s| {
@@ -745,6 +767,11 @@ impl PeerVideo {
         }
     }
 
+    fn lose_chain(&mut self) {
+        self.needs_keyframe = true;
+        self.draining_main = None;
+    }
+
     fn invalidate(&mut self) {
         if self.queued_promotion.take().is_some() {
             self.committed = 0;
@@ -752,7 +779,7 @@ impl PeerVideo {
             self.proof = 0;
         }
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.needs_keyframe = true;
+        self.lose_chain();
         self.reserved = 0;
     }
 
@@ -881,14 +908,15 @@ impl PeerVideo {
             loan_until: None,
             protected: false,
             last_queued: None,
-            profile_since: Duration::ZERO,
+            last_started: None,
+            draining_main: None,
+            chain_since: Duration::ZERO,
             full_in_window: false,
 
             main_trial_until: None,
             main_since: None,
             light_since: None,
             spare_trial: false,
-            write_failed: Arc::default(),
             epoch: Arc::default(),
             pending_relay: false,
             promotion_ceiling: UPLOAD_BUDGET_KBPS,
@@ -926,20 +954,27 @@ impl PeerVideo {
             return false;
         }
         if self.last_queued.is_some_and(|last| frame.time <= last) {
-            self.needs_keyframe = true;
+            self.lose_chain();
             return false;
         }
         let mut frame = frame.clone();
         frame.epoch = self.epoch.load(Ordering::Relaxed);
         let time = frame.time;
+        let keyframe = frame.keyframe;
         let result = self.queue.try_send(frame);
         self.full_in_window |= matches!(result, Err(mpsc::error::TrySendError::Full(_)));
-        let queued = result.is_ok();
-        self.needs_keyframe = !queued;
-        if queued {
-            self.last_queued = Some(time);
+        if result.is_err() {
+            self.lose_chain();
+            return false;
         }
-        queued
+        self.last_queued = Some(time);
+        // Uma falha tardia de antes deste IDR já não afeta os próximos deltas.
+        if keyframe {
+            self.chain_since = time;
+            self.draining_main = None;
+            self.needs_keyframe = false;
+        }
+        true
     }
 
     fn expire_switch(&mut self, now: Instant) -> bool {
@@ -978,7 +1013,6 @@ impl PeerVideo {
             return VideoRoute::Ignored;
         }
         if profile == self.profile {
-            self.needs_keyframe |= self.write_failed.swap(false, Ordering::AcqRel);
             let mut frame = frame.clone();
             frame.starts_main_trial = frame.keyframe && self.awaiting_main_trial;
             return if self.enqueue(&frame) { VideoRoute::Sent } else { VideoRoute::Recover };
@@ -1034,9 +1068,9 @@ impl PeerVideo {
     fn finish_switch(&mut self, profile: VideoProfile, time: Duration, now: Instant) {
         // A troca só vale após aceitar o IDR. Preserve a época e a ordem RTP
         // da fila, mas não deixe resultados anteriores afetarem o novo perfil.
-        self.profile_since = time;
+        self.chain_since = time;
+        self.draining_main = None;
         self.needs_keyframe = false;
-        self.write_failed.store(false, Ordering::Release);
         self.profile = profile;
         self.protected = false;
         self.proof = 0;
@@ -1071,7 +1105,7 @@ impl PeerVideo {
         self.last_recovery = [None; 2];
 
         self.epoch.fetch_add(1, Ordering::Relaxed);
-        self.needs_keyframe = true;
+        self.lose_chain();
         self.pending = None;
         self.main_trial_until = None;
         self.spare_trial = false;
@@ -1830,8 +1864,8 @@ impl Host {
         }
         let mut peers = self.lock();
         let now = self.video_now();
-        // Publicar a redução confirmada em todas as cópias antes de admitir
-        // outra. O escritor rejeita amostras antigas acima da nova reserva.
+        // Publicar a redução em todas as cópias antes de admitir outra.
+        // Referências ainda na fila continuam na conta até a escrita ou o IDR.
         for peer in peers.values_mut() {
             let connected = peer.connected();
             let Some(v) = peer.video.as_mut() else { continue };
@@ -1848,10 +1882,7 @@ impl Host {
                 p.missed_main = true;
             }
             if v.profile == profile {
-                v.reserved = v.reserved.min(frame.bitrate_kbps);
-                if profile == VideoProfile::Main {
-                    v.grant[0] = v.grant[0].min(v.reserved.max(v.promotion_ceiling));
-                }
+                v.lower_reservation(&frame);
             }
         }
         let mut used = self.charged_kbps(&peers);
@@ -1859,17 +1890,20 @@ impl Host {
         let budget = self.rtp_budget(&peers, budget);
         let mut recipients: Vec<_> = peers.values_mut().filter(|peer| peer.connected()).collect();
         recipients.sort_unstable_by_key(|p| {
-            // Uma promoção mais barata pode viabilizar este mesmo IDR para os
-            // demais. Só `route` bem-sucedida libera a vaga; a escrita em voo
-            // continua cobrada por `charged_kbps`.
+            // Priorizar quem pode liberar banda com este IDR, por redução
+            // ou promoção. Uma escrita em voo continua cobrada em ambos os casos.
             let video = p.video.as_ref();
             let cheaper = frame.keyframe
                 && profile == VideoProfile::Main
-                && video.is_some_and(|v| {
-                    v.profile == VideoProfile::Light
-                        && v.pending.is_some_and(|(target, _)| target == profile)
-                        && v.proof == 0
-                        && v.reserved > frame.bitrate_kbps
+                && video.is_some_and(|v| match v.profile {
+                    VideoProfile::Main => {
+                        v.draining_main.is_some_and(|(_, rate)| rate > frame.bitrate_kbps)
+                    }
+                    VideoProfile::Light => {
+                        v.pending.is_some_and(|(target, _)| target == profile)
+                            && v.proof == 0
+                            && v.reserved > frame.bitrate_kbps
+                    }
                 });
             (!cheaper, !video.is_some_and(|v| v.protected), p.generation)
         });
@@ -2115,7 +2149,6 @@ impl Host {
         feedback.0.push(tokio::spawn(write_video(
             video,
             rx,
-            peer_video.write_failed.clone(),
             peer_video.epoch.clone(),
             self.light_generation.clone(),
             (Arc::downgrade(self), viewer.to_owned(), generation),
@@ -2852,9 +2885,11 @@ impl Host {
         let mut wants_light = can_light && light_demand;
         let direct = room.iter().any(|c| c.direct && c.target == Some(Main));
         let mut requests = [room.iter().any(|c| c.main && !c.known_main), can_light && discover];
-        // Numa sala mista, a vaga do leve baixa o principal de quem já está nele. Só
-        // relays, ou com dados à espera do saldo, a cópia antiga ainda sai primeiro.
-        let keep_relays = direct && self.data_kbps.load(Ordering::Relaxed) == 0;
+        // Sem disputa com Light ou dados, a cópia atual cabe até o corte mesmo
+        // quando nenhuma rota direta foi confirmada. A nova só entra se couber.
+        let keep_relays =
+            (direct || ceilings[1] == 0) && self.data_kbps.load(Ordering::Relaxed) == 0;
+        let fits = self.charged_kbps(&peers) <= self.rtp_budget(&peers, limits.common);
         // Liberar primeiro. Uma reserva antiga só sobrevive se couber durante
         // a troca; escritas que já começaram continuam cobradas por VideoWrite.
         for c in &room {
@@ -2898,6 +2933,11 @@ impl Host {
                 continue;
             };
             let ceiling = ceilings[target.index()];
+            // Uma queda imediata do orçamento pode impedir até a drenagem.
+            // Não deixar duas reservas antigas bloquearem os novos IDRs.
+            if !fits && (v.draining_main.is_some() || v.profile == target && v.reserved > ceiling) {
+                v.invalidate();
+            }
             v.grant[target.index()] = ceiling;
             let keeps_copy = target == Main
                 && if c.direct { v.protected } else { keep_relays && v.profile == Main };
@@ -3183,7 +3223,6 @@ impl Drop for VideoWrite<'_> {
 async fn write_video(
     track: Arc<TrackLocalStaticSample>,
     mut queue: mpsc::Receiver<OutboundVideo>,
-    write_failed: Arc<AtomicBool>,
     current_epoch: Arc<AtomicU64>,
     light_generation: Arc<AtomicU64>,
     peer_id: (std::sync::Weak<Host>, String, u64),
@@ -3229,6 +3268,16 @@ async fn write_video(
                 continue;
             }
             let queued = video.queued_promotion.filter(|p| p.time == frame.time);
+            let reservation = if queued.is_some() {
+                video.committed
+            } else if let Some((until, rate)) = video.draining_main
+                && frame.light_generation.is_none()
+                && (video.chain_since..=until).contains(&frame.time)
+            {
+                video.reserved.max(rate)
+            } else {
+                video.reserved
+            };
             if !connected
                 || video.paused
                 || (frame.light_generation.is_some()
@@ -3237,8 +3286,7 @@ async fn write_video(
                 || frame.bitrate_kbps == 0
                 || !frame_is_current(&frame, &light_generation)
                 || !video.bound()
-                || frame.bitrate_kbps
-                    > if queued.is_some() { video.committed } else { video.reserved }
+                || frame.bitrate_kbps > reservation
                 || (video.selected.unwrap_or(true) && frame.bitrate_kbps > RELAY_CEILING_KBPS)
             {
                 if let Some(promotion) = queued {
@@ -3246,8 +3294,8 @@ async fn write_video(
                     video.pause_video();
                 }
                 needs_keyframe = true;
-                if frame.time >= video.profile_since {
-                    write_failed.store(true, Ordering::Release);
+                if frame.time >= video.chain_since {
+                    video.lose_chain();
                 }
                 continue;
             }
@@ -3302,6 +3350,10 @@ async fn write_video(
                 probe.check(video, frame.light_generation);
             }
             debug_assert_eq!(video.in_flight, 0);
+            video.last_started = Some(frame.time);
+            if video.draining_main.is_some_and(|(until, _)| frame.time >= until) {
+                video.draining_main = None;
+            }
             video.in_flight = frame.bitrate_kbps;
             host.writing_kbps.fetch_add(video.in_flight, Ordering::Relaxed);
             // A API também retorna sucesso com a trilha inativa. Só um IDR
@@ -3371,11 +3423,10 @@ async fn write_video(
             if let Some(peer) = peers.get_mut(&peer_id.1).filter(|p| p.generation == peer_id.2)
                 && let Some(video) = &mut peer.video
                 && frame.epoch == video.epoch.load(Ordering::Relaxed)
-                && frame.time >= video.profile_since
+                && frame.time >= video.chain_since
             {
                 if needs_keyframe {
-                    write_failed.store(true, Ordering::Release);
-                    video.needs_keyframe = true;
+                    video.lose_chain();
                     if video.can_request(video.profile)
                         && video.request_recovery(video.profile, Instant::now())
                     {

@@ -22,7 +22,7 @@ use windows::{
     },
     Win32::{
         Graphics::{
-            Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
+            Direct3D11::{D3D11_BOX, D3D11_TEXTURE2D_DESC, ID3D11Texture2D},
             Dxgi::IDXGIDevice,
             Gdi::HMONITOR,
         },
@@ -602,8 +602,8 @@ fn a_recovered_window_with_a_new_title_is_still_the_expected_one() {
 pub struct TestPattern {
     gpu: Gpu,
     texture: ID3D11Texture2D,
-    pixels: Vec<u8>,
-    frame: u32,
+    palette: ID3D11Texture2D,
+    marker: Option<u32>,
     #[cfg(test)]
     pub(super) paused: bool,
     /// Uma fonte com defeito: se a primeira leitura traz imagem, e quantas já houve. As
@@ -617,48 +617,79 @@ impl TestPattern {
     pub const HEIGHT: u32 = 720;
 
     fn new(gpu: &Gpu) -> Result<Self> {
-        Ok(Self {
+        const BARS: [[u8; 4]; 6] = [
+            [40, 40, 220, 255],
+            [40, 200, 40, 255],
+            [220, 80, 40, 255],
+            [40, 200, 220, 255],
+            [200, 60, 200, 255],
+            [210, 210, 210, 255],
+        ];
+        // As barras e uma faixa preta à direita ficam na GPU. Enviar o padrão
+        // inteiro a cada quadro custaria quase 2 GB/s em 4K a 60 fps.
+        let width = Self::WIDTH + 48;
+        let palette = gpu.bgra_texture(width, Self::HEIGHT)?;
+        let mut pixels = vec![[0, 0, 0, 255]; (width * Self::HEIGHT) as usize];
+        let (row, rest) = pixels.split_at_mut(width as usize);
+        for (x, pixel) in row[..Self::WIDTH as usize].iter_mut().enumerate() {
+            *pixel = BARS[x * BARS.len() / Self::WIDTH as usize];
+        }
+        for line in rest.chunks_exact_mut(row.len()) {
+            line.copy_from_slice(row);
+        }
+        unsafe {
+            gpu.context.UpdateSubresource(&palette, 0, None, pixels.as_ptr().cast(), width * 4, 0);
+        }
+        let pattern = Self {
             gpu: gpu.clone(),
             texture: gpu.bgra_texture(Self::WIDTH, Self::HEIGHT)?,
-            pixels: vec![0; (Self::WIDTH * Self::HEIGHT * 4) as usize],
-            frame: 0,
+            palette,
+            marker: None,
             #[cfg(test)]
             paused: false,
             #[cfg(test)]
             broken: None,
-        })
+        };
+        pattern.copy_strip(0, 0, Self::WIDTH);
+        Ok(pattern)
+    }
+
+    fn copy_strip(&self, dest: u32, left: u32, width: u32) {
+        let area = D3D11_BOX {
+            left,
+            top: 0,
+            front: 0,
+            right: left + width,
+            bottom: Self::HEIGHT,
+            back: 1,
+        };
+        unsafe {
+            self.gpu.context.CopySubresourceRegion(
+                &self.texture,
+                0,
+                dest,
+                0,
+                0,
+                &self.palette,
+                0,
+                Some(&area),
+            );
+        }
     }
 
     fn next(&mut self) -> Picture {
-        const BARS: [[u8; 3]; 6] = [
-            [40, 40, 220],
-            [40, 200, 40],
-            [220, 80, 40],
-            [40, 200, 220],
-            [200, 60, 200],
-            [210, 210, 210],
-        ];
-        let marker = (self.frame * 8) % Self::WIDTH;
-        for (index, pixel) in self.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let x = index as u32 % Self::WIDTH;
-            let color = if x.abs_diff(marker) < 24 {
-                [0, 0, 0]
-            } else {
-                BARS[(x * BARS.len() as u32 / Self::WIDTH) as usize]
-            };
-            *pixel = [color[0], color[1], color[2], 255];
-        }
-        self.frame = self.frame.wrapping_add(1);
-        unsafe {
-            self.gpu.context.UpdateSubresource(
-                &self.texture,
-                0,
-                None,
-                self.pixels.as_ptr().cast(),
-                Self::WIDTH * 4,
-                0,
-            );
-        }
+        // O marcador cobre os pixels a uma distância estritamente menor que 24.
+        let strip = |x: u32| x.saturating_sub(23)..(x + 24).min(Self::WIDTH);
+        let x = if let Some(last) = self.marker {
+            let old = strip(last);
+            self.copy_strip(old.start, old.start, old.end - old.start);
+            (last + 8) % Self::WIDTH
+        } else {
+            0
+        };
+        let new = strip(x);
+        self.copy_strip(new.start, Self::WIDTH, new.end - new.start);
+        self.marker = Some(x);
         Picture {
             texture: self.texture.clone(),
             width: Self::WIDTH,
@@ -757,6 +788,55 @@ impl FhdPattern {
 mod tests {
     use super::*;
     use crate::video::{skip_warning, skipped};
+
+    #[test]
+    fn test_pattern_restores_the_bars_across_edges_and_wrap() -> Result<()> {
+        use windows::Win32::Graphics::{
+            Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_USAGE_STAGING,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+        let gpu = Gpu::new()?;
+        let mut source = TestPattern::new(&gpu)?;
+        let (w, h) = (TestPattern::WIDTH, TestPattern::HEIGHT);
+        let staging = gpu.texture(
+            w,
+            h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )?;
+        for frame in 0..=w / 8 {
+            let picture = source.next();
+            let marker = frame * 8 % w;
+            if !matches!(marker, 0 | 8 | 24 | 216 | 248) && marker < w - 24 {
+                continue;
+            }
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let row = unsafe {
+                gpu.context.CopyResource(&staging, &picture.texture);
+                gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let last =
+                    mapped.pData.cast::<u8>().add((h - 1) as usize * mapped.RowPitch as usize);
+                let row = std::slice::from_raw_parts(last.cast::<[u8; 4]>(), w as usize).to_vec();
+                gpu.context.Unmap(&staging, 0);
+                row
+            };
+            for (x, pixel) in row.into_iter().enumerate() {
+                let x = x as u32;
+                let blue = if x.abs_diff(marker) < 24 {
+                    0
+                } else {
+                    [40, 40, 220, 40, 200, 210][(x * 6 / w) as usize]
+                };
+                assert_eq!((pixel[0], pixel[3]), (blue, 255), "quadro {frame}, x={x}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fhd_native_source() -> Result<()> {
